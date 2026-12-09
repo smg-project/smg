@@ -17,6 +17,7 @@ use openai_protocol::{
 use smg::{
     config::RouterConfig, observability::metrics_server::start_metrics_server,
     policies::kv_index::event_monitor::KvEventMonitor,
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind};
 
@@ -52,10 +53,15 @@ async fn start_realistic_worker() -> u16 {
 #[tokio::test]
 async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
     let handle = recorder();
-    let (metrics_addr, _metrics_server) =
-        start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-            .await
-            .expect("metrics server binds an ephemeral port");
+    let (metrics_addr, _metrics_server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     let mut ports = Vec::with_capacity(WORKERS);
     for _ in 0..WORKERS {

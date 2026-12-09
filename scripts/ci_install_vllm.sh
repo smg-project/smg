@@ -113,10 +113,12 @@ if [ "${E2E_VLLM_KV_BACKEND:-nixl}" = "mooncake" ] \
 
         # The cuda13 wheel variant matches vLLM's cu130 torch stack, so no
         # libcudart.so.12 shim is needed (torch's bundled CUDA 13 runtime
-        # satisfies it once torch is imported first). Pinned — floating mooncake
-        # resolves have broken CI before.
+        # satisfies it once torch is imported first). Pinned to 0.3.14 so
+        # TcpTransport uses fixed pooled lanes by default under MC_FORCE_TCP=1;
+        # 0.3.11.post1 opened one socket per KV descriptor and exhausted the
+        # host ephemeral port range in TIME_WAIT during 2p2d PD suites.
         echo "Installing mooncake-transfer-engine (cuda13)..."
-        $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.11.post1"
+        $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.14"
     fi
 
     # TransferEngine links the GPU driver's libcuda.so.1, absent on CPU builders.

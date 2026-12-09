@@ -69,8 +69,6 @@ jobs:
         include:
           - crate: openai-protocol
             path: crates/protocols
-          - crate: reasoning-parser
-            path: crates/reasoning_parser
           - crate: data-connector
             path: crates/data_connector
           - crate: smg-auth
@@ -81,8 +79,6 @@ jobs:
             path: crates/mm_rdma
           - crate: engine-zmq-client
             path: crates/engine_zmq_client
-          - crate: smg-radix-tree
-            path: crates/radix_tree
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/publish-crate
@@ -99,8 +95,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: tool-parser
-            path: crates/tool_parser
           - crate: smg-grpc-client
             path: crates/grpc_client
           - crate: smg-client

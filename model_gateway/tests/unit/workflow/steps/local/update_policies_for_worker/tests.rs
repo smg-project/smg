@@ -30,7 +30,7 @@ fn context_with_cache_aware_model() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .policy(PolicyConfig::RoundRobin)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None);
+    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     app_context
         .policy_registry
         .on_worker_added(MODEL, Some("cache_aware"));
@@ -122,7 +122,6 @@ fn context_under(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>)
     let mut context = AppContext::clone(&app_context_for_tests(
         config,
         Arc::new(WorkerRegistry::new()),
-        None,
     ));
     let monitor = Arc::new(KvEventMonitor::new());
     context
@@ -179,6 +178,7 @@ async fn a_rebuilt_worker_gets_the_stream_of_the_object_it_replaced() {
         updated_workers: Some(vec![Arc::clone(&second)]),
         refresh_discovered_labels: true,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -241,6 +241,7 @@ async fn a_rebuilt_worker_that_streams_nothing_ends_the_stream_of_the_object_it_
         updated_workers: Some(vec![Arc::clone(&second)]),
         refresh_discovered_labels: true,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -314,6 +315,7 @@ async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
         updated_workers: Some(vec![Arc::clone(&second)]),
         refresh_discovered_labels: true,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -382,6 +384,7 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
         updated_workers: Some(vec![Arc::clone(&second)]),
         refresh_discovered_labels: true,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
@@ -474,6 +477,7 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
         updated_workers: Some(vec![Arc::clone(&second)]),
         refresh_discovered_labels: true,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     };
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);

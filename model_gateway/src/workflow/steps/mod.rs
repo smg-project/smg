@@ -20,10 +20,10 @@ pub use local::{
     UpdateRemainingPoliciesStep, UpdateWorkerPropertiesStep,
 };
 use local::{
-    CheckLocalWorkerStep, DiscoverZmqLabelsStep, EnsureHarmonyEncodingStep, SubmitTokenizerJobStep,
-    CHECK_LOCAL_WORKER_STEP, ZMQ_LABELS_STEP,
+    CheckLocalWorkerStep, DiscoverZmqLabelsStep, SubmitTokenizerJobStep, CHECK_LOCAL_WORKER_STEP,
+    ZMQ_LABELS_STEP,
 };
-use openai_protocol::worker::WorkerSpec;
+use openai_protocol::worker::{ConnectionMode, WorkerSpec, WorkerType};
 pub use shared::{
     registered_entries, registered_in, ActivateWorkersStep, RegisterWorkersStep,
     UpdatePoliciesStep, WorkerList,
@@ -32,8 +32,7 @@ use shared::{ACTIVATE_WORKERS_STEP, REGISTER_WORKERS_STEP};
 use smg_worker::{
     jobs::WorkerJobAsker,
     workflow::{
-        startup_attempts, worker_registration_workflow, RegistrationGates,
-        CREATE_LOCAL_WORKER_STEP, DISCOVER_DP_STEP,
+        worker_registration_workflow, RegistrationGates, CREATE_LOCAL_WORKER_STEP, DISCOVER_DP_STEP,
     },
 };
 use wfaas::{BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, WorkflowDefinition};
@@ -41,6 +40,7 @@ use wfaas::{BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, Workflo
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
+    routers::provider_support,
     workflow::data::{WorkerRegistrationMode, WorkerWorkflowData},
 };
 
@@ -68,8 +68,6 @@ use crate::{
 ///       |                               |
 ///  check_local_worker                   |
 ///       |                               |
-///  ensure_harmony_encoding              |
-///  (gRPC gpt-oss only)                  |
 ///       +---------------+---------------+
 ///                        |
 ///                 register_workers  (shared)
@@ -84,9 +82,6 @@ pub fn create_worker_registration_workflow(
 ) -> WorkflowDefinition<WorkerWorkflowData> {
     let settings = router_config.registration_settings();
     let startup_delay = Duration::from_secs(settings.startup_delay_secs);
-    // The steps that poll a starting engine share one attempt budget, which
-    // the worker crate derives from the startup timings.
-    let max_attempts = startup_attempts(&settings);
 
     // Step 0: Classify worker type (Local vs External). This is the entry step,
     // so it carries the one-time startup grace period: leave the engine alone
@@ -146,26 +141,6 @@ pub fn create_worker_registration_workflow(
         .depends_on(&[DISCOVER_DP_STEP]),
     )
     .add_step(check_local_worker)
-    // Step 3b (local): gRPC gpt-oss workers need the Harmony encoding; load
-    // it before registration so an unavailable vocab fails this worker
-    // instead of panicking the gateway or erroring at first request.
-    .add_step(
-        StepDefinition::new(
-            "ensure_harmony_encoding",
-            "Ensure Harmony Encoding",
-            Arc::new(EnsureHarmonyEncodingStep),
-        )
-        .with_retry(RetryPolicy {
-            max_attempts,
-            backoff: BackoffStrategy::Exponential {
-                base: Duration::from_secs(1),
-                max: Duration::from_secs(10),
-            },
-        })
-        .with_timeout(Duration::from_secs(30))
-        .with_failure_action(FailureAction::FailWorkflow)
-        .depends_on(&[CHECK_LOCAL_WORKER_STEP]),
-    )
     // === EXTERNAL BRANCH ===
     // Step 1 (external): Discover models from /v1/models
     .add_step(
@@ -206,11 +181,7 @@ pub fn create_worker_registration_workflow(
         )
         .with_timeout(Duration::from_secs(5))
         .with_failure_action(FailureAction::FailWorkflow)
-        .depends_on(&[
-            CHECK_LOCAL_WORKER_STEP,
-            "ensure_harmony_encoding",
-            "create_external_workers",
-        ]),
+        .depends_on(&[CHECK_LOCAL_WORKER_STEP, "create_external_workers"]),
     )
     // Step 5a: Submit tokenizer job (local only)
     .add_step(
@@ -247,13 +218,49 @@ pub fn create_worker_registration_workflow(
     )
 }
 
+/// Apply count hints where every registration enters the gateway. A worker
+/// spec can supply its own width; the engine's later DP read resolves it.
+fn apply_engine_count(spec: &mut WorkerSpec, router: &RouterConfig, asker: &WorkerJobAsker) {
+    if spec.dp_size.is_some() || provider_support::targets_provider(spec) {
+        return;
+    }
+
+    let role_count = match spec.worker_type {
+        WorkerType::Regular => None,
+        WorkerType::Prefill => router.prefill_engine_count,
+        WorkerType::Decode => router.decode_engine_count,
+        WorkerType::Encode => router.encode_engine_count,
+    };
+    if let Some(count) = role_count {
+        spec.dp_size = Some(count);
+        return;
+    }
+
+    // Old ZMQ launch arguments affected startup URLs alone. Their value 1
+    // left the handshake to discover the group's width.
+    let startup_zmq = *asker == WorkerJobAsker::Startup
+        && ConnectionMode::from_url(&spec.url) == Some(ConnectionMode::Zmq);
+    if startup_zmq && spec.worker_type == WorkerType::Decode {
+        if let Some(count) = router.decode_zmq_engine_count {
+            spec.dp_size = (count > 1).then_some(count);
+            return;
+        }
+    }
+    spec.dp_size = router.engine_count.or_else(|| {
+        router
+            .zmq_engine_count
+            .filter(|&count| startup_zmq && count > 1)
+    });
+}
+
 /// Create initial workflow data for the unified worker registration workflow.
 pub fn create_worker_workflow_data(
-    config: WorkerSpec,
+    mut config: WorkerSpec,
     registration_mode: WorkerRegistrationMode,
     app_context: Arc<AppContext>,
     asker: WorkerJobAsker,
 ) -> WorkerWorkflowData {
+    apply_engine_count(&mut config, &app_context.router_config, &asker);
     WorkerWorkflowData::new(config, registration_mode, app_context, asker)
 }
 

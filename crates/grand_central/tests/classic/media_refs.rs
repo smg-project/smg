@@ -9,9 +9,9 @@
 //! its own vision bit, whether it processes media by reference, and whether
 //! by the gateway's own pipeline.
 //! The labels a row also records are the gateway's source of those facts,
-//! and the replay reads none. A request states its media as hard demands
-//! ([`Demands`]): `any` worker that processes references, `only` one that
-//! runs the gateway's pipeline, or `never` one.
+//! and the first replay reads none. A request states its media as hard
+//! demands ([`Demands`]): `any` worker that processes references, `only`
+//! one that runs the gateway's pipeline, or `never` one.
 //!
 //! The engine keeps no demand for the per-item hints a request's
 //! references may carry. The gateway holds such a request to the workers
@@ -21,12 +21,31 @@
 //!
 //! A refusal replays in the gateway's words ([`refusal`]): each media
 //! demand that leaves a pool nobody has words of its own.
+//!
+//! The rows replay a second way ([`Found`]). There each worker is built as
+//! a worker object of the runtime and on the wire its row records, under
+//! the `mm_processor` and `supports_vision` labels the row records, or
+//! under neither. Its three facts are the ones the crate's own reading
+//! takes of that object ([`facts`]): what a controller states of a worker
+//! it finds. Each is held to the fact the row records, and then the row is
+//! answered over them. A row's runtime is read there as its sheet spells
+//! it, so the second way replays a recorded sheet and not the inline rows,
+//! whose runtimes are tokens.
 
 use serde::Deserialize;
-use smg_grand_central::engine::{Constraints, DemandFacts, Demands, References, ShedReason};
+use smg_grand_central::{
+    engine::{Constraints, DemandFacts, Demands, References, ShedReason},
+    worker_host::facts,
+};
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder,
+    labels::{MM_PROCESSOR_LABEL, SUPPORTS_VISION_LABEL},
+    worker::RuntimeType,
+};
 
 use super::demand_bed::{
-    self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, Runtimes, State, Wire,
+    self, dialed, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, Runtimes, State,
+    Wire,
 };
 
 /// What these rows record, as a sheet's head names it: where a request's
@@ -43,6 +62,64 @@ struct Worker {
     /// Whether it applies the per-item hints a request's references carry.
     applies_hints: bool,
     vision: bool,
+    /// The label the gateway reads the vision bit of, where the worker
+    /// registered one.
+    supports_vision: Option<String>,
+    /// The label the gateway reads the two facts of its references of,
+    /// where the worker registered one.
+    mm_processor: Option<String>,
+}
+
+/// What a worker states of the media it takes: whether it takes images,
+/// whether it processes media by reference, and whether by the gateway's
+/// own pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stated {
+    vision: bool,
+    references: bool,
+    host_pipeline: bool,
+}
+
+impl Worker {
+    /// The three facts as the row records them.
+    fn recorded(&self) -> Stated {
+        Stated {
+            vision: self.vision,
+            references: self.processes_references,
+            host_pipeline: self.gateway_pipeline,
+        }
+    }
+
+    /// The three facts by the crate's own reading. The worker is built as
+    /// a worker object of the runtime and on the wire its row records,
+    /// under the `mm_processor` and `supports_vision` labels the row
+    /// records, or under neither, and the reading takes that object over
+    /// no standing row. A reading that states another fact than the row
+    /// records is refused, and so is a runtime no worker object takes.
+    fn found(&self) -> Result<Stated, String> {
+        let runtime: RuntimeType = self.runtime.parse()?;
+        let mut object = <BasicWorkerBuilder>::new("grpc://found:9000")
+            .runtime_type(runtime)
+            .connection_mode(dialed(wire_of(&self.transport)?)?);
+        let labels = [
+            (MM_PROCESSOR_LABEL, &self.mm_processor),
+            (SUPPORTS_VISION_LABEL, &self.supports_vision),
+        ];
+        for (label, says) in labels {
+            if let Some(says) = says {
+                object = object.label(label, says);
+            }
+        }
+        let read = facts(&object.build(), None);
+        let found = Stated {
+            vision: read.vision,
+            references: read.demand_facts.references,
+            host_pipeline: read.demand_facts.host_pipeline,
+        };
+        let recorded = self.recorded();
+        let other = || format!("the reading states {found:?}, its row {recorded:?}");
+        (found == recorded).then_some(found).ok_or_else(other)
+    }
 }
 
 /// The pipeline pin of a request's plan.
@@ -119,18 +196,31 @@ impl Replayed for Row {
     }
 
     fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.replay_by(|worker| Ok(worker.recorded()))
+    }
+}
+
+impl Row {
+    /// The row's answers over workers that each state the three facts
+    /// `stated` reads of them. A worker `stated` refuses is the row's
+    /// refusal, with the worker's place in the row's list.
+    fn replay_by(
+        &self,
+        stated: impl Fn(&Worker) -> Result<Stated, String>,
+    ) -> Result<Vec<Answer>, String> {
         let mut runtimes = Runtimes::default();
         let mut pooled = Vec::with_capacity(self.workers.len());
-        for worker in &self.workers {
+        for (place, worker) in self.workers.iter().enumerate() {
+            let says = stated(worker).map_err(|why| format!("worker {place}: {why}"))?;
             pooled.push(Pooled {
                 wire_modes: wire_of(&worker.transport)?,
                 state: worker.state,
-                vision: worker.vision,
+                vision: says.vision,
                 facts: {
                     let mut demand_facts = DemandFacts::default();
                     demand_facts.runtime = runtimes.number(&worker.runtime);
-                    demand_facts.references = worker.processes_references;
-                    demand_facts.host_pipeline = worker.gateway_pipeline;
+                    demand_facts.references = says.references;
+                    demand_facts.host_pipeline = says.host_pipeline;
                     demand_facts
                 },
             });
@@ -169,9 +259,34 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
+/// A row replayed the second way: its workers state the three facts the
+/// crate's own reading takes of their worker objects ([`Worker::found`]).
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct Found(Row);
+
+impl Replayed for Found {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn recorded(&self) -> &[Answer] {
+        &self.0.answers
+    }
+
+    fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.0.replay_by(Worker::found)
+    }
+}
+
+/// [`replay_rows`] the second way ([`Found`]).
+pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
+    demand_bed::replay_rows::<Found>(text, source, POLICY)
+}
+
 /// The recorded sheet, whole: its rows are few. Each runtime's spelling is
-/// replaced by a token: the replay compares the spellings for equality and
-/// reads none, and the tokens keep the spellings' order.
+/// replaced by a token: the first replay compares the spellings for
+/// equality and reads none, and the tokens keep the spellings' order.
 pub const INLINE: &str = r#"{
   "recorded_from": "4b858cc724bf9ded3b911a4b39c83db0229b78ec",
   "policy": "media-refs",

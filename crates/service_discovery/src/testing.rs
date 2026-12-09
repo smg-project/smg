@@ -104,6 +104,7 @@ pub enum Queued {
         spec: Box<WorkerSpec>,
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     Remove {
         url: String,
@@ -129,7 +130,7 @@ struct Queue {
     held: HashMap<String, Hold>,
     held_after_a_read: HashSet<String>,
     slow: HashSet<String>,
-    waiting: Vec<WorkerSpec>,
+    waiting: Vec<(WorkerSpec, WorkerRegistrationMode)>,
 }
 
 /// A job queue that records the jobs it took, in order, and the additions it
@@ -187,21 +188,32 @@ impl RecordedJobs {
 
     /// End the hold on `url`. A slow registration of it lands now.
     pub fn release(&self, url: &str) {
-        let landed: Vec<WorkerSpec> = {
+        let landed: Vec<(WorkerSpec, WorkerRegistrationMode)> = {
             let mut queue = self.queue.lock();
             queue.held.remove(url);
-            let (landed, waiting) = queue.waiting.drain(..).partition(|spec| spec.url == url);
+            let (landed, waiting) = queue
+                .waiting
+                .drain(..)
+                .partition(|(spec, _)| spec.url == url);
             queue.waiting = waiting;
             landed
         };
-        for spec in landed {
-            self.register(spec);
+        for (spec, mode) in landed {
+            self.register_with_mode(spec, &mode);
         }
     }
 
-    fn register(&self, spec: WorkerSpec) {
+    fn register_with_mode(&self, spec: WorkerSpec, mode: &WorkerRegistrationMode) {
         if let Some(registry) = &self.applies_to {
-            registry.register_or_replace(Arc::new(BasicWorkerBuilder::from_spec(spec).build()));
+            let worker = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+            match mode {
+                WorkerRegistrationMode::CreateOnly => {
+                    let _ = registry.register(worker);
+                }
+                WorkerRegistrationMode::Upsert | WorkerRegistrationMode::ReplaceById { .. } => {
+                    registry.register_or_replace(worker);
+                }
+            }
         }
     }
 }
@@ -240,6 +252,18 @@ impl WorkerJobs for RecordedJobs {
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
     ) -> Result<bool, String> {
+        self.add_worker_with_pool_tls_digest(spec, mode, asker, None)
+            .await
+    }
+
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        let mode_for_apply = mode.clone();
         let lands_now = {
             let mut queue = self.queue.lock();
             if queue.held.get(&spec.url) == Some(&Hold::Registration) {
@@ -250,17 +274,18 @@ impl WorkerJobs for RecordedJobs {
                 spec: Box::new(spec.clone()),
                 mode,
                 asker,
+                expected_pool_tls_digest,
             });
             if queue.slow.remove(&spec.url) {
                 queue.held.insert(spec.url.clone(), Hold::Registration);
-                queue.waiting.push(spec.clone());
+                queue.waiting.push((spec.clone(), mode_for_apply.clone()));
                 false
             } else {
                 true
             }
         };
         if lands_now {
-            self.register(spec);
+            self.register_with_mode(spec, &mode_for_apply);
         }
         Ok(true)
     }

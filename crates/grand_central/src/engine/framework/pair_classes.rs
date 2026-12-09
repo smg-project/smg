@@ -35,6 +35,9 @@ pub struct PartnerClasses {
     /// The first partners' lists one after another: the decode classes each
     /// prefill class is paired with first, ascending.
     first_listed: Box<[u32]>,
+    /// Whether the two lists are one pair (`one_pair_over`): read off the
+    /// classes and both tables once, where the value is built.
+    one_pair: bool,
 }
 
 impl PartnerClasses {
@@ -173,7 +176,9 @@ impl PartnerClasses {
             listed: listed.into(),
             first_ends: first_ends.into(),
             first_listed: first_listed.into(),
+            one_pair: false,
         }
+        .with_its_word()
     }
 
     /// The classes as a pairing rule derived them, with its table: each
@@ -202,7 +207,39 @@ impl PartnerClasses {
             listed,
             first_ends,
             first_listed,
+            one_pair: false,
         }
+        .with_its_word()
+    }
+
+    /// The value with its own word of whether its two lists are one pair:
+    /// one class a side, neither of them class `0`, the two pair, and
+    /// neither is the other's first partner. Both ways of building a value
+    /// end here, so the word is read off the classes and the tables once a
+    /// membership and never at a request.
+    fn with_its_word(mut self) -> Self {
+        let whole = |classes: &[u32]| {
+            let first = classes.first().copied().unwrap_or(0);
+            first != 0 && classes.iter().all(|&class| class == first)
+        };
+        self.one_pair = whole(&self.prefills)
+            && whole(&self.decodes)
+            && self.pairs(0, 0)
+            && !self.pairs_first(0, 0);
+        self
+    }
+
+    /// Whether every prefill of a list of `prefills` rows pairs with
+    /// every decode of a list of `decodes` rows, and no pair goes ahead of
+    /// another: one class a side, neither of them class `0`, the two
+    /// pair, and neither is the other's first partner. The classes' own
+    /// word, written where they were built: a decision reads it at one
+    /// load and two compares. `false` for a list longer than its classes,
+    /// which holds a row of no class.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn one_pair_over(&self, prefills: usize, decodes: usize) -> bool {
+        self.one_pair && self.prefills.len() >= prefills && self.decodes.len() >= decodes
     }
 
     /// Each prefill's class, in the prefill list's order: what a caller

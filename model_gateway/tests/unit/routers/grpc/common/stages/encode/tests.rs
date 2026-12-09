@@ -581,6 +581,20 @@ mod shm_lifecycle {
     }
 }
 
+/// A prepared input's handoff may take this budget ahead of the pair's send.
+/// A controller's file remembers a lease that its dispatch deadline gave up
+/// for 120 seconds and no longer: Grand Central's
+/// `tracking::lease::REMEMBERED_FOR`, private to that crate. A send said
+/// behind that span is not counted. So the budget stays at that span or
+/// under it, and the two are raised together.
+#[test]
+fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_lease() {
+    assert!(
+        PREPARED_INPUT_TIMEOUT <= Duration::from_secs(120),
+        "raise Grand Central's `tracking::lease::REMEMBERED_FOR` with this budget"
+    );
+}
+
 /// The prepared-input handoff: its plan, its job and what both read.
 mod prepared_input_plan {
     use axum::http::StatusCode;
@@ -916,6 +930,74 @@ mod prepared_input_plan {
         assert_eq!([first.load(), second.load(), third.load()], [0, 0, 0]);
     }
 
+    /// Encoders selected as c, a, c, b, a are taken once each, in the order
+    /// of their first selection: c, a, b, which is neither the order of their
+    /// addresses nor the order of their last selection.
+    #[test]
+    fn a_job_takes_each_encoder_once_in_the_order_of_its_first_selection() {
+        let registry = WorkerRegistry::new();
+        let ready = |role: &str, endpoint: &str| {
+            let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                cap.receive_endpoint = endpoint.into();
+            });
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        };
+        let a = ready("encoder-a", "10.0.0.9:5000");
+        let b = ready("encoder-b", "10.0.0.10:5000");
+        let c = ready("encoder-c", "10.0.0.11:5000");
+        let encode_assignments = [&c, &a, &c, &b, &a]
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| EncodeWorkerAssignment {
+                item_index,
+                worker: Arc::clone(worker),
+            })
+            .collect();
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill: ready("prefill", "10.0.0.9:5000"),
+            decode: ready("decode", "10.0.0.9:5000").into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let mut request = base_gen_request();
+        let job = prepared_over(&[
+            (IMAGE, "p", None),
+            (IMAGE, "q", None),
+            (IMAGE, "r", None),
+            (IMAGE, "s", None),
+            (IMAGE, "t", None),
+        ])
+        .job(&mut request, &workers)
+        .unwrap();
+
+        let control = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+        assert_eq!(
+            control.encoder_receive_endpoints,
+            ["10.0.0.11:5000", "10.0.0.9:5000", "10.0.0.10:5000"]
+        );
+        let sent: Vec<(&str, Vec<&str>)> = job
+            .parts
+            .iter()
+            .map(|part| {
+                (
+                    part.worker.url(),
+                    part.request.mm_items.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (c.url(), vec!["p", "q"]),
+                (a.url(), vec!["r", "s"]),
+                (b.url(), vec!["t"]),
+            ]
+        );
+    }
+
     /// The control and the encode parts of one prepared request, to the byte:
     /// images and a video with a low detail among them, images that name no
     /// low or high detail, and a video alone.
@@ -974,7 +1056,7 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err(),
+            job.dispatch().await.unwrap_err().to_string(),
             "encoder connection unavailable"
         );
     }
@@ -1164,6 +1246,52 @@ mod prepared_input_plan {
             ),
             ("video", 1, 2, 0)
         );
+
+        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
+        let video_detailed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "high"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip2.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let video_default_only = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_ne!(video_detailed.hashes()[0], video_default_only.hashes()[0]);
+        let video_detailed_req = video_detailed
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert_eq!(video_detailed_req.modality, "video");
+        assert_eq!(
+            video_detailed_req
+                .item_options
+                .iter()
+                .map(|o| o.detail.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "auto"]
+        );
+        let video_default_req = video_default_only
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert!(video_default_req.item_options.is_empty());
 
         for (bad, expect_capability) in [
             (

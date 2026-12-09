@@ -147,11 +147,6 @@ impl WorkerMetadata {
         )
     }
 
-    /// Compose an endpoint URL for a specific route.
-    pub fn endpoint_url(&self, route: &str) -> String {
-        format!("{}{}", self.base_url(), route)
-    }
-
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
     pub fn http2(&self) -> bool {
         self.http2

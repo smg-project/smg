@@ -29,8 +29,8 @@ use smg_grpc_client::{
 use tonic::{Request, Response, Status};
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, Media, MediaSpan,
+    MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
     config::Role,
@@ -90,7 +90,12 @@ fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
 /// ([`batch_identity`]), and each
 /// reference in it as the fold of its modality and URL, in the batch's order
 /// ([`media_id`]): a reference can carry a credential, and a record file
-/// keeps what this returns. This wire carries no seed.
+/// keeps what this returns. This wire carries no seed. The reasoning switch
+/// (`require_reasoning`), by which the engine counts reasoning tokens and
+/// holds a grammar back until the reasoning ends, is part of it only where
+/// the request sets it beside a constraint, as the vLLM wire keys a
+/// constraint started at the first token: a replay serves no reasoning
+/// count, so a request with no constraint keeps its key either way.
 pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
     use sg::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -143,7 +148,7 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             .collect(),
         score_ids: &request.token_ids_logprob,
     };
-    shaping.join(serde_json::json!({
+    let mut asked = shaping.join(serde_json::json!({
         "stream": request.stream,
         "max_new_tokens": params.max_new_tokens,
         "n": params.n,
@@ -162,12 +167,67 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             Constraint::EbnfGrammar(v) => constraint("ebnf_grammar", v.as_str()),
             Constraint::StructuralTag(v) => constraint("structural_tag", v.as_str()),
         }),
-    }))
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if request.require_reasoning && params.constraint.is_some() {
+            fields.insert("require_reasoning".to_string(), serde_json::json!(true));
+        }
+    }
+    asked
 }
 
 pub(super) type Server = SglangSchedulerServer<MockScheduler>;
 pub(super) type EncoderServer = SglangEncoderServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<sg::GenerateResponse, Status>> + Send>>;
+
+/// Hold a request that asks hidden states to the cap this worker's server
+/// args state, as the engine holds it to the cap of its own launch. The
+/// entries are the engine's, a string `return_hidden_states_mode` and the
+/// earlier flag `enable_return_hidden_states`, in the engine's order:
+/// `last` refuses the ask, `full` or a true flag passes it, and any other
+/// stated value refuses it, each with the engine's text behind the
+/// mock's prefix. The flag is read in both forms a worker states it in: a
+/// boolean, and a string (every launch entry of this worker is a string),
+/// which is true as `true` or `1` in any case and false as any other
+/// string. An entry of another kind is read as not stated. A worker whose
+/// server args state neither entry passes the ask, as an engine without the
+/// cap does. The mock reads the server args it reports, at each request
+/// that asks hidden states, and reads no recorded server info. No answer of
+/// the mock carries hidden states.
+fn hidden_states(args: Option<&prost_types::Struct>) -> Result<(), Status> {
+    use prost_types::value::Kind;
+
+    fn entry<'a>(args: Option<&'a prost_types::Struct>, key: &str) -> Option<&'a Kind> {
+        args?.fields.get(key)?.kind.as_ref()
+    }
+
+    let mode = match entry(args, "return_hidden_states_mode") {
+        Some(Kind::StringValue(mode)) => Some(mode.as_str()),
+        _ => None,
+    };
+    let legacy = match entry(args, "enable_return_hidden_states") {
+        Some(Kind::BoolValue(legacy)) => Some(*legacy),
+        Some(Kind::StringValue(legacy)) => {
+            Some(legacy.eq_ignore_ascii_case("true") || legacy == "1")
+        }
+        _ => None,
+    };
+    let refusal = |cause: &str| {
+        Status::invalid_argument(format!(
+            "mock-worker: {cause} Please launch with `--return-hidden-states-mode full` to \
+             allow return_hidden_states=True."
+        ))
+    };
+    match (mode, legacy) {
+        (Some("last"), _) => Err(refusal(
+            "The requested return_hidden_states mode exceeds the server maximum `last`.",
+        )),
+        (Some("full"), _) | (_, Some(true)) | (None, None) => Ok(()),
+        _ => Err(refusal(
+            "The server is not configured to return hidden states.",
+        )),
+    }
+}
 
 /// A request's media batches (`mm_inputs` and `extra_mm_inputs`, one per
 /// modality) against the shape the engine's adapter requires before it
@@ -318,12 +378,23 @@ impl SglangScheduler for MockScheduler {
                 "mock-worker: an encode worker on this wire takes Encode, not Generate",
             ));
         }
+        let traceparent = super::trace_context(request.metadata());
         let req = request.into_inner();
         // The control is read ahead of the media batches, as the engine
         // reads it: a request both refuse draws the refusal of its control.
         let prepared = prepared(self.cfg.role, &req)?;
+        // The adapter is held ahead of the media batches too, as the engine
+        // resolves it ahead of its submit.
+        if !req.lora_id.is_empty() {
+            adapter(self.server_args().as_ref(), &req.lora_id)?;
+        }
+        // A cap on hidden states is held ahead of the media batches too, as
+        // the engine holds its own ahead of its submit.
+        if req.return_hidden_states {
+            hidden_states(self.server_args().as_ref())?;
+        }
         check_mm_inputs(&req)?;
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        let asked = script::recorded().then(|| asked(&req));
         // One identity keys all the spans of a batch ([`batch_identity`]).
         // Where the request states no hash it is a fold of the pixel tensor,
         // which waits until the cache reads the spans: a prefill-role
@@ -348,10 +419,10 @@ impl SglangScheduler for MockScheduler {
                 .collect()
         };
         let tokenized = req.tokenized.unwrap_or_default();
-        let (prompt_ids, layout) = match prepared {
-            Prepared::None => (tokenized.input_ids, None),
-            Prepared::Export(layout) => (tokenized.input_ids, Some(layout)),
-            Prepared::Import(prompt_ids) => (prompt_ids, None),
+        let (prompt_ids, layout, encode_items) = match prepared {
+            Prepared::None => (tokenized.input_ids, None, 0),
+            Prepared::Export(layout, items) => (tokenized.input_ids, Some(layout), items),
+            Prepared::Import(prompt_ids) => (prompt_ids, None, 0),
         };
         let params = req.sampling_params.unwrap_or_default();
         let rendezvous = req
@@ -374,10 +445,14 @@ impl SglangScheduler for MockScheduler {
                     .return_logprob
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 score_ids: req.token_ids_logprob.clone(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob,
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(media),
-                ask,
+                asked,
+                traceparent,
             })
             .await?;
         let request_id = req.request_id;
@@ -619,12 +694,59 @@ impl SglangScheduler for MockScheduler {
     }
 }
 
+/// Hold a request's adapter selector to the adapters this worker's server
+/// args state, as the engine holds it to the ones its own server args
+/// preload. The entries are the engine's: where the server args this worker
+/// reports hold a boolean `enable_lora` (the admin API's info patch states
+/// one), `false` refuses every selector and `true` passes the `lora_name`
+/// or the `lora_id` of an entry of `lora_paths` and refuses every other,
+/// with the engine's text behind the mock's prefix. A worker whose server
+/// args hold no such boolean
+/// serves every selector, where an engine with no adapters refuses them
+/// all. The engine reads its entries once, at its start, and refuses a
+/// start whose table it cannot read; the mock reads them at each request
+/// that names a selector, reads no recorded server info, and an entry of
+/// another kind names no adapter. No answer of the mock differs by its
+/// adapter.
+fn adapter(args: Option<&prost_types::Struct>, selector: &str) -> Result<(), Status> {
+    use prost_types::value::Kind;
+
+    fn kind<'a>(entry: &'a prost_types::Struct, key: &str) -> Option<&'a Kind> {
+        entry.fields.get(key).and_then(|value| value.kind.as_ref())
+    }
+
+    let Some(args) = args else {
+        return Ok(());
+    };
+    let Some(Kind::BoolValue(enabled)) = kind(args, "enable_lora") else {
+        return Ok(());
+    };
+    if !enabled {
+        return Err(Status::invalid_argument(
+            "mock-worker: LoRA is not enabled; launch the worker with --enable-lora",
+        ));
+    }
+    let names = |adapter: &prost_types::Value| match &adapter.kind {
+        Some(Kind::StructValue(adapter)) => ["lora_name", "lora_id"].iter().any(
+            |key| matches!(kind(adapter, key), Some(Kind::StringValue(name)) if name == selector),
+        ),
+        _ => false,
+    };
+    match kind(args, "lora_paths") {
+        Some(Kind::ListValue(adapters)) if adapters.values.iter().any(names) => Ok(()),
+        _ => Err(Status::invalid_argument(format!(
+            "mock-worker: Unknown preloaded LoRA adapter: {selector}"
+        ))),
+    }
+}
+
 /// What a request of the prepared-input road asks of this worker's role.
 enum Prepared {
     /// No prepared control: an ordinary request.
     None,
-    /// A prefill worker's: the layout it answers before any frame.
-    Export(Vec<u8>),
+    /// A prefill worker's: the layout it answers before any frame, and the
+    /// media items its control counts, whose embeddings its encoder sends.
+    Export(Vec<u8>, usize),
     /// A decode worker's: the prompt ids its layout carries.
     Import(Vec<u32>),
 }
@@ -756,13 +878,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 .as_ref()
                 .map(|tokenized| tokenized.input_ids.clone())
                 .unwrap_or_default();
+            let media = usize::try_from(control.image_count.saturating_add(control.video_count))
+                .unwrap_or(usize::MAX);
             let layout = epd::PreparedDecodeInput {
                 version: control.version,
                 binding: control.binding,
                 unpadded_ids,
                 ..Default::default()
             };
-            Ok(Prepared::Export(layout.encode_to_vec()))
+            Ok(Prepared::Export(layout.encode_to_vec(), media))
         }
         Role::Decode => {
             if req.prepared_input.is_empty() {
@@ -798,6 +922,24 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
         }
         // An encode worker's `Generate` is refused before this read.
         Role::Encode => Ok(Prepared::None),
+    }
+}
+
+/// The prompt ids a recorded `Generate` request is filed under: the ones a
+/// replaying worker looks it up under. A decode request of the
+/// prepared-input path comes with its input ids cleared and its prompt in
+/// the layout its prefill side exported: where the request has its
+/// control and a layout bound to it, as a decode worker reads them
+/// ([`prepared`]), they are the ids of that layout. Every other request
+/// holds its own: one with no control (no worker reads a layout beside
+/// it), a prefill worker's, and one [`prepared`] refuses.
+pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
+    match prepared(Some(Role::Decode), &request) {
+        Ok(Prepared::Import(prompt_ids)) => prompt_ids,
+        Ok(Prepared::None | Prepared::Export(..)) | Err(_) => request
+            .tokenized
+            .map(|tokenized| tokenized.input_ids)
+            .unwrap_or_default(),
     }
 }
 
@@ -863,7 +1005,7 @@ impl SglangEncoder for MockScheduler {
         // prefill role, and the request counts in flight until its answer; an
         // armed `finish=error` is the engine refusing the request.
         let _in_flight = InFlight::enter_on(&self.in_flight);
-        let finish_error = self.admit_without_tokens(&req.req_id, None).await?;
+        let (finish_error, rank) = self.admit_without_tokens(&req.req_id, None).await?;
         self.ops.record_encode();
         tracing::info!(
             "mock-worker {}: encode request {} of {} {} reference(s), part {} of {} {}",
@@ -884,6 +1026,13 @@ impl SglangEncoder for MockScheduler {
                 "mock-worker: the armed fault refused the encode request",
             ));
         }
+        let media = if modality == "video" {
+            Media::Video
+        } else {
+            Media::Image
+        };
+        self.encode_media(rank, &[(media, req.mm_items.len())])
+            .await;
         Ok(Response::new(enc::EncodeResponse::default()))
     }
 
@@ -1097,6 +1246,70 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
+    }
+
+    /// A call that takes a scripted answer leaves what it asked under its
+    /// worker ([`script::asked`]): the request id, the prompt ids, the
+    /// choices as the request names them (none here: 0), the token limit,
+    /// the stream flag, the top logprobs as the request names them (-1
+    /// here, where the worker serves no alternative) and the ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_473);
+        assert_eq!(script::asked(&service.name), Some(Vec::new()));
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_text": "", "token_id_logprobs": [-0.1, -2.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("sw-asked", &[1, 2, 3, 4], false);
+        req.sampling_params = Some(sg::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let frames = read_frames(&service, req).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "sw-asked",
+                "prompt_ids": [1, 2, 3, 4],
+                "n": 0,
+                "max_new_tokens": 0,
+                "stream": false,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_482);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("sg-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "SGLang");
     }
 
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
@@ -1371,6 +1584,162 @@ mod tests {
             "a struct with its member: {:?}",
             kind("kv_cache_dtype")
         );
+    }
+
+    /// A worker whose server args state `enable_lora` holds a request's
+    /// adapter selector as the engine does: `false` refuses every selector,
+    /// `true` passes the name and the id of a stated adapter and refuses
+    /// every other, and a request that names none is served either way. A
+    /// worker that states no `enable_lora` serves every selector.
+    #[tokio::test]
+    async fn a_worker_whose_server_args_state_its_adapters_holds_a_selector_to_them() {
+        let (service, _stop) = media_service(65_365);
+        let outcome = |id: &str, selector: &str| {
+            let mut req = request(id, &[1, 2, 3], false);
+            req.lora_id = selector.to_string();
+            let service = &service;
+            async move { service.generate(Request::new(req)).await.err() }
+        };
+        assert!(outcome("unstated", "tuned").await.is_none(), "no entry");
+
+        service
+            .overrides
+            .patch_info(json!({"enable_lora": false}).as_object().unwrap());
+        let status = outcome("off", "tuned").await.expect("LoRA is off");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "mock-worker: LoRA is not enabled; launch the worker with --enable-lora"
+        );
+        assert!(outcome("off-base", "").await.is_none(), "no selector");
+
+        let table = json!({
+            "enable_lora": true,
+            "lora_paths": [
+                {"lora_id": "id-1", "lora_name": "tuned", "lora_path": "/adapters/tuned"},
+            ],
+        });
+        service.overrides.patch_info(table.as_object().unwrap());
+        for (id, selector) in [("name", "tuned"), ("id", "id-1"), ("base", "")] {
+            assert!(outcome(id, selector).await.is_none(), "{selector:?}");
+        }
+        for (id, selector) in [("other", "other"), ("path", "/adapters/tuned")] {
+            let status = outcome(id, selector).await.expect("an unknown adapter");
+            assert_eq!(status.code(), Code::InvalidArgument, "{selector:?}");
+            assert_eq!(
+                status.message(),
+                format!("mock-worker: Unknown preloaded LoRA adapter: {selector}")
+            );
+        }
+    }
+
+    /// A worker whose server args state the engine's cap on hidden states
+    /// holds a request that asks them to it, as the engine does: `last` and
+    /// any stated value but `full` refuse the ask, `full` and the earlier
+    /// true flag pass it, and a request that asks none is served under
+    /// every cap. A worker that states neither entry serves the ask. The
+    /// flag is read as a boolean and as the string a launch entry is, and
+    /// an entry of another kind as not stated.
+    #[tokio::test]
+    async fn a_worker_whose_server_args_state_a_hidden_states_cap_holds_an_ask_to_it() {
+        const LAUNCH: &str = "Please launch with `--return-hidden-states-mode full` to allow \
+                              return_hidden_states=True.";
+        let (service, _stop) = media_service(65_368);
+        let outcome = |id: &str, asked: bool| {
+            let mut req = request(id, &[1, 2, 3], false);
+            req.return_hidden_states = asked;
+            let service = &service;
+            async move { service.generate(Request::new(req)).await.err() }
+        };
+        assert!(outcome("unstated", true).await.is_none(), "no entry");
+
+        let last = "The requested return_hidden_states mode exceeds the server maximum `last`.";
+        let off = "The server is not configured to return hidden states.";
+        // Each row states both entries anew (a `null` removes one) and names
+        // the cause of the refusal, or none where the ask is served.
+        let cap = |mode: Option<&str>, flag: Option<bool>| {
+            json!({
+                "return_hidden_states_mode": mode,
+                "enable_return_hidden_states": flag,
+            })
+        };
+        let rows = [
+            ("last", cap(Some("last"), None), Some(last)),
+            ("last-over-flag", cap(Some("last"), Some(true)), Some(last)),
+            ("full", cap(Some("full"), None), None),
+            ("other", cap(Some("null"), None), Some(off)),
+            ("flag", cap(None, Some(true)), None),
+            ("flag-off", cap(None, Some(false)), Some(off)),
+            ("none", cap(None, None), None),
+            (
+                "kinds",
+                json!({"return_hidden_states_mode": 1, "enable_return_hidden_states": 0}),
+                None,
+            ),
+        ];
+        for (id, patch, cause) in rows {
+            service.overrides.patch_info(patch.as_object().unwrap());
+            let plain = format!("{id}-plain");
+            assert!(outcome(&plain, false).await.is_none(), "{id}: no ask");
+            match (outcome(id, true).await, cause) {
+                (None, None) => {}
+                (Some(status), Some(cause)) => {
+                    assert_eq!(status.code(), Code::InvalidArgument, "{id}");
+                    assert_eq!(
+                        status.message(),
+                        format!("mock-worker: {cause} {LAUNCH}"),
+                        "{id}"
+                    );
+                }
+                (got, wanted) => panic!("{id}: {got:?} where {wanted:?} is wanted"),
+            }
+        }
+
+        // A launch entry of the mock is a string, and the flag is read in
+        // that form as well: `true` or `1` in any case is true and every
+        // other string is false. Off, it refuses the ask a worker with no
+        // entry serves; on, it passes the ask another stated mode refuses.
+        let launches = [
+            (65_369, None, "false", Some(off)),
+            (65_370, None, "on", Some(off)),
+            (65_371, Some("null"), "True", None),
+            (65_372, Some("null"), "1", None),
+        ];
+        let mut wrong = Vec::new();
+        for (port, mode, flag, cause) in launches {
+            let entries = [
+                ("return_hidden_states_mode", mode),
+                ("enable_return_hidden_states", Some(flag)),
+            ];
+            let (launched, _stop) = MockScheduler::for_tests(
+                Config {
+                    grpc_wire: SchedulerWire::Sglang,
+                    server_args: entries
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.to_string(), value?.to_string())))
+                        .collect(),
+                    ..Config::default()
+                },
+                port,
+            );
+            let mut req = request("launched", &[1, 2, 3], false);
+            req.return_hidden_states = true;
+            let got = launched
+                .generate(Request::new(req))
+                .await
+                .err()
+                .map(|status| (status.code(), status.message().to_string()));
+            let wanted = cause.map(|cause| {
+                (
+                    Code::InvalidArgument,
+                    format!("mock-worker: {cause} {LAUNCH}"),
+                )
+            });
+            if got != wanted {
+                wrong.push((mode, flag, got));
+            }
+        }
+        assert!(wrong.is_empty(), "launch entries read otherwise: {wrong:?}");
     }
 
     /// The admin fan-out's three RPCs on this wire call the core's answers:
@@ -1940,6 +2309,35 @@ mod tests {
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
     }
 
+    /// The reasoning switch is part of what a request asks beside a
+    /// constraint: there it keys apart from the request that leaves it off,
+    /// and that request does not state it, as a line recorded before it was
+    /// read does not; with no constraint the switch leaves the key alone.
+    #[test]
+    fn the_reasoning_switch_keys_apart() {
+        let reasoning = |mut req: sg::GenerateRequest| {
+            req.require_reasoning = true;
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(sg::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&reasoning(plain.clone())),
+            asked(&plain),
+            "the reasoning switch keys apart"
+        );
+        let off = asked(&plain);
+        assert!(off.get("require_reasoning").is_none(), "{off}");
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(
+            asked(&reasoning(free.clone())),
+            asked(&free),
+            "with no constraint the switch keys as one"
+        );
+    }
+
     /// A prepared control as a gateway writes it for the pair of `id`: one
     /// image, taken by the encoder that receives at `endpoint`.
     /// A control of the wire's version whose binding is whole: the engine
@@ -1968,6 +2366,38 @@ mod tests {
 
     fn prepared_control(id: &str) -> Vec<u8> {
         prepared_start(id, "127.0.0.1:9000").encode_to_vec()
+    }
+
+    /// A prefill worker given `--encode-ms-per-item` holds a prepared request
+    /// whose control counts an image that long before its layout, as the
+    /// engine's prefill waits on the embedding its encoder sends; a request
+    /// with no control answers at once.
+    #[tokio::test]
+    async fn a_prepared_prefill_answers_behind_the_encode_of_its_media() {
+        use std::time::Duration;
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                ..Config::default()
+            },
+            65_478,
+        );
+        let mut start = disaggregated(request("sw-ew1-p", &[1, 2, 3], false), 8998);
+        start.prepared_control = prepared_control("sw-ew1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), read_frames(&prefill, start))
+                .await
+                .is_err(),
+            "the image of the control holds the layout one encode long"
+        );
+        let plain = disaggregated(request("sw-ew2-p", &[1, 2, 3], false), 8998);
+        tokio::time::timeout(Duration::from_secs(10), read_frames(&prefill, plain))
+            .await
+            .expect("a request with no control is not held");
     }
 
     /// On the prepared-input road a prefill worker answers its layout before
@@ -2044,7 +2474,7 @@ mod tests {
             .ok()
             .and_then(|taken| match taken {
                 Prepared::Import(prompt_ids) => Some(prompt_ids),
-                Prepared::None | Prepared::Export(_) => None,
+                Prepared::None | Prepared::Export(..) => None,
             });
         assert_eq!(
             taken.as_deref(),
@@ -2449,7 +2879,7 @@ mod tests {
         assert!(
             matches!(
                 prepared(Some(Role::Prefill), &whole),
-                Ok(Prepared::Export(_))
+                Ok(Prepared::Export(..))
             ),
             "the request with none of them is taken"
         );
@@ -2700,5 +3130,77 @@ mod tests {
             .await
             .expect_err("not served");
         assert_eq!(send.code(), Code::Unimplemented, "{send:?}");
+    }
+
+    /// The encode role's `Encode` counts the references of its part under
+    /// its modality in the admin answer and, under `encode_ms_per_item`,
+    /// waits for them before it answers: still pending at its first poll,
+    /// the references counted, its wait the cost of each times the
+    /// references counted, then answered. At the default 0 it answers at its
+    /// first poll.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_references_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use futures::FutureExt;
+        use serde_json::json;
+
+        use crate::grpc::encode_wait;
+
+        let part = |modality: &str, references: usize| {
+            Request::new(enc::EncodeRequest {
+                mm_items: vec!["https://example.com/a.png".to_string(); references],
+                req_id: "sw-e3-p_local_part_0".to_string(),
+                num_parts: 1,
+                part_idx: 0,
+                prefill_host: "127.0.0.1".to_string(),
+                modality: modality.to_string(),
+                ..Default::default()
+            })
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::Sglang,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let (free, _stop) = worker(0, 65_413);
+        for (modality, references) in [("image", 1), ("", 3), ("video", 2)] {
+            SglangEncoder::encode(&free, part(modality, references))
+                .now_or_never()
+                .expect("no cost per item: answered at the first poll")
+                .expect("accepted");
+        }
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 3);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 4, "video": 2, "audio": 0})
+        );
+
+        let (priced, _stop) = worker(20, 65_414);
+        let call = SglangEncoder::encode(&priced, part("video", 3));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the answer waits for its references"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(status["encode_references"]["video"], 3);
+        assert_eq!(
+            encode_wait(20, 3),
+            Duration::from_millis(60),
+            "the wait: 20 ms for each of the three counted"
+        );
+        tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced answer comes")
+            .expect("accepted");
     }
 }

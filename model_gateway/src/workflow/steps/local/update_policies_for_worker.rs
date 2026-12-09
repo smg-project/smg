@@ -3,14 +3,17 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
+use smg_worker::registry::event::WorkerConnected;
 use tracing::debug;
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
+use super::remove_from_policy_registry::RemoveFromPolicyRegistryStep;
 use crate::{
     policies::as_cache_aware,
+    routers::common::pd_admission,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::start_kv_stream,
+        steps::shared::{start_kv_stream, UpdatePoliciesStep},
     },
 };
 
@@ -31,6 +34,30 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             context.data.updated_workers.as_ref().ok_or_else(|| {
                 WorkflowError::ContextValueNotFound("updated_workers".to_string())
             })?;
+
+        if let Some(source) = &context.data.expanded_zmq_source {
+            RemoveFromPolicyRegistryStep::forget(app_context, std::slice::from_ref(source), &[])
+                .await;
+            let hint = source
+                .metadata()
+                .spec
+                .labels
+                .get("policy")
+                .map(String::as_str);
+            UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
+            let connected = app_context.worker_registry.connect_signal_sender();
+            for rank in updated_workers {
+                pd_admission::announce_decode_window(rank.as_ref());
+                let _ = connected.send(
+                    WorkerConnected {
+                        url: rank.url().to_owned(),
+                        revision: rank.revision(),
+                    }
+                    .into(),
+                );
+            }
+            return Ok(StepResult::Success);
+        }
 
         // Collect affected models
         let affected_models: HashSet<String> = updated_workers

@@ -175,22 +175,21 @@ pub(super) fn run_owned(
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
     buf.reserve_empty(candidates.len());
-    let kept = &mut buf.kept;
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         Some(tests) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx);
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         None => {
             let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
     };
-    if !owned || kept.is_empty() {
+    if !owned || buf.is_empty() {
         return None;
     }
     // The scorer's order is the targets': each row a step under the one
@@ -198,8 +197,9 @@ pub(super) fn run_owned(
     // share of the profile's weights. The whole pass folds that share
     // into a score, and a weight's share of itself need not be one.
     let mut targets = Targets::new();
-    kept.truncate(MAX_TARGETS);
-    for &row in kept.iter() {
+    buf.keep_front(MAX_TARGETS);
+    let kept = &buf.kept;
+    for &row in kept {
         targets.push(target_of(&candidates[row as usize]));
     }
     let share = weighted.sole_share();

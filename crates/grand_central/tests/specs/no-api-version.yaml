@@ -1,0 +1,6 @@
+# A spec that names no `apiVersion`: refused.
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best

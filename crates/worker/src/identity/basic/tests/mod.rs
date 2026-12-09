@@ -819,6 +819,41 @@ fn test_dp_aware_endpoint_url() {
 }
 
 #[test]
+fn test_endpoint_url_uses_http_request_base_url_override() {
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(plain.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(plain.http_base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        plain.endpoint_url("/v1/chat/completions"),
+        "https://10.0.0.5:8443/v1/chat/completions"
+    );
+
+    let sni_pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(sni_pinned.http_base_url(), "https://vllm.ml.svc:8443");
+    assert_eq!(
+        sni_pinned.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&sni_pinned).build());
+    assert_eq!(carried.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        carried.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+}
+
+#[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
         .dp_config(0, 2)
@@ -884,6 +919,34 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
+}
+
+/// The tables answer every code as the sets do, the shared tables of the
+/// default sets and the tables of other sets alike, codes past them too.
+#[test]
+fn status_tables_answer_as_the_sets() {
+    let other = ResolvedResilience {
+        retryable_status_codes: [0, 63, 64, 500, 1023, 1024, u16::MAX].into_iter().collect(),
+        capacity_status_codes: [64, 429, 1023, 2000].into_iter().collect(),
+        ..Default::default()
+    };
+    for resilience in [ResolvedResilience::default(), other] {
+        let worker = BasicWorkerBuilder::new("http://test:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .resilience(resilience.clone())
+            .build();
+        for status in 0..=u16::MAX {
+            let capacity = resilience.capacity_status_codes.contains(&status);
+            let retryable = resilience.retryable_status_codes.contains(&status);
+            assert_eq!(worker.is_capacity_status(status), capacity, "{status}");
+            assert_eq!(
+                worker.is_breaker_failure(status),
+                retryable && !capacity,
+                "{status}"
+            );
+        }
+    }
 }
 
 #[test]

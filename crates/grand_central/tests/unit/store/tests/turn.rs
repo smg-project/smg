@@ -69,11 +69,15 @@ thread_local! {
 
 /// A teller that keeps the world each tell is handed. Its first tell
 /// publishes a later world before it returns, so a word told behind it
-/// under the same load reads the earlier world.
+/// under the same load reads the earlier world. The later world is a
+/// veto's: a veto's write publishes in every build, and a join's in a
+/// controller's alone.
 fn under(store: &MemoryStore, world: &StoreSnapshot, _: &Sides, _: Said, _: Option<DecisionSlot>) {
     UNDER.with_borrow_mut(|under| under.push(std::ptr::from_ref(world)));
     if LATER.replace(false) {
-        ready(store, "http://b:1");
+        let b = ready(store, "http://b:1");
+        let until = Instant::now() + Duration::from_secs(60);
+        store.gateway_veto(GatewayId(9), b, Some(until));
     }
 }
 

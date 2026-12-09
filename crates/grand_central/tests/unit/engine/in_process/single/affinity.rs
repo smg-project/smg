@@ -203,6 +203,7 @@ fn a_followed_pin_is_stored_in_a_lent_tree_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -389,6 +390,7 @@ fn a_followed_pin_of_text_is_stored_in_a_lent_string_tree() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -452,6 +454,7 @@ fn a_pinned_key_held_to_places_is_decided_among_them() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );

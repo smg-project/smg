@@ -55,6 +55,7 @@ REGRESSIONS = (
         ".github/workflows/pr-test-rust.yml",
         "scripts/tests/test_pr_test_workflow_scheduling.py",
     ),
+    ("scripts/ci_install_tokenspeed.sh", "scripts/tests/test_ci_install_tokenspeed.py"),
 )
 
 

@@ -114,14 +114,13 @@ impl PolicyLabelHost for Host {
         None
     }
 
-    /// The lent trees are put under the spec's document
-    /// ([`LentTrees::under`]). A label whose spec is the first to read the
-    /// prefixes sent to each worker gets the trees made there, as a
-    /// classic registry builds that model's trees at its registration.
+    /// The lent trees are put under the spec's document ([`trees_under`]).
+    /// A label whose spec is the first to read the prefixes sent to each
+    /// worker gets the trees made there, as a classic registry builds that
+    /// model's trees at its registration.
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec> {
         let Maker { workers, trees, .. } = self.0.get()?;
-        let reads = spec.needs().sent_prefixes;
-        LentTrees::under(trees, document, reads, spec.block_size(), workers)
+        trees_under(trees, workers, document, spec)
     }
 
     /// The worker lists are published again
@@ -137,13 +136,52 @@ impl PolicyLabelHost for Host {
         );
     }
 
-    /// The lent trees go back under the document they followed.
+    /// The lent trees go back under the document they followed
+    /// ([`trees_back`]).
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display) {
-        let owner = self.0.get().and_then(|maker| maker.trees.get());
-        if let (Some(document), Some(owner)) = (followed, owner) {
-            owner.follow(document);
+        if let Some(maker) = self.0.get() {
+            trees_back(&maker.trees, followed);
         }
         warn!("A policy spec built for a worker's policy label is not applied: {refusal}");
+    }
+}
+
+/// Puts the lent trees of `trees` under `document`, the document of `spec`,
+/// ahead of the spec's apply, and answers the document they followed
+/// before, where an owner of the trees stood ([`LentTrees::under`]). Where
+/// none stands and the spec reads the prefixes sent to each worker, the
+/// owner is made under the document, over `workers`.
+///
+/// It is the first of the three steps a spec takes with it where this
+/// gateway puts it in force behind its start, whoever made the spec: a
+/// worker's label, whose steps the table calls ([`Host`]), or the
+/// gateway's controller, whose pushed spec the registry puts in force
+/// (`PolicyRegistry::put_pushed`). The three steps:
+///
+/// 1. The lent trees go under the spec's document ahead of the apply,
+///    here, and back under the one they followed where the engine refuses
+///    the apply ([`trees_back`]).
+/// 2. The worker lists are published again behind the apply
+///    (`WorkerRegistry::publish_again`): each list that stands holds a
+///    value of the spec before in its cell.
+/// 3. The registry stores again the answers it keeps of the spec in force
+///    (`PolicyRegistry::read_spec_again`).
+pub(crate) fn trees_under(
+    trees: &OnceLock<Arc<LentTrees>>,
+    workers: &WorkerRegistry,
+    document: PolicySpec,
+    spec: &AppliedSpec,
+) -> Option<PolicySpec> {
+    let reads = spec.needs().sent_prefixes;
+    LentTrees::under(trees, document, reads, spec.block_size(), workers)
+}
+
+/// Puts the lent trees of `trees` back under `followed`, the document they
+/// followed ahead of an apply the engine refused ([`trees_under`]'s
+/// answer). Nothing is done where no owner stood ahead of that apply.
+pub(crate) fn trees_back(trees: &OnceLock<Arc<LentTrees>>, followed: Option<PolicySpec>) {
+    if let (Some(document), Some(owner)) = (followed, trees.get()) {
+        owner.follow(document);
     }
 }
 

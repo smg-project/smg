@@ -122,7 +122,7 @@ pub fn prepared_pairing_key(cap: &proto::Capabilities) -> String {
     .unwrap_or_default()
 }
 
-/// Detail hint an image of a prepared request named.
+/// Detail hint an image or video item of a prepared request named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PreparedDetail {
@@ -145,6 +145,24 @@ impl PreparedDetail {
     }
 }
 
+/// Build positional `ImageOption` entries for a chunk of items, emitting options
+/// only when at least one item in the chunk specifies `low` or `high`.
+fn build_item_options(details: &[Option<PreparedDetail>]) -> Vec<ImageOption> {
+    let has_options = details
+        .iter()
+        .any(|detail| matches!(detail, Some(PreparedDetail::Low | PreparedDetail::High)));
+    if has_options {
+        details
+            .iter()
+            .map(|detail| ImageOption {
+                detail: detail.map(PreparedDetail::word).unwrap_or_default().into(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// One media item of a prepared request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -156,10 +174,12 @@ pub enum PreparedMedia {
         /// Detail hint the request named for it.
         detail: Option<PreparedDetail>,
     },
-    /// A video.
+    /// A video and the detail hint its request named, if any.
     Video {
         /// Address of the video.
         url: String,
+        /// Detail hint the request named for it.
+        detail: Option<PreparedDetail>,
     },
 }
 
@@ -239,9 +259,9 @@ impl PreparedAttempt<'_> {
     /// no image chunk. An encoder that takes no item gets no part. The answer
     /// holds the image parts in encoder order, then the video parts; each is
     /// named `<prefill_rid>_local_part_<index>` and says how many parts there
-    /// are, which is the order the receiver puts the items back in. An image
-    /// part carries item options only where one of its images named `low` or
-    /// `high`: then one option an image, the empty word for an image that
+    /// are, which is the order the receiver puts the items back in. An image or
+    /// video part carries item options only where one of its items named `low`
+    /// or `high`: then one option per item, the empty word for an item that
     /// named none.
     ///
     /// With no encoder endpoint or no media nothing is laid: the answer is
@@ -252,15 +272,18 @@ impl PreparedAttempt<'_> {
         generation: &mut GenerateRequest,
         media: impl IntoIterator<Item = PreparedMedia>,
     ) -> Vec<PreparedPart> {
-        let (mut image_urls, mut image_details, mut video_urls) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let (mut image_urls, mut image_details, mut video_urls, mut video_details) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for item in media {
             match item {
                 PreparedMedia::Image { url, detail } => {
                     image_urls.push(url);
                     image_details.push(detail);
                 }
-                PreparedMedia::Video { url } => video_urls.push(url),
+                PreparedMedia::Video { url, detail } => {
+                    video_urls.push(url);
+                    video_details.push(detail);
+                }
             }
         }
         let total_images = image_urls.len();
@@ -336,25 +359,19 @@ impl PreparedAttempt<'_> {
                 .get(image_offset..image_offset + encoder.images)
                 .unwrap_or_default();
             image_offset += encoder.images;
-            let has_options = details
-                .iter()
-                .any(|detail| matches!(detail, Some(PreparedDetail::Low | PreparedDetail::High)));
-            let item_options = if has_options {
-                details
-                    .iter()
-                    .map(|detail| ImageOption {
-                        detail: detail.map(PreparedDetail::word).unwrap_or_default().into(),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let item_options = build_item_options(details);
             push_part(&mut parts, encoder.index, "image", mm_items, item_options);
         }
         let mut video_urls = video_urls.into_iter();
+        let mut video_offset = 0;
         for encoder in active.iter().filter(|encoder| encoder.videos > 0) {
             let mm_items = video_urls.by_ref().take(encoder.videos).collect();
-            push_part(&mut parts, encoder.index, "video", mm_items, Vec::new());
+            let details = video_details
+                .get(video_offset..video_offset + encoder.videos)
+                .unwrap_or_default();
+            video_offset += encoder.videos;
+            let item_options = build_item_options(details);
+            push_part(&mut parts, encoder.index, "video", mm_items, item_options);
         }
 
         let (encoder_receive_endpoints, encoder_image_counts, encoder_video_counts) =
@@ -1140,8 +1157,9 @@ mod tests {
             url: url.to_owned(),
             detail,
         };
-        let video = |url: &str| PreparedMedia::Video {
+        let video = |url: &str, detail| PreparedMedia::Video {
             url: url.to_owned(),
+            detail,
         };
         let words = |items: &[&str]| {
             items
@@ -1155,7 +1173,7 @@ mod tests {
             vec![
                 image("a", Some(PreparedDetail::Low)),
                 image("b", None),
-                video("v"),
+                video("v", None),
                 image("c", None),
                 image("d", None),
             ],
@@ -1185,7 +1203,7 @@ mod tests {
         assert_eq!(control.encoder_image_counts, [2, 1, 1]);
         assert_eq!(control.encoder_video_counts, [1, 0, 0]);
 
-        let (control, parts) = laid_parts(3, vec![video("v"), image("a", None)]);
+        let (control, parts) = laid_parts(3, vec![video("v", None), image("a", None)]);
         assert_eq!(
             parts,
             [
@@ -1197,17 +1215,40 @@ mod tests {
         assert_eq!(control.encoder_image_counts, [1, 0]);
         assert_eq!(control.encoder_video_counts, [0, 1]);
 
-        let (control, parts) = laid_parts(2, vec![video("v"), video("w")]);
+        let (control, parts) = laid_parts(
+            2,
+            vec![
+                video("v", Some(PreparedDetail::High)),
+                video("w", Some(PreparedDetail::Auto)),
+            ],
+        );
         assert_eq!(
             parts,
             [
-                (0, "video".to_owned(), words(&["v"]), 0, 2, vec![]),
+                (0, "video".to_owned(), words(&["v"]), 0, 2, words(&["high"])),
                 (1, "video".to_owned(), words(&["w"]), 1, 2, vec![]),
             ]
         );
         assert_eq!(control.encoder_receive_endpoints, ["e0:5000", "e1:5000"]);
         assert!(control.encoder_image_counts.is_empty());
         assert_eq!(control.encoder_video_counts, [1, 1]);
+
+        let (control, parts) = laid_parts(
+            1,
+            vec![video("v", Some(PreparedDetail::Low)), video("w", None)],
+        );
+        assert_eq!(
+            parts,
+            [(
+                0,
+                "video".to_owned(),
+                words(&["v", "w"]),
+                0,
+                1,
+                words(&["low", ""])
+            )]
+        );
+        assert_eq!((control.image_count, control.video_count), (0, 2));
 
         let (control, parts) = laid_parts(3, vec![image("a", Some(PreparedDetail::High))]);
         assert_eq!(
@@ -1235,6 +1276,7 @@ mod tests {
         };
         let video = |url: &str| PreparedMedia::Video {
             url: url.to_owned(),
+            detail: None,
         };
         assert_laid_bytes(
             &[
@@ -1289,6 +1331,7 @@ mod tests {
                 image("https://example.test/a.png", Some(PreparedDetail::Low)),
                 PreparedMedia::Video {
                     url: "https://example.test/v.mp4".to_owned(),
+                    detail: None,
                 },
                 image("data:image/png;base64,AAAA", Some(PreparedDetail::Auto)),
                 image("https://example.test/c.png", None),
@@ -1459,6 +1502,7 @@ mod tests {
         };
         let video = || PreparedMedia::Video {
             url: "video".into(),
+            detail: None,
         };
         for encoders in 1..=3 {
             for media in [

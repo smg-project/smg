@@ -68,7 +68,10 @@ pub(super) async fn health_check_with(
             }
         }
     };
-    let verdict = health_probe::run(timeout, || client.last_output_at(), probe(state)).await;
+    // The probe is a whole generate request: boxed, it leaves the future of
+    // the health check small.
+    let probe = Box::pin(probe(state));
+    let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
     sg::HealthCheckResponse {
         healthy: verdict.healthy(),
         message: match verdict {

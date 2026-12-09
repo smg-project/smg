@@ -5,28 +5,19 @@
 //! flow into the shared pipeline in every gRPC mode, so with no workers
 //! registered the request must die at worker selection instead.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use openai_protocol::completion::CompletionRequest;
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use smg::{
     app_context::AppContext,
     config::{PolicyConfig, RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
-    policies::PolicyRegistry,
-    routers::{
-        common::snapshot::WorkerRegistry, error::extract_error_code_from_response, RouterFactory,
-    },
+    routers::{error::extract_error_code_from_response, RouterFactory},
     tenant::TenantKey,
 };
-use smg_data_connector::{
-    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-};
-use smg_mcp::{McpConfig, McpOrchestrator};
-use tool_parser::ParserFactory as ToolParserFactory;
 
-use crate::common::mock_tokenizer_registry;
+use crate::common::create_test_context_with_mock_tokenizer;
 
 const MODEL: &str = "test-model";
 
@@ -52,10 +43,6 @@ fn grpc_modes() -> Vec<RoutingMode> {
     ]
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "test setup helper; failures should panic"
-)]
 async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .mode(mode)
@@ -74,36 +61,10 @@ async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     // The test pins where a prompt array ends up, not a vocabulary: the
     // harness's mock tokenizer encodes the prompts below from its own small
     // vocabulary, without a file or the network, where a hub download made a
-    // host without egress fail the test on head and base alike.
-    let tokenizer_registry = mock_tokenizer_registry(MODEL).await;
-
-    let mcp_orchestrator = Arc::new(OnceLock::new());
-    mcp_orchestrator
-        .set(Arc::new(
-            McpOrchestrator::new(McpConfig::default())
-                .await
-                .expect("mcp orchestrator"),
-        ))
-        .ok();
-
-    Arc::new(
-        AppContext::builder()
-            .router_config(config.clone())
-            .client(smg::server::http_client())
-            .tokenizer_registry(tokenizer_registry)
-            .reasoning_parser_factory(Some(ReasoningParserFactory::new()))
-            .tool_parser_factory(Some(ToolParserFactory::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
-            .response_storage(Arc::new(MemoryResponseStorage::new()))
-            .conversation_storage(Arc::new(MemoryConversationStorage::new()))
-            .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
-            .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
-            .mcp_orchestrator(mcp_orchestrator)
-            .build()
-            .expect("app context"),
-    )
+    // host without egress fail the test on head and base alike. The context
+    // is the harness's own, so a run with Grand Central on places these
+    // requests by it.
+    create_test_context_with_mock_tokenizer(config, MODEL).await
 }
 
 #[expect(

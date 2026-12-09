@@ -13,7 +13,8 @@ use smg_worker::{
 use super::*;
 use crate::{
     document::spec::{
-        Assignment, Capacity, FilterSpec, FilterStage, HasRoomParams, PickSpec, PolicySpec,
+        Assignment, BoundedLoadParams, Capacity, ConsistentHashParams, FilterSpec, FilterStage,
+        HasRoomParams, PickSpec, PolicySpec, ProfileSpec, ScoreStage,
     },
     engine::{
         decision::Decision,
@@ -23,13 +24,28 @@ use crate::{
     },
 };
 
+mod carrying;
 mod claims;
 mod conversion;
+mod counted;
 mod draws;
+mod kinds;
+mod retries;
 mod standing_rows;
+mod taken_up;
 mod turns;
 
 const MODEL: &str = "model-a";
+
+/// What the crate's cases read of a thread's kept rows.
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
+}
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -51,11 +67,11 @@ fn applied(preset: &str) -> AppliedSpec {
 }
 
 /// Whether a decision under `spec` may write its rows at rest, by the
-/// engine's word for the binding of [`MODEL`]
+/// engine's word for the binding a request of [`MODEL`] takes
 /// ([`Engine::rows_stand_under`]): the document's own word where it
 /// stands whole.
 fn stands_of(spec: &AppliedSpec) -> bool {
-    spec.engine().rows_stand_under(MODEL, || false)
+    spec.engine().rows_stand_under(&single(), || false)
 }
 
 /// A snapshot that holds one report a worker of `queued`, by position:
@@ -373,6 +389,101 @@ fn a_document_whose_picker_reads_no_count_rests_its_rows() {
     assert_eq!(count, 1, "count-first: it reads the count");
     let count = read(applied("power_of_two"));
     assert_eq!(count, 1, "its scorer reads the count");
+}
+
+/// The hash ring with no load bound orders the rows by its walk from the
+/// request's key, and the picker of the best score draws among equal
+/// ones: neither reads a count. So `consistent_hashing` leaves its
+/// document's rows to be written with no read of a worker object, and so
+/// does the ring keyed by a prompt's first tokens. The ring bounded by
+/// load reads every survivor's requests in flight: `prefix_hash` reads
+/// every object, and so does the plain ring once its spec states a
+/// bound. So does a ring beside a second scorer, and a ring under a
+/// picker that compares counts: the engine holds what reads no count by
+/// name.
+#[test]
+fn the_hash_ring_with_no_load_bound_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset `name` with its profile's stages rewritten.
+    let staged = |name: &str, restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset(name).expect("a built-in preset");
+        restage(document.profiles.get_mut(name).expect("its profile"));
+        applied_of(document)
+    };
+    let ring = |prefix_tokens, bounded_load| {
+        let ring = ConsistentHashParams {
+            prefix_tokens,
+            bounded_load,
+            ..ConsistentHashParams::default()
+        };
+        ScoreStage::ConsistentHash(ring).into()
+    };
+    assert_eq!(read(applied("consistent_hashing")), 0, "no count is read");
+    let by_prefix = staged("prefix_hash", &|profile| {
+        profile.score = vec![ring(Some(256), None)];
+    });
+    assert_eq!(read(by_prefix), 0, "keyed by a prefix: no count is read");
+    assert_eq!(read(applied("prefix_hash")), 1, "its bound reads the count");
+    let bounded = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, Some(BoundedLoadParams::default()))];
+    });
+    assert_eq!(read(bounded), 1, "a bound reads the count");
+    let beside = staged("consistent_hashing", &|profile| {
+        profile.score.push("least-requests".into());
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged("consistent_hashing", &|profile| {
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
+}
+
+/// `bucket` leads a prefill by its own book of the tokens it booked and
+/// scores the rows of every other request alike, and the picker of the
+/// best score draws among equal ones: neither reads a count. So `bucket`
+/// leaves its document's rows to be written with no read of a worker
+/// object, a single request's too. A second scorer beside it reads every
+/// object, and so does a picker that compares counts under it.
+#[test]
+fn bucket_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset with its profile's stages rewritten.
+    let staged = |restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+        restage(document.profiles.get_mut("bucket").expect("its profile"));
+        applied_of(document)
+    };
+    assert_eq!(read(applied("bucket")), 0, "no count is read");
+    let beside = staged(&|profile| {
+        profile.score.push("least-requests".into());
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged(&|profile| {
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
 }
 
 #[test]
@@ -1002,4 +1113,57 @@ fn two_ranks_are_each_aged_from_their_own_sample() {
         ages_at(second_at + Duration::from_millis(5), reports),
         [Some(25), Some(5)]
     );
+}
+
+/// A list's records answer a demand that every worker of the list meets
+/// by the list's own entry, with no walk of its rows
+/// ([`PoolRecords::all_meet`]). Of three workers two state a window, the
+/// narrower of 4,096 tokens: an input of that size is met by every one,
+/// as the walk answers too, and a token more is not. The workers state
+/// two runtimes, so the entry answers for no runtime, and the walk judges
+/// each row: it keeps the two that state the number. A list that states
+/// nothing meets a demand for no fact, and none for a runtime.
+#[test]
+fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let mut stated = [(7, 8_192), (7, 4_096), (8, 0)].into_iter();
+    let pool = PoolRecords::with_fixed_facts(&fleet(3), &spec, &clock, |_| {
+        let (runtime, window) = stated.next().expect("three workers");
+        FixedFacts {
+            demands: DemandFacts {
+                runtime,
+                window,
+                ..DemandFacts::default()
+            },
+            ..FixedFacts::default()
+        }
+    });
+    let none = Demands::default();
+    let mut kept = Vec::new();
+    let fits = Demands {
+        input_window: 4_096,
+        ..none
+    };
+    assert!(pool.all_meet(fits), "the narrowest window stated");
+    assert_eq!(pool.meeting(fits, None, &mut kept), None);
+
+    let over = Demands {
+        input_window: 4_097,
+        ..none
+    };
+    assert!(!pool.all_meet(over));
+    let unmet = pool.meeting(over, None, &mut kept);
+    assert_eq!((unmet, &kept[..]), (Some(UnmetDemand::Window), &[0, 2][..]));
+
+    let stays = Demands { runtime: 7, ..none };
+    assert!(!pool.all_meet(stays), "two runtimes: the entry states none");
+    let unmet = pool.meeting(stays, None, &mut kept);
+    assert_eq!(
+        (unmet, &kept[..]),
+        (Some(UnmetDemand::Runtime), &[0, 1][..])
+    );
+
+    let plain = PoolRecords::new(&fleet(2), &spec, &clock);
+    assert!(plain.all_meet(fits) && !plain.all_meet(stays));
 }

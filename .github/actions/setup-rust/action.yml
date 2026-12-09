@@ -68,3 +68,59 @@ runs:
       if: ${{ inputs.cache == 'false' }}
       shell: bash
       run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+    # Cap build and test parallelism on memory-constrained Linux runners (e.g.
+    # k8s-runner-cpu: 8 vCPU / 16 GiB RAM on multi-hundred-GiB hosts, where
+    # /proc/meminfo reports node RAM instead of the container cgroup limit and
+    # unconstrained rustc/ld.lld or test threads starve the runner). Runs after
+    # rust-cache setup so it never fragments cache keys across runner sizes.
+    - name: Bound Cargo parallelism on constrained Linux runners
+      if: ${{ runner.os == 'Linux' }}
+      shell: bash
+      run: |
+        meminfo_path="${SMG_PROC_MEMINFO:-/proc/meminfo}"
+        cgroup_root="${SMG_CGROUP_ROOT:-/sys/fs/cgroup}"
+        mem_kib=$(awk '/MemTotal:/ {print $2; exit}' "$meminfo_path" 2>/dev/null || echo 0)
+        mem_bytes=$(( mem_kib * 1024 ))
+        for cg_mem_file in \
+          "$cgroup_root/memory.max" \
+          "$cgroup_root/memory/memory.limit_in_bytes"; do
+          if [ -r "$cg_mem_file" ]; then
+            cg_mem=$(tr -d '[:space:]' < "$cg_mem_file" 2>/dev/null || echo "")
+            if [[ "$cg_mem" =~ ^[0-9]+$ ]] && [ "$cg_mem" -gt 0 ]; then
+              if [ "$mem_bytes" -eq 0 ] || [ "$cg_mem" -lt "$mem_bytes" ]; then
+                mem_bytes="$cg_mem"
+              fi
+              break
+            fi
+          fi
+        done
+        mem_gib=$(( (mem_bytes + 536870912) / 1073741824 ))
+        cpus="${SMG_CPUS_OVERRIDE:-$(nproc 2>/dev/null || echo 4)}"
+        if [ -r "$cgroup_root/cpu.max" ]; then
+          read -r cg_quota cg_period < "$cgroup_root/cpu.max" 2>/dev/null || true
+          if [[ "${cg_quota:-}" =~ ^[0-9]+$ ]] && [[ "${cg_period:-}" =~ ^[0-9]+$ ]] && [ "$cg_period" -gt 0 ]; then
+            cg_cpus=$(( (cg_quota + cg_period / 2) / cg_period ))
+            [ "$cg_cpus" -lt 1 ] && cg_cpus=1
+            [ "$cg_cpus" -lt "$cpus" ] && cpus="$cg_cpus"
+          fi
+        elif [ -r "$cgroup_root/cpu/cpu.cfs_quota_us" ] && [ -r "$cgroup_root/cpu/cpu.cfs_period_us" ]; then
+          cg_quota=$(tr -d '[:space:]' < "$cgroup_root/cpu/cpu.cfs_quota_us" 2>/dev/null || echo "")
+          cg_period=$(tr -d '[:space:]' < "$cgroup_root/cpu/cpu.cfs_period_us" 2>/dev/null || echo "")
+          if [[ "$cg_quota" =~ ^[0-9]+$ ]] && [ "$cg_quota" -gt 0 ] && [[ "$cg_period" =~ ^[0-9]+$ ]] && [ "$cg_period" -gt 0 ]; then
+            cg_cpus=$(( (cg_quota + cg_period / 2) / cg_period ))
+            [ "$cg_cpus" -lt 1 ] && cg_cpus=1
+            [ "$cg_cpus" -lt "$cpus" ] && cpus="$cg_cpus"
+          fi
+        fi
+        if [ "$mem_gib" -gt 0 ] && [ "$mem_gib" -le 20 ] && [ "$cpus" -gt 4 ]; then
+          cap=$(( mem_gib / 4 ))
+          [ "$cap" -lt 2 ] && cap=2
+          [ "$cap" -gt 4 ] && cap=4
+          if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+            echo "CARGO_BUILD_JOBS=$cap" >> "$GITHUB_ENV"
+          fi
+          if [ -z "${RUST_TEST_THREADS:-}" ]; then
+            echo "RUST_TEST_THREADS=$cap" >> "$GITHUB_ENV"
+          fi
+        fi

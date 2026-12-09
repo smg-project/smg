@@ -151,14 +151,15 @@ fn the_admitted_rows_answer_by_their_place_in_the_hosts_pools() {
     assert_eq!(bed.placed(), ((1, 1), vec![1], false));
 }
 
-/// A side that was cut reads each of its rows' own entry of the column its
-/// host handed beside the pool. The decode that takes images and the
-/// encoder of the prefill's class each stand second in their pool and first
-/// among the rows admitted. A stage reads there the blocks the host stated
-/// for that row: not the first entry of the pool's column, and not a
-/// column of no entry.
+/// Each row a stage reads carries its own entry of the column its host
+/// handed beside the pool. The decode that takes images stands second in
+/// its pool, and a stage reads it there, by its host's number. The
+/// encoder of the prefill's class stands second in its pool and first
+/// among the encoders offered, a list numbered anew, and a stage reads it
+/// there. Each reads the blocks the host stated for that row: not the
+/// first entry of the pool's column, and not a column of no entry.
 #[test]
-fn a_side_that_was_cut_reads_each_rows_own_affinity() {
+fn each_row_a_stage_reads_carries_its_own_affinity() {
     let mut engine = engine();
     let notes = noting(&mut engine);
     let holding = |overlap_blocks| AffinityFacts {
@@ -183,10 +184,10 @@ fn a_side_that_was_cut_reads_each_rows_own_affinity() {
     let (decision, placed) = bed.decide_with(&engine);
     assert_eq!(pair_of(&decision), (0, 1));
     assert_eq!(placed.encoders().first().map(|t| t.position), Some(1));
-    for (phase, blocks) in [(Phase::Decode, 7), (Phase::Encode, 9)] {
+    for (phase, at, blocks) in [(Phase::Decode, 1, 7), (Phase::Encode, 0, 9)] {
         let read = noted_under(&notes, phase);
         assert!(!read.is_empty(), "{phase:?}: no stage was asked");
-        let own = |note: &Noted| (note.at, note.blocks) == (0, Some(blocks));
+        let own = |note: &Noted| (note.at, note.blocks) == (at, Some(blocks));
         assert!(read.iter().all(own), "{phase:?}: {read:?}");
     }
 }

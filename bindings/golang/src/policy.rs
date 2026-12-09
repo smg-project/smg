@@ -236,8 +236,8 @@ impl Worker for GrpcWorker {
         &self.resilience
     }
 
-    fn http_client(&self) -> &reqwest::Client {
-        &self.http_client
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.http_client)
     }
 
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {

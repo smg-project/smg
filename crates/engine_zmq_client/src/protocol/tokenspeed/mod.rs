@@ -44,7 +44,10 @@ use crate::{
             output::{
                 decode_wire_output, SlimOutputLayout, TokenSpeedOutput, TokenSpeedWireOutput,
             },
-            request::{TokenSpeedRequestType, TokenizedGenerateReqInput},
+            request::{
+                supports_cache_session_id, TokenSpeedRequestType, TokenizedGenerateReqInput,
+                TOKENIZED_GENERATE_REQ_INPUT_TAG,
+            },
         },
         EngineBatch, EngineLoad, EngineProtocol, UtilityReply,
     },
@@ -62,6 +65,17 @@ pub fn wire_carries_control_calls(layouts: &BTreeMap<String, Vec<String>>) -> bo
 /// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over
 /// the shared ZMQ transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
 pub struct TokenSpeedProtocol;
+
+impl TokenSpeedProtocol {
+    /// Whether this engine declares the request fields needed to send a cache
+    /// retention identity. Each intervening field must have its expected slot.
+    pub fn supports_cache_session_id(ready: &EngineCoreReadyResponse) -> bool {
+        ready
+            .positional_layouts
+            .get(TOKENIZED_GENERATE_REQ_INPUT_TAG)
+            .is_some_and(|fields| supports_cache_session_id(fields))
+    }
+}
 
 impl EngineProtocol for TokenSpeedProtocol {
     type Request = TokenizedGenerateReqInput;
@@ -391,6 +405,20 @@ mod tests {
         let (payload, aux) = TokenSpeedProtocol::encode_add(&text, &Default::default()).unwrap();
         assert!(aux.is_empty());
         assert_eq!(payload, encode_msgpack(&text).unwrap());
+    }
+
+    #[test]
+    fn tagged_media_keeps_its_prefix_and_auxiliary_frames() {
+        let request = media_request();
+        let (original, aux) =
+            TokenSpeedProtocol::encode_add(&request, &Default::default()).unwrap();
+        let (tagged, tagged_aux) = request.encode_for_session("owner").unwrap();
+        assert_eq!(aux, tagged_aux);
+        let original = decode_value(&original).unwrap();
+        let tagged = decode_value(&tagged).unwrap();
+        let fields = tagged.as_array().unwrap();
+        assert_eq!(&fields[..23], original.as_array().unwrap());
+        assert_eq!(fields[23..], [Value::Nil, Value::Nil, Value::from("owner")]);
     }
 
     /// A payload that already addresses auxiliary frames (a caller's own

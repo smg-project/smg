@@ -33,8 +33,8 @@ struct ProtoMirror {
     /// position, the in-process length of a fixed array, the trace the wire
     /// hoists into `Decision`, whether a report counts resident tokens, a
     /// fingerprint the host carries of a name the wire carries, the place
-    /// of a row's engine among the engines of its host's list, the side of
-    /// a pair a refusal names.
+    /// of a row's engine among the engines of its host's list, the amount
+    /// that a limit's refusal names, the side of a pair a refusal names.
     host_only: &'static [&'static str],
     /// Wire fields outside the record, in the wire's order: an event's key
     /// before it, controller facts, a wire-only input, the observability
@@ -138,8 +138,8 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "model_fingerprint",
                 "signal_cells",
                 "ring",
-                "ring_positions",
                 "decode_ring_positions",
+                "held_blocks",
             ],
             wire_only: &["prompt_text"],
             wire: &[
@@ -164,8 +164,9 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("block_size", Type::Uint32),
                 ("client_key", Type::Fixed64),
                 ("session_key_from_rid", Type::Bool),
+                ("ring_positions", Type::Fixed64),
             ],
-            repeated: &["block_hashes", "tried", "headers"],
+            repeated: &["block_hashes", "tried", "headers", "ring_positions"],
             optional: &[],
         },
         ProtoMirror {
@@ -179,6 +180,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "held",
                 "places",
                 "target_worker",
+                "counted",
             ],
             wire_only: &[],
             wire: &[
@@ -254,6 +256,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("emptied_by", Type::String),
                 ("retry_after_secs", Type::Uint32),
                 ("wait_allowed", Type::Bool),
+                ("amount", Type::Enum),
             ],
             repeated: &[],
             optional: &[],
@@ -343,6 +346,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 ("tokens_in", Type::Uint32),
                 ("tokens_out", Type::Uint32),
                 ("duration_micros", Type::Uint32),
+                ("tokens_cached", Type::Uint32),
             ],
             repeated: &[],
             optional: &[],
@@ -516,6 +520,11 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
     }
     let found = enum_values(plugin, "ShedReason").expect("ShedReason is an enum");
     assert_eq!(found, proto_enum("SHED_REASON", shed_reasons()));
+    // The amounts of a limit have a proto enum and no WIT counterpart, as
+    // the shed reasons. The enum is marked non-exhaustive, so its list is
+    // the library's.
+    let found = enum_values(plugin, "LimitAmount").expect("LimitAmount is an enum");
+    assert_eq!(found, proto_enum("LIMIT_AMOUNT", mirrored::limit_amount()));
     // The lifted veto: the mark's variants in order, numbered from zero.
     // Its zero is none, a case, on purpose: the enum's comment says why.
     let found = enum_values(plugin, "LiftedVeto").expect("LiftedVeto is an enum");
@@ -703,6 +712,7 @@ fn the_demands_fields_are_pinned() {
         ("input_window", 4, Type::Uint32),
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
+        ("realtime", 7, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

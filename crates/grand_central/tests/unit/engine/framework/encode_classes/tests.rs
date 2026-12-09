@@ -2,11 +2,33 @@
 //! encode classes. Every name is an opaque token: the rule compares names
 //! for equality and reads none.
 
-use super::{hands_to, EncodeClasses, EncodeMember};
+use super::{hands_to, DecodeClasses, EncodeClasses, EncodeMember, EncoderClasses};
 use crate::{
     engine::EncoderFacts,
     store::{EncodeHandoff, EncodeOffer},
 };
+
+impl EncoderClasses {
+    /// A case's answer: how many words the set of the open classes and the
+    /// set of the member classes hold, in that order.
+    pub(in crate::engine::framework) fn widths(&self) -> [usize; 2] {
+        [self.open.words.len(), self.member.words.len()]
+    }
+
+    /// A case's answer: how many numbers the far list of the open classes
+    /// and the far list of the member classes hold, in that order.
+    pub(in crate::engine::framework) fn far_lens(&self) -> [usize; 2] {
+        [self.far_open.len(), self.far_member.len()]
+    }
+}
+
+impl DecodeClasses {
+    /// A case's answer: how many words the set of the registered classes
+    /// and the set of those that take images hold, in that order.
+    pub(in crate::engine::framework) fn widths(&self) -> [usize; 2] {
+        [self.registered.words.len(), self.vision.words.len()]
+    }
+}
 
 /// One worker as a case writes it: its runtime (empty when unknown) and the
 /// end it states.

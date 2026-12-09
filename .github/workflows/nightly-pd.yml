@@ -6,9 +6,8 @@ name: Nightly PD Topologies
 
 on:
   schedule:
-    - cron: "45 9 * * 1-6" # 09:45 UTC Monday-Saturday, all enabled engines
-    - cron: "45 9 * * 0" # Sunday 09:45 UTC, non-AMD engines only
-    - cron: "35 22 * * 0" # Sunday 22:35 UTC, AMD engines only
+    - cron: "45 9 * * *" # 09:45 UTC daily, NVIDIA/CPU engines (sglang, vllm, tokenspeed)
+    - cron: "35 22 * * *" # 22:35 UTC daily, AMD engines (vllm-amd when enabled)
   workflow_dispatch:
     inputs:
       engines:
@@ -24,9 +23,17 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep the deferred AMD run independent of the normal/non-AMD queue.
-  group: ${{ github.event_name == 'schedule' && github.event.schedule == '35 22 * * 0' && 'nightly-pd-amd-sunday' || 'nightly-pd' }}
-  cancel-in-progress: false
+  # Isolate the daily AMD schedule (8-gpu-mi300x) and manual dispatches from
+  # the main NVIDIA schedule. Keep cancel-in-progress false on the NVIDIA group
+  # (4-gpu-h100 runs regularly queue 12-23h and would otherwise be cancelled
+  # before finishing), while allowing the daily AMD schedule to supersede stale
+  # runs and preventing stalled AMD rows from blocking NVIDIA verification.
+  group: >-
+    ${{
+      github.event_name == 'workflow_dispatch' && format('nightly-pd-manual-{0}', github.run_id) ||
+      (github.event_name == 'schedule' && github.event.schedule == '35 22 * * *' && 'nightly-pd-amd' || 'nightly-pd')
+    }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' && github.event.schedule == '35 22 * * *' }}
 
 jobs:
   plan:
@@ -51,8 +58,8 @@ jobs:
           # Explicit workflow_dispatch engine selection keeps its original behavior.
           if [ "$EVENT_NAME" = schedule ]; then
             case "$SCHEDULE" in
-              "45 9 * * 0") wanted="sglang vllm tokenspeed" ;;
-              "35 22 * * 0")
+              "45 9 * * *") wanted="sglang vllm tokenspeed" ;;
+              "35 22 * * *")
                 wanted=""
                 if [ "$AMD_ENABLED" = true ]; then wanted="vllm-amd"; fi
                 ;;
@@ -80,6 +87,8 @@ jobs:
           echo "matrix: $matrix"
 
   build-wheel:
+    needs: plan
+    if: ${{ needs.plan.outputs.matrix != '[]' }}
     runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     permissions:
       contents: read
@@ -144,6 +153,8 @@ jobs:
   # Same resolution as detect-changes in pr-test-rust.yml: the prebuilt
   # TokenSpeed carrier image, or empty to build from source.
   tokenspeed-image:
+    needs: plan
+    if: ${{ needs.plan.outputs.matrix != '[]' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -177,7 +188,7 @@ jobs:
   pd-topologies:
     name: pd-topologies (${{ matrix.engine }}${{ matrix.kv_backend && format('-{0}', matrix.kv_backend) || '' }}${{ matrix.moriio_mode && format('-{0}', matrix.moriio_mode) || '' }}${{ matrix.vendor && format('-{0}', matrix.vendor) || '' }})
     needs: [plan, build-wheel, tokenspeed-image]
-    # A disabled Sunday AMD run has no rows; job-if is evaluated before matrix.
+    # A disabled daily AMD run has no rows; job-if is evaluated before matrix.
     if: ${{ needs.plan.outputs.matrix != '[]' }}
     strategy:
       fail-fast: false
@@ -199,7 +210,7 @@ jobs:
       # no RDMA devices, so MoRI-IO moves KV over XGMI.
       gpu_vendor: ${{ matrix.vendor || 'nvidia' }}
       container_image: ${{ matrix.vendor == 'amd' && 'vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f' || '' }}
-      container_options: ${{ matrix.vendor == 'amd' && (vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN') || '' }}
+      container_options: ${{ matrix.vendor == 'amd' && (vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --ulimit memlock=-1:-1 --volume /models:/models --env HF_HOME=/models --env HF_TOKEN') || '' }}
       vllm_moriio_mode: ${{ matrix.moriio_mode || '' }}
       vllm_moriio_backend: ${{ matrix.kv_backend == 'moriio' && 'xgmi' || '' }}
       # The whole sweep: ten topologies (eight gRPC, two HTTP), eight on

@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use openai_protocol::responses::ResponsesRequest;
 use serde_json::json;
 use smg_data_connector::{
-    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
 
@@ -12,14 +12,13 @@ use super::{super::streaming::handle_streaming_response, handle_non_streaming_re
 use crate::{
     openai::{
         context::{
-            ComponentRefs, PayloadState, RequestContext, ResponsesComponents, SharedComponents,
-            WorkerSelection,
+            ComponentRefs, PayloadState, RequestContext, ResponsesComponents, WorkerSelection,
         },
         provider::OpenAIProvider,
     },
+    tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, http_client, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL,
-        MASKED_WORKER_URL,
+        answering, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
     },
 };
 
@@ -33,9 +32,7 @@ fn context_for(worker_url: &str) -> RequestContext {
         Arc::new(request),
         None,
         Some("m".to_string()),
-        ComponentRefs::Shared(Arc::new(SharedComponents {
-            client: http_client(),
-        })),
+        ComponentRefs::None,
     );
     ctx.state.worker = Some(WorkerSelection {
         worker: StubWorker::at(worker_url),
@@ -59,25 +56,11 @@ async fn mcp_context_for(worker_url: &str) -> RequestContext {
         "tools": [{"type": "mcp", "server_label": "conf"}]
     }))
     .expect("a request");
-    let components = ResponsesComponents {
-        shared: Arc::new(SharedComponents {
-            client: http_client(),
-        }),
-        mcp_orchestrator: Arc::new(
-            McpOrchestrator::new(McpConfig::default())
-                .await
-                .expect("an orchestrator without servers"),
-        ),
-        mcp_format_registry: Default::default(),
-        response_storage: Arc::new(MemoryResponseStorage::new()),
-        conversation_storage: Arc::new(MemoryConversationStorage::new()),
-        conversation_item_storage: Arc::new(MemoryConversationItemStorage::new()),
-    };
     let mut ctx = RequestContext::for_responses(
         Arc::new(request),
         None,
         Some("m".to_string()),
-        ComponentRefs::Responses(Arc::new(components)),
+        ComponentRefs::Responses(storing_components().await),
     );
     ctx.state.worker = Some(WorkerSelection {
         worker: StubWorker::at(worker_url),
@@ -88,6 +71,85 @@ async fn mcp_context_for(worker_url: &str) -> RequestContext {
         url: format!("{worker_url}/v1/responses"),
     });
     ctx
+}
+
+/// Components over the memory stores and an MCP orchestrator with no
+/// server: what a router that stores responses hands the relay.
+async fn storing_components() -> Arc<ResponsesComponents> {
+    Arc::new(ResponsesComponents {
+        mcp_orchestrator: Arc::new(
+            McpOrchestrator::new(McpConfig::default())
+                .await
+                .expect("an orchestrator without servers"),
+        ),
+        mcp_format_registry: Default::default(),
+        response_storage: Arc::new(MemoryResponseStorage::new()),
+        conversation_storage: Arc::new(MemoryConversationStorage::new()),
+        conversation_item_storage: Arc::new(MemoryConversationItemStorage::new()),
+    })
+}
+
+/// A request context past worker selection, the worker at `worker_url`,
+/// over `components`, from a caller of `tenant`; the request names no
+/// tool, so the plain forward is taken and its answer stored.
+fn storing_context_for(
+    worker_url: &str,
+    components: &Arc<ResponsesComponents>,
+    tenant: &str,
+) -> RequestContext {
+    let request: ResponsesRequest =
+        serde_json::from_value(json!({"model": "m", "input": "hi"})).expect("a request");
+    let mut ctx = RequestContext::for_responses(
+        Arc::new(request),
+        None,
+        Some("m".to_string()),
+        ComponentRefs::Responses(Arc::clone(components)),
+    );
+    ctx.tenant_request_meta = Some(RouteRequestMeta::new(TenantKey::new(tenant)));
+    ctx.state.worker = Some(WorkerSelection {
+        worker: StubWorker::at(worker_url),
+        provider: Arc::new(OpenAIProvider),
+    });
+    ctx.state.payload = Some(PayloadState {
+        json: json!({}),
+        url: format!("{worker_url}/v1/responses"),
+    });
+    ctx
+}
+
+/// An upstream answer whose id a record of another tenant holds is not
+/// stored over that record: the relay answers the store-class error and
+/// the record stays the first tenant's.
+#[tokio::test]
+async fn an_answer_under_an_id_of_another_tenant_leaves_its_record() {
+    let addr = answering(
+        200,
+        r#"{"id":"resp_one","object":"response","status":"completed","model":"m","output":[]}"#,
+        false,
+    )
+    .await;
+    let worker_url = format!("http://{addr}");
+    let components = storing_components().await;
+
+    let first =
+        handle_non_streaming_response(storing_context_for(&worker_url, &components, "auth:a"))
+            .await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second =
+        handle_non_streaming_response(storing_context_for(&worker_url, &components, "auth:b"))
+            .await;
+    assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = text_of(second).await;
+    assert!(body.contains("store_response_failed"), "{body}");
+
+    let stored = components
+        .response_storage
+        .get_response(&ResponseId::from("resp_one"))
+        .await
+        .expect("a read")
+        .expect("the first record");
+    assert_eq!(stored.tenant.as_deref(), Some("auth:a"));
 }
 
 /// An `mcp` tool that binds no server is refused on the missing

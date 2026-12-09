@@ -50,8 +50,26 @@ struct AssemblyState {
     /// the same (generation, index) don't over-count. Completion is
     /// `received_count == chunks.len()`.
     received_count: u32,
+    /// Sum of the payload lengths the slots hold. Moved where a slot is
+    /// filled, so `bytes_held` reads it instead of walking the slots.
+    payload_bytes: usize,
     chunks: Vec<Option<Bytes>>,
     created_at: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Slots whose payload length was read on this thread, for the tests
+    /// that count them.
+    static SLOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The payload length a slot holds (none for an empty slot), as the byte
+/// accounting reads it.
+fn slot_len(slot: Option<&Bytes>) -> usize {
+    #[cfg(test)]
+    SLOT_READS.set(SLOT_READS.get() + 1);
+    slot.map_or(0, Bytes::len)
 }
 
 impl AssemblyState {
@@ -60,9 +78,22 @@ impl AssemblyState {
         Self {
             generation,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None; n],
             created_at: Instant::now(),
         }
+    }
+
+    /// Record `data` in the slot at `index`. A first fill counts the slot;
+    /// a repeat of the same `(generation, index)` replaces the payload the
+    /// slot held, so neither the count nor the byte sum counts it twice.
+    fn fill(&mut self, index: usize, data: Bytes) {
+        let slot = &mut self.chunks[index];
+        if slot.is_none() {
+            self.received_count += 1;
+        }
+        self.payload_bytes = self.payload_bytes - slot_len(slot.as_ref()) + data.len();
+        *slot = Some(data);
     }
 
     fn is_complete(&self) -> bool {
@@ -74,9 +105,8 @@ impl AssemblyState {
     /// Included in the byte cap so the cap bounds real memory, not
     /// just payload bytes.
     fn bytes_held(&self) -> usize {
-        let payload: usize = self.chunks.iter().flatten().map(|c| c.len()).sum();
         let overhead = self.chunks.len() * size_of::<Option<Bytes>>();
-        payload + overhead
+        self.payload_bytes + overhead
     }
 
     /// Return the assembled chunks as a fragmented buffer: each chunk
@@ -155,10 +185,7 @@ impl ChunkAssembler {
                 }
             }
 
-            if entry.chunks[index as usize].is_none() {
-                entry.received_count += 1;
-            }
-            entry.chunks[index as usize] = Some(data);
+            entry.fill(index as usize, data);
 
             entry.is_complete()
         };

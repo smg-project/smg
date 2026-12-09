@@ -1323,6 +1323,67 @@ fn a_pool_not_said_to_hold_a_report_on_every_row_is_asked_whole_at_once() {
     assert_eq!(asked(true), front);
 }
 
+/// Under an age limit a request held to places is asked by rank by the
+/// reports at its places: the pass by rank opens its set with them and
+/// reads no other row, so an old report at no place sends the request to
+/// no other pass. An old report at a place does, as it does for a request
+/// held to nothing: the stage behind the rank is then handed every place.
+/// The targets are the same either way.
+#[test]
+fn a_held_request_is_asked_by_rank_by_the_reports_at_its_places() {
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let probe = WeightedScorer {
+        scorer: Box::new(Asked(Arc::clone(&handed))),
+        weight: 1.0,
+    };
+    // The even rows are the places: four of them stand in front.
+    let places: Vec<u32> = (0..24).step_by(2).collect();
+    let levels: Vec<f32> = (0..24_u32)
+        .map(|at| match at {
+            0 | 2 | 4 | 6 => 1.0,
+            _ if at % 2 == 0 => 0.5,
+            _ => 0.0,
+        })
+        .collect();
+    let mut engine = staged(vec![rank(&levels, 4.0, true), probe], Box::new(Best));
+    engine.max_report_age_ms = Some(1_000);
+    // An hour on the decision clock, and every report sampled then.
+    let now = 3_600_000_000;
+    let mut pool: Vec<Candidate> = (0..24)
+        .map(|at| Candidate {
+            load: Some(view::LoadRow::default()),
+            load_sampled_at_micros: now,
+            ..candidate(at, 0)
+        })
+        .collect();
+    let facts = RequestFacts {
+        now_micros: now,
+        ..request(7)
+    };
+    // The targets by position, and the rows the stage behind was handed.
+    let asked = |pool: &[Candidate]| {
+        let said = PoolFacts {
+            reported: true,
+            ..PoolFacts::default()
+        };
+        let cx = Constraints {
+            places: Some(&places),
+            ..Constraints::default()
+        };
+        let decision = engine.decide(&facts, &said, pool, &cx, &mut Scratch::new());
+        let rows = handed.lock().expect("the probe's rows").clone();
+        (positions(&decision), rows)
+    };
+    let front = asked(&pool);
+    assert_eq!(front.1, [0, 2, 4, 6], "by rank: the four in front");
+    // An old report at no place: by rank all the same.
+    pool[1].load_sampled_at_micros = 0;
+    assert_eq!(asked(&pool), front, "an old report at no place");
+    // An old report at a place: every place, and the same targets.
+    pool[4].load_sampled_at_micros = 0;
+    assert_eq!(asked(&pool), (front.0, places.clone()));
+}
+
 /// The list of the rows in front keeps its length from one decision to
 /// the next over one scratch, and is filled only as it grows. A front
 /// of four, then of six, then of four again: each decision hands the

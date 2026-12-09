@@ -133,6 +133,7 @@ fn test_gc_skips_complete_assemblies() {
         AssemblyState {
             generation: 1,
             received_count: 2,
+            payload_bytes: 20,
             chunks: vec![
                 Some(Bytes::from(vec![0u8; 10])),
                 Some(Bytes::from(vec![0u8; 10])),
@@ -161,6 +162,7 @@ fn test_gc_rechecks_timeout_at_remove() {
         AssemblyState {
             generation: 1,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now() - Duration::from_secs(60),
         },
@@ -177,6 +179,7 @@ fn test_gc_rechecks_timeout_at_remove() {
         AssemblyState {
             generation: 2,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now(),
         },
@@ -297,6 +300,7 @@ fn test_enforce_bounds_skips_complete_assemblies() {
         AssemblyState {
             generation: 1,
             received_count: 2,
+            payload_bytes: 20,
             chunks: vec![
                 Some(Bytes::from(vec![0u8; 10])),
                 Some(Bytes::from(vec![0u8; 10])),
@@ -309,6 +313,7 @@ fn test_enforce_bounds_skips_complete_assemblies() {
         AssemblyState {
             generation: 1,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now() - Duration::from_secs(30),
         },
@@ -318,6 +323,7 @@ fn test_enforce_bounds_skips_complete_assemblies() {
         AssemblyState {
             generation: 1,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now(),
         },
@@ -354,6 +360,7 @@ fn test_enforce_bounds_cap_counts_only_incomplete() {
         AssemblyState {
             generation: 1,
             received_count: 2,
+            payload_bytes: 20,
             chunks: vec![
                 Some(Bytes::from(vec![0u8; 10])),
                 Some(Bytes::from(vec![0u8; 10])),
@@ -366,6 +373,7 @@ fn test_enforce_bounds_cap_counts_only_incomplete() {
         AssemblyState {
             generation: 1,
             received_count: 1,
+            payload_bytes: 10,
             chunks: vec![Some(Bytes::from(vec![0u8; 10])), None],
             created_at: Instant::now(),
         },
@@ -410,6 +418,7 @@ fn test_enforce_bounds_spares_newer_generation_replacement() {
         AssemblyState {
             generation: 5,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now() - Duration::from_secs(60),
         },
@@ -426,6 +435,7 @@ fn test_enforce_bounds_spares_newer_generation_replacement() {
         AssemblyState {
             generation: 6,
             received_count: 0,
+            payload_bytes: 0,
             chunks: vec![None, None],
             created_at: Instant::now(),
         },
@@ -519,4 +529,69 @@ fn test_drop_pending_on_missing_key_is_noop() {
     let asm = ChunkAssembler::new();
     asm.drop_pending("peer", "nonexistent");
     assert_eq!(asm.in_flight(), 0);
+}
+
+/// The bytes an assembly holds are the payloads of its filled slots and
+/// the overhead of all its slots: after first fills, after a repeat that
+/// changes the length of a slot, and after a newer generation starts the
+/// assembly again.
+#[test]
+fn the_bytes_an_assembly_holds_follow_every_fill() {
+    let asm = ChunkAssembler::new();
+    let key: AssemblyKey = ("peer".to_string(), "k".to_string());
+    let payload_held = || {
+        let state = asm.assemblies.get(&key).unwrap();
+        let walked: usize = state.chunks.iter().flatten().map(Bytes::len).sum();
+        let overhead = state.chunks.len() * size_of::<Option<Bytes>>();
+        assert_eq!(state.bytes_held(), walked + overhead);
+        walked
+    };
+
+    assert!(asm
+        .receive_chunk("peer", "k", 1, 0, 4, Bytes::from_static(b"abc"))
+        .is_none());
+    assert!(asm
+        .receive_chunk("peer", "k", 1, 2, 4, Bytes::from_static(b"defgh"))
+        .is_none());
+    assert_eq!(payload_held(), 8);
+
+    assert!(asm
+        .receive_chunk("peer", "k", 1, 0, 4, Bytes::from_static(b"a"))
+        .is_none());
+    assert_eq!(payload_held(), 6, "a repeat replaces what its slot held");
+
+    assert!(asm
+        .receive_chunk("peer", "k", 2, 1, 3, Bytes::from_static(b"xy"))
+        .is_none());
+    assert_eq!(payload_held(), 2, "a newer generation starts from nothing");
+}
+
+/// One more piece costs the byte accounting one slot read, whether the
+/// partial assemblies hold few slots or as many as they may.
+#[test]
+fn a_piece_reads_one_slot_whatever_the_partial_assemblies_hold() {
+    let reads = [16, MAX_TOTAL_CHUNKS].map(|total| {
+        let asm = ChunkAssembler::new();
+        let piece = || Bytes::from_static(&[0u8; 64]);
+        for assembly in 0..DEFAULT_MAX_CONCURRENT_ASSEMBLIES {
+            let key = format!("k{assembly}");
+            for index in 0..total - 1 {
+                assert!(asm
+                    .receive_chunk("peer", &key, 1, index, total, piece())
+                    .is_none());
+            }
+        }
+        assert_eq!(asm.in_flight(), DEFAULT_MAX_CONCURRENT_ASSEMBLIES);
+
+        let before = SLOT_READS.get();
+        assert!(asm
+            .receive_chunk("peer", "k0", 1, 0, total, piece())
+            .is_none());
+        SLOT_READS.get() - before
+    });
+    assert_eq!(
+        reads,
+        [1, 1],
+        "slot reads of one piece, at 16 slots an assembly and at the most"
+    );
 }

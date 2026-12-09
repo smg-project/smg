@@ -54,7 +54,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
-        transforms::{rgb_pixels, TransformError},
+        transforms::{rgb_bytes, TransformError},
     },
     EncoderDtype,
 };
@@ -303,6 +303,38 @@ impl MiniMaxM3VisionProcessor {
             sglang_resize: self.sglang_resize,
         })
     }
+
+    /// Enforce MiniMax's temporal-merged video pixel budget
+    /// (`scaled_width * scaled_height * ceil(frame_count / 2) <= 301,056,000`)
+    /// before allocating any resized frames or patch tensors.
+    fn check_video_budget(
+        &self,
+        frame: Option<(u32, u32)>,
+        frame_count: usize,
+    ) -> Result<(), TransformError> {
+        let Some((width, height)) = frame else {
+            return Ok(());
+        };
+        if frame_count == 0 || width == 0 || height == 0 {
+            return Ok(());
+        }
+        let (out_h, out_w) = if let Some(target) = self.inner.video_frame_target() {
+            target
+        } else if self.inner.resizes() {
+            self.inner
+                .smart_resize_video(frame_count, height as usize, width as usize)?
+        } else {
+            (height as usize, width as usize)
+        };
+        let (Ok(out_w), Ok(out_h)) = (u32::try_from(out_w), u32::try_from(out_h)) else {
+            return Err(TransformError::ShapeError(format!(
+                "video pixel count exceeds limit {}",
+                minimax_resize::VIDEO_MAX_TOTAL_PIXELS
+            )));
+        };
+        minimax_resize::check_video_pixel_budget(out_w, out_h, frame_count)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))
+    }
 }
 
 impl Deref for MiniMaxM3VisionProcessor {
@@ -351,29 +383,35 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
         self.inner.preprocess_wire(images, dtype)
     }
 
+    /// Preprocess decoded `DynamicImage` video frames, enforcing MiniMax's
+    /// temporal-merged pixel budget (`301,056,000`) before allocating outputs.
     fn preprocess_video(
         &self,
         frames: &[DynamicImage],
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if self.sglang_resize {
-            let owned: Vec<_> = frames.iter().map(DynamicImage::to_rgb8).collect();
-            let borrowed: Vec<_> = owned
+            // An RGB8 frame is read where it stands; any other layout is converted once.
+            let pixels: Vec<_> = frames.iter().map(|frame| rgb_bytes(frame).2).collect();
+            let borrowed: Vec<_> = frames
                 .iter()
-                .map(|frame| RgbFrameRef {
+                .zip(&pixels)
+                .map(|(frame, data)| RgbFrameRef {
                     width: frame.width(),
                     height: frame.height(),
-                    data: rgb_pixels(frame),
+                    data,
                 })
                 .collect();
             return self.preprocess_sglang_video(&borrowed, clip);
         }
         let frame = frames.first().map(|frame| (frame.width(), frame.height()));
-        self.for_clip(clip, frame)
-            .inner
-            .preprocess_video(frames, clip)
+        let processor = self.for_clip(clip, frame);
+        processor.check_video_budget(frame, frames.len())?;
+        processor.inner.preprocess_video(frames, clip)
     }
 
+    /// Preprocess borrowed RGB8 video frames, enforcing MiniMax's
+    /// temporal-merged pixel budget (`301,056,000`) before allocating outputs.
     fn preprocess_video_rgb(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -383,9 +421,9 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
             return self.preprocess_sglang_video(frames, clip);
         }
         let frame = frames.first().map(|frame| (frame.width, frame.height));
-        self.for_clip(clip, frame)
-            .inner
-            .preprocess_video_rgb(frames, clip)
+        let processor = self.for_clip(clip, frame);
+        processor.check_video_budget(frame, frames.len())?;
+        processor.inner.preprocess_video_rgb(frames, clip)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -1246,5 +1284,74 @@ mod tests {
         let processor = MiniMaxM3VisionProcessor::new();
         assert_eq!(processor.inner.smart_resize(1, 100).unwrap(), (28, 112));
         assert_eq!(processor.inner.smart_resize(100, 1).unwrap(), (112, 28));
+    }
+
+    /// The aligned video processor rejects clips whose temporal-merged pixel
+    /// volume exceeds `301,056,000` before allocating resized frames.
+    #[test]
+    fn aligned_video_rejects_excess_temporal_pixel_budget() {
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
+        let clip = VideoClipOptions {
+            sample_fps: 2.0,
+            max_long_side_pixel: Some(1288),
+        };
+        // 1288x1288 * ceil(364 / 2) = 301,927,808 > 301,056,000.
+        let one_frame = vec![0u8; 1288 * 1288 * 3];
+        let rgb = vec![
+            RgbFrameRef {
+                width: 1288,
+                height: 1288,
+                data: &one_frame,
+            };
+            364
+        ];
+        let err = processor
+            .preprocess_video_rgb(&rgb, &clip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("301056000"),
+            "expected video pixel budget refusal, got: {err}"
+        );
+
+        // An explicit processor `max_pixels` downscales those same frames to a
+        // size that fits the temporal-merged pixel budget, so admission passes.
+        let mut bounded_config = m3_config();
+        bounded_config.max_pixels = Some(3_136);
+        let bounded = MiniMaxM3VisionProcessor::from_preprocessor_config(&bounded_config).unwrap();
+        let small_frame = vec![0u8; 400 * 40 * 3];
+        let small_rgb = vec![
+            RgbFrameRef {
+                width: 400,
+                height: 40,
+                data: &small_frame,
+            };
+            4
+        ];
+        // Direct budget check on 3340 frames of 400x40 under max_pixels=3136:
+        // aligned(400, 40, 1288) = 1288x140 (301,134,400 > 301,056,000), but
+        // explicit max_pixels=3136 shrinks each frame to 168x28 (7,855,680).
+        let for_bounded = bounded.for_clip(&clip, Some((400, 40)));
+        assert!(for_bounded
+            .check_video_budget(Some((400, 40)), 3340)
+            .is_ok());
+        assert!(bounded.preprocess_video_rgb(&small_rgb, &clip).is_ok());
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within =
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&PreProcessorConfig::default())
+                .unwrap();
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
     }
 }

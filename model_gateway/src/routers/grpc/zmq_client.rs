@@ -18,14 +18,25 @@ use smg_worker::identity::basic::CONTEXT_WINDOW_LABELS;
 
 use crate::routers::grpc::proto_wrapper::ProtoGenerateRequest;
 
+mod cache_session;
+pub(crate) use cache_session::{validate_cache_session_config, CacheSessionHeaders};
+
 /// Submit the wrapper's request to the engine it was built for.
 pub(crate) async fn generate(
     client: &ZmqEngineClient,
     req: ProtoGenerateRequest,
+    session_headers: Option<&CacheSessionHeaders<'_>>,
 ) -> Result<ZmqGenerateStream, tonic::Status> {
     match req {
         ProtoGenerateRequest::Vllm(req) => client.generate_vllm(*req).await,
-        ProtoGenerateRequest::TokenSpeed(req) => client.generate_tokenspeed(*req).await,
+        ProtoGenerateRequest::TokenSpeed(req) => {
+            client
+                .generate_tokenspeed_with_session(
+                    *req,
+                    CacheSessionHeaders::resolve(session_headers)?,
+                )
+                .await
+        }
         ProtoGenerateRequest::Sglang(req) => client.generate_sglang(*req).await,
         // A TensorRT-LLM engine is reached through its gRPC servicer (the
         // Rust servicer speaks this wire on the engine's node); the direct

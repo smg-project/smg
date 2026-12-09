@@ -82,6 +82,7 @@ fn shed() -> Decision {
         emptied_by: "healthy",
         retry_after_secs: 2,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: Trace {
             survivors: Survivors::NOT_COUNTED,
@@ -183,12 +184,22 @@ fn shed_on(side: PairSide) -> Decision {
     Decision::Shed(refused)
 }
 
+/// The fixture's shed as a limit's refusal that names `amount`.
+fn shed_for(amount: LimitAmount) -> Decision {
+    let Decision::Shed(mut refused) = shed() else {
+        panic!("the fixture is a shed");
+    };
+    refused.amount = Some(amount);
+    Decision::Shed(refused)
+}
+
 /// A shed is written with its reason in the contract's word. An option
 /// that holds no value is left out: no binding matched, the generation
 /// that decided is not the standing one, no survivor was counted, no
 /// shadow was due and none picked a worker, and the refusal names no side
-/// of a pair. A zero and an empty list are written. A pair's refusal
-/// states the side it names. A queue ticket is a decimal string.
+/// of a pair and no amount of a limit. A zero and an empty list are
+/// written. A pair's refusal states the side it names. A queue ticket is a
+/// decimal string.
 #[test]
 fn a_shed_is_written_with_its_reason_and_no_unset_option() {
     let spec = standing();
@@ -228,6 +239,32 @@ fn a_shed_is_written_with_its_reason_and_no_unset_option() {
     let json = written(&record(queue, None), &spec, before);
     let wanted = json!({ "ticket": "18446744073709551615", "max_wait_micros": 9 });
     assert_eq!(json["decision"]["queue"], wanted);
+}
+
+/// A limit's refusal states the amount with no room, in the contract's
+/// word, and that name is the one more its record writes. A shed that
+/// names no amount writes none: its record reads as it did before the
+/// contract had the field
+/// ([`a_shed_is_written_with_its_reason_and_no_unset_option`] holds it
+/// whole).
+#[test]
+fn a_limits_refusal_is_written_with_the_amount_it_names() {
+    let spec = standing();
+    let before = SystemTime::now();
+    let unnamed = written(&record(shed(), None), &spec, before);
+    assert!(unnamed["decision"]["shed"].get("amount").is_none());
+    for (amount, word) in [
+        (LimitAmount::Requests, "LIMIT_AMOUNT_REQUESTS"),
+        (LimitAmount::Tokens, "LIMIT_AMOUNT_TOKENS"),
+        (LimitAmount::OutputTokens, "LIMIT_AMOUNT_OUTPUT_TOKENS"),
+        (LimitAmount::UncachedTokens, "LIMIT_AMOUNT_UNCACHED_TOKENS"),
+        (LimitAmount::CachedTokens, "LIMIT_AMOUNT_CACHED_TOKENS"),
+    ] {
+        let mut json = written(&record(shed_for(amount), None), &spec, before);
+        let refusal = json["decision"]["shed"].as_object_mut().expect("a shed");
+        assert_eq!(refusal.remove("amount"), Some(json!(word)), "{amount:?}");
+        assert_eq!(json, unnamed, "{amount:?}: the amount is the one name more");
+    }
 }
 
 /// A shed's record that holds the worker its binding's shadow picked
@@ -311,14 +348,17 @@ fn closed(
 /// shed, so that the two forms cannot part unseen. Two lists are closed.
 /// The names this form adds: `shadow` at the record, `url` at a target and
 /// at a top row, `decode_url` at a pair, `side` at a shed, here a pair's
-/// refusal that names one. And the contract's fields it
+/// refusal that names one. The shed names a limit's amount as well, so
+/// that it holds every option. And the contract's fields it
 /// leaves out, held for a pick that holds every option. At the record
 /// those are the two ids of the request, which the record does not hold,
 /// and six fields that no kept record holds and the control call leaves
-/// unset. Below it they are a decision's leases, five fields of a trace and
-/// two of a top row, which no trace holds. A decision's outcome stands
-/// under the contract's word for it, and so does each reason and each
-/// lifted veto.
+/// unset. Below it they are a decision's leases and the amount that a rate
+/// limit under `count-only` lacked, which a controller's answer states and
+/// no record keeps, five fields of a trace and two of a top row, which no
+/// trace holds. A decision's outcome stands
+/// under the contract's word for it, and so does each reason, each amount
+/// and each lifted veto.
 #[cfg(feature = "controller")]
 #[test]
 fn every_name_is_the_contracts_but_two_closed_lists() {
@@ -332,7 +372,11 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
     let mut kept = record(pick(), Some(0));
     kept.shadow = Some(ShadowKind::Agreed);
     kept.shadow_target = Some(WorkerId(11));
-    let refused = record(shed_on(PairSide::Decode), None);
+    let Decision::Shed(mut limited) = shed_on(PairSide::Decode) else {
+        panic!("the fixture is a shed");
+    };
+    limited.amount = Some(LimitAmount::Tokens);
+    let refused = record(Decision::Shed(limited), None);
     let outcomes = [
         (kept, Outcome::Pick(proto::Pick::default())),
         (refused, Outcome::Shed(proto::Shed::default())),
@@ -355,7 +399,8 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
         assert_eq!(names, wanted, "a decision's outcome and its trace");
         let mut wire = wire_names(&proto::Decision::default());
         wire.sort_unstable();
-        assert_eq!(wire, ["leases", "outcome", "trace"], "a decision");
+        let contract = ["leases", "outcome", "trace", "would_refuse"];
+        assert_eq!(wire, contract, "a decision");
         let trace = &decision["trace"];
         match outcome {
             Outcome::Pick(pick) => {
@@ -413,6 +458,19 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
     ];
     for (reason, wire) in reasons {
         assert_eq!(shed_reason(reason), wire.as_str_name());
+    }
+    let amounts = [
+        (LimitAmount::Requests, proto::LimitAmount::Requests),
+        (LimitAmount::Tokens, proto::LimitAmount::Tokens),
+        (LimitAmount::OutputTokens, proto::LimitAmount::OutputTokens),
+        (
+            LimitAmount::UncachedTokens,
+            proto::LimitAmount::UncachedTokens,
+        ),
+        (LimitAmount::CachedTokens, proto::LimitAmount::CachedTokens),
+    ];
+    for (amount, wire) in amounts {
+        assert_eq!(limit_amount(amount), wire.as_str_name());
     }
     for veto in [LiftedVeto::None, LiftedVeto::Overload, LiftedVeto::Liveness] {
         assert_eq!(lifted(veto), proto::LiftedVeto::from(veto).as_str_name());

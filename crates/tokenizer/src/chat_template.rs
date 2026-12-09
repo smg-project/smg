@@ -35,7 +35,9 @@ use rustc_hash::FxHashSet;
 use serde::Serialize;
 use serde_json::{self, ser::Formatter, Value as JsonValue};
 
-use crate::{encoders::marks, native::AddedTokens, traits::SpecialTokens};
+use crate::{
+    encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
+};
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1278,9 +1280,19 @@ impl JsonSeparators {
             key: Cow::Borrowed(b": "),
         }
     }
+
+    /// The compact pair `(',', ':')`, for a prompt encoder whose reference
+    /// passes it to `json.dumps`.
+    pub(crate) fn compact() -> Self {
+        Self {
+            item: Cow::Borrowed(b","),
+            key: Cow::Borrowed(b":"),
+        }
+    }
 }
 
-/// Formatter matching Python's `json.dumps` separator and ASCII escaping rules.
+/// Formatter matching Python's `json.dumps` separator, ASCII escaping and
+/// float spelling rules.
 #[derive(Debug, Clone)]
 struct PythonJsonFormatter<'a> {
     current_indent: usize,
@@ -1376,6 +1388,19 @@ impl Formatter for PythonJsonFormatter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A float as `json.dumps` writes it, by Python's `repr`
+    /// (`write_python_float`): `1e-05` and `1e-06` where serde_json writes
+    /// `0.00001` and `1e-6`. serde_json hands a formatter finite floats alone.
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let mut text = String::new();
+        // Writing into a String cannot fail.
+        let _ = write_python_float(&mut text, value);
+        writer.write_all(text.as_bytes())
     }
 
     fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
@@ -1729,6 +1754,10 @@ impl std::error::Error for TemplateRefusal {}
 pub struct TemplateFailure(String);
 
 impl TemplateFailure {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
     /// Whether `error` is this failure, at any depth of its chain.
     pub fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|cause| cause.is::<Self>())
@@ -3032,7 +3061,7 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
 
     // Register the template with owned storage (no lifetime dependency on caller)
     env.add_template_owned("chat".to_owned(), template)
-        .map_err(|e| anyhow!("Failed to add template: {e}"))?;
+        .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -3329,10 +3358,11 @@ fn write_python_repr(out: &mut dyn std::fmt::Write, value: &Value) -> std::fmt::
     }
 }
 
-/// `repr(float)`: the shortest digits that read back to the number, written
-/// positionally when the decimal point falls within 1e-4 .. 1e16 and in
-/// exponent form with a sign and at least two exponent digits beyond
-/// (`1e+16`, `1e-05`), `.0` on a whole number, `nan`, `inf` and `-inf`.
+/// `repr(float)`: the shortest digits that read back to the number, a tie
+/// between two of them rounded to the even digit, written positionally when
+/// the decimal point falls within 1e-4 .. 1e16 and in exponent form with a
+/// sign and at least two exponent digits beyond (`1e+16`, `1e-05`), `.0` on
+/// a whole number, `nan`, `inf` and `-inf`.
 fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::Result {
     if number.is_nan() {
         return out.write_str("nan");
@@ -3343,18 +3373,29 @@ fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::R
     if number.is_sign_negative() {
         out.write_str("-")?;
     }
-    // Rust's `{:e}` is the shortest round-trip form: `d.ddde[-]x`.
-    let scientific = format!("{:e}", number.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if number == 0.0 {
+        return out.write_str("0.0");
+    }
+    // serde_json takes the digits as Python does: the shortest that read
+    // back, a tie rounded to the even digit (1658206780088562.25 is
+    // `1658206780088562.2`, where Rust's `{:e}` rounds it up to `.3`). Its
+    // layout is not Python's (`0.00001`, `1e-6`), so the digits and the
+    // decimal point are read off its text.
+    let text = serde_json::to_string(&number.abs()).unwrap_or_default();
+    let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    let (integer, _) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let figures: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let significant = figures.trim_start_matches('0');
+    let digits = significant.trim_end_matches('0');
     // The digits before the decimal point (Python's `decpt`).
-    let point = exponent + 1;
+    let point = power + integer.len() as i32 - (figures.len() - significant.len()) as i32;
     if !(-3..=16).contains(&point) {
         out.write_str(&digits[..1])?;
         if digits.len() > 1 {
             write!(out, ".{}", &digits[1..])?;
         }
+        let exponent = point - 1;
         let sign = if exponent < 0 { '-' } else { '+' };
         return write!(out, "e{sign}{:02}", exponent.abs());
     }
@@ -3530,6 +3571,18 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// The role of a chat message, found by walking its entries rather than by
+/// the map's lookup, which hashes the key: a message holds a handful of
+/// entries, the role first in the messages a router hands over, and the
+/// rewrite steps below read the role of every message on every render.
+fn message_role(message: &serde_json::Value) -> Option<&str> {
+    let (_, role) = message
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.as_str() == "role")?;
+    role.as_str()
+}
+
 /// The messages with every `developer` message rewritten as a `system`
 /// message without its `tools` field (the engine's `_convert_developer_to_system`),
 /// then the system messages merged into one at the front when a system
@@ -3539,8 +3592,7 @@ fn detect_root_role_support(template: &str) -> bool {
 pub(crate) fn developer_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_developer =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("developer");
+    let is_developer = |m: &serde_json::Value| message_role(m) == Some("developer");
     if !messages.iter().any(is_developer) {
         return None;
     }
@@ -3573,7 +3625,7 @@ pub(crate) fn developer_messages_as_system(
 pub(crate) fn root_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_root = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("root");
+    let is_root = |m: &serde_json::Value| message_role(m) == Some("root");
     if !messages.iter().any(is_root) {
         return None;
     }
@@ -3604,8 +3656,7 @@ pub(crate) fn root_messages_as_system(
 /// [`rendered_message_order`] plays this merge over the places of the
 /// messages: the two change together.
 fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let is_system =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
+    let is_system = |m: &serde_json::Value| message_role(m) == Some("system");
     if !system_behind_first(&messages, is_system) {
         return messages;
     }
@@ -4005,6 +4056,17 @@ impl OwnedMessage {
         }
     }
 
+    /// The value of an entry at its first read, the value
+    /// `Value::from_serialize` makes: a string is built by the call the
+    /// serializer's string step makes, without the thread-local guard and
+    /// the dispatch of the serializer around it.
+    fn convert(json: &JsonValue) -> Value {
+        match json {
+            JsonValue::String(text) => Value::from(text.as_str()),
+            other => Value::from_serialize(other),
+        }
+    }
+
     fn field(&self, key: &str) -> Option<Value> {
         let (index, (_, json)) = self
             .fields
@@ -4013,7 +4075,7 @@ impl OwnedMessage {
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
             self.values[index]
-                .get_or_init(|| Value::from_serialize(json))
+                .get_or_init(|| Self::convert(json))
                 .clone(),
         )
     }
@@ -4051,7 +4113,7 @@ impl Object for OwnedMessage {
                     .map(|((name, json), cell)| {
                         (
                             Value::from(name.as_str()),
-                            cell.get_or_init(|| Value::from_serialize(json)).clone(),
+                            cell.get_or_init(|| Self::convert(json)).clone(),
                         )
                     }),
             )
@@ -4287,7 +4349,8 @@ impl RenderedLength {
 }
 
 /// The messages with every string `content` of a non-tool message replaced by
-/// a one-item text part list, or `None` when no message has one.
+/// a one-item text part list and every tool result of text parts alone
+/// joined into one text, or `None` when no message has either.
 pub(crate) fn string_content_as_text_parts(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
@@ -4299,19 +4362,29 @@ pub(crate) fn string_content_as_text_parts(
     Some(wrapped)
 }
 
-/// Whether the OpenAI-format render wraps `message`'s content: a string, on
-/// any message but a tool result (the engine joins a result's parts back
-/// into one string, so a string it stays).
+/// Whether the OpenAI-format render rewrites `message`'s content: a string on
+/// any message but a tool result, and a tool result of text parts alone (the
+/// engine joins a result's text parts back into one string, so a string it
+/// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    message
-        .get("content")
-        .is_some_and(serde_json::Value::is_string)
-        && message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
+    match message.get("content") {
+        Some(serde_json::Value::String(_)) => !tool,
+        Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
+        _ => false,
+    }
+}
+
+/// Whether a content part is a text part with its text.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+        && part.get("text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
 /// string `content` of a non-tool message becomes a one-item text part list
-/// where it stands, and no message is copied.
+/// and every tool result of text parts alone one text, its parts joined by a
+/// newline, where it stands; no message is copied.
 pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
     for message in messages.iter_mut() {
         if !needs_text_part_wrap(message) {
@@ -4320,8 +4393,16 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        let text = content.take();
-        *content = serde_json::json!([{ "type": "text", "text": text }]);
+        *content = match content.take() {
+            serde_json::Value::Array(parts) => serde_json::Value::String(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            text => serde_json::json!([{ "type": "text", "text": text }]),
+        };
     }
 }
 
@@ -4361,15 +4442,28 @@ impl ChatTemplateProcessor {
     }
 }
 
+/// A discovered or configured template could not be loaded.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ChatTemplateLoadError(String);
+
+impl ChatTemplateLoadError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 /// Load chat template from a file (.jinja or .json containing Jinja).
 /// Shared between all tokenizer backends.
 pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String>> {
-    let content = fs::read_to_string(template_path)
-        .map_err(|e| anyhow!("Failed to read chat template file: {e}"))?;
+    let content = fs::read_to_string(template_path).map_err(|e| {
+        ChatTemplateLoadError::new(format!("Failed to read chat template file: {e}"))
+    })?;
 
     if template_path.ends_with(".json") {
-        let json_value: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| anyhow!("Failed to parse chat_template.json: {e}"))?;
+        let json_value: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            ChatTemplateLoadError::new(format!("Failed to parse chat_template.json: {e}"))
+        })?;
 
         if let Some(template_str) = json_value.as_str() {
             return Ok(Some(template_str.to_string()));
@@ -4381,9 +4475,10 @@ pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String
             }
         }
 
-        return Err(anyhow!(
+        return Err(ChatTemplateLoadError::new(
             "chat_template.json does not contain a valid template",
-        ));
+        )
+        .into());
     }
 
     // A plain .jinja file is the template as written: transformers' tokenizer
@@ -4497,6 +4592,14 @@ impl ConfigChatTemplates {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PythonChatFailure {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Startup(String),
+}
+
 /// Chat template state that can be embedded in any tokenizer struct.
 /// Eliminates duplicated apply/set/format methods across tokenizer backends.
 ///
@@ -4510,6 +4613,8 @@ impl ConfigChatTemplates {
 pub struct ChatTemplateState {
     /// Cached, fully-configured environment. `None` when no template is set.
     env: Option<Environment<'static>>,
+    /// Set during gateway registration when a checkpoint has no Rust renderer.
+    python_fallback: OnceLock<Result<PythonChatRenderer, PythonChatFailure>>,
     content_format: ChatTemplateContentFormat,
     /// The template's thinking switch and its default: what the template
     /// renders with the switch absent, or the text matcher's answer where
@@ -4596,6 +4701,7 @@ impl ChatTemplateState {
         let env = template.map(build_environment).transpose()?;
         let mut state = Self {
             env,
+            python_fallback: OnceLock::new(),
             content_format,
             thinking_toggle,
             thinking_key_name,
@@ -4734,6 +4840,7 @@ impl ChatTemplateState {
     pub fn empty() -> Self {
         Self {
             env: None,
+            python_fallback: OnceLock::new(),
             content_format: ChatTemplateContentFormat::default(),
             thinking_toggle: ThinkingToggle::None,
             thinking_key_name: None,
@@ -4749,6 +4856,28 @@ impl ChatTemplateState {
             names_read: None,
             writes_built_constants: false,
         }
+    }
+
+    pub(crate) fn has_jinja(&self) -> bool {
+        self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
+    }
+
+    pub(crate) fn set_python_fallback(
+        &self,
+        result: Result<PythonChatRenderer, PythonChatFailure>,
+    ) {
+        let _ = self.python_fallback.set(result);
+    }
+
+    pub(crate) fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.python_fallback.get()?.as_ref().ok()
+    }
+
+    pub(crate) fn python_chat_startup_failed(&self) -> bool {
+        matches!(
+            self.python_fallback.get(),
+            Some(Err(PythonChatFailure::Startup(_)))
+        )
     }
 
     pub fn apply(
@@ -4842,6 +4971,16 @@ impl ChatTemplateState {
         // what holds for every caller: the model has none, and only its
         // configuration can bring one.
         let env = self.env.as_ref().ok_or_else(|| {
+            if let Some(fallback) = self.python_fallback.get() {
+                return match fallback {
+                    Ok(_) => {
+                        anyhow!("Python chat rendering is available through /v1/chat/completions")
+                    }
+                    Err(error) => anyhow!(
+                        "The model has no chat template or usable Python chat renderer: {error}"
+                    ),
+                };
+            }
             anyhow!(
                 "The model has no chat template. One must be configured for the model; \
                  a request cannot supply it.",
@@ -4855,9 +4994,10 @@ impl ChatTemplateState {
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
-        // stays a string: the engine joins its text parts back into one.
+        // stays a string, and one of text parts alone becomes one: the engine
+        // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
-        // borrowed ones are copied first, and only when one has a string.
+        // borrowed ones are copied first, and only when one needs the rewrite.
         if self.content_format == ChatTemplateContentFormat::OpenAI
             && messages.iter().any(needs_text_part_wrap)
         {
@@ -5089,6 +5229,7 @@ impl ChatTemplateState {
     fn twin(&self, env: Environment<'static>) -> Self {
         Self {
             env: Some(env),
+            python_fallback: OnceLock::new(),
             content_format: self.content_format,
             thinking_toggle: self.thinking_toggle,
             thinking_key_name: self.thinking_key_name,
@@ -5470,6 +5611,7 @@ impl ChatTemplateState {
         self.names_read = names_read;
         self.writes_built_constants = writes_built_constants;
         self.env = Some(env);
+        self.python_fallback = OnceLock::new();
         // A replacement template stands alone, as a template file does.
         self.tool_use = None;
         self.processor = None;

@@ -151,6 +151,10 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
+/// The words of a cell: two for the engine's values, and two more for the
+/// places where the build follows a controller.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 4 } else { 2 };
+
 /// Whether each worker takes images, as the list's records under
 /// `engine` say it, by the worker's place.
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
@@ -161,13 +165,14 @@ fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
 /// A list's cell is empty when the list is published. The first ask
 /// fills it with the engine's value of that list, and every later ask
 /// reads the same value. Where several threads ask an empty cell at
-/// once, one value is made. The cell is two words beside the list.
+/// once, one value is made. The cell is two words beside the list, and
+/// four where the build follows a controller.
 #[test]
 fn a_cell_is_filled_once_beside_its_own_list() {
     let (engine, program) = (engine(), Program::of(&[regular(0), regular(1), regular(2)]));
     let lists = program.published();
     assert!(first_of(&lists.all_cell).is_none(), "empty at the publish");
-    assert!(size_of::<ListCell>() <= 2 * size_of::<usize>());
+    assert!(size_of::<ListCell>() <= CELL_WORDS * size_of::<usize>());
 
     let together = Barrier::new(4);
     let asked: Vec<&PoolMembers> = thread::scope(|scope| {
@@ -302,7 +307,7 @@ fn the_facts_lent_with_a_list_are_in_its_records_by_place() {
 /// engine's value stands where it stood and is the one that engine
 /// reads, and the second engine reads its own. Both are over the list
 /// and of the facts lent with it. No two engines share a number, and
-/// the cell is still two words.
+/// the cell is still two words, four where the build follows a controller.
 #[test]
 fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
     let (one, two) = (engine(), engine());
@@ -322,7 +327,7 @@ fn a_cell_holds_a_value_for_each_engine_that_asks_its_list() {
     assert!(Arc::ptr_eq(ones.workers(), &list) && Arc::ptr_eq(twos.workers(), &list));
     assert_eq!(take_images(&one, ones), take_images(&two, twos));
     assert_eq!(take_images(&two, twos), [false, true, true, false, false]);
-    assert!(size_of::<ListCell>() <= 2 * size_of::<usize>());
+    assert!(size_of::<ListCell>() <= CELL_WORDS * size_of::<usize>());
 }
 
 /// Engines that ask one empty cell at once each get one value: two
@@ -372,7 +377,11 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
             members: engine.pool_members(&list),
             next: cell,
         });
-        cell = ListCell(OnceLock::from(made));
+        cell = ListCell(
+            OnceLock::from(made),
+            #[cfg(feature = "follower")]
+            OnceLock::new(),
+        );
     }
     let small = thread::Builder::new().stack_size(64 * 1024);
     let fall = small.spawn(move || drop(cell)).expect("a thread starts");
@@ -523,6 +532,47 @@ fn a_list_published_with_facts_of_another_count_is_refused() {
     let _ = PublishedList::stating(workers, facts);
 }
 
+/// A host's number of a runtime over a transport is the one written here,
+/// for each pair the worker crate's two lists make: a runtime a row, over
+/// its transports in their list's order. None is zero, which states none,
+/// and each is under 16,777,216, where a controller's numbers begin. A
+/// controller tells each above that bound with its rows, so none moves
+/// with the order of either list.
+#[test]
+fn a_hosts_wire_number_is_each_pairs_own() {
+    let runtimes = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    let wires = [
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    ];
+    let numbers = runtimes.map(|runtime| wires.map(|wire| wire_number(runtime, wire)));
+    assert_eq!(
+        numbers,
+        [
+            [0x001, 0x002, 0x003],
+            [0x101, 0x102, 0x103],
+            [0x201, 0x202, 0x203],
+            [0x301, 0x302, 0x303],
+            [0x401, 0x402, 0x403],
+            [0x501, 0x502, 0x503],
+            [0x601, 0x602, 0x603],
+            [0x701, 0x702, 0x703],
+        ]
+    );
+    let mut stated = numbers.iter().flatten();
+    assert!(stated.all(|&number| number != 0 && number < 16_777_216));
+}
+
 /// A list's facts that state `ids` of its workers, in the list's order.
 #[cfg(debug_assertions)]
 fn with_ids(ids: &[u64]) -> Vec<FixedFacts> {
@@ -584,4 +634,74 @@ fn ids_stated_for_some_workers_of_a_list_are_refused() {
 #[test]
 fn an_id_stated_twice_in_a_list_is_refused() {
     refused_ids(&[with_ids(&[7, 5, 7]), with_ids(&[4, 4, 4])]);
+}
+
+/// The place a walk of `workers` answers for `worker`: its first.
+#[cfg(feature = "follower")]
+fn walked(workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
+    workers.iter().position(|held| Arc::ptr_eq(held, worker))
+}
+
+/// A cell answers a worker's place as a walk of its list does, for lists
+/// on both sides of the length that is walked: every worker's own place,
+/// the first place of an object that stands at two, and none for a worker
+/// the list does not hold. Each list is asked in its own order and
+/// turned. A list of more than `WALKED` workers makes its places at the
+/// first ask, and one of that many makes none.
+#[cfg(feature = "follower")]
+#[test]
+fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
+    let outsider = regular(99);
+    for count in [2, WALKED, WALKED + 1, 40] {
+        // The worker at the first place stands again at the last.
+        let mut workers: Vec<Arc<dyn Worker>> = (0..count - 1).map(regular).collect();
+        workers.push(Arc::clone(&workers[0]));
+        let turned: Vec<Arc<dyn Worker>> = workers.iter().rev().cloned().collect();
+        for workers in [workers, turned] {
+            let (list, cell): (Arc<[Arc<dyn Worker>]>, _) = (workers.into(), ListCell::default());
+            for worker in list.iter() {
+                assert_eq!(cell.place_of(&list, worker), walked(&list, worker));
+            }
+            let twice = &list[count - 1];
+            assert_eq!(cell.place_of(&list, twice), Some(0), "the first of two");
+            assert_eq!(cell.place_of(&list, &outsider), None, "not of the list");
+            assert_eq!(cell.1.get().is_some(), count > WALKED, "{count} workers");
+        }
+    }
+}
+
+/// Places answer no wrong place for another list than the one they were
+/// made of: the list at hand is asked itself at the place found. The other
+/// list here holds the same workers turned by one place, so each stands at
+/// another place whatever the list's length, and every one of them is
+/// answered no place. A cell lent with that other list is refused in a
+/// build with debug assertions, as an ask of its value is, and answers no
+/// place in a build without. The places hold their list, and fall with the
+/// cell.
+#[cfg(feature = "follower")]
+#[test]
+fn places_made_of_another_list_answer_no_wrong_place() {
+    let list: Arc<[Arc<dyn Worker>]> = (0..WALKED + 3).map(regular).collect();
+    let other: Arc<[Arc<dyn Worker>]> = list[1..].iter().chain(&list[..1]).cloned().collect();
+    let places = Places::of(&list);
+    for (place, worker) in list.iter().enumerate() {
+        assert_eq!(places.place_of(&list, worker), Some(place));
+        assert_eq!(places.place_of(&other, worker), None, "no wrong place");
+    }
+
+    let cell = ListCell::default();
+    assert_eq!(cell.place_of(&list, &list[3]), Some(3));
+    let asked = catch_unwind(AssertUnwindSafe(|| cell.place_of(&other, &list[3])));
+    if cfg!(debug_assertions) {
+        let said = asked.expect_err("the ask is refused");
+        let said = said.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(said.contains("the list it stands beside"), "{said}");
+    } else {
+        assert_eq!(asked.ok(), Some(None), "no wrong place");
+    }
+    let fallen = Arc::downgrade(&list);
+    drop((places, list));
+    assert!(fallen.upgrade().is_some(), "the cell's places hold it");
+    drop(cell);
+    assert!(fallen.upgrade().is_none(), "and fall with the cell");
 }
