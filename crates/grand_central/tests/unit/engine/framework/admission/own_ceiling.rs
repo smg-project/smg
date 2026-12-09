@@ -138,6 +138,40 @@ fn a_part_over_its_bands_ceiling_alone_takes_no_room_over_it() {
     }
 }
 
+/// A percent that gives a whole number of a load limit's ceiling gives
+/// exactly that number: the ceiling is multiplied by the percent ahead of
+/// the division. Here 29 percent of 100 tokens is 29, so a part of 29
+/// tokens of the entry's band books on an idle load limit, and one of 30
+/// does not. The percent divided first reads a hair under 0.29: the
+/// band's ceiling would stand under 29, and the part of 29 would not fit.
+#[test]
+fn a_percent_that_gives_a_whole_number_of_a_ceiling_holds_that_number() {
+    let entries = BandEntries::of([entry((-100, -11), 29.0)]);
+    assert_eq!(entries.ceiling_of(1, 100.0).to_bits(), 29.0_f64.to_bits());
+    let books = |tokens| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let hold = Hold {
+            entries,
+            ..COUNT_ONLY
+        };
+        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+        let room = room_holding(hold, |_| vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let level = room.load_limits.hold().entries.level_of(-100);
+        let part = Under {
+            part: Part {
+                tokens,
+                uncached: 0,
+            },
+            level,
+        };
+        room.load_limits.book(part, FIRST)
+    };
+    assert!(books(29), "29 of 100 tokens under 29 percent");
+    assert!(!books(30), "one token over the band's ceiling");
+}
+
 /// The highest entry may state a ceiling of its own too: its bands then
 /// read that percent, the entries under it no more, and no band reads the
 /// load limit whole. An entry that states more than one over it reads that

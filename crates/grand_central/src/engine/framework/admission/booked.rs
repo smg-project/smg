@@ -61,7 +61,7 @@ use super::{
     Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
-    document::spec::QueueOrder,
+    document::spec::{AdmissionQueue, QueueOrder},
     engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
     tracking::lease::{Lease, Outcome, Side, TransportClass},
@@ -113,7 +113,7 @@ impl BandTerms {
         starvation_threshold_ms: 0,
         queue_size: 0,
         queue_order: QueueOrder::Fifo,
-        limit_percent: 100.0,
+        limit_percent: AdmissionQueue::WHOLE_LIMIT,
     };
 
     /// Whether `band` is one of the entry's.
@@ -150,10 +150,12 @@ pub(crate) struct BandEntries {
     /// stands one level lower.
     level_tops: [i32; Self::MOST],
     lowered: u8,
-    /// The part of a load limit's ceiling that a band of each level may
+    /// The percent of a load limit's ceiling that a band of each level may
     /// fill: the whole at the highest level, and at each level under it
-    /// the percent that the entry at its top states.
-    factors: [f64; Self::LEVELS],
+    /// the percent that the entry at its top states. Kept as the queue
+    /// wrote it: a ceiling is multiplied by it ahead of the division
+    /// ([`Self::ceiling_of`]).
+    percents: [f64; Self::LEVELS],
     /// What the entries' orders (a queue's `order`) ask of a turn and of
     /// a filing, four bits: [`Self::CHOOSES`] where an entry says an
     /// order other than `fifo`, [`Self::EVERY_TURN`] where such an order
@@ -218,7 +220,7 @@ impl BandEntries {
         aged: [u8::MAX; Self::MOST],
         level_tops: [0; Self::MOST],
         lowered: 0,
-        factors: [1.0; Self::LEVELS],
+        percents: [AdmissionQueue::WHOLE_LIMIT; Self::LEVELS],
         chosen: 0,
         rights: 0,
         banded: false,
@@ -261,8 +263,8 @@ impl BandEntries {
             aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
         // A level starts at each entry that states a lower ceiling than
-        // every entry over it, the highest entry first, and its factor is
-        // that entry's percent. Ranges do not meet, so the entries stand
+        // every entry over it, the highest entry first, and reads that
+        // entry's percent. Ranges do not meet, so the entries stand
         // apart by their bands, and a band at or under such an entry's
         // highest reads that ceiling or a lower one. An entry that states
         // no lower ceiling than the ones over it starts no level: it
@@ -277,13 +279,13 @@ impl BandEntries {
         let levels = entries
             .level_tops
             .iter_mut()
-            .zip(entries.factors.iter_mut().skip(1));
-        for (top, factor) in levels {
+            .zip(entries.percents.iter_mut().skip(1));
+        for (top, percent) in levels {
             if let Some(entry) = stated.find(|entry| entry.limit_percent < lowest) {
                 (*top, lowest) = (entry.bands.1, entry.limit_percent);
                 entries.lowered += 1;
             }
-            *factor = lowest / 100.0;
+            *percent = lowest;
         }
         entries.banded = entries.lowered != 0;
         entries.apart = entries.chosen != 0;
@@ -336,14 +338,19 @@ impl BandEntries {
     /// here: the judge, a ticket's issue and turn, a crossing and its
     /// clearing. The highest level reads the load limit's own ceiling, and
     /// multiplies nothing.
+    ///
+    /// The ceiling is multiplied by the percent ahead of the division, so
+    /// a percent that gives a whole number of the ceiling gives exactly
+    /// that number: 29 percent of 100 reads 29. The percent divided first
+    /// reads a hair under 0.29, and a part of 29 would not fit.
     #[inline(always)]
     pub(crate) fn ceiling_of(&self, level: usize, ceiling: f64) -> f64 {
         if level == 0 {
             return ceiling;
         }
-        self.factors
-            .get(level)
-            .map_or(ceiling, |factor| ceiling * factor)
+        self.percents.get(level).map_or(ceiling, |percent| {
+            ceiling * percent / AdmissionQueue::WHOLE_LIMIT
+        })
     }
 
     /// How many levels there are: the whole ceiling's, which a starved
