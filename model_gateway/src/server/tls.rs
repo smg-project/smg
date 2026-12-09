@@ -12,12 +12,13 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    future::{ready, Future, Ready},
+    future::{pending, ready, Future, Ready},
     io,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    pin::Pin,
+    pin::pin,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     task::{Context, Poll},
@@ -25,14 +26,25 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use axum::response::{IntoResponse, Response};
-use axum_server::{accept::Accept, tls::TlsInfo, tls_rustls::RustlsConfig};
-use futures::task::AtomicWaker;
+use axum::{
+    extract::ConnectInfo,
+    response::{IntoResponse, Response},
+    Extension, Router,
+};
+use axum_server::{
+    accept::Accept,
+    tls::TlsInfo,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
+};
 use futures_util::future::Either;
 use http::{header::CONNECTION, HeaderValue, StatusCode, Version};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto::Builder as AutoHttpBuilder,
+    service::TowerToHyperService,
+};
 use openssl::x509::X509;
 use parking_lot::Mutex;
-use pin_project_lite::pin_project;
 use rustls::{
     crypto::ring,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, UnixTime},
@@ -42,9 +54,10 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use smg_service_discovery::fs_watch::{directory_of, notify, settle, DirectoryWatch};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::mpsc,
-    task, time,
+    net::TcpListener as TokioTcpListener,
+    sync::{mpsc, watch},
+    task::{self, JoinSet},
+    time,
 };
 use tower::Service;
 use tracing::{error, info, warn};
@@ -52,6 +65,10 @@ use tracing::{error, info, warn};
 use crate::{
     config::{RouterConfig, TlsClientAuthMode},
     secrets::watch_refused,
+    server::{
+        connection_limit::{BoundedListener, ConnectionLimitAcceptor},
+        connection_timeouts::ConnectionTimeouts,
+    },
 };
 
 /// How often a lost TLS watch directory (removed or moved away) is retried.
@@ -138,9 +155,10 @@ pub(crate) struct BuiltServerConfig {
 ///
 /// When `client_ca_pems` is non-empty, builds a [`WebPkiClientVerifier`] in
 /// either [`TlsClientAuthMode::Required`] (default) or
-/// [`TlsClientAuthMode::Optional`] (`.allow_unauthenticated()`) mode. Session
-/// resumption is disabled so certificate and CA rotations take effect
-/// immediately on the next TLS handshake.
+/// [`TlsClientAuthMode::Optional`] (`.allow_unauthenticated()`) mode, and
+/// disables TLS session resumption so client-CA rotations take effect
+/// immediately on the next handshake. TLS-only listeners (no client CAs) retain
+/// rustls's default session resumption.
 pub(crate) fn build_server_config(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -154,8 +172,18 @@ pub(crate) fn build_server_config(
         return Err("Server TLS certificate PEM contains no certificates".to_string());
     }
 
-    let key = PrivateKeyDer::from_pem_slice(key_pem)
+    let mut keys: Vec<PrivateKeyDer<'static>> = PrivateKeyDer::pem_slice_iter(key_pem)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Failed to parse server TLS private key PEM: {e}"))?;
+    let key = match keys.len() {
+        0 => return Err("Server TLS private key PEM contains no private keys".to_string()),
+        1 => keys.remove(0),
+        n => {
+            return Err(format!(
+                "Server TLS private key PEM contains {n} private keys; expected exactly 1"
+            ))
+        }
+    };
 
     let provider = Arc::new(ring::default_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -201,8 +229,10 @@ pub(crate) fn build_server_config(
         .with_single_cert(certs, key)
         .map_err(|e| format!("Invalid server TLS certificate/key pair: {e}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    config.session_storage = Arc::new(NoServerSessionStorage {});
-    config.send_tls13_tickets = 0;
+    if active_verifier.is_some() {
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+    }
     Ok(BuiltServerConfig {
         config: Arc::new(config),
         verifier: active_verifier,
@@ -230,7 +260,7 @@ pub(crate) fn bundle_digest(
 }
 
 /// Active inbound client-certificate validation state shared between
-/// [`TlsReloader`] and [`ClientCertIdentityAcceptor`].
+/// [`TlsReloader`] and [`ClientCertIdentityService`].
 pub(crate) struct ActiveClientValidation {
     digest: [u8; 32],
     verifier: Arc<dyn ClientCertVerifier>,
@@ -338,190 +368,307 @@ pub(crate) fn build_rustls_config_from_router(
     }
 }
 
-const STALE_OPEN: u8 = 0;
-const STALE_CLOSE_AFTER_FLUSH: u8 = 1;
-const STALE_CLOSED: u8 = 2;
+/// Bounded fallback deadline for force-closing a stale HTTPS connection after
+/// initiating protocol-level graceful shutdown (`GOAWAY` on HTTP/2, keep-alive
+/// disable on HTTP/1.x), so a stalled or zero-window peer cannot hold the
+/// connection open indefinitely.
+const STALE_CONN_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 
-/// Coordinates closing a stale HTTP/2 TLS stream immediately after its
-/// `421 Misdirected Request` response has been flushed.
-#[derive(Debug, Default)]
-struct StaleCloseHandle {
-    state: AtomicU8,
-    read_waker: AtomicWaker,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownSignal {
+    Running,
+    Graceful(Option<Duration>),
+    Immediate,
 }
 
-impl StaleCloseHandle {
-    fn mark_close_after_flush(&self) {
-        let _ = self.state.compare_exchange(
-            STALE_OPEN,
-            STALE_CLOSE_AFTER_FLUSH,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-
-    fn on_flushed(&self) {
-        if self
-            .state
-            .compare_exchange(
-                STALE_CLOSE_AFTER_FLUSH,
-                STALE_CLOSED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.read_waker.wake();
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == STALE_CLOSED
-    }
+/// Lifecycle control handle for a classic HTTPS listener served by
+/// [`prepare_https_listener`].
+#[derive(Clone)]
+pub(crate) struct HttpsListenerHandle {
+    tx: watch::Sender<ShutdownSignal>,
+    active_connections: Arc<AtomicUsize>,
 }
 
-pin_project! {
-    /// Stream adapter that signals EOF on reads once a stale HTTP/2 connection
-    /// has flushed its `421 Misdirected Request` response, forcing hyper to
-    /// tear down the connection so clients reconnect with a fresh TLS handshake.
-    #[derive(Debug)]
-    pub(crate) struct CloseOnStaleStream<S> {
-        #[pin]
-        inner: S,
-        close: Arc<StaleCloseHandle>,
-    }
-}
-
-impl<S: AsyncRead> AsyncRead for CloseOnStaleStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.project();
-        if this.close.is_closed() {
-            return Poll::Ready(Ok(()));
-        }
-        this.close.read_waker.register(cx.waker());
-        if this.close.is_closed() {
-            return Poll::Ready(Ok(()));
-        }
-        this.inner.poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite> AsyncWrite for CloseOnStaleStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.project().inner.poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.project();
-        let poll = this.inner.poll_flush(cx);
-        if matches!(poll, Poll::Ready(Ok(()))) {
-            this.close.on_flushed();
-        }
-        poll
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.project().inner.poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.project().inner.poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-}
-
-pin_project! {
-    /// Future returned by [`ClientCertIdentityAcceptor::accept`].
-    pub(crate) struct ClientCertAcceptFuture<F> {
-        #[pin]
-        inner: F,
-        close: Arc<StaleCloseHandle>,
-    }
-}
-
-impl<F, I, S> Future for ClientCertAcceptFuture<F>
-where
-    F: Future<Output = io::Result<(I, S)>>,
-{
-    type Output = io::Result<(CloseOnStaleStream<I>, S)>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        match this.inner.poll(cx) {
-            Poll::Ready(Ok((stream, service))) => Poll::Ready(Ok((
-                CloseOnStaleStream {
-                    inner: stream,
-                    close: Arc::clone(this.close),
-                },
-                service,
-            ))),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-/// Connection-level wrapper around a TLS [`Accept`] that attaches a parsed
-/// [`ClientCertIdentity`] extension to every HTTP request on connections
-/// where the peer presented a verified client certificate, and re-verifies
-/// peer certificates against the active [`ClientCertVerifier`] whenever the
-/// client CA bundle rotates.
-#[derive(Clone, Debug)]
-pub(crate) struct ClientCertIdentityAcceptor<A> {
-    inner: A,
-    active_validation: ActiveValidation,
-    client_auth: Option<TlsClientAuthMode>,
-}
-
-impl<A> ClientCertIdentityAcceptor<A> {
-    pub(crate) fn new(
-        inner: A,
-        active_validation: ActiveValidation,
-        client_auth: Option<TlsClientAuthMode>,
-    ) -> Self {
+impl HttpsListenerHandle {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = watch::channel(ShutdownSignal::Running);
         Self {
-            inner,
-            active_validation,
-            client_auth,
+            tx,
+            active_connections: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn graceful_shutdown(&self, timeout: Option<Duration>) {
+        self.tx.send_if_modified(|state| {
+            if *state == ShutdownSignal::Running {
+                *state = ShutdownSignal::Graceful(timeout);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown(&self) {
+        self.tx.send_if_modified(|state| {
+            if *state == ShutdownSignal::Immediate {
+                false
+            } else {
+                *state = ShutdownSignal::Immediate;
+                true
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<ShutdownSignal> {
+        self.tx.subscribe()
     }
 }
 
-impl<I, S, A> Accept<I, S> for ClientCertIdentityAcceptor<A>
-where
-    A: Accept<I, ClientCertIdentityService<S>>,
-{
-    type Stream = CloseOnStaleStream<A::Stream>;
-    type Service = A::Service;
-    type Future = ClientCertAcceptFuture<A::Future>;
+struct ConnectionCounterGuard(Arc<AtomicUsize>);
 
-    fn accept(&self, stream: I, service: S) -> Self::Future {
-        let close = Arc::new(StaleCloseHandle::default());
-        let inner = self.inner.accept(
-            stream,
-            ClientCertIdentityService::new(
-                service,
-                Arc::clone(&self.active_validation),
-                self.client_auth,
-                Arc::clone(&close),
-            ),
-        );
-        ClientCertAcceptFuture { inner, close }
+impl ConnectionCounterGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ConnectionCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn wait_graceful_or_immediate(rx: &mut watch::Receiver<ShutdownSignal>) -> ShutdownSignal {
+    if rx
+        .wait_for(|state| *state != ShutdownSignal::Running)
+        .await
+        .is_ok()
+    {
+        *rx.borrow()
+    } else {
+        ShutdownSignal::Immediate
+    }
+}
+
+async fn wait_immediate(rx: &mut watch::Receiver<ShutdownSignal>) {
+    if rx
+        .wait_for(|state| *state == ShutdownSignal::Immediate)
+        .await
+        .is_err()
+    {
+        pending::<()>().await;
+    }
+}
+
+async fn wait_stale(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|stale| *stale).await.is_err() {
+        pending::<()>().await;
+    }
+}
+
+/// Parameters for starting a classic HTTPS listener via
+/// [`prepare_https_listener`].
+pub(crate) struct HttpsListenerParams {
+    pub(crate) tcp_listener: std::net::TcpListener,
+    pub(crate) local_addr: SocketAddr,
+    pub(crate) router: Router,
+    pub(crate) tls_state: ListenerTlsState,
+    pub(crate) timeouts: ConnectionTimeouts,
+    pub(crate) listener: BoundedListener,
+    pub(crate) max_connections: usize,
+    pub(crate) handle: HttpsListenerHandle,
+}
+
+struct ReadyHttpsListener {
+    tcp_listener: TokioTcpListener,
+    local_addr: SocketAddr,
+    router: Router,
+    tls_state: ListenerTlsState,
+    timeouts: ConnectionTimeouts,
+    listener: BoundedListener,
+    max_connections: usize,
+    shutdown_rx: watch::Receiver<ShutdownSignal>,
+    active_connections: Arc<AtomicUsize>,
+}
+
+/// Prepares a classic HTTPS listener backed by `hyper_util::server::conn::auto`
+/// so each connection can initiate protocol-level graceful shutdown (`GOAWAY`
+/// on HTTP/2, keep-alive disable on HTTP/1.x) when [`ClientCertIdentityService`]
+/// detects a revoked or missing client certificate after a client-CA reload,
+/// bounded by [`STALE_CONN_DRAIN_DEADLINE`].
+pub(crate) fn prepare_https_listener(
+    params: HttpsListenerParams,
+) -> io::Result<impl Future<Output = io::Result<()>> + Send> {
+    let HttpsListenerParams {
+        tcp_listener,
+        local_addr,
+        router,
+        tls_state,
+        timeouts,
+        listener,
+        max_connections,
+        handle,
+    } = params;
+    tcp_listener.set_nonblocking(true)?;
+    let tcp_listener = TokioTcpListener::from_std(tcp_listener)?;
+    let shutdown_rx = handle.subscribe();
+    let active_connections = Arc::clone(&handle.active_connections);
+    drop(handle);
+    let ready = ReadyHttpsListener {
+        tcp_listener,
+        local_addr,
+        router,
+        tls_state,
+        timeouts,
+        listener,
+        max_connections,
+        shutdown_rx,
+        active_connections,
+    };
+    Ok(async move {
+        serve_https_listener(ready).await;
+        Ok(())
+    })
+}
+
+async fn serve_https_listener(params: ReadyHttpsListener) {
+    let ReadyHttpsListener {
+        tcp_listener,
+        local_addr,
+        router,
+        tls_state,
+        timeouts,
+        listener,
+        max_connections,
+        mut shutdown_rx,
+        active_connections,
+    } = params;
+
+    let acceptor = ConnectionLimitAcceptor::new(
+        crate::server::tls_acceptor(RustlsAcceptor::new(tls_state.rustls_config), timeouts),
+        listener,
+        max_connections,
+    );
+    let mut http_builder = AutoHttpBuilder::new(TokioExecutor::new());
+    http_builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(None);
+    http_builder.http2().timer(TokioTimer::new());
+
+    let mut connections: JoinSet<()> = JoinSet::new();
+    let exit_signal = loop {
+        while connections.try_join_next().is_some() {}
+        tokio::select! {
+            biased;
+            signal = wait_graceful_or_immediate(&mut shutdown_rx) => break signal,
+            accepted = tcp_listener.accept() => {
+                let (tcp_stream, remote_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(%local_addr, error = %err, "HTTPS listener accept error");
+                        time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let http_builder = http_builder.clone();
+                let active_validation = Arc::clone(&tls_state.active_validation);
+                let client_auth = tls_state.client_auth;
+                let mut conn_shutdown_rx = shutdown_rx.clone();
+                let counter = Arc::clone(&active_connections);
+                let (stale_tx, mut stale_rx) = watch::channel(false);
+                let svc = ClientCertIdentityService::new(
+                    router.clone().layer(Extension(ConnectInfo(remote_addr))),
+                    active_validation,
+                    client_auth,
+                    stale_tx,
+                );
+                connections.spawn(async move {
+                    let _conn_guard = ConnectionCounterGuard::new(counter);
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = wait_graceful_or_immediate(&mut conn_shutdown_rx) => return,
+                        res = acceptor.accept(tcp_stream, svc) => res,
+                    };
+                    let Ok((stream, service)) = accepted else {
+                        return;
+                    };
+                    let io = TokioIo::new(stream);
+                    let hyper_svc = TowerToHyperService::new(service);
+                    let mut conn = pin!(http_builder.serve_connection_with_upgrades(io, hyper_svc));
+                    tokio::select! {
+                        biased;
+                        _ = &mut conn => {}
+                        signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
+                            if matches!(signal, ShutdownSignal::Graceful(_)) {
+                                conn.as_mut().graceful_shutdown();
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut conn => {}
+                                    () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                }
+                            }
+                        }
+                        () = wait_stale(&mut stale_rx) => {
+                            conn.as_mut().graceful_shutdown();
+                            tokio::select! {
+                                biased;
+                                _ = &mut conn => {}
+                                () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                () = time::sleep(STALE_CONN_DRAIN_DEADLINE) => {}
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    };
+
+    drop(tcp_listener);
+
+    match exit_signal {
+        ShutdownSignal::Graceful(timeout) => {
+            let drain_all = async { while connections.join_next().await.is_some() {} };
+            match timeout {
+                Some(limit) => {
+                    tokio::select! {
+                        biased;
+                        () = drain_all => {}
+                        () = wait_immediate(&mut shutdown_rx) => {
+                            connections.abort_all();
+                            while connections.join_next().await.is_some() {}
+                        }
+                        () = time::sleep(limit) => {
+                            connections.abort_all();
+                            while connections.join_next().await.is_some() {}
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = drain_all => {}
+                        () = wait_immediate(&mut shutdown_rx) => {
+                            connections.abort_all();
+                            while connections.join_next().await.is_some() {}
+                        }
+                    }
+                }
+            }
+        }
+        ShutdownSignal::Immediate | ShutdownSignal::Running => {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
     }
 }
 
@@ -538,16 +685,17 @@ type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
 /// connection, inserts [`ClientCertIdentity`] into each request's extensions,
 /// and re-verifies the peer chain once per client-CA digest change so add-only
 /// CA rotations (`[A] -> [A, B]`) preserve valid connections while revoked CAs
-/// (`[A, B] -> [B]`) fail closed with `421 Misdirected Request` and close both
-/// HTTP/1.1 (`Connection: close`) and HTTP/2 ([`CloseOnStaleStream`]) streams.
+/// (`[A, B] -> [B]`) fail closed with `421 Misdirected Request` and initiate
+/// protocol-level graceful shutdown (`GOAWAY` on HTTP/2, `Connection: close`
+/// and keep-alive disable on HTTP/1.x) bounded by [`STALE_CONN_DRAIN_DEADLINE`].
 #[derive(Clone, Debug)]
-pub(crate) struct ClientCertIdentityService<S> {
+struct ClientCertIdentityService<S> {
     inner: S,
     cached: Arc<OnceLock<Option<ClientCertIdentity>>>,
     verified_for: VerificationCache,
     active_validation: ActiveValidation,
     client_auth: Option<TlsClientAuthMode>,
-    close: Arc<StaleCloseHandle>,
+    stale_drain: watch::Sender<bool>,
 }
 
 impl<S> ClientCertIdentityService<S> {
@@ -555,7 +703,7 @@ impl<S> ClientCertIdentityService<S> {
         inner: S,
         active_validation: ActiveValidation,
         client_auth: Option<TlsClientAuthMode>,
-        close: Arc<StaleCloseHandle>,
+        stale_drain: watch::Sender<bool>,
     ) -> Self {
         Self {
             inner,
@@ -563,7 +711,7 @@ impl<S> ClientCertIdentityService<S> {
             verified_for: Arc::new(ArcSwap::from_pointee(None)),
             active_validation,
             client_auth,
-            close,
+            stale_drain,
         }
     }
 }
@@ -643,9 +791,8 @@ where
                     response
                         .headers_mut()
                         .insert(CONNECTION, HeaderValue::from_static("close"));
-                } else {
-                    self.close.mark_close_after_flush();
                 }
+                let _ = self.stale_drain.send(true);
                 return Either::Left(ready(Ok(response)));
             }
         }
@@ -783,9 +930,13 @@ impl TlsReloader {
             config: new_config,
             verifier: new_verifier,
         } = build_server_config(&cert_pem, &key_pem, &client_ca_pems, self.client_auth)?;
-        // Swap RustlsConfig FIRST so any handshake starting after the active
-        // validation update below is guaranteed to validate against `new_config`.
-        self.rustls_config.reload_from_config(new_config);
+        // Publish `active_validation` BEFORE reloading `rustls_config`:
+        // - Add-only (`[A] -> [A, B]`): new `B` clients cannot complete a TLS
+        //   handshake until `rustls_config` swaps, by which time
+        //   `active_validation` already trusts `B` (preventing spurious 421s).
+        // - Removal (`[A, B] -> [B]`) or swap (`[A] -> [B]`): every request
+        //   from an `A` client is immediately rejected against `[B]` even if
+        //   its handshake raced before `rustls_config` swapped.
         let new_ca_digest = client_ca_digest(&client_ca_pems);
         let current_ca_digest = (**self.active_validation.load()).as_ref().map(|v| v.digest);
         if current_ca_digest != new_ca_digest {
@@ -795,6 +946,7 @@ impl TlsReloader {
             };
             self.active_validation.store(Arc::new(next));
         }
+        self.rustls_config.reload_from_config(new_config);
         *self.last_digest.lock() = new_digest;
         Ok(true)
     }

@@ -505,6 +505,27 @@ fn router_config_validate_enforces_server_tls_invariants() {
     };
     assert!(cfg.validate().is_err());
 
+    // Direct construction with ca_paths set but no loaded ca_certs must fail
+    // rather than silently disabling inbound client authentication.
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_paths: vec!["ca.pem".to_string()],
+        ..ServerClientTlsConfig::default()
+    }));
+    let unloaded_err = cfg
+        .validate()
+        .expect_err("ca_paths without loaded ca_certs must fail validation");
+    assert!(
+        matches!(unloaded_err, ConfigError::ValidationFailed { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {unloaded_err}"
+    );
+
+    // Direct construction with loaded in-memory ca_certs and no paths remains valid.
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_certs: vec![b"ca".to_vec()],
+        ..ServerClientTlsConfig::default()
+    }));
+    assert!(cfg.validate().is_ok());
+
     // Direct construction with complete valid mTLS fields
     cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
         ca_certs: vec![b"ca".to_vec()],

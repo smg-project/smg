@@ -1207,3 +1207,63 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         .expect_err("ConfigValidator rejects missing --gateway-name");
     assert!(err.contains("--gateway-name"), "{err}");
 }
+
+#[test]
+fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Bare `--tls-client-ca-paths` with no value must fail CLI parsing rather
+    // than silently disabling inbound mTLS.
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths"])).is_err(),
+        "empty --tls-client-ca-paths must be rejected"
+    );
+    assert!(
+        parsed(&argv(&[
+            "--tls-cert-path",
+            "server.crt",
+            "--tls-key-path",
+            "server.key",
+            "--tls-client-ca-paths",
+        ]))
+        .is_err(),
+        "empty --tls-client-ca-paths alongside server TLS flags must be rejected"
+    );
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths", "--port", "8080"])).is_err(),
+        "empty --tls-client-ca-paths before another flag must be rejected"
+    );
+
+    // Absent flag keeps ordinary HTTPS valid with an empty path list.
+    let (absent, _, _) = parsed(&argv(&[
+        "--tls-cert-path",
+        "server.crt",
+        "--tls-key-path",
+        "server.key",
+    ]))
+    .expect("HTTPS without --tls-client-ca-paths parses");
+    assert!(absent.integrations.tls_client_ca_paths.is_empty());
+
+    // Multi-value and repeated flags both compose in order.
+    let (repeated, _, _) = parsed(&argv(&[
+        "--tls-client-ca-paths",
+        "/ca/a.pem",
+        "/ca/b.pem",
+        "--tls-client-ca-paths",
+        "/ca/c.pem",
+    ]))
+    .expect("non-empty repeated --tls-client-ca-paths parses");
+    assert_eq!(
+        repeated.integrations.tls_client_ca_paths,
+        vec![
+            "/ca/a.pem".to_string(),
+            "/ca/b.pem".to_string(),
+            "/ca/c.pem".to_string(),
+        ]
+    );
+}

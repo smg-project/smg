@@ -1546,9 +1546,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""

@@ -162,6 +162,32 @@ fn the_view_carries_none_of_the_secrets_and_names_each_by_its_mask() {
 }
 
 #[test]
+fn server_client_tls_reports_effective_auth_mode_when_defaulted_or_optional() {
+    let mut config = RouterConfig::default();
+    config.server_client_tls = Some(Box::new(crate::config::ServerClientTlsConfig {
+        ca_certs: vec![b"-----BEGIN CERTIFICATE-----".to_vec()],
+        auth_mode: None,
+        ..Default::default()
+    }));
+    let view = redacted(&config, &KeysInForce::default()).expect("defaulted view serializes");
+    assert_eq!(
+        view["server_client_tls"],
+        json!({ "ca_certs": 1, "auth_mode": "required" })
+    );
+
+    config.server_client_tls = Some(Box::new(crate::config::ServerClientTlsConfig {
+        ca_certs: vec![b"-----BEGIN CERTIFICATE-----".to_vec()],
+        auth_mode: Some(crate::config::TlsClientAuthMode::Optional),
+        ..Default::default()
+    }));
+    let view = redacted(&config, &KeysInForce::default()).expect("optional view serializes");
+    assert_eq!(
+        view["server_client_tls"],
+        json!({ "ca_certs": 1, "auth_mode": "optional" })
+    );
+}
+
+#[test]
 fn plain_fields_are_copied_as_the_configuration_serializes_them() {
     let config = RouterConfig {
         host: "0.0.0.0".to_string(),

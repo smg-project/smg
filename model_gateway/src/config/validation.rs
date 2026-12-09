@@ -613,6 +613,13 @@ impl ConfigValidator {
         }
         let has_server_tls = has_cert && has_key;
         if let Some(client_tls) = config.server_client_tls.as_deref() {
+            if !client_tls.ca_paths.is_empty() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason:
+                        "--tls-client-ca-paths was specified without loaded client CA certificates"
+                            .to_string(),
+                });
+            }
             if !client_tls.ca_certs.is_empty() && !has_server_tls {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"

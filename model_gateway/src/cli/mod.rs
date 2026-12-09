@@ -1940,7 +1940,7 @@ struct IntegrationArgs {
     /// CA certificates (PEM) inbound client TLS certificates are verified
     /// against (mTLS); several paths per flag, and the flag repeats. Requires
     /// --tls-cert-path and --tls-key-path
-    #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
     tls_client_ca_paths: Vec<String>,
 
     /// Inbound client certificate verification mode when --tls-client-ca-paths

@@ -1,12 +1,17 @@
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     time::{Duration, Instant},
 };
 
-use axum::{extract::Extension, routing::get, Json, Router};
-use axum_server::{accept::NoDelayAcceptor, Handle};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Extension},
+    routing::get,
+    Json, Router,
+};
+use bytes::Bytes;
 use openssl::{
     asn1::Asn1Time,
     bn::{BigNum, MsbOption},
@@ -21,6 +26,7 @@ use openssl::{
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
 
@@ -309,50 +315,91 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Spawns a live HTTPS test server with `ClientCertIdentityAcceptor` that
-/// echoes back the `Option<Extension<ClientCertIdentity>>` observed by the
-/// handler as JSON.
-async fn spawn_mtls_test_server(
+/// Spawns a live HTTPS test server using [`prepare_https_listener`] that echoes
+/// back the `Option<Extension<ClientCertIdentity>>` and peer socket address on
+/// `/whoami`, returns `204 No Content` on `/empty`, and streams chunks on
+/// `/stream` until the returned gate flips to `true`.
+fn spawn_mtls_test_server_with_stream(
     rustls_config: RustlsConfig,
     validation: ActiveValidation,
     client_auth: Option<TlsClientAuthMode>,
-) -> (SocketAddr, Handle<SocketAddr>) {
+) -> (SocketAddr, HttpsListenerHandle, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
-    let handle = Handle::new();
-    let app = Router::new().route(
-        "/whoami",
-        get(
-            |identity: Option<Extension<ClientCertIdentity>>| async move {
-                match identity {
-                    Some(Extension(id)) => Json(json!({
-                        "authenticated": true,
-                        "subject": id.subject,
-                        "spiffe_uri": id.spiffe_uri(),
-                        "uri_sans": id.uri_sans,
-                        "dns_sans": id.dns_sans,
-                        "sha256": hex_encode(&id.sha256),
-                    })),
-                    None => Json(json!({
-                        "authenticated": false,
-                    })),
+    let handle = HttpsListenerHandle::new();
+    let (stop_stream_tx, stop_stream_rx) = watch::channel(false);
+    let app = Router::new()
+        .route(
+            "/whoami",
+            get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                 identity: Option<Extension<ClientCertIdentity>>| async move {
+                    match identity {
+                        Some(Extension(id)) => Json(json!({
+                            "authenticated": true,
+                            "peer": peer.to_string(),
+                            "subject": id.subject,
+                            "spiffe_uri": id.spiffe_uri(),
+                            "uri_sans": id.uri_sans,
+                            "dns_sans": id.dns_sans,
+                            "sha256": hex_encode(&id.sha256),
+                        })),
+                        None => Json(json!({
+                            "authenticated": false,
+                            "peer": peer.to_string(),
+                        })),
+                    }
+                },
+            ),
+        )
+        .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/stream",
+            get({
+                let stop_stream_rx = stop_stream_rx.clone();
+                move || {
+                    let stop_stream_rx = stop_stream_rx.clone();
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test stream producer exits once gate flips or receiver drops"
+                        )]
+                        tokio::spawn(async move {
+                            let mut seq = 0u64;
+                            while !*stop_stream_rx.borrow() {
+                                if tx
+                                    .send(Ok(Bytes::from(format!("chunk-{seq}\n"))))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                seq += 1;
+                                time::sleep(Duration::from_millis(2)).await;
+                            }
+                        });
+                        Body::from_stream(ReceiverStream::new(rx))
+                    }
                 }
-            },
-        ),
-    );
+            }),
+        );
 
-    let server_handle = handle.clone();
-    let server = axum_server::from_tcp_rustls(listener, rustls_config)
-        .expect("from_tcp_rustls")
-        .map(|acceptor| {
-            ClientCertIdentityAcceptor::new(
-                acceptor.acceptor(NoDelayAcceptor::new()),
-                validation,
-                client_auth,
-            )
-        })
-        .handle(server_handle)
-        .serve(app.into_make_service());
+    let server = prepare_https_listener(HttpsListenerParams {
+        tcp_listener: listener,
+        local_addr: addr,
+        router: app,
+        tls_state: ListenerTlsState {
+            rustls_config,
+            active_validation: validation,
+            client_auth,
+        },
+        timeouts: ConnectionTimeouts::disabled(),
+        listener: BoundedListener::Data,
+        max_connections: 0,
+        handle: handle.clone(),
+    })
+    .expect("prepare_https_listener");
 
     #[expect(
         clippy::disallowed_methods,
@@ -361,7 +408,17 @@ async fn spawn_mtls_test_server(
     tokio::spawn(async move {
         let _ = server.await;
     });
-    let _ = handle.listening().await.expect("server bound");
+    (addr, handle, stop_stream_tx)
+}
+
+/// Spawns a live HTTPS test server using [`prepare_https_listener`].
+fn spawn_mtls_test_server(
+    rustls_config: RustlsConfig,
+    validation: ActiveValidation,
+    client_auth: Option<TlsClientAuthMode>,
+) -> (SocketAddr, HttpsListenerHandle) {
+    let (addr, handle, _stop_tx) =
+        spawn_mtls_test_server_with_stream(rustls_config, validation, client_auth);
     (addr, handle)
 }
 
@@ -420,19 +477,105 @@ async fn https_whoami(
     .map_err(|e| e.to_string())?
 }
 
-fn parse_http_json_response(raw: &[u8]) -> Result<(u16, Value), String> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response: {text:?}"))?;
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+fn read_http1_response<R: BufRead>(reader: &mut R) -> Result<(u16, String, Vec<u8>), String> {
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("read status line: {e}"))?;
+    if n == 0 {
+        return Err("empty response (EOF before status line)".to_string());
+    }
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("missing status code in {head:?}"))?;
-    let json: Value = serde_json::from_str(body.trim())
-        .map_err(|e| format!("invalid JSON body {body:?}: {e}"))?;
+        .ok_or_else(|| format!("missing status code in {status_line:?}"))?;
+
+    let mut headers = String::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut connection_close = false;
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read header line: {e}"))?;
+        if read == 0 {
+            return Err("EOF before end of HTTP headers".to_string());
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            content_length = Some(
+                val.trim()
+                    .parse()
+                    .map_err(|e| format!("invalid content-length {val:?}: {e}"))?,
+            );
+        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        } else if lower.starts_with("connection:") && lower.contains("close") {
+            connection_close = true;
+        }
+        headers.push_str(&lower);
+    }
+
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut size_line = String::new();
+            reader
+                .read_line(&mut size_line)
+                .map_err(|e| format!("read chunk size: {e}"))?;
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16)
+                .map_err(|e| format!("invalid chunk size {size_line:?}: {e}"))?;
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let read = reader
+                        .read_line(&mut trailer)
+                        .map_err(|e| format!("read chunk trailer: {e}"))?;
+                    if read == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader
+                .read_exact(&mut body[start..])
+                .map_err(|e| format!("read chunk data: {e}"))?;
+            let mut crlf = [0u8; 2];
+            reader
+                .read_exact(&mut crlf)
+                .map_err(|e| format!("read chunk CRLF: {e}"))?;
+        }
+    } else if let Some(len) = content_length {
+        body.resize(len, 0);
+        reader
+            .read_exact(&mut body)
+            .map_err(|e| format!("read body ({len} bytes): {e}"))?;
+    } else if connection_close {
+        reader
+            .read_to_end(&mut body)
+            .map_err(|e| format!("read body to EOF: {e}"))?;
+    }
+
+    Ok((status, headers, body))
+}
+
+fn parse_http_json_response(raw: &[u8]) -> Result<(u16, Value), String> {
+    let mut reader = BufReader::new(raw);
+    let (status, _headers, body) = read_http1_response(&mut reader)?;
+    let json: Value = serde_json::from_slice(&body).map_err(|e| {
+        format!(
+            "invalid JSON body {:?}: {e}",
+            String::from_utf8_lossy(&body)
+        )
+    })?;
     Ok((status, json))
 }
 
@@ -484,6 +627,16 @@ fn build_server_config_validates_inputs() {
     assert!(build_server_config(b"", &server_a.key_pem, &[], None).is_err());
     // Invalid key
     assert!(build_server_config(&server_a.cert_pem, b"not a key", &[], None).is_err());
+    // Multiple private keys in one PEM file must be rejected
+    let mut two_keys = server_a.key_pem.clone();
+    two_keys.extend_from_slice(&server_b.key_pem);
+    let two_key_err = build_server_config(&server_a.cert_pem, &two_keys, &[], None)
+        .err()
+        .expect("two private keys in one PEM file must be rejected");
+    assert!(
+        two_key_err.contains("2 private keys"),
+        "unexpected error: {two_key_err}"
+    );
     // Mismatched cert/key
     assert!(build_server_config(&server_a.cert_pem, &server_b.key_pem, &[], None).is_err());
     // client_auth without CAs
@@ -511,22 +664,36 @@ fn build_server_config_validates_inputs() {
     )
     .is_err());
 
-    // Valid server-only, required (default + explicit), and optional configs
-    assert!(build_server_config(&server_a.cert_pem, &server_a.key_pem, &[], None).is_ok());
-    assert!(build_server_config(
+    // Valid server-only, required (default + explicit), and optional configs:
+    // TLS-only retains rustls session resumption; mTLS disables it.
+    let tls_only =
+        build_server_config(&server_a.cert_pem, &server_a.key_pem, &[], None).expect("tls-only");
+    assert!(
+        tls_only.config.send_tls13_tickets > 0,
+        "TLS-only listener must retain default TLS 1.3 session ticket resumption"
+    );
+    let mtls_default = build_server_config(
         &server_a.cert_pem,
         &server_a.key_pem,
         std::slice::from_ref(&pki_a.ca_pem),
-        None
+        None,
     )
-    .is_ok());
-    assert!(build_server_config(
+    .expect("mTLS default");
+    assert_eq!(
+        mtls_default.config.send_tls13_tickets, 0,
+        "mTLS listener must disable TLS 1.3 session tickets"
+    );
+    let mtls_optional = build_server_config(
         &server_a.cert_pem,
         &server_a.key_pem,
         &[pki_a.ca_pem.clone(), pki_b.ca_pem],
-        Some(TlsClientAuthMode::Optional)
+        Some(TlsClientAuthMode::Optional),
     )
-    .is_ok());
+    .expect("mTLS optional");
+    assert_eq!(
+        mtls_optional.config.send_tls13_tickets, 0,
+        "optional mTLS listener must disable TLS 1.3 session tickets"
+    );
 }
 
 #[test]
@@ -589,8 +756,7 @@ async fn mtls_required_rejects_missing_cert_and_wrong_ca_and_attaches_identity()
         RustlsConfig::from_config(cfg),
         validation,
         Some(TlsClientAuthMode::Required),
-    )
-    .await;
+    );
 
     // 1. No client cert -> rejected
     assert!(
@@ -643,18 +809,18 @@ async fn mtls_required_rejects_missing_cert_and_wrong_ca_and_attaches_identity()
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).expect("tcp");
         tcp.set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
-        let mut stream = connector.build().connect("localhost", tcp).expect("tls");
+        let stream = connector.build().connect("localhost", tcp).expect("tls");
+        let mut reader = BufReader::new(stream);
         let mut results = Vec::new();
         for conn_header in ["keep-alive", "close"] {
             let req = format!(
                 "GET /whoami HTTP/1.1\r\nHost: localhost\r\nConnection: {conn_header}\r\n\r\n"
             );
-            stream.write_all(req.as_bytes()).expect("write");
-            stream.flush().expect("flush");
-            let mut raw = [0u8; 4096];
-            let n = stream.read(&mut raw).expect("read");
-            let (code, val) = parse_http_json_response(&raw[..n]).expect("parse");
+            reader.get_mut().write_all(req.as_bytes()).expect("write");
+            reader.get_mut().flush().expect("flush");
+            let (code, _headers, body) = read_http1_response(&mut reader).expect("read response");
             assert_eq!(code, 200);
+            let val: Value = serde_json::from_slice(&body).expect("parse json body");
             results.push(val);
         }
         results
@@ -697,8 +863,7 @@ async fn mtls_optional_allows_unauthenticated_and_rejects_wrong_ca_and_attaches_
         RustlsConfig::from_config(cfg),
         validation,
         Some(TlsClientAuthMode::Optional),
-    )
-    .await;
+    );
 
     // 1. No client cert -> 200 with authenticated=false
     let (status, body) = https_whoami(addr, &ca_trusted.ca_cert, None)
@@ -758,8 +923,7 @@ async fn mtls_supports_multiple_client_ca_bundles() {
         RustlsConfig::from_config(cfg),
         validation,
         Some(TlsClientAuthMode::Required),
-    )
-    .await;
+    );
 
     let (s1, b1) = https_whoami(addr, &ca1.ca_cert, Some(&client1))
         .await
@@ -834,7 +998,7 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
 
     let watch_handle = start_auto_reload(Arc::clone(&reloader)).expect("start TLS auto reload");
     let (addr, server_handle) =
-        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required)).await;
+        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required));
 
     // Initial state: CA1 client passes, CA2 client fails.
     let (status, _) = https_whoami(addr, &ca1.ca_cert, Some(&client1))
@@ -875,7 +1039,7 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         "retired CA1 client must be rejected after CA rotation"
     );
 
-    // 2. Corrupt client CA update fails closed: active config (CA2) remains in force.
+    // 2. Corrupt client CA and two-key server files both fail closed: active CA2 remains in force.
     rotate_file(&ca_path, b"corrupt-pem-data");
     assert!(reloader.reload().is_err());
     let (status, _) = https_whoami(addr, &ca1.ca_cert, Some(&client2))
@@ -883,8 +1047,20 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         .expect("corrupt reload must preserve active CA2 config");
     assert_eq!(status, 200);
 
-    // 3. Restore valid CA2 and rotate server cert+key to server2 (signed by CA2).
     rotate_file(&ca_path, &ca2.ca_pem);
+    let mut two_keys = server1.key_pem.clone();
+    two_keys.extend_from_slice(&server2.key_pem);
+    rotate_file(&key_path, &two_keys);
+    assert!(reloader
+        .reload()
+        .expect_err("two-key file must fail reload")
+        .contains("2 private keys"));
+    let (status, _) = https_whoami(addr, &ca1.ca_cert, Some(&client2))
+        .await
+        .expect("two-key reload failure must preserve active server1+CA2 config");
+    assert_eq!(status, 200);
+
+    // 3. Rotate server cert+key to server2 (signed by CA2).
     rotate_file(&cert_path, &server2.cert_pem);
     rotate_file(&key_path, &server2.key_pem);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -904,12 +1080,13 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
     server_handle.shutdown();
 }
 
-/// Opens a persistent HTTP/1.1 TLS stream for keep-alive reuse tests.
+/// Opens a persistent HTTP/1.1 TLS stream wrapped in a single [`BufReader`]
+/// for keep-alive reuse tests.
 fn open_tls_stream(
     addr: SocketAddr,
     server_ca: &X509,
     client: Option<&IssuedCert>,
-) -> openssl::ssl::SslStream<TcpStream> {
+) -> BufReader<openssl::ssl::SslStream<TcpStream>> {
     let mut connector = SslConnector::builder(SslMethod::tls()).expect("connector");
     connector.set_verify(SslVerifyMode::PEER);
     connector
@@ -928,31 +1105,27 @@ fn open_tls_stream(
         .expect("read timeout");
     tcp.set_write_timeout(Some(Duration::from_secs(3)))
         .expect("write timeout");
-    connector
-        .build()
-        .connect("localhost", tcp)
-        .expect("tls connect")
+    BufReader::new(
+        connector
+            .build()
+            .connect("localhost", tcp)
+            .expect("tls connect"),
+    )
 }
 
-/// Sends one HTTP/1.1 `GET /whoami` on an existing keep-alive TLS stream and
-/// returns `(status_code, raw_headers_lowercase)`.
-fn keepalive_get_status(stream: &mut openssl::ssl::SslStream<TcpStream>) -> (u16, String) {
-    stream
+/// Sends one HTTP/1.1 `GET /whoami` on an existing keep-alive TLS stream,
+/// consumes the complete framed response body, and returns
+/// `(status_code, raw_headers_lowercase)`.
+fn keepalive_get_status(
+    reader: &mut BufReader<openssl::ssl::SslStream<TcpStream>>,
+) -> (u16, String) {
+    reader
+        .get_mut()
         .write_all(b"GET /whoami HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
         .expect("write request");
-    stream.flush().expect("flush request");
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).expect("read response");
-    assert!(n > 0, "expected HTTP response bytes");
-    let text = String::from_utf8_lossy(&buf[..n]);
-    let head = text.split("\r\n\r\n").next().unwrap_or("");
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .expect("HTTP status code");
-    (status, head.to_ascii_lowercase())
+    reader.get_mut().flush().expect("flush request");
+    let (status, headers, _body) = read_http1_response(reader).expect("read complete response");
+    (status, headers)
 }
 
 #[tokio::test]
@@ -1006,7 +1179,7 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
         ),
     ));
     let (addr, server_handle) =
-        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required)).await;
+        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required));
 
     let ca1_cert = ca1.ca_cert.clone();
     let ca1_and_ca2_clone = ca1_and_ca2.clone();
@@ -1085,8 +1258,7 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
         opt_rustls,
         opt_validation,
         Some(TlsClientAuthMode::Optional),
-    )
-    .await;
+    );
 
     let ca1_cert = ca1.ca_cert.clone();
     let ca2_pem = ca2.ca_pem.clone();
@@ -1121,7 +1293,7 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
     opt_handle.shutdown();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_closes() {
     let dir = TempDir::new().expect("temp dir");
     let ca1 = TestPki::new("h2-ca-1");
@@ -1169,8 +1341,11 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
             std::slice::from_ref(&ca1.ca_pem),
         ),
     ));
-    let (addr, server_handle) =
-        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required)).await;
+    let (addr, server_handle, stop_stream_tx) = spawn_mtls_test_server_with_stream(
+        rustls_config,
+        validation,
+        Some(TlsClientAuthMode::Required),
+    );
 
     let mut identity_pem = client1.cert_pem.clone();
     identity_pem.extend_from_slice(&client1.key_pem);
@@ -1181,11 +1356,15 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         .build()
         .expect("reqwest h2 mTLS client");
     let url = format!("https://localhost:{}/whoami", addr.port());
+    let stream_url = format!("https://localhost:{}/stream", addr.port());
+    let empty_url = format!("https://localhost:{}/empty", addr.port());
 
     // 1. Initial H2 request succeeds over HTTP/2.
     let resp1 = client.get(&url).send().await.expect("h2 req 1");
     assert_eq!(resp1.status(), StatusCode::OK);
     assert_eq!(resp1.version(), Version::HTTP_2);
+    let body1: Value = resp1.json().await.expect("body1 json");
+    let peer_before = body1["peer"].as_str().expect("peer").to_owned();
 
     // 2. Add-only CA rotation [CA1] -> [CA1, CA2]: existing H2 connection stays 200.
     rotate_file(&ca_path, &ca1_and_ca2);
@@ -1193,24 +1372,79 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
     let resp2 = client.get(&url).send().await.expect("h2 req 2");
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(resp2.version(), Version::HTTP_2);
+    let body2: Value = resp2.json().await.expect("body2 json");
+    assert_eq!(
+        body2["peer"].as_str(),
+        Some(peer_before.as_str()),
+        "add-only CA rotation must reuse the original HTTP/2 connection"
+    );
 
-    // 3. Removal rotation [CA1, CA2] -> [CA2]: existing H2 connection gets 421 and closes.
+    // 3. Start a concurrent streaming HTTP/2 response on the SAME connection
+    //    before revoking CA1 so active DATA frames are in flight when 421 fires.
+    let mut active_stream = client
+        .get(&stream_url)
+        .send()
+        .await
+        .expect("open h2 stream");
+    assert_eq!(active_stream.version(), Version::HTTP_2);
+    assert_eq!(active_stream.status(), StatusCode::OK);
+    assert!(
+        active_stream
+            .chunk()
+            .await
+            .expect("initial stream chunk")
+            .is_some(),
+        "concurrent H2 stream must be actively delivering chunks"
+    );
+
+    // 4. Removal rotation [CA1, CA2] -> [CA2]: new request gets full 421 (no
+    //    Connection: close header per RFC 9113) while the concurrent stream
+    //    continues cleanly under HTTP/2 GOAWAY until END_STREAM.
     rotate_file(&ca_path, &ca2.ca_pem);
     assert_eq!(reloader.reload(), Ok(true));
     let resp3 = client.get(&url).send().await.expect("h2 req 3 gets 421");
     assert_eq!(resp3.status(), StatusCode::MISDIRECTED_REQUEST);
     assert_eq!(resp3.version(), Version::HTTP_2);
+    assert!(
+        resp3.headers().get(CONNECTION).is_none(),
+        "HTTP/2 421 response must not emit Connection: close"
+    );
+    let body3 = resp3.text().await.expect("full 421 body");
+    assert!(
+        body3.contains("reconnect required"),
+        "full 421 body must arrive even with concurrent H2 stream: {body3:?}"
+    );
+    assert!(
+        active_stream
+            .chunk()
+            .await
+            .expect("chunk after 421 under GOAWAY")
+            .is_some(),
+        "concurrent H2 stream must stay open through 421 under HTTP/2 GOAWAY"
+    );
+    let _ = stop_stream_tx.send(true);
+    while active_stream
+        .chunk()
+        .await
+        .expect("drain concurrent H2 stream cleanly to END_STREAM")
+        .is_some()
+    {}
+    drop(active_stream);
 
-    // 4. Subsequent request on the same pooled client must NOT loop 421 on the
-    //    old H2 stream: `CloseOnStaleStream` closed the connection, forcing a
-    //    fresh TLS handshake that fails against CA2.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 5. Subsequent request on the same pooled client must NOT loop 421:
+    //    GOAWAY closed the connection, forcing a fresh TLS handshake that fails
+    //    against CA2. Bound each attempt with `timeout_at` so a stalled send
+    //    fails the test instead of hanging or counting as a close.
+    let deadline = time::Instant::now() + Duration::from_secs(5);
     loop {
-        match client.get(&url).send().await {
+        let attempt = time::timeout_at(deadline, client.get(&url).send())
+            .await
+            .expect("reconnect check timed out before stale H2 connection closed");
+        match attempt {
             Err(_) => break,
             Ok(resp) => {
                 assert!(
-                    Instant::now() < deadline,
+                    time::Instant::now() < deadline,
                     "pooled H2 connection stayed stuck returning {} instead of closing",
                     resp.status()
                 );
@@ -1218,6 +1452,85 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
             }
         }
     }
+    drop(client);
+    let drain_prior_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_prior_deadline && server_handle.active_connections() > 0 {
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        server_handle.active_connections(),
+        0,
+        "prior H2 connection must close before starting zero-window check"
+    );
+
+    // 6. Zero-window H2 peer withholding DATA credit (holding all 421 responses
+    //    alive unread so neither WINDOW_UPDATE nor RST_STREAM is ever sent):
+    //    GOAWAY immediately refuses new streams, and STALE_CONN_DRAIN_DEADLINE
+    //    (1s) force-closes the server-side connection task at elapsed >= 900ms.
+    rotate_file(&ca_path, &ca1.ca_pem);
+    assert_eq!(reloader.reload(), Ok(true));
+    let zero_win_h2 = crate::server::http_client_builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca1.ca_pem).expect("ca1 cert")])
+        .identity(reqwest::Identity::from_pem(&identity_pem).expect("client1 identity"))
+        .http2_initial_stream_window_size(0)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("zero-window h2 client");
+    let z0 = zero_win_h2
+        .get(&empty_url)
+        .send()
+        .await
+        .expect("zero-window warmup");
+    assert_eq!(z0.version(), Version::HTTP_2);
+    assert_eq!(z0.status(), StatusCode::NO_CONTENT);
+    assert_eq!(server_handle.active_connections(), 1);
+
+    rotate_file(&ca_path, &ca2.ca_pem);
+    assert_eq!(reloader.reload(), Ok(true));
+
+    let started = Instant::now();
+    let held_421 = zero_win_h2
+        .get(&url)
+        .send()
+        .await
+        .expect("zero-window 421 HEADERS");
+    assert_eq!(held_421.version(), Version::HTTP_2);
+    assert_eq!(held_421.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    let mut held_probes = Vec::new();
+    let probe_deadline = time::Instant::now() + Duration::from_secs(3);
+    loop {
+        time::sleep(Duration::from_millis(50)).await;
+        let attempt = time::timeout_at(probe_deadline, zero_win_h2.get(&url).send())
+            .await
+            .expect("zero-window GOAWAY probe timed out");
+        match attempt {
+            Ok(resp) => held_probes.push(resp),
+            Err(_) => break,
+        }
+    }
+
+    let mut server_closed_at = None;
+    let close_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < close_deadline {
+        if server_handle.active_connections() == 0 {
+            server_closed_at = Some(started.elapsed());
+            break;
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    let closed_elapsed = server_closed_at
+        .expect("bounded fallback deadline must force-close stalled zero-window H2 connection");
+    assert!(
+        closed_elapsed >= Duration::from_millis(900),
+        "zero-window connection closed too early ({closed_elapsed:?}); fallback deadline path not exercised"
+    );
+    assert!(
+        held_421.text().await.is_err(),
+        "unread 421 body must error after server force-closes stalled connection at deadline"
+    );
+    drop(held_probes);
 
     server_handle.shutdown();
 }
@@ -1268,7 +1581,7 @@ async fn mtls_keepalive_connection_survives_server_cert_only_rotation() {
         ),
     ));
     let (addr, server_handle) =
-        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required)).await;
+        spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required));
 
     let ca1_cert = ca1.ca_cert.clone();
     task::spawn_blocking(move || {

@@ -281,7 +281,7 @@ pub(crate) fn redacted(config: &RouterConfig, keys: &KeysInForce) -> serde_json:
             "server_client_tls" => match config.server_client_tls.as_deref() {
                 Some(client_tls) => json!({
                     "ca_certs": client_tls.ca_certs.len(),
-                    "auth_mode": client_tls.auth_mode,
+                    "auth_mode": config.effective_server_client_auth(),
                 }),
                 None => Value::Null,
             },

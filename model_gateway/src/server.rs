@@ -2028,6 +2028,16 @@ where
 #[derive(Default)]
 struct DiscoveryTasks(Vec<tokio::task::AbortHandle>);
 
+impl DiscoveryTasks {
+    fn push(&mut self, handle: tokio::task::AbortHandle) {
+        self.0.push(handle);
+    }
+
+    fn extend(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+}
+
 impl Drop for DiscoveryTasks {
     fn drop(&mut self) {
         for task in self.0.drain(..) {
@@ -2476,6 +2486,29 @@ fn bind_listeners(
     })
 }
 
+#[derive(Clone)]
+enum ListenerHandle {
+    Http(axum_server::Handle<std::net::SocketAddr>),
+    Https(tls::HttpsListenerHandle),
+}
+
+impl ListenerHandle {
+    fn graceful_shutdown(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Http(handle) => handle.graceful_shutdown(timeout),
+            Self::Https(handle) => handle.graceful_shutdown(timeout),
+        }
+    }
+}
+
+enum ListenerServeMode {
+    Http(axum_server::Handle<std::net::SocketAddr>),
+    Https {
+        tls_state: tls::ListenerTlsState,
+        handle: tls::HttpsListenerHandle,
+    },
+}
+
 /// What each listener serves, as the two futures `serve_together` runs: the
 /// admin listener the control plane, with the data listener's TLS material
 /// and connection timeouts but outside its connection limit; the data
@@ -2485,10 +2518,9 @@ fn bind_listeners(
 fn serve_listeners(
     listeners: BoundListeners,
     apps: GatewayApps,
-    tls_state: Option<tls::ListenerTlsState>,
+    data_mode: ListenerServeMode,
+    admin_mode: ListenerServeMode,
     router_config: &RouterConfig,
-    handle: axum_server::Handle<std::net::SocketAddr>,
-    admin_handle: axum_server::Handle<std::net::SocketAddr>,
 ) -> Result<(Serving, Serving), Box<dyn std::error::Error>> {
     let BoundListeners {
         addr,
@@ -2554,79 +2586,74 @@ fn serve_listeners(
                 "Admin listener serving the control plane on {admin_addr} (--admin-port): the \
                  admin, worker-registry and RL routes answer there, and 404 on {addr}"
             );
-            let admin_app = admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            match tls_state.clone() {
-                Some(tls_state) => Box::pin(
-                    axum_server::from_tcp_rustls(admin_listener, tls_state.rustls_config)?
-                        .map(|acceptor| {
-                            ConnectionLimitAcceptor::new(
-                                tls_acceptor(
-                                    acceptor,
-                                    tls_state.active_validation,
-                                    tls_state.client_auth,
-                                    connection_timeouts,
-                                ),
+            match admin_mode {
+                ListenerServeMode::Https {
+                    tls_state,
+                    handle: admin_handle,
+                } => Box::pin(tls::prepare_https_listener(tls::HttpsListenerParams {
+                    tcp_listener: admin_listener,
+                    local_addr: admin_addr,
+                    router: admin_app,
+                    tls_state,
+                    timeouts: connection_timeouts,
+                    listener: BoundedListener::Admin,
+                    max_connections: admin_max_connections,
+                    handle: admin_handle,
+                })?),
+                ListenerServeMode::Http(admin_handle) => {
+                    let admin_app =
+                        admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    Box::pin(
+                        axum_server::from_tcp(admin_listener)?
+                            .acceptor(ConnectionLimitAcceptor::new(
+                                http_acceptor(connection_timeouts),
                                 BoundedListener::Admin,
                                 admin_max_connections,
-                            )
-                        })
-                        .handle(admin_handle)
-                        .serve(admin_app),
-                ),
-                None => Box::pin(
-                    axum_server::from_tcp(admin_listener)?
-                        .acceptor(ConnectionLimitAcceptor::new(
-                            http_acceptor(connection_timeouts),
-                            BoundedListener::Admin,
-                            admin_max_connections,
-                        ))
-                        .handle(admin_handle)
-                        .serve(admin_app),
-                ),
+                            ))
+                            .handle(admin_handle)
+                            .serve(admin_app),
+                    )
+                }
             }
         }
         _ => Box::pin(std::future::ready(Ok(()))),
     };
-    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let data_serving: Serving = if let Some(tls_state) = tls_state {
-        if let Some(client_auth) = router_config.effective_server_client_auth() {
-            info!(
-                client_auth = client_auth.as_str(),
-                client_cas = router_config.server_client_ca_certs().len(),
-                "TLS enabled with inbound client certificate authentication (mTLS)"
-            );
-        } else {
-            info!("TLS enabled");
+    let data_serving: Serving = match data_mode {
+        ListenerServeMode::Https { tls_state, handle } => {
+            if let Some(client_auth) = router_config.effective_server_client_auth() {
+                info!(
+                    client_auth = client_auth.as_str(),
+                    client_cas = router_config.server_client_ca_certs().len(),
+                    "TLS enabled with inbound client certificate authentication (mTLS)"
+                );
+            } else {
+                info!("TLS enabled");
+            }
+            let local_addr = listener.local_addr()?;
+            Box::pin(tls::prepare_https_listener(tls::HttpsListenerParams {
+                tcp_listener: listener,
+                local_addr,
+                router: app,
+                tls_state,
+                timeouts: connection_timeouts,
+                listener: BoundedListener::Data,
+                max_connections,
+                handle,
+            })?)
         }
-
-        Box::pin(
-            axum_server::from_tcp_rustls(listener, tls_state.rustls_config)?
-                .map(|acceptor| {
-                    ConnectionLimitAcceptor::new(
-                        tls_acceptor(
-                            acceptor,
-                            tls_state.active_validation,
-                            tls_state.client_auth,
-                            connection_timeouts,
-                        ),
+        ListenerServeMode::Http(handle) => {
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            Box::pin(
+                axum_server::from_tcp(listener)?
+                    .acceptor(ConnectionLimitAcceptor::new(
+                        http_acceptor(connection_timeouts),
                         BoundedListener::Data,
                         max_connections,
-                    )
-                })
-                .handle(handle)
-                .serve(app),
-        )
-    } else {
-        Box::pin(
-            axum_server::from_tcp(listener)?
-                .acceptor(ConnectionLimitAcceptor::new(
-                    http_acceptor(connection_timeouts),
-                    BoundedListener::Data,
-                    max_connections,
-                ))
-                .handle(handle)
-                .serve(app),
-        )
+                    ))
+                    .handle(handle)
+                    .serve(app),
+            )
+        }
     };
     Ok((data_serving, admin_serving))
 }
@@ -3110,6 +3137,9 @@ pub async fn startup_with(
         },
     )
     .map(Arc::new);
+    // Background watchers and discovery tasks cancelled automatically when
+    // `startup_with` returns (normal shutdown or any early startup error).
+    let mut discovery_tasks = DiscoveryTasks::default();
     // `--secrets-auto-reload`: the key files and server TLS files watched, a
     // change reloading them without a restart; a directory that cannot be
     // watched refuses the start. The sources record says which it is, and
@@ -3117,11 +3147,11 @@ pub async fn startup_with(
     let secrets_auto_reload = if config.secrets_auto_reload {
         let mut watched_names: Vec<&str> = Vec::new();
         if let Some(reloader) = &secrets {
-            start_auto_reload(Arc::clone(reloader))?;
+            discovery_tasks.push(start_auto_reload(Arc::clone(reloader))?.abort_handle());
             watched_names.extend(reloader.files().names());
         }
         if let Some(reloader) = &tls_reloader {
-            tls::start_auto_reload(Arc::clone(reloader))?;
+            discovery_tasks.push(tls::start_auto_reload(Arc::clone(reloader))?.abort_handle());
             watched_names.extend(reloader.files().names());
         }
         if watched_names.is_empty() {
@@ -3153,14 +3183,16 @@ pub async fn startup_with(
     // Worker discovery and mesh-router discovery are independent lifetimes:
     // either may run without the other. Each is supervised for unexpected exit
     // and its abort handle held so shutdown cancels it.
-    let discovery_tasks = start_discovery(
-        config.service_discovery_config,
-        config.mesh_discovery_config,
-        &app_state.context,
-        mesh_cluster_state,
-        mesh_port,
-    )
-    .await;
+    discovery_tasks.extend(
+        start_discovery(
+            config.service_discovery_config,
+            config.mesh_discovery_config,
+            &app_state.context,
+            mesh_cluster_state,
+            mesh_port,
+        )
+        .await,
+    );
 
     info!(
         "Router ready | workers: {:?}",
@@ -3288,13 +3320,39 @@ pub async fn startup_with(
 
     // Set up graceful shutdown (common to both TLS and non-TLS)
 
-    let handle = axum_server::Handle::new();
+    let (handle, admin_handle, data_mode, admin_mode) = match tls_state {
+        Some(tls_state) => {
+            let data_h = tls::HttpsListenerHandle::new();
+            let admin_h = tls::HttpsListenerHandle::new();
+            (
+                ListenerHandle::Https(data_h.clone()),
+                ListenerHandle::Https(admin_h.clone()),
+                ListenerServeMode::Https {
+                    tls_state: tls_state.clone(),
+                    handle: data_h,
+                },
+                ListenerServeMode::Https {
+                    tls_state,
+                    handle: admin_h,
+                },
+            )
+        }
+        None => {
+            let data_h = axum_server::Handle::new();
+            let admin_h = axum_server::Handle::new();
+            (
+                ListenerHandle::Http(data_h.clone()),
+                ListenerHandle::Http(admin_h.clone()),
+                ListenerServeMode::Http(data_h),
+                ListenerServeMode::Http(admin_h),
+            )
+        }
+    };
     let handle_clone = handle.clone();
-    let data_stop = handle.clone();
+    let data_stop = handle;
     // The admin listener's handle: it drains with the data listener's.
-    let admin_handle = axum_server::Handle::new();
     let admin_handle_clone = admin_handle.clone();
-    let admin_stop = admin_handle.clone();
+    let admin_stop = admin_handle;
     let inflight_tracker = app_context.inflight_tracker.clone();
     // The gateway's own engine, whose admission step the shutdown closes.
     let engine = app_context.policy_registry.engine();
@@ -3344,10 +3402,9 @@ pub async fn startup_with(
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
-        tls_state,
+        data_mode,
+        admin_mode,
         &config.router_config,
-        handle,
-        admin_handle,
     )?;
     // Until both listeners have stopped; one that fails stops the other
     // (see `serve_together`), so the gateway is never half-served. The
@@ -4337,26 +4394,16 @@ pub(crate) fn http_acceptor(
 
 /// The TLS acceptor: Nagle buffering disabled on the accepted TCP socket
 /// before the handshake, as [`http_acceptor`] does for plain HTTP, so small
-/// streaming records need not wait for the client's delayed ACK; peer client
-/// certificate identity (when presented) is parsed once per connection and
-/// attached as a [`ClientCertIdentity`] request extension; and connections
-/// that carry no request are bounded around the handshake.
-fn tls_acceptor(
+/// streaming records need not wait for the client's delayed ACK; and
+/// connections that carry no request are bounded around the handshake.
+pub(crate) fn tls_acceptor(
     acceptor: axum_server::tls_rustls::RustlsAcceptor,
-    active_validation: tls::ActiveValidation,
-    client_auth: Option<crate::config::TlsClientAuthMode>,
     timeouts: ConnectionTimeouts,
 ) -> ConnectionTimeoutAcceptor<
-    tls::ClientCertIdentityAcceptor<
-        axum_server::tls_rustls::RustlsAcceptor<axum_server::accept::NoDelayAcceptor>,
-    >,
+    axum_server::tls_rustls::RustlsAcceptor<axum_server::accept::NoDelayAcceptor>,
 > {
     ConnectionTimeoutAcceptor::new(
-        tls::ClientCertIdentityAcceptor::new(
-            acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new()),
-            active_validation,
-            client_auth,
-        ),
+        acceptor.acceptor(axum_server::accept::NoDelayAcceptor::new()),
         timeouts,
     )
 }
@@ -6610,8 +6657,6 @@ mod tests {
                 .with_cert_resolver(Arc::new(NoCertificate));
             let acceptor = tls_acceptor(
                 RustlsAcceptor::new(RustlsConfig::from_config(Arc::new(config))),
-                tls::active_validation(None),
-                None,
                 ConnectionTimeouts::disabled(),
             );
             assert!(acceptor.accept(socket, ()).await.is_err());

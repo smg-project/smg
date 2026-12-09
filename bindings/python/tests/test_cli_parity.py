@@ -12,6 +12,7 @@ each listed difference still has to occur.
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -625,9 +626,9 @@ def test_the_launcher_tls_client_auth_choices_are_the_cli_choices(launcher):
         cli_source(),
     )
     assert attribute, "the CLI's --tls-client-auth choices are missing"
-    assert list(launcher["--tls-client-auth"].choices) == re.findall(
-        r'"([a-z]+)"', attribute.group(1)
-    )
+    rust_choices = ast.literal_eval(f"[{attribute.group(1)}]")
+    assert isinstance(rust_choices, list) and all(isinstance(c, str) for c in rust_choices)
+    assert list(launcher["--tls-client-auth"].choices) == rust_choices
 
 
 def test_the_launchers_leave_policy_unset_and_describe_the_same_default(rust, launcher):

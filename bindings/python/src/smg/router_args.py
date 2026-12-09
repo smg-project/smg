@@ -3261,7 +3261,7 @@ class RouterArgs:
         tls_group.add_argument(
             f"--{prefix}tls-client-ca-paths",
             type=str,
-            nargs="*",
+            nargs="+",
             action="extend",
             default=[],
             help=(
