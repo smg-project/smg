@@ -839,8 +839,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &self.target
     }
 
-    /// Whether that target is a pair's: it names a decode beside its
-    /// prefill.
+    /// Whether the target that the handle names is a pair's: it names a
+    /// decode beside its prefill.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn pairs(&self) -> bool {
