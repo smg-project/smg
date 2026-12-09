@@ -35,6 +35,12 @@ fn seen() -> Seen {
 /// The findings of `seen()` against the expected answers of a cell file's
 /// `expect` block.
 fn findings(expect: &str) -> Vec<String> {
+    findings_of(&seen(), expect)
+}
+
+/// The findings of what a run saw against the expected answers of a cell
+/// file's `expect` block.
+fn findings_of(seen: &Seen, expect: &str) -> Vec<String> {
     let text = format!(
         "
 shows: A cell.
@@ -45,7 +51,15 @@ expect:
     );
     let cell = cell::parse(&text).unwrap_or_else(|error| panic!("{error:#}"));
     let fill = |text: &str| text.replace("${idle}", "http://w1");
-    check(&cell.expect, &seen(), &fill)
+    check(&cell.expect, seen, &fill)
+}
+
+/// What a run saw of one send, `burst`, and nothing else.
+fn seen_of(burst: Vec<Answer>) -> Seen {
+    Seen {
+        answers: BTreeMap::from([("burst".to_string(), burst)]),
+        ..Seen::default()
+    }
 }
 
 #[test]
@@ -172,6 +186,59 @@ fn a_workers_share_of_the_answers_is_named_with_every_workers_share() {
         ["`burst`: 2 of 20 answers did not take 5 or more ms; the first is answer 19: status 429 \
           ({\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\"}})"]
     );
+}
+
+#[test]
+fn answers_that_name_no_worker_are_served_by_no_one_worker() {
+    // Three refusals that carry no routed-worker header.
+    let unnamed = seen_of((0..3).map(|_| answer(503, None, 2)).collect());
+    assert_eq!(
+        findings_of(&unnamed, "  - answers: { of: burst, one_worker: true }"),
+        ["`burst`: one worker was to serve every answer (by worker: no worker named 3)"]
+    );
+    let named = seen_of((0..3).map(|_| answer(200, Some("idle"), 2)).collect());
+    assert_eq!(
+        findings_of(&named, "  - answers: { of: burst, one_worker: true }"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_request_with_no_answer_fails_whatever_the_cell_expects_and_is_named_once() {
+    let lost = Answer {
+        body: "connection refused".to_string(),
+        ..Answer::default()
+    };
+    let seen = seen_of(vec![answer(200, Some("idle"), 2), lost]);
+    let did_not_come =
+        "`burst`: 1 of 2 answers did not come; the first is answer 2: no answer (connection refused)";
+    for expect in [
+        // A header that is absent of an answer that never came is no pass.
+        "  - answers: { of: burst, headers: { retry-after: { present: false } } }",
+        "  - answers: { of: burst, status: 200 }",
+        "  - answers: { of: burst, status: { 200: { min: 1 } } }",
+        "  - answers: { of: burst, took_ms: { min: 1 } }",
+    ] {
+        assert_eq!(findings_of(&seen, expect), [did_not_come], "{expect}");
+    }
+}
+
+#[test]
+fn a_metric_that_reads_no_number_holds_no_expectation() {
+    let seen = Seen {
+        metrics: metrics::parse("smg_ratio NaN\n"),
+        ..Seen::default()
+    };
+    for expect in [
+        "  - metric: { name: smg_ratio, is: 1 }",
+        "  - metric: { name: smg_ratio, min: 0, max: 1 }",
+    ] {
+        assert_eq!(
+            findings_of(&seen, expect),
+            ["smg_ratio{} reads NaN, which is no value"],
+            "{expect}"
+        );
+    }
 }
 
 #[test]

@@ -11,7 +11,10 @@ use anyhow::{bail, Context, Result};
 use reqwest::{Client, RequestBuilder};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 use crate::{
     bed::{Bed, Load},
@@ -34,6 +37,9 @@ const PROMPT_TOKEN: &str = "tok ";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a worker may take to count the requests a step sent to it
+/// itself. It counts a request when the request arrives.
+const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -58,6 +64,11 @@ impl Answer {
             body: why,
             ..Self::default()
         }
+    }
+
+    /// Whether an answer came at all.
+    pub fn came(&self) -> bool {
+        self.status != 0
     }
 
     /// The code in the body: `error.code` of an error's envelope.
@@ -95,8 +106,8 @@ pub struct Seen {
 
 /// Runs the cell's script against its bed.
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
-    // The requests that stay open, and how many requests of its own the
-    // harness sent each worker.
+    // The requests that stay open, and how many requests the script sent
+    // each worker itself, each of them counted by that worker.
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
@@ -105,14 +116,14 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         match step {
             Step::Send(send) => {
                 let requests = requests(send, bed, client).with_context(at)?;
-                if let Some(worker) = &send.to {
-                    *own.entry(worker.as_str()).or_default() += u64::from(send.count);
-                }
+                // What the worker a send goes to itself has counted so far.
+                let counted = match &send.to {
+                    Some(worker) => Some(bed.received(client, bed.worker(worker)?).await?),
+                    None => None,
+                };
                 if send.open {
                     for request in requests {
-                        // No answer of an open request is read: it ends
-                        // with the cell.
-                        open.spawn(async move { drop(request.send().await) });
+                        open.spawn(held_open(request));
                     }
                 } else {
                     let mut answers = if send.at_once {
@@ -125,6 +136,13 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     }
                     seen.answers.insert(send.name.clone(), answers);
                 }
+                if let (Some(worker), Some(before)) = (&send.to, counted) {
+                    let sent = u64::from(send.count);
+                    until_counted(bed, client, worker, before + sent, sent)
+                        .await
+                        .with_context(at)?;
+                    *own.entry(worker.as_str()).or_default() += sent;
+                }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Until(until) => until_reads(until, bed, client).await.with_context(at)?,
@@ -135,11 +153,61 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let all = bed.received(client, worker).await?;
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
         seen.received
-            .insert(worker.name.clone(), all.saturating_sub(own));
+            .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
     seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
     open.shutdown().await;
     Ok(seen)
+}
+
+/// Sends a request that stays open. Its answer is read to the end and
+/// dropped, so that a streamed answer is not cut at its first bytes; the
+/// request ends with the cell at the latest.
+async fn held_open(request: RequestBuilder) {
+    if let Ok(response) = request.send().await {
+        drop(response.bytes().await);
+    }
+}
+
+/// Waits until a worker's own count holds the requests a step sent to it
+/// itself. The script takes these requests off the worker's count at its
+/// end, so each must stand in it first: a worker counts a generation
+/// request when it arrives, and a request on another route never.
+async fn until_counted(
+    bed: &mut Bed,
+    client: &Client,
+    name: &str,
+    at_least: u64,
+    sent: u64,
+) -> Result<()> {
+    let worker = bed.worker(name)?.clone();
+    let counted = async {
+        while bed.received(client, &worker).await? < at_least {
+            bed.all_alive()?;
+            sleep(POLL).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match timeout(COUNT_TIMEOUT, counted).await {
+        Ok(counted) => counted,
+        Err(_) => bail!(
+            "within {} s `{name}` did not count the {sent} requests the step sent to it itself: \
+             a worker counts generation requests alone",
+            COUNT_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// The gateway's share of the requests a worker counted: all of them less
+/// the script's own, each of which the worker had counted when its step
+/// ended. A count below the script's own would hide requests of the
+/// gateway, so it fails the run.
+fn gateways_share(worker: &str, all: u64, own: u64) -> Result<u64> {
+    all.checked_sub(own).with_context(|| {
+        format!(
+            "`{worker}` counts {all} requests, fewer than the {own} the script sent to it itself"
+        )
+    })
 }
 
 /// The requests of one send, ready to leave.
@@ -288,15 +356,23 @@ fn served_by(answer: &Answer, send: &Send, bed: &Bed) -> Option<String> {
 async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()> {
     let want = &until.gateway_reads;
     let worker = bed.worker(&want.worker)?.clone();
-    let deadline = Instant::now() + Duration::from_millis(until.within_ms);
-    loop {
-        let read = bed.load_read(client, &worker).await?;
-        if read.is_some_and(|load| holds(want, load)) {
-            return Ok(());
+    let mut last = None;
+    // The step's time bounds every read and every pause: a report read
+    // after it does not end the wait.
+    let reads = async {
+        loop {
+            last = bed.load_read(client, &worker).await?;
+            if last.is_some_and(|load| holds(want, load)) {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            sleep(POLL).await;
         }
-        bed.all_alive()?;
-        if Instant::now() >= deadline {
-            let last = read.map_or_else(
+    };
+    match timeout(Duration::from_millis(until.within_ms), reads).await {
+        Ok(read) => read,
+        Err(_) => {
+            let last = last.map_or_else(
                 || "no report".to_string(),
                 |load| format!("{} running and {} waiting", load.running, load.waiting),
             );
@@ -304,9 +380,8 @@ async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()
                 "within {} ms the gateway did not read the report the step names of `{}`: it last read {last}",
                 until.within_ms,
                 want.worker
-            );
+            )
         }
-        sleep(POLL).await;
     }
 }
 

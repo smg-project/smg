@@ -303,6 +303,22 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "it names no worker",
         ),
         (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            ", is: 20 }",
+            ", is: .nan }",
+            "expects a value that is no number",
+        ),
+        (
+            "retry-after: { min: 1, max: 15 }",
+            "retry-after: { min: .nan }",
+            "the header `retry-after` is bound by a value that is no number",
+        ),
+        // A path that would name another host behind the worker's address.
+        (
+            "path: /v1/completions",
+            "path: \"@other.example/v1/completions\"",
+            "does not begin with `/`",
+        ),
     ] {
         let refusal = refusal(&edited(from, to));
         assert!(refusal.contains(said), "{to}: {refusal}");
@@ -394,6 +410,32 @@ expect: [{ answers: { of: one, status: 200 } }]
     fs::write(single.join(CELL_FILE), "shows: 1\nworkers: []\n").unwrap();
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(refusal.contains("plans/single/cell.yaml"), "{refusal}");
+}
+
+#[test]
+fn a_cells_folder_that_is_itself_a_cell_names_the_cell_by_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let only = root.path().join("only-cell");
+    fs::create_dir_all(&only).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(only.join(CELL_FILE), cell_file).unwrap();
+    fs::write(only.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+
+    // The folder is found as itself. Its cell has the folder's own name and
+    // never an empty one, which would make the run folder the cell's own.
+    assert_eq!(find(&only).unwrap(), std::slice::from_ref(&only));
+    assert_eq!(load(&only, &only).unwrap().name, "only-cell");
+    let dotted = only.join(".");
+    assert_eq!(load(&dotted, &dotted).unwrap().name, "only-cell");
+
+    // A folder outside the cells folder has no name under it.
+    let refusal = format!("{:#}", load(&only.join("deeper"), &only).unwrap_err());
+    assert!(refusal.contains("is not under"), "{refusal}");
 }
 
 #[test]

@@ -1,4 +1,8 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    thread,
+};
 
 use serde_json::json;
 
@@ -21,6 +25,43 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             .collect(),
         programs: Vec::new(),
     }
+}
+
+/// Gives the bed's worker `name` an admin API at `admin`, which calls the
+/// worker `listener`.
+pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {
+    let worker = bed
+        .workers
+        .iter_mut()
+        .find(|worker| worker.name == name)
+        .unwrap();
+    worker.admin = admin.to_string();
+    worker.listener = listener.to_string();
+}
+
+/// A server on a loopback port that answers every request with status 200
+/// and the JSON body `answer` gives for the request's number, from 0. It
+/// serves until the test's process ends. Its address is returned.
+pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            // A request to one of a program's own routes is small: one read
+            // takes all of it.
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = answer(number).to_string();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    address
 }
 
 /// The gateway's worker list, in the shape the gateway answers it.
@@ -110,5 +151,35 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
         .unwrap();
     bed.all_alive().unwrap();
     assert!(dir.path().join("worker-a.log").is_file());
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // A program that runs on, and whose log says its port was taken.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .unwrap();
+    fs::write(
+        dir.path().join("worker-a.log"),
+        "admin bind 127.0.0.1:7 failed: Address already in use (os error 98)\n",
+    )
+    .unwrap();
+    // Nothing answers at the address: without the log's line the wait
+    // would last the bed's whole time to come up.
+    let client = http::client().unwrap();
+    let start = Instant::now();
+    let waited = bed
+        .until_ready(&client, "http://127.0.0.1:1/admin/health", |_| true)
+        .await;
+    let taken = format!("{:#}", waited.unwrap_err());
+    assert!(
+        taken.starts_with("worker-a found a port taken (Address already in use)"),
+        "{taken}"
+    );
+    assert!(start.elapsed() < START_TIMEOUT / 2, "{:?}", start.elapsed());
     bed.stop().await;
 }

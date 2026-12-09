@@ -21,7 +21,7 @@ These cells check what a policy spec makes the gateway do: which worker serves a
 Build the three programs, then run every cell:
 
 ```sh
-cargo build -p smg --bin smg -p mock-worker --bin mock-worker -p gateway-e2e
+cargo build -p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e
 ./target/debug/gateway-e2e run
 ```
 
@@ -39,12 +39,14 @@ Name another binary with `--gateway-bin` or `--mock-worker-bin`.
 | `gateway-e2e run` | Runs every cell. |
 | `gateway-e2e run plans/single-least-load` | Runs the cells named. |
 | `gateway-e2e run --jobs 2 --out e2e-out` | Runs two cells at once, and keeps the run folder at `e2e-out`. |
+| `gateway-e2e run --cells my-cells` | Runs the cells of another folder. The folder may be one cell itself. |
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 
 The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
+A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 
 ## A failed cell
 
@@ -100,7 +102,7 @@ A cell file that holds a word the format does not have, or a name that nothing d
 | `shows` | What the cell shows, in one sentence. |
 | `gateway.args` | Words added to the gateway's command line. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
-| `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. |
+| `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -117,11 +119,11 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. The script goes on once the worker has counted them. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, the script goes on at once, and no answer is read. | The script waits for every answer. |
-| `path` | The route. | `/v1/chat/completions` |
+| `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. | A short chat for the model `mock-model` |
@@ -156,9 +158,11 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `took_ms` | How long each answer took, in milliseconds. |
 
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
+A request that got no answer at all fails the entry, whatever the entry holds.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
-The harness's own requests to a worker are left out of the count.
+The requests that the script sent to a worker itself are left out of the count.
+A worker counts generation requests alone, so a send `to` a worker on another route fails its step.
 
 **`metric`** holds one series of the gateway's metrics page, read when the script has ended.
 

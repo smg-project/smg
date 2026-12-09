@@ -2563,6 +2563,7 @@ dependencies = [
  "anyhow",
  "clap",
  "reqwest 0.13.4",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",

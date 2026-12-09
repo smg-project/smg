@@ -20,7 +20,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -397,13 +397,10 @@ impl Loaded {
     }
 }
 
-/// Reads the cell of `dir`, a folder under `root`, and checks it.
+/// Reads the cell of `dir`, a folder under `root` or `root` itself, and
+/// checks it.
 pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
-    let name = dir
-        .strip_prefix(root)
-        .unwrap_or(dir)
-        .to_string_lossy()
-        .into_owned();
+    let name = name_of(root, dir)?;
     let file = dir.join(CELL_FILE);
     let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
@@ -418,6 +415,32 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
         loaded.name
     );
     Ok(loaded)
+}
+
+/// A cell's name: its folder's path under the cells folder, or the folder's
+/// own name where the cells folder is itself the cell. The name is a path
+/// of plain names, never empty: a run folder joined with it is a folder
+/// under that run folder.
+fn name_of(root: &Path, dir: &Path) -> Result<String> {
+    let under = dir
+        .strip_prefix(root)
+        .with_context(|| format!("{} is not under {}", dir.display(), root.display()))?;
+    let name = if under.as_os_str().is_empty() {
+        let whole = dir
+            .canonicalize()
+            .with_context(|| format!("reading {}", dir.display()))?;
+        let own = whole.file_name().map(PathBuf::from);
+        own.with_context(|| format!("the cell folder {} has no name", dir.display()))?
+    } else {
+        under.to_path_buf()
+    };
+    ensure!(
+        name.components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "the cell's name `{}` is not a path of plain names",
+        name.display()
+    );
+    Ok(name.to_string_lossy().into_owned())
 }
 
 /// Reads a cell file's text and checks it.
@@ -534,6 +557,19 @@ impl Cell {
                     for worker in answers.worker.keys() {
                         known(worker).with_context(at)?;
                     }
+                    for (name, rule) in &answers.headers {
+                        let HeaderRule::Loose(loose) = rule else {
+                            continue;
+                        };
+                        ensure!(
+                            [loose.min, loose.max]
+                                .iter()
+                                .flatten()
+                                .all(|value| !value.is_nan()),
+                            "{}: the header `{name}` is bound by a value that is no number",
+                            at()
+                        );
+                    }
                     if answers.says_nothing() {
                         bail!("{}: it expects nothing of the answers", at());
                     }
@@ -548,6 +584,15 @@ impl Cell {
                     ensure!(
                         metric.is.is_some() || metric.min.is_some() || metric.max.is_some(),
                         "{}: the metric `{}` has none of `is`, `min` and `max`",
+                        at(),
+                        metric.name
+                    );
+                    // No value compares with NaN, so no sample could break
+                    // such an expectation.
+                    let values = [metric.is, metric.min, metric.max];
+                    ensure!(
+                        values.iter().flatten().all(|value| !value.is_nan()),
+                        "{}: the metric `{}` expects a value that is no number",
                         at(),
                         metric.name
                     );
@@ -580,6 +625,14 @@ impl Send {
             self.prompt_tokens != Some(0),
             "a prompt of no token is no prompt"
         );
+        if let Some(path) = &self.path {
+            // What follows the address is the route alone: a text that
+            // begins otherwise could name another host or port.
+            ensure!(
+                path.starts_with('/'),
+                "the path `{path}` does not begin with `/`"
+            );
+        }
         for value in self.headers.values() {
             filled(value, true)?;
         }

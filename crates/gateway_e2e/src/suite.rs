@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -102,16 +103,16 @@ pub async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome
     }
 }
 
-/// The findings of one cell's run.
+/// The findings of one cell's run. The run writes over the files an earlier
+/// run of the cell left in `dir`, and removes nothing else there: the run
+/// folder is the user's.
 async fn findings(
     cell: &Loaded,
     settings: &Settings,
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    if dir.exists() {
-        fs::remove_dir_all(dir).with_context(|| format!("emptying {}", dir.display()))?;
-    }
+    forget_seen(dir)?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
     let findings = seen.and_then(|seen| {
@@ -121,6 +122,18 @@ async fn findings(
     });
     bed.stop().await;
     findings
+}
+
+/// Removes what an earlier run of the cell saw, so that a run that ends
+/// before its checks does not leave the older file standing as its own.
+fn forget_seen(dir: &Path) -> Result<()> {
+    let file = dir.join(SEEN_FILE);
+    match fs::remove_file(&file) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", file.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a

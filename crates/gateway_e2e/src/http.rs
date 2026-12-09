@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
+use rustls::crypto::{ring, CryptoProvider};
 use serde_json::Value;
 
 /// How long a call to a program's own route may take. Such a route answers
@@ -15,11 +16,21 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The one client of a run. It speaks plain HTTP to loopback and reads no
 /// proxy from the environment, so a cell reaches the programs it started and
 /// nothing else.
+///
+/// It first installs `ring` as the process's rustls crypto provider, unless
+/// one is installed. The client speaks no TLS, but built beside a crate
+/// that turns on reqwest's `rustls-no-provider` feature its builder takes
+/// the process's provider, and panics where there is none.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the harness's one client construction: plain HTTP to loopback needs no TLS provider"
+    reason = "the harness's one client factory: it installs the TLS provider first"
 )]
 pub fn client() -> Result<Client> {
+    if CryptoProvider::get_default().is_none() {
+        // An error here means another thread installed one in between,
+        // which is the outcome wanted.
+        let _ = ring::default_provider().install_default();
+    }
     Client::builder()
         .no_proxy()
         .http1_only()

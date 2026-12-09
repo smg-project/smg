@@ -36,12 +36,15 @@ pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> Strin
 /// One send's answers against what the cell expects of them.
 fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
     let of = want.of.as_str();
+    // A request that got no answer breaks whatever the cell expects of its
+    // answer, and is named once: the rules below read the answers that came.
+    findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
     match &want.status {
         Some(Statuses::Every(status)) => findings.extend(broken(
             of,
             got,
             &format!("do not carry status {status}"),
-            |answer| answer.status != *status,
+            |answer| answer.came() && answer.status != *status,
         )),
         Some(Statuses::Counted(counts)) => statuses(of, counts, got, findings),
         None => {}
@@ -51,7 +54,7 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             of,
             got,
             &format!("do not carry the code `{code}`"),
-            |answer| answer.code().as_deref() != Some(code),
+            |answer| answer.came() && answer.code().as_deref() != Some(code),
         ));
     }
     for (name, rule) in &want.headers {
@@ -60,7 +63,7 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             of,
             got,
             &format!("break the rule of the header `{name}`: {}", in_words(rule)),
-            |answer| !header_holds(rule, answer.headers.get(&name)),
+            |answer| answer.came() && !header_holds(rule, answer.headers.get(&name)),
         ));
     }
     let served = tally(got.iter().map(|answer| answer.worker.as_deref()));
@@ -81,7 +84,8 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             ));
         }
     }
-    if want.one_worker && served.len() != 1 {
+    // Answers that name no worker are served by no one worker.
+    if want.one_worker && (served.len() != 1 || served.contains_key(&None)) {
         findings.push(format!(
             "`{of}`: one worker was to serve every answer (by worker: {})",
             by_worker()
@@ -92,7 +96,7 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             of,
             got,
             &format!("did not take {bound} ms"),
-            |answer| !bound.holds(answer.took_ms),
+            |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
     }
 }
@@ -128,7 +132,11 @@ fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &
             ));
         }
     }
-    for status in carried.keys().filter(|status| !counts.contains_key(status)) {
+    // Status 0 is a request with no answer, which is named on its own.
+    for status in carried
+        .keys()
+        .filter(|status| **status != 0 && !counts.contains_key(status))
+    {
         findings.extend(broken(
             of,
             got,
@@ -216,6 +224,11 @@ fn metric(want: &Metric, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Option<S
     let Some(value) = metrics::sum(&seen.metrics, &want.name, &labels) else {
         return Some(format!("the metrics page has no sample of {series}"));
     };
+    if value.is_nan() {
+        // No comparison below would name it: NaN is on neither side of a
+        // number.
+        return Some(format!("{series} reads NaN, which is no value"));
+    }
     let mut expected = Vec::new();
     if let Some(is) = want.is.filter(|is| (value - is).abs() > SAME) {
         expected.push(format!("{is}"));

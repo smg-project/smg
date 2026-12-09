@@ -17,6 +17,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 reqwest.workspace = true
+# The crypto provider the client factory installs: built beside a crate that
+# turns on reqwest's `rustls-no-provider`, the client's builder needs one.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true

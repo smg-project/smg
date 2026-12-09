@@ -1,5 +1,8 @@
 use super::*;
-use crate::{bed::tests::bed_of, cell::Bound};
+use crate::{
+    bed::tests::{bed_of, serving, with_admin},
+    cell::Bound,
+};
 
 fn bed() -> Bed {
     bed_of(&[
@@ -177,4 +180,64 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_a_dead_addre
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
     assert_eq!(in_turn(vec![dead()]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
+    // The worker's own count rises by one with each read of it, from 0.
+    let admin = serving(|read| json!({ "workers": [{ "worker": "http:7002", "requests": read }] }));
+    let mut bed = bed();
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    let client = http::client().unwrap();
+    until_counted(&mut bed, &client, "busy", 3, 3)
+        .await
+        .unwrap();
+    // Three reads were below the three requests asked and the fourth held
+    // them, so this read is the fifth.
+    let busy = bed.worker("busy").unwrap();
+    assert_eq!(bed.received(&client, busy).await.unwrap(), 4);
+}
+
+#[test]
+fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
+    assert_eq!(gateways_share("busy", 26, 6).unwrap(), 20);
+    assert_eq!(gateways_share("busy", 6, 6).unwrap(), 0);
+    // A count below the script's own is no share: it would hide requests.
+    let fewer = format!("{:#}", gateways_share("busy", 5, 6).unwrap_err());
+    assert_eq!(
+        fewer,
+        "`busy` counts 5 requests, fewer than the 6 the script sent to it itself"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
+    // The gateway's worker list: its first read holds no waiting request,
+    // and every later read holds five.
+    let gateway = serving(|read| {
+        let waiting = if read == 0 { 0 } else { 5 };
+        json!({ "workers": [{
+            "url": "http://127.0.0.1:7002",
+            "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": waiting }] },
+        }] })
+    });
+    let mut bed = bed();
+    bed.gateway = gateway;
+    let client = http::client().unwrap();
+    let until = |within_ms: u64| -> Until {
+        let step =
+            format!("{{ gateway_reads: {{ worker: busy, waiting: 5 }}, within_ms: {within_ms} }}");
+        serde_yaml::from_str(&step).unwrap()
+    };
+    // The second read stands behind a pause that is longer than the step's
+    // time: the report it would read does not end the wait.
+    let late = until_reads(&until(20), &mut bed, &client).await;
+    let late = format!("{:#}", late.unwrap_err());
+    assert!(
+        late.starts_with(
+            "within 20 ms the gateway did not read the report the step names of `busy`"
+        ),
+        "{late}"
+    );
+    until_reads(&until(5000), &mut bed, &client).await.unwrap();
 }

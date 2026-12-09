@@ -231,6 +231,15 @@ impl Bed {
                 }
             }
             self.all_alive()?;
+            // A program can live on without a port it could not bind. The
+            // bed is then started again at once, as for one that ended.
+            if let Some(program) = self.programs.iter().find(|program| program.port_taken()) {
+                bail!(
+                    "{} found a port taken ({PORT_TAKEN})\n{}",
+                    program.name,
+                    program.tail()
+                );
+            }
             if Instant::now() >= deadline {
                 let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
                 bail!(
@@ -302,6 +311,11 @@ impl Bed {
 }
 
 impl Program {
+    /// Whether the program's log says that a port it was given was taken.
+    fn port_taken(&self) -> bool {
+        fs::read_to_string(&self.log).is_ok_and(|log| log.contains(PORT_TAKEN))
+    }
+
     /// The end of the program's log, for a failure's text.
     fn tail(&self) -> String {
         const LINES: usize = 20;
