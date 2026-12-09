@@ -568,7 +568,7 @@ A profile that changed, and a new one, start empty, and read the count of sends 
 
 A label writes no signal.
 Into the view it writes only headers the view does not list yet, and the spec's routing key where its policy reads one.
-Its keyed side reads the one list of key sources that the settings' other keyed sides read, or the settings are refused.
+Its keyed side reads the one list of key sources that the settings' other keyed sides read, or names no source, or the settings are refused.
 Where a label needs the key in the view, the manual policy's rules read their headers from that block too.
 A `manual` label adds its key's headers.
 A label whose policy the sticky override places adds the override's headers to `view.headers`, even beside a main policy of `consistent_hashing`.

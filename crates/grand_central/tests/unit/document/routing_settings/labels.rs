@@ -71,6 +71,81 @@ fn a_label_keeps_its_own_rule_and_shares_the_views_key() {
     assert_eq!(document.bindings[0].sessions, None);
 }
 
+/// A `manual` label stands beside a prefix ring that names no source.
+/// With no routing key header configured and the override off, the
+/// prefix ring reads no key: its binding names no rule, and its ring
+/// places by the prompt alone. The label's own rule names the routing key
+/// header, so the view writes no block and the prefix ring's requests
+/// still read no key. The settings' own binding stands as it does with
+/// no label.
+#[test]
+fn a_manual_label_names_its_header_beside_a_prefix_ring_with_no_source() {
+    let mut settings = config(at_flag_defaults("prefix_hash"));
+    settings.routing_key_override.headers.clear();
+    let own = settings
+        .policy_document()
+        .expect("the prefix ring's document");
+    assert_eq!(own.view.routing_key, None);
+    let document = with_labels(&settings, &[("m", "manual")]).expect("a labelled one");
+    let [label, prefix] = document.bindings.as_slice() else {
+        panic!(
+            "the label and the main binding, not {:?}",
+            document.bindings
+        );
+    };
+    assert_eq!(document.view.routing_key, None);
+    assert_eq!(document.view.headers, ["x-smg-routing-key"]);
+    assert_eq!(label.matcher.model, "m");
+    assert_eq!(label.profile.as_deref(), Some("manual:m"));
+    let rule = label.sessions.as_ref().expect("the manual label's rule");
+    assert_eq!(rule.sticky_header, "x-smg-routing-key");
+    assert!(rule.headers.is_empty());
+    assert_eq!(prefix.sessions, None);
+    assert_eq!(prefix, &own.bindings[0]);
+}
+
+/// A prefix ring's label that names no source is refused beside the hash
+/// ring, whose list the view writes: every binding's requests read the
+/// view's block, and the label's ring would place by a key that its
+/// policy never read. The refusal is the label's, and names the two
+/// policies in the order their sides are read.
+#[test]
+fn a_prefix_label_with_no_source_is_refused_beside_the_hash_ring() {
+    let mut settings = config(at_flag_defaults("consistent_hashing"));
+    settings.routing_key_override.headers.clear();
+    assert_eq!(
+        with_labels(&settings, &[("m", "prefix_hash")]),
+        Err(label_error(
+            "m",
+            "prefix_hash",
+            "policy = consistent_hashing and prefix_hash: the two sides read two lists of key sources and a spec names one"
+        )),
+    );
+}
+
+/// A `manual` label and a prefix ring's label that names no source stand
+/// together, in either order: each side is read once, and the rule names
+/// its own header. The label behind them is the hash ring's, whose list
+/// the view writes. It brings the refusal in both orders, by the prefix
+/// ring's name and its own.
+#[test]
+fn the_label_that_needs_the_key_in_the_view_is_refused_in_either_order() {
+    let mut settings = config(at_flag_defaults("random"));
+    settings.routing_key_override.headers.clear();
+    for (first, second) in [("manual", "prefix_hash"), ("prefix_hash", "manual")] {
+        let named = [("a", first), ("b", second), ("c", "consistent_hashing")];
+        assert_eq!(
+            with_labels(&settings, &named),
+            Err(label_error(
+                "c",
+                "consistent_hashing",
+                "policy = prefix_hash and consistent_hashing: the two sides read two lists of key sources and a spec names one"
+            )),
+            "{first} and {second}"
+        );
+    }
+}
+
 /// Where the settings' document binds no single request, no label is
 /// bound and the model's single requests stay refused: a pair mode of
 /// one router over gRPC, the encode mode of one router, and a pair
