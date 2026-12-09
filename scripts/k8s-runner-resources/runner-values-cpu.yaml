@@ -5,6 +5,12 @@
 ## runner reaches on localhost with a placeholder key; only the `dind` sidecar may be
 ## privileged. The cap matches the live set. Re-apply with the `helm upgrade` in README.md; a
 ## live set that differs from this file has drifted.
+## The runner requests 4 CPUs and may use 8, so the pod is Burstable in CPU; every memory
+## request still equals its limit. The `setup-rust` action bounds Cargo to 4 jobs on a 16 GiB
+## runner, so a request of 8 kept half of every reservation idle: on 2026-12-09, with 139 jobs
+## queued and a median wait of 40 minutes, the 47 runner pods used 72 cores between them. 80
+## runners at 4 build threads are at most 320 busy cores, on CPU nodes that have 584. The limit
+## stays 8 because that bound reads the limit.
 ## The `ai-key-proxy` init container (a native sidecar, like dind) is the only container that
 ## holds an API key: the provider keys come from Kubernetes secrets into its environment, nginx
 ## renders them into its config, and the environment is cleared before nginx starts. The runner
@@ -20,7 +26,7 @@ controllerServiceAccount:
 githubConfigSecret: github-arc-secret
 githubConfigUrl: https://github.com/smg-project/smg
 keyVault: {}
-maxRunners: 48
+maxRunners: 80
 minRunners: 4
 resourceMeta: {}
 runnerScaleSetName: k8s-runner-cpu
@@ -41,7 +47,7 @@ template:
           cpu: '8'
           memory: 16Gi
         requests:
-          cpu: '8'
+          cpu: '4'
           memory: 16Gi
       volumeMounts:
       - mountPath: /home/runner/_work
