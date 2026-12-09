@@ -61,9 +61,10 @@ use smg_worker::{
     },
     worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
     workflow::{
-        discover_engine_labels, find_workers_by_url, require_host, RegistrationGates, WorkerKind,
-        WorkerRegistrationWorkflowData, WorkerRemovalRequest, WorkerRemovalWorkflowData,
-        WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
+        discover_engine_labels_guarded, find_workers_by_url, require_host, RegistrationGates,
+        WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
+        WorkerRemovalWorkflowData, WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW,
+        WORKER_REMOVAL_WORKFLOW,
     },
 };
 use wfaas::{
@@ -185,11 +186,25 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
         };
         let detected = data.detected_runtime_type.clone();
         let runtime = detected.unwrap_or_else(|| data.config.runtime_type.to_string());
-        let client = data.http_client(CONFIRM_ENGINE_READ_STEP)?;
+        let (client, request_base_url, policy_guard) =
+            data.http_target_with_guard(CONFIRM_ENGINE_READ_STEP)?;
+        let request_url = if mode == ConnectionMode::Http {
+            request_base_url.as_deref().unwrap_or(url.as_str())
+        } else {
+            url.as_str()
+        };
         let connector = host.engine_connector();
         let key = data.config.api_key.as_deref();
-        let read =
-            discover_engine_labels(&client, connector.as_ref(), url, mode, &runtime, key, true);
+        let read = discover_engine_labels_guarded(
+            &client,
+            connector.as_ref(),
+            request_url,
+            mode,
+            &runtime,
+            key,
+            true,
+            policy_guard.as_ref(),
+        );
         let confirmed = async {
             match read.await {
                 Ok((strict, _)) => Ok(Some(strict)),

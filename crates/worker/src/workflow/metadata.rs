@@ -211,11 +211,13 @@ pub async fn discover_engine_labels(
     .await
 }
 
+/// [`discover_engine_labels`] with an optional live [`PoolTlsPolicyGuard`]
+/// re-checked before every sequential HTTP or gRPC metadata request.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors discover_engine_labels with an optional live PoolTlsPolicyGuard"
 )]
-pub(super) async fn discover_engine_labels_guarded(
+pub async fn discover_engine_labels_guarded(
     client: &Client,
     connector: &dyn EngineConnector,
     url: &str,

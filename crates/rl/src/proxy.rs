@@ -128,6 +128,21 @@ fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     }
 }
 
+fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
+    selected.url == live.url
+        && selected.base_url == live.base_url
+        && selected.api_key == live.api_key
+        && selected.model_id == live.model_id
+        && selected.runtime == live.runtime
+        && selected.worker_type == live.worker_type
+        && selected.connection_mode == live.connection_mode
+        && selected.is_dp_aware == live.is_dp_aware
+        && selected.dp_size == live.dp_size
+        && selected.labels == live.labels
+        && selected.control_url == live.control_url
+        && selected.control_dial_url == live.control_dial_url
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -136,14 +151,21 @@ pub async fn call_worker(
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
     // Re-read the worker from the live view at concurrency-slot admission so
-    // queued fan-out calls never send through a client whose pool TLS policy
-    // rotated, switched to TLS/blocked, or was removed while waiting in line.
+    // queued fan-out calls never send through a stale TLS policy or redirect
+    // to a worker whose selector-visible attributes or control endpoint changed
+    // while waiting in line.
     let live = state.view.get(&worker.id).ok_or_else(|| {
         no_control_endpoint(
             worker,
             "worker was removed from the registry before the control call started",
         )
     })?;
+    if !same_selected_target(worker, &live) {
+        return Err(no_control_endpoint(
+            worker,
+            "worker configuration or labels changed while the control call was queued",
+        ));
+    }
     let worker = &live;
     // Control is independent of the data transport: what matters is that the
     // gateway knows an HTTP control endpoint and has a client to reach it, or,

@@ -20,6 +20,7 @@ use super::{
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     identity::basic::{ConnectionMode, Worker},
+    inference_pool::is_inference_pool_spec,
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     model_card::ModelCard,
     worker::WorkerSpec,
@@ -277,6 +278,9 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
                 });
             }
             return Ok(Some(guard.clone()));
+        }
+        if !is_inference_pool_spec(&self.config) {
+            return Ok(None);
         }
         let host = require_host(self.host.as_ref())?;
         check_plaintext_inference_pool(host.as_ref(), &self.config).map_err(|message| {

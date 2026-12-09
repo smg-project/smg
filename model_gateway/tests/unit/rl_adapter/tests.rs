@@ -388,3 +388,188 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
         "zero plaintext requests (or bearer keys) may reach target B after pool switches to TLS"
     );
 }
+
+#[test]
+fn grpc_pool_worker_rl_control_client_fails_closed_when_pool_tls_guard_turns_stale() {
+    use std::collections::HashSet;
+
+    use smg_worker::{
+        connection::{
+            backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://10.0.0.40:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("secret-grpc-key")
+            .label("rl.control_url", "http://10.0.0.40:40100")
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&tls_registry),
+                pool.clone(),
+            ))
+            .build(),
+    );
+    let view = view_over(vec![worker]);
+    assert!(view.list()[0].control_client.is_ok());
+
+    // Once the pool switches to TLS (or leaves plaintext), the gRPC worker's
+    // HTTP control client must fail closed instead of sending bearer keys over
+    // plaintext HTTP.
+    let tls_policy = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-v1".to_vec()],
+        sni_hostname: Some("grpc-pool.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    tls_registry.replace_snapshot(HashMap::from([(pool, tls_policy)]), HashSet::new());
+    let stale = view.list().pop().expect("registered");
+    assert_eq!(
+        stale
+            .control_client
+            .expect_err("stale gRPC pool worker must not keep plaintext HTTP control client"),
+        STALE_POOL_TLS_POLICY
+    );
+}
+
+#[tokio::test]
+async fn queued_rl_fanout_rejects_worker_whose_labels_or_control_url_changed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        http::{HeaderValue, Method},
+        routing::post,
+        Router,
+    };
+    use bytes::Bytes;
+    use smg_rl::{fanout::run_fanout, proxy::ProxyRequest, RlConfig, RlState};
+    use tokio::net::TcpListener;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let cache = Arc::new(WorkerHttpClientCache::new(
+        RouterConfig::default().worker_http_client_settings(),
+    ));
+    let view = Arc::new(RegistryRlView::new(Arc::clone(&registry), cache));
+
+    // Redirect target that must NEVER receive a request when target B is mutated.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_srv = Arc::clone(&redirect_hits);
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_app = Router::new().route(
+        "/pause_generation",
+        post(move || {
+            let hits = Arc::clone(&redirect_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "should-not-be-reached"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server verifying queued RL fan-out never redirects after label mutation"
+    )]
+    let srv_redirect = tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_app).await;
+    });
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    drop(listener_b);
+
+    let worker_b_url = format!("grpc://{addr_b}");
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&worker_b_url)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("role", "rollout")
+            .label("rl.control_url", format!("http://{addr_b}"))
+            .build(),
+    );
+    let b_id = registry.register(worker_b).unwrap();
+
+    // Server A replaces worker B in-place with a different role and control_url
+    // while target B waits for the single fan-out concurrency slot.
+    let reg_for_a = Arc::clone(&registry);
+    let b_id_for_a = b_id.clone();
+    let b_url_for_a = worker_b_url.clone();
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = Router::new().route(
+        "/pause_generation",
+        post(move || {
+            let reg = Arc::clone(&reg_for_a);
+            let id = b_id_for_a.clone();
+            let url = b_url_for_a.clone();
+            async move {
+                let replaced: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .label("role", "trainer")
+                        .label("rl.control_url", format!("http://{redirect_addr}"))
+                        .build(),
+                );
+                let _ = reg.replace(&id, replaced);
+                "ok"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server mutating queued target in-place during RL fan-out"
+    )]
+    let srv_a = tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr_a}"))
+            .http_client(Arc::new(http_client()))
+            .label("role", "rollout")
+            .build(),
+    );
+    registry.register(worker_a).unwrap();
+
+    let mut targets = view.list();
+    targets.sort_by_key(|w| w.url != format!("http://{addr_a}"));
+    let state = RlState::new(
+        view,
+        RlConfig {
+            enabled: true,
+            fanout_concurrency: 1,
+            control_timeout_secs: 5,
+        },
+    );
+    let req = ProxyRequest {
+        method: Method::POST,
+        path: "pause_generation".to_string(),
+        query: None,
+        body: Bytes::from_static(b"{}"),
+        content_type: Some(HeaderValue::from_static("application/json")),
+        forward: vec![],
+    };
+
+    let report = run_fanout(&state, targets, &req).await;
+    srv_a.abort();
+    srv_redirect.abort();
+
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0]
+            .message
+            .contains("changed while the control call was queued"),
+        "expected changed-target rejection, got {:?}",
+        report.failed[0]
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "mutated rl.control_url must never receive queued fan-out request"
+    );
+}

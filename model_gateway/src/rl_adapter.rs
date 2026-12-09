@@ -131,7 +131,12 @@ impl RegistryRlView {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
             .map(|advertised| resolve_control_url(advertised, worker.base_url()));
-        (url, None, self.control_client(&spec.http_pool))
+        let client = if is_tls_policy_current(worker.as_ref()) {
+            self.control_client(&spec.http_pool)
+        } else {
+            Err(STALE_POOL_TLS_POLICY.to_string())
+        };
+        (url, None, client)
     }
 
     fn info(&self, worker: &Arc<dyn Worker>) -> Option<RlWorkerInfo> {

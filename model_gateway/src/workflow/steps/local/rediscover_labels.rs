@@ -10,8 +10,8 @@
 
 use async_trait::async_trait;
 use smg_worker::{
-    identity::basic::{try_http_client, ConnectionMode},
-    workflow::{discover_engine_labels, WorkflowHost},
+    identity::basic::{tls_policy_guard, try_http_client, ConnectionMode},
+    workflow::{discover_engine_labels_guarded, WorkflowHost},
 };
 use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -100,7 +100,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         // that would read as labels the engine dropped. Through the worker's
         // own client, the one registration read with (built for its pool and
         // HTTP/2 setting); the gRPC read ignores it.
-        let (fresh, _) = discover_engine_labels(
+        let policy_guard = tls_policy_guard(worker.as_ref());
+        let (fresh, _) = discover_engine_labels_guarded(
             http_client,
             app_context.engine_connector().as_ref(),
             worker.http_base_url(),
@@ -108,6 +109,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             spec.runtime_type.as_str(),
             spec.api_key.as_deref(),
             true,
+            policy_guard.as_ref(),
         )
         .await
         .map_err(|e| WorkflowError::StepFailed {

@@ -1085,6 +1085,15 @@ pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
     }
 }
 
+/// Return a clone of `worker`'s attached live `InferencePool` TLS policy guard,
+/// if any.
+pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyGuard> {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    own.and_then(|basic| basic.http_client.policy_guard().cloned())
+}
+
 /// The client of an HTTP worker's admin post, or the post's failure where
 /// the host built no client for the worker.
 fn admin_http_client<'a, W: Worker + ?Sized>(
@@ -2235,11 +2244,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                let stale_err = || WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: STALE_POOL_TLS_POLICY.to_string(),
+                };
                 if !self.http_client.is_policy_current() {
-                    return Err(WorkerError::ConnectionFailed {
-                        url: self.metadata.spec.url.clone(),
-                        reason: STALE_POOL_TLS_POLICY.to_string(),
-                    });
+                    return Err(stale_err());
                 }
                 // OnceCell provides lock-free reads after initialization.
                 // get_or_try_init only acquires internal lock on first call.
@@ -2259,6 +2269,9 @@ impl Worker for BasicWorker {
                 let client = cell
                     .get_or_try_init(|| {
                         Box::pin(async {
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
                                 reason: format!("Failed to connect to gRPC server: {e}"),
@@ -2286,6 +2299,9 @@ impl Worker for BasicWorker {
                                 }
                                 None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
                             match connected {
                                 Ok(client) => {
                                     tracing::info!(
@@ -2307,6 +2323,9 @@ impl Worker for BasicWorker {
                         })
                     })
                     .await?;
+                if !self.http_client.is_policy_current() {
+                    return Err(stale_err());
+                }
                 Ok(Some(Arc::clone(client)))
             }
             ConnectionMode::Zmq => {
