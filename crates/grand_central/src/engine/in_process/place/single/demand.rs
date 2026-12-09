@@ -149,11 +149,11 @@ fn met<'a>(
 /// ([`held_to_demand`]). Under every other document it is handed to its
 /// decision, as it was, behind one read of the build's mark.
 ///
-/// So it is under a document a binding of which names a source of a
-/// routing value ([`AppliedSpec::names_key_source`]), behind one read
-/// more: a request made states its key, which its placement names, and a
-/// pick names none. Such a request's placement names the value, as it
-/// did, so the hold turns no answer of any document.
+/// So it is under a document that names a source of a routing value
+/// ([`AppliedSpec::names_key_source`]), behind one read more: a request
+/// made states its key, which its placement names, and a pick names
+/// none. Such a request's placement names the value, as it did, so the
+/// hold turns no answer of any document.
 ///
 /// Where a hold may follow, the word the list keeps is read ahead of it,
 /// of whatever model it is

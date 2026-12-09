@@ -84,7 +84,7 @@ fn asked(
     }
 }
 
-/// A routing value by the request's own id, as a binding states its
+/// A routing value by the request's own id, as the view states its
 /// source.
 fn by_id() -> RoutingKeySpec {
     let rid = KeySourceSpec {
@@ -211,9 +211,9 @@ fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Under a document a binding of which names a source of a routing value,
-/// such a request is decided, as it was, and its placement names the
-/// value: a pick names none, so no call is held there. Under the stock
+/// Under a document that names a source of a routing value, such a
+/// request is decided, as it was, and its placement names the value: a
+/// pick names none, so no call is held there. Under the stock
 /// rotation with a routing value by the request's id, over a list of four
 /// whose first worker states another runtime and whose records stand,
 /// each of twelve held requests through the call names its id, on a
@@ -223,7 +223,7 @@ fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
 fn a_spec_that_names_a_routing_value_keeps_it() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
-    document.bindings[0].routing_key = Some(by_id());
+    document.view.routing_key = Some(by_id());
     let engine = hosted(engine_of(&document));
     assert_eq!(first_under(engine), SingleFirst::Place);
     let (list, members) = first_on_another();
@@ -466,7 +466,7 @@ fn a_document_that_asks_more_of_a_pick_decides_such_a_request() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
     document.explain.sample = 1;
-    document.bindings[0].routing_key = Some(by_id());
+    document.view.routing_key = Some(by_id());
     let engine = hosted(engine_of(&document));
     assert_eq!(first_under(engine), SingleFirst::Decision);
     let (list, members) = first_on_another();
