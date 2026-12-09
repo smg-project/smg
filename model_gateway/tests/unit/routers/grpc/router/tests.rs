@@ -2185,7 +2185,9 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let settings = RouterConfig::default();
     let spec = settings.hosted_policy(&document, &settings.stage_table(None));
     engine_on(

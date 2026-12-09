@@ -79,11 +79,11 @@ fn stage_under(
 }
 
 /// [`stage_under`] over the workers of `registry`, under a spec that states
-/// `view` ahead of its profiles: a `view` field with the comma behind it,
-/// or nothing.
+/// `fields` ahead of its profiles: whole fields, each with the comma behind
+/// it, or nothing.
 fn stage_over(
     registry: Arc<WorkerRegistry>,
-    view: &str,
+    fields: &str,
     says: &[&'static str],
     turns: &[&str],
     bindings: &str,
@@ -104,7 +104,7 @@ fn stage_over(
     }
     let profiles = profiles.join(",");
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{fields}
             "profiles":{{{profiles}}},
             "bindings":[{bindings}]}}"#
     );
@@ -610,7 +610,7 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
 /// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
 /// each fit for an EPD set, under a spec whose two `epd` bindings state a
 /// routing key each. A request of [`OWN_TENANT`] is keyed by the header
-/// `x-talk`, and every other request by `x-chat`. Both bindings state a
+/// `x-talk`, and every other request by `x-chat`. Both bindings name one
 /// sessions rule that names no header beside the key, so the rule pins the
 /// binding's key. Every profile takes turns.
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
@@ -629,7 +629,7 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         format!(
             r#""plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}},
                "routing_key":{{"sources":[{{"header":"{header}"}}]}},
-               "sessions":{{"inflight_cap":65535}}"#
+               "sessions":"sticky""#
         )
     };
     let bindings = format!(
@@ -638,9 +638,10 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         own = sides("x-talk"),
         rest = sides("x-chat"),
     );
-    let view = r#""view":{"headers":["x-talk","x-chat"]},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"]},
+        "sessions":{"sticky":{"inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
-    let (stage, registry, _) = stage_over(registry, view, &[], &turns, &bindings);
+    let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
 }
 

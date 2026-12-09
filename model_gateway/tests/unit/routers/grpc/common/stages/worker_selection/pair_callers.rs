@@ -438,7 +438,7 @@ async fn a_long_prompts_pair_is_held_to_the_labels_of_its_own_binding() {
 }
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
-/// spec whose one `pd-pair` binding states a sessions rule and a shadow
+/// spec whose one `pd-pair` binding names a sessions rule and a shadow
 /// for each side. The rule keys a pair by the header `x-talk`, leaves a
 /// new key to each side's profile and holds no cap. The live profiles and
 /// the shadows' one take their workers in turn.
@@ -451,9 +451,10 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "profiles":{"first":{"pick":"round-robin"},
                     "second":{"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535}},
         "bindings":[{"match":{"model":"*"},
             "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
-            "sessions":{"sticky_header":"x-talk","inflight_cap":65535},
+            "sessions":"sticky",
             "shadow":{"prefill":"twin","decode":"twin"}}]}"#;
     host(&stage, text);
     (stage, registry)
@@ -672,20 +673,21 @@ async fn a_canarys_pair_is_decoded_by_the_profile_of_its_own_bindings_canary() {
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size.
 /// A prompt of eight token ids or more is decoded by the hash ring, from
-/// where its key stands. The key here is a sessions rule's, stated alike
-/// on both bindings: the one rule reads the header `x-talk` and holds no
-/// cap. Every other profile takes its workers in turn.
+/// where its key stands. Both bindings name the same sessions rule, which
+/// reads the header `x-talk` and holds no cap. Every other profile takes
+/// its workers in turn.
 fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let rule = r#""sessions":{"sticky_header":"x-talk","inflight_cap":65535}"#;
+    let rule = r#""sessions":"sticky""#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-talk"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "second":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"x-talk","inflight_cap":65535}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
                   "profile":{{"prefill":"first","decode":"ring"}},{rule}}},

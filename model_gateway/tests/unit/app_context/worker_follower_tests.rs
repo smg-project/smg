@@ -4430,11 +4430,11 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
     served.expect("the controller stops clean");
 }
 
-/// A spec that states a sessions rule beside a match on a fact of the
+/// A binding names its sessions rule beside a match on a fact of the
 /// request, the prompt's size. A long prompt's rule reads `x-talk`, and
 /// every other request's reads `x-chat`. Neither rule has a cap, and the
 /// one profile takes turns.
-const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: {sticky_header: x-talk, inflight_cap: 65535}\n- profile: default\n  sessions: {sticky_header: x-chat, inflight_cap: 65535}\n";
+const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  long: {sticky_header: x-talk, inflight_cap: 65535}\n  short: {sticky_header: x-chat, inflight_cap: 65535}\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: long\n- profile: default\n  sessions: short\n";
 
 /// The regular HTTP router of a gateway under a controller, beside the two
 /// workers its controller was told and the selection series as the case's

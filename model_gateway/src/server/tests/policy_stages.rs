@@ -274,12 +274,13 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
                 "default": { "pick": "random" },
                 "twin": { "pick": "round-robin" },
             },
+            "sessions": { "sticky": { "ttl_s": 600 } },
             "bindings": [
                 {
                     "match": { "model": "*", "prompt_tokens": { "min": 8 } },
                     "profile": "default",
                     "routing_key": { "sources": sources },
-                    "sessions": { "ttl_s": 600 },
+                    "sessions": "sticky",
                     "shadow": "twin",
                 },
                 { "match": { "model": "*" }, "profile": "default" },

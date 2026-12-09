@@ -2527,6 +2527,8 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["{SESSION_HEADER}"]}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
+                                    "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
                 "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
                     "capacity_per_worker":1}}],
@@ -2534,8 +2536,7 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
                     "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
-                "sessions":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
-                    "rule_placed":"untold","sides":["decode"]}}}}]}}"#
+                "sessions":"sticky"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }

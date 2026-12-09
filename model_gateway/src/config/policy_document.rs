@@ -515,8 +515,8 @@ impl RouterConfig {
     fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
         let mut issued = document.issued_session_headers();
         match issued.find(|(_, header)| header == "x-request-id") {
-            Some((index, _)) => Err(SpecError::NotInBuild {
-                path: format!("bindings[{index}].sessions.issue_session_id"),
+            Some((rule, _)) => Err(SpecError::NotInBuild {
+                path: format!("sessions.{rule}.issue_session_id"),
                 what: ISSUED_UNDER_REQUEST_ID,
             }),
             None => Ok(()),
@@ -1966,6 +1966,7 @@ mod tests {
                     let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
                     assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
                     let rule = document.bindings[0].sessions.as_ref();
+                    let rule = rule.and_then(|name| document.sessions.get(name));
                     let sides = rule.and_then(|rule| rule.sides.clone());
                     assert_eq!(sides, Some(vec![side.to_owned()]), "{row}");
                 }
@@ -2259,10 +2260,10 @@ mod tests {
         let beside = r#"{"apiVersion":"smg.policy/v1","generation":1,
             "view":{"headers":["x-talk"],"labels":["tier=gold"]},
             "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"}},
             "bindings":[{"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
-                         "profile":"turns","sessions":{"sticky_header":"x-talk"}},
-                        {"match":{"model":"*"},"profile":"turns",
-                         "sessions":{"sticky_header":"x-talk"}}]}"#;
+                         "profile":"turns","sessions":"sticky"},
+                        {"match":{"model":"*"},"profile":"turns","sessions":"sticky"}]}"#;
         let beside: PolicySpec = serde_json::from_str(beside).expect("a policy document");
         let taken = config.hosted_policy(&beside, stock);
         assert!(taken.is_ok(), "{:?}", taken.err());
@@ -2286,8 +2287,9 @@ mod tests {
                 r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "view":{{"headers":["x-request-id","x-talk"]}},
                 "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "sessions":{{"sticky":{{{rule}}}}},
                 "bindings":[{{"match":{{"model":"llama"}},"profile":"turns"}},
-                            {{"match":{{"model":"*"}},"profile":"turns","sessions":{{{rule}}}}}]}}"#
+                            {{"match":{{"model":"*"}},"profile":"turns","sessions":"sticky"}}]}}"#
             );
             serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
         };
@@ -2298,7 +2300,7 @@ mod tests {
         let under = r#""sticky_header":"x-request-id""#;
         assert_eq!(hosted(under), None, "the rule without the word");
         let word = format!(r#"{under},"issue_session_id":true"#);
-        let at = || "bindings[1].sessions.issue_session_id".to_owned();
+        let at = || "sessions.sticky.issue_session_id".to_owned();
         let what = ISSUED_UNDER_REQUEST_ID;
         let refused = Some(SpecError::NotInBuild { path: at(), what });
         assert_eq!(hosted(&word), refused, "the start's check");

@@ -464,7 +464,7 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
             // The command line has one eviction interval, 120 seconds, and
             // it is the manual policy's sweep. The preset stands for the
             // configuration's own default of 60.
-            let rule = preset.bindings[0].sessions.as_mut();
+            let rule = preset.sessions.get_mut("manual");
             rule.expect("the manual preset's session rule").sweep_s = 120;
         }
         assert_eq!(document(&line, &[]), Ok(Ok(preset)), "{name}");
@@ -949,6 +949,7 @@ fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
         let document = config.policy_document().expect("the start's document");
         assert_eq!(document.bindings.len(), bindings, "{prefill}");
         let rule = document.bindings[0].sessions.as_ref();
+        let rule = rule.and_then(|name| document.sessions.get(name));
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, Some(vec!["decode".to_string()]), "{prefill}");
         let hosted = config.hosted_policy(
