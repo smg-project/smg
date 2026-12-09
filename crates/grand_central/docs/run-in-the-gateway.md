@@ -256,7 +256,7 @@ A request waits in one hold alone, and the priority scheduler holds it already.
 
 The refusal names three ways out.
 Switch the scheduler off; or set no prefill cap and state `--disable-pd-admission`; or hold requests by priority in the queues of a spec's [admission](glossary.md#holding-requests).
-A gateway of single workers starts with both flags, as before.
+A gateway of single workers without `--enable-igw` starts with both flags, as before.
 
 ## What changes for your metrics
 
