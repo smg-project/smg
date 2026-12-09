@@ -602,8 +602,14 @@ The `client` feature turns on `follower` and `controller` together.
   Set that field to the size of your workers' cache blocks.
   With another size no block of a prompt matches the service's index of cache events, for any stage.
 
-- The service's leader writes one warning for each model whose workers' blocks are of another size than the spec's, with both sizes.
+- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
   It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+
+- A model's size of record is the widest that its workers stated, kept until the last of them leaves.
+  So the warning names a size that some worker of the model stated, not one that every worker stores by.
+
+- The check reads the spec whole.
+  Where any profile reads blocks, a model whose own binding reads none is warned too.
 
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load.
   A parent gateway that registered it as a worker counts each load poll of it as failed.

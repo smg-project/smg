@@ -223,6 +223,12 @@ pub(crate) struct Gateways {
     /// size against each model's block size of record there
     /// ([`Self::unlike_block_sizes`]).
     sizes: Option<Arc<KvTables>>,
+    /// What the sweep said last of each model whose block size of record
+    /// is not the standing document's: the document's size, then the
+    /// model's ([`Self::unlike_block_sizes`]). The same two say nothing
+    /// again. A lock of its own, which the sweep alone takes: no `Hello`
+    /// and no session's word of its presence waits for a pass's read.
+    said: Mutex<FxHashMap<String, (u32, u32)>>,
     /// The count of present gateways as a frame states it
     /// ([`Self::stated`]): written under the table's lock, wherever a row
     /// comes or goes and at each pass of the sweep, and read under none.
@@ -255,11 +261,6 @@ struct Table {
     /// Numbers every session the table welcomed and never restarts: a
     /// session's number is its alone, whatever became of its gateway's row.
     sessions: u64,
-    /// What the sweep said last of each model whose block size of record
-    /// is not the standing document's: the document's size, then the
-    /// model's ([`Gateways::unlike_block_sizes`]). The same two say nothing
-    /// again.
-    unlike: FxHashMap<String, (u32, u32)>,
 }
 
 struct Row {
@@ -483,6 +484,7 @@ impl Gateways {
             table: Mutex::new(Table::default()),
             trees: None,
             sizes: None,
+            said: Mutex::default(),
             stated: AtomicU32::new(0),
             passes: watch::Sender::new(0),
         }
@@ -803,15 +805,15 @@ impl Gateways {
                     .with_snapshot(|world| world.front().set_hosts(hosts));
             }
         }
-        let unlike = self.unlike_block_sizes(&mut table);
-        // Said with the table's lock let go: no `Hello` waits for a line.
+        // The block sizes are read and said with the table's lock let go:
+        // no `Hello` waits for the read or for a line.
         drop(table);
-        for (model, spec, workers) in unlike {
+        for (model, spec, recorded) in self.unlike_block_sizes() {
             warn!(
                 %model,
                 spec_block_size = spec,
-                workers_block_size = workers,
-                "the policy spec counts a prompt's blocks by another size than this model's workers store them by: no block of the model's prompts matches a stored block until `view.block_size` is the workers' size"
+                recorded_block_size = recorded,
+                "the policy spec's `view.block_size` is not this model's block size of record, the widest that its workers stated: a prompt's blocks match no block that a worker stores by another size"
             );
         }
         let_go
@@ -820,18 +822,23 @@ impl Gateways {
     /// The models whose block size of record is not the standing
     /// document's, each with the document's size and its own, where the
     /// sweep has not said those two yet: what a pass of the leader's sweep
-    /// warns of, once a model. A request's blocks are counted by the
-    /// document's size and a worker's stored blocks by the model's, so no
-    /// block of such a model's prompts matches a stored one.
+    /// warns of, once a model. A model's size of record is the widest that
+    /// its workers stated, kept until the last of them leaves. A request's
+    /// blocks are counted by the document's size, so they match no block
+    /// that a worker stores by another.
     ///
     /// The same two sizes say nothing again. A size that moves on either
     /// side speaks again, and so does a model whose size left the tables
     /// and came back. A document that reads no block says nothing and lets
     /// go what the sweep said, so the next one that reads a block says its
-    /// sizes anew. A table that was handed no KV tables says nothing
-    /// ([`Self::reading`]). The pass reads the store's standing document
-    /// and the tables' sizes once each, under the table's lock.
-    fn unlike_block_sizes(&self, table: &mut Table) -> Vec<(String, u32, u32)> {
+    /// sizes anew. The document is read whole: where one profile of it
+    /// reads a block, a model whose own binding reads none is said too. A
+    /// table that was handed no KV tables says nothing ([`Self::reading`]).
+    ///
+    /// The pass takes no lock of the table. It reads the store's standing
+    /// document and the tables' sizes once each, then makes what it said
+    /// anew in one walk of those sizes, under the lock of that alone.
+    fn unlike_block_sizes(&self) -> Vec<(String, u32, u32)> {
         let Some(sizes) = self.sizes.as_ref() else {
             return Vec::new();
         };
@@ -840,19 +847,24 @@ impl Gateways {
             (!spec.reads_no_block()).then(|| spec.block_size())
         });
         let Some(spec) = spec else {
-            table.unlike.clear();
+            self.said.lock().clear();
             return Vec::new();
         };
         let of_record = sizes.block_sizes();
-        let named = |model: &String| of_record.iter().any(|(named, _)| named == model);
-        table.unlike.retain(|model, _| named(model));
+        let mut said = self.said.lock();
+        // What was said goes whole, and the walk keeps anew each model that
+        // differs now: one that left the tables, or whose size is the
+        // document's, is kept no more.
+        let before = std::mem::take(&mut *said);
         let mut unsaid = Vec::new();
-        for (model, workers) in of_record {
-            if workers == spec {
-                table.unlike.remove(&model);
-            } else if table.unlike.insert(model.clone(), (spec, workers)) != Some((spec, workers)) {
-                unsaid.push((model, spec, workers));
+        for (model, recorded) in of_record {
+            if recorded == spec {
+                continue;
             }
+            if before.get(&model) != Some(&(spec, recorded)) {
+                unsaid.push((model.clone(), spec, recorded));
+            }
+            said.insert(model, (spec, recorded));
         }
         unsaid
     }

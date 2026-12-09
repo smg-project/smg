@@ -1,4 +1,6 @@
-use std::{sync::Arc, time::Instant};
+use std::{io, sync::Arc, time::Instant};
+
+use parking_lot::Mutex;
 
 use super::{Gateways, GRACE, PATIENT};
 use crate::{
@@ -12,10 +14,44 @@ impl Gateways {
     /// What a pass of the sweep would say of unlike block sizes, in the
     /// models' order: the table keeps them as said.
     fn unlike(&self) -> Vec<(String, u32, u32)> {
-        let mut unsaid = self.unlike_block_sizes(&mut self.table.lock());
+        let mut unsaid = self.unlike_block_sizes();
         unsaid.sort();
         unsaid
     }
+}
+
+/// The lines a case's own subscriber wrote.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What two passes of `gateways`' sweep log on this thread, as text. A
+/// second subscriber stays registered beside the case's own: with one
+/// alone a line is on or off by the thread that reaches it first.
+fn swept_twice(gateways: &Gateways) -> String {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    for _ in 0..2 {
+        gateways.sweep(Instant::now());
+    }
+    let logged = lines.0.lock().clone();
+    String::from_utf8(logged).expect("the lines are text")
 }
 
 /// A store, the KV tables of its replica, and the table that reads them,
@@ -142,17 +178,31 @@ fn a_model_whose_block_size_left_is_said_again_at_its_return() {
     assert_eq!(gateways.unlike(), [said("wide", 16, 32)]);
 }
 
-/// The sweep of a replica that does not lead says no block size: the
-/// sizes are unsaid behind its pass. The sweep of the leader says them:
-/// nothing is left to say behind it. A table that was handed no KV tables
-/// says nothing.
+/// The sweep of a replica that does not lead writes no line of a block
+/// size in two passes, and the sizes are unsaid behind them. The sweep of
+/// the leader writes one warning in two passes, with the model and both
+/// sizes, and nothing is left to say behind them. A table that was handed
+/// no KV tables says nothing.
 #[test]
 fn the_leaders_sweep_alone_says_the_block_sizes() {
+    let line = "is not this model's block size of record";
     for leads in [false, true] {
         let (_elector, store, sizes, gateways) = reading(leads);
         stands(&store, "cache_aware", 1, 16);
         stores_by(&sizes, "wide", 32);
-        gateways.sweep(Instant::now());
+        let logged = swept_twice(&gateways);
+        assert_eq!(logged.matches(line).count(), usize::from(leads), "{logged}");
+        let named = "model=wide spec_block_size=16 recorded_block_size=32";
+        assert_eq!(
+            logged.matches(named).count(),
+            usize::from(leads),
+            "{logged}"
+        );
+        assert_eq!(
+            logged.matches(" WARN ").count(),
+            usize::from(leads),
+            "{logged}"
+        );
         let unsaid = gateways.unlike();
         assert_eq!(unsaid.is_empty(), leads, "the sweep said them: {leads}");
     }
