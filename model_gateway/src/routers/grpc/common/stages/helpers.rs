@@ -26,6 +26,7 @@ use super::pd_protocol::{DpPlacement, PdProtocol, PdRendezvous};
 use crate::{
     middleware::{RequestId, TenantRequestMeta},
     routers::{
+        common::placement,
         error,
         grpc::{
             backend_client::{connected_backend_client, BackendClient},
@@ -163,6 +164,11 @@ fn request_stamp_uuid(tenant_meta: Option<&TenantRequestMeta>) -> uuid::Uuid {
 pub(crate) enum IdStamp {
     /// Bare client `rid` outside PD: stable across attempts.
     Exact,
+    /// A bare client `rid` outside PD, in the second run of a request that
+    /// a queue put back. Every attempt of that run sends `{rid}-{uuid}`: the
+    /// first run's abort may still be on its way under the bare `rid`. The
+    /// answer names the bare `rid` ([`Self::answer_id`]).
+    Again { base_len: usize },
     /// `{base}-{uuid}` minted fresh per attempt (rid under PD,
     /// middleware-derived ids). The base is the first `base_len` bytes of
     /// the id each attempt leaves on the plan, so the stamp keeps no copy.
@@ -195,14 +201,15 @@ pub(crate) fn resolve_request_id_stamp(
     disaggregated: bool,
 ) -> (String, IdStamp) {
     if let Some(rid) = request_type.rid() {
-        return if disaggregated {
-            let stamp = IdStamp::Suffixed {
-                base_len: rid.len(),
-            };
-            (suffixed_id(rid, request_stamp_uuid(tenant_meta)), stamp)
+        let base_len = rid.len();
+        let stamp = if disaggregated {
+            IdStamp::Suffixed { base_len }
+        } else if placement::again() {
+            IdStamp::Again { base_len }
         } else {
-            (rid.to_string(), IdStamp::Exact)
+            return (rid.to_string(), IdStamp::Exact);
         };
+        return (suffixed_id(rid, request_stamp_uuid(tenant_meta)), stamp);
     }
     match middleware_request_id(tenant_meta) {
         Some(request_id) => (
@@ -318,12 +325,21 @@ fn plan_mismatch(what: &'static str) -> Response {
 }
 
 impl IdStamp {
+    /// The id that an answer names, of `id`, the plan's own: that id, but
+    /// under [`Self::Again`], whose suffix is for its worker alone.
+    pub(crate) fn answer_id<'a>(&self, id: &'a str) -> &'a str {
+        match self {
+            Self::Again { base_len } => suffixed_base(id, *base_len).unwrap_or(id),
+            _ => id,
+        }
+    }
+
     /// Re-mint the retained plan's engine id(s) for a retry attempt. A plan
     /// shape that doesn't match the stamp is a build-stage wiring bug: fail
     /// rather than re-dispatch the previous attempt's engine ids.
     pub(crate) fn restamp(&self, plan: &mut ExecutionPlan) -> Result<(), Response> {
         match self {
-            Self::Exact => Ok(()),
+            Self::Exact | Self::Again { .. } => Ok(()),
             Self::Suffixed { base_len } => match suffixed_base(plan.request_id(), *base_len) {
                 Some(base) => {
                     let id = suffixed_id(base, uuid::Uuid::now_v7());

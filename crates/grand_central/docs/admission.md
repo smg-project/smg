@@ -15,7 +15,7 @@ Every other row is not built, and this page still states that part as main has i
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
 | [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
 | [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
-| The same section, on preemption | Built in the engine: a queue's `preemptible` says how far an eviction reaches, and a request whose client received nothing is put back. An SMG gateway still answers 503. |
+| The same section, on preemption | Built in the engine and in an SMG gateway alone: a queue's `preemptible` says how far an eviction reaches, and a request whose client received nothing is put back. Under a controller it still reads 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here a gateway states no count of gateways, and takes the whole. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
@@ -1002,9 +1002,13 @@ Decision 57 gave the block these three parts.
   Its host's wait ends with the refusal `preempted`, with a hint of one second, and the host ends the stream with an error.
   The wait ends so too where the engine can file no ticket for a put-back.
 
-- **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
+- **An SMG gateway** puts back a request whose client has received nothing: it ends the call to the worker, keeps the client's connection, waits on the ticket in the request's route and places the request again.
+  Its client reads no refusal, and a stream's head is held until the stream's first chunk.
   It consents for a request's first placing call that places, under its handler's watch.
   A tool loop behind its first model call, and a request that it places again, are never put out.
+  Under `always` a stream that sent a chunk ends with the error event of its API, under the code `policy_preempted`.
+  Where the request cannot be put back, the gateway answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under that code.
+  That is a gateway under a controller, and a request that the engine could file no ticket.
 
 - The refusal is shed under a name of its own, `admission-preempted`, which joins the engine's kept names.
   A spec that names a host's own stage so is refused from then on.

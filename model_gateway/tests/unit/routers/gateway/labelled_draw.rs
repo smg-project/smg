@@ -5,7 +5,8 @@
 //! family that holds none takes no request. Every other draw keeps its
 //! pools' sizes. The plan is asked ahead of the labels, with a label in the
 //! document or none: a family none of whose requests a binding places takes
-//! no request of the model.
+//! no request of the model. A request that a queue put back is drawn the
+//! family of its first run.
 
 use std::collections::BTreeSet;
 
@@ -17,7 +18,8 @@ use super::*;
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
     routers::{
-        common::placement::tests::engine_on, factory::router_ids,
+        common::placement::{hold::in_two_runs, tests::engine_on},
+        factory::router_ids,
         grpc::backend_client::BasicWorkerBuilder,
     },
 };
@@ -460,4 +462,49 @@ fn a_family_another_binding_places_with_no_label_keeps_its_pools_sizes() {
         let families = BTreeSet::from_iter(families.iter().copied());
         assert_eq!(names, families, "{single} {gold:?}");
     }
+}
+
+/// A spec that places [`MODEL`]'s pairs and, behind them, its single
+/// requests, and lists no label.
+const SINGLE_AND_PAIR: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"},
+        "first":{"filter":["healthy"],"pick":"round-robin"},
+        "later":{"filter":["healthy"],"pick":"round-robin"}},
+    "bindings":[{"match":{"model":"m"},"plan":"pd-pair",
+            "profile":{"prefill":"first","decode":"later"}},
+        {"match":{"model":"m"},"profile":"p"}]}"#;
+
+/// A request that a queue of the policy spec put back is drawn the family
+/// of its first run at every draw of its second run: another family's
+/// pools do not fit the place it holds at the front of its queue. A first
+/// run is drawn by the weights, so requests differ in their families.
+/// Where its family lost its workers, the second run is drawn by the
+/// weights of the others.
+#[test]
+fn a_request_that_was_put_back_is_drawn_the_family_of_its_first_run() {
+    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    let regular = gateway(&[(http, false), (grpc, false)], Some(SINGLE_AND_PAIR));
+    let fleet = with_a_pair_family(regular, http, [&[false], &[false]]);
+    let draw = || {
+        let router = fleet.select_router_for_request(Some(MODEL));
+        router.expect("a router").router_type()
+    };
+    let again = || drawn_as(&fleet, Some(MODEL), "pair").0;
+    // The pair family, the heaviest, takes all 64 first runs once in 2^64
+    // plays.
+    let mut firsts = BTreeSet::new();
+    for _ in 0..64 {
+        let (first, second) = in_two_runs(draw, again);
+        assert_eq!(second, BTreeSet::from([first]));
+        firsts.insert(first);
+    }
+    assert!(firsts.len() > 1, "{firsts:?}");
+
+    let until_http = || while draw() != "http" {};
+    let ((), second) = in_two_runs(until_http, || {
+        let lost = fleet.worker_registry.remove_by_url("http://worker-0:8000");
+        assert!(lost.is_some(), "the HTTP family's one worker");
+        again()
+    });
+    assert_eq!(second, BTreeSet::from(["grpc", "pair"]));
 }

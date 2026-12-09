@@ -22,6 +22,7 @@ use std::cell::Cell;
 
 use axum::body::Body;
 use futures::FutureExt;
+use tokio::sync::Notify;
 
 use super::*;
 use crate::{
@@ -180,13 +181,13 @@ fn waits<F: Future + Unpin>(request: &mut F) -> bool {
 /// arrival is placed at its turn.
 async fn a_placed_request_is_put_out_ahead_of_its_first_byte(bed: Bed) {
     let sent = Cell::new(false);
-    let work = async {
+    let work = |()| async {
         let kept = sent_turn(&bed, Some("bulk")).await;
         let _kept = kept.expect("the load limit has room for the first request");
         sent.set(true);
         std::future::pending::<Response>().await
     };
-    let mut victim = Box::pin(watched(&bed.app.policy_registry, work));
+    let mut victim = Box::pin(watched(&bed.app.policy_registry, (), work));
     let said = || {
         assert!(waits(&mut victim), "the workers are silent");
         sent.get()
@@ -250,17 +251,17 @@ async fn a_pair_its_controller_names_is_put_out_ahead_of_its_first_byte() {
 /// out, and the arrival is placed behind that end.
 async fn a_request_whose_first_byte_went_ends_whole(bed: Bed) {
     let sent = Cell::new(false);
-    let (answer, answered) = oneshot::channel::<()>();
-    let work = async {
+    let answers = Notify::new();
+    let work = |()| async {
         let kept = sent_turn(&bed, Some("bulk")).await;
         let (_ctx, (_, guards)) = kept.expect("the load limit has room for the first request");
         assert!(committed(), "nobody put the request out ahead of its byte");
         sent.set(true);
-        answered.await.expect("the case answers the request");
+        answers.notified().await;
         guards.end().report(200, || true);
         Response::new(Body::empty())
     };
-    let mut first = Box::pin(watched(&bed.app.policy_registry, work));
+    let mut first = Box::pin(watched(&bed.app.policy_registry, (), work));
     let said = || {
         assert!(waits(&mut first), "the worker has not answered");
         sent.get()
@@ -288,7 +289,7 @@ async fn a_request_whose_first_byte_went_ends_whole(bed: Bed) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    answer.send(()).expect("the first request still runs");
+    answers.notify_one();
     let whole = tokio::time::timeout(WITHIN, first).await;
     let whole = whole.expect("the first request ends");
     assert_eq!(whole.status(), StatusCode::OK, "its worker's own answer");

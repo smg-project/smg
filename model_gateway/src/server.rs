@@ -260,10 +260,9 @@ fn generate(
     // argument and its binding both in the future axum boxes for every call.
     let model = body.model.clone();
     async move {
-        let route = state
-            .router
-            .route_generate(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let router = &state.router;
+        let route = |body| router.route_generate(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, body, route);
         cancel.guard(watched).await
     }
 }
@@ -282,10 +281,9 @@ fn v1_chat_completions(
     // binding in the future axum boxes for every call.
     let body = Arc::new(body);
     async move {
-        let route = state
-            .router
-            .route_chat(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let router = &state.router;
+        let route = |body| router.route_chat(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, body, route);
         cancel.guard(watched).await
     }
 }
@@ -300,10 +298,9 @@ fn v1_completions(
     // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
     async move {
-        let route = state
-            .router
-            .route_completion(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let router = &state.router;
+        let route = |body| router.route_completion(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, body, route);
         cancel.guard(watched).await
     }
 }
@@ -323,10 +320,9 @@ async fn rerank(
     ValidatedJson(body): ValidatedJson<RerankRequest>,
 ) -> Response {
     let model = body.model.clone();
-    let route = state
-        .router
-        .route_rerank(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_rerank(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -343,10 +339,10 @@ async fn v1_rerank(
 ) -> Response {
     let rerank_body: RerankRequest = body.into();
     let model = rerank_body.model.clone();
-    let route = state
-        .router
-        .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route =
+        |rerank_body| router.route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
+    let watched = placement::watched(&state.context.policy_registry, rerank_body, route);
     cancel.guard(watched).await
 }
 
@@ -391,10 +387,15 @@ fn v1_responses(
             });
             return cancel.guard(prewarm).await;
         }
-        let route = state
-            .router
-            .route_responses(Some(&headers), &tenant_meta, body, &model);
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let router = &state.router;
+        let route = |body| router.route_responses(Some(&headers), &tenant_meta, body, &model);
+        // A background response runs on behind its answer, at the gateway
+        // or at its worker, where a second run would start a second one:
+        // no queue's `can_preempt` puts such a request out.
+        if body.background == Some(true) {
+            return cancel.guard(route(body)).await;
+        }
+        let watched = placement::watched(&state.context.policy_registry, body, route);
         cancel.guard(watched).await
     }
 }
@@ -409,13 +410,11 @@ fn v1_interactions(
     // A plain fn, not an async fn, as in generate.
     let model_id = body.model.clone().or_else(|| body.agent.clone());
     async move {
-        let route = state.router.route_interactions(
-            Some(&headers),
-            &tenant_meta,
-            body,
-            model_id.as_deref(),
-        );
-        let watched = placement::watched(&state.context.policy_registry, route);
+        let router = &state.router;
+        let route = |body| {
+            router.route_interactions(Some(&headers), &tenant_meta, body, model_id.as_deref())
+        };
+        let watched = placement::watched(&state.context.policy_registry, body, route);
         cancel.guard(watched).await
     }
 }
@@ -428,10 +427,9 @@ async fn v1_decisions(
     ValidatedJson(body): ValidatedJson<DecisionsRequest>,
 ) -> Response {
     let model = body.model.clone();
-    let route = state
-        .router
-        .route_decisions(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_decisions(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -443,10 +441,9 @@ async fn v1_systemone(
     ValidatedJson(body): ValidatedJson<SystemOneRequest>,
 ) -> Response {
     let model = body.model.clone();
-    let route = state
-        .router
-        .route_systemone(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_systemone(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -458,10 +455,9 @@ async fn v1_embeddings(
     ValidatedJson(body): ValidatedJson<EmbeddingRequest>,
 ) -> Response {
     let model = body.model.clone();
-    let route = state
-        .router
-        .route_embeddings(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_embeddings(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -484,10 +480,9 @@ async fn v1_messages(
     // As for chat: the router layers below move this pointer, not the
     // parsed request.
     let body = Arc::new(body);
-    let route = state
-        .router
-        .route_messages(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_messages(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -502,11 +497,10 @@ async fn v1_messages_count_tokens(
     ValidatedJson(body): ValidatedJson<CountMessageTokensRequest>,
 ) -> Response {
     let model = body.model.clone();
+    let router = &state.router;
     let route =
-        state
-            .router
-            .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+        |body| router.route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -518,10 +512,9 @@ async fn v1_classify(
     ValidatedJson(body): ValidatedJson<ClassifyRequest>,
 ) -> Response {
     let model = body.model.clone();
-    let route = state
-        .router
-        .route_classify(Some(&headers), &tenant_meta, body, &model);
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |body| router.route_classify(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, body, route);
     cancel.guard(watched).await
 }
 
@@ -532,14 +525,17 @@ async fn v1_audio_transcriptions(
     cancel: middleware::scheduler::PreemptionGuard,
     AudioTranscriptionMultipart { request, audio }: AudioTranscriptionMultipart,
 ) -> Response {
-    let route = state.router.route_audio_transcriptions(
-        Some(&headers),
-        &tenant_meta,
-        &request,
-        audio,
-        &request.model,
-    );
-    let watched = placement::watched(&state.context.policy_registry, route);
+    let router = &state.router;
+    let route = |audio| {
+        router.route_audio_transcriptions(
+            Some(&headers),
+            &tenant_meta,
+            &request,
+            audio,
+            &request.model,
+        )
+    };
+    let watched = placement::watched(&state.context.policy_registry, audio, route);
     cancel.guard(watched).await
 }
 

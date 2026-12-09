@@ -13,13 +13,28 @@
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{
-    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+    borrow::Borrow,
+    fmt,
+    future::Future,
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use axum::{
-    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue},
+    body::{Body, Bytes},
+    http::{
+        header::{CONTENT_TYPE, RETRY_AFTER},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     response::Response,
+    BoxError,
 };
+use http_body::{Body as HttpBody, Frame};
 use rand::RngExt;
 // What the cases beside this file read of an answer.
 #[cfg(test)]
@@ -50,8 +65,8 @@ use tracing::{debug, warn};
 pub(crate) use super::place_request::stating;
 use crate::{
     middleware::{
-        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
-        ReportedRefusal,
+        messages_errors::messages_error_type, scheduler::HEADER_X_SMG_PREEMPTED,
+        shutdown_notice::shutting_down, sse_keepalive::names_event_stream, ReportedRefusal,
     },
     observability::{
         cache_trace,
@@ -65,6 +80,7 @@ use crate::{
         LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
         WorkerRole,
     },
+    rate_limit::{ReservationAttachment, SharedReservationHandle},
     routers::{
         common::{
             header_utils, overload,
@@ -78,6 +94,10 @@ use crate::{
             },
         },
         error,
+        http::stream_failure::{
+            error_event, note_sent, on_its_own_frame, responses_error_event, SentTail,
+            RESPONSES_ROUTE,
+        },
     },
 };
 
@@ -874,10 +894,12 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let request = &*request;
             // The list is read and the request placed where the keeper of the
             // answer takes both: handed on by a name of its own, each was
-            // copied once more. The keeper looks at a miss first: a ticket of
-            // the admission step is left for the route's hold there. A limit's
-            // refusal names its amount in the cell the request lends: the miss
-            // takes it while the request is at hand.
+            // copied once more. The list is read ahead of the engine's call by
+            // the order of the two arguments, which the language fixes. The
+            // keeper looks at a miss first: a ticket of the admission step is
+            // left for the route's hold there. A limit's refusal names its
+            // amount in the cell the request lends: the miss takes it while
+            // the request is at hand.
             placed_of::<COUNTED>(
                 policies,
                 model_id,
@@ -2148,26 +2170,70 @@ pub(crate) fn hold_full(retry_after: Option<NonZeroU16>) -> Response {
     spec_refusal(error::too_many_requests(HOLD_FULL_CODE, full), retry_after)
 }
 
-/// The client-visible code of [`preempted`]: an arrival of a band that the
-/// policy spec in force gives the right put the placed request out.
+/// The client-visible code of an eviction that a client is told of: a queue
+/// with `can_preempt` of the policy spec in force put the placed request
+/// out. A request whose client has received nothing is put back and runs
+/// again ([`watched`]), so the code reaches a client in two answers alone:
+/// the 503 of [`preempted`] and the error event of [`put_out_event`].
 pub(crate) const PREEMPTED_CODE: &str = "policy_preempted";
 
-/// The 503 for a placed request that an arrival put out ahead of the first
-/// byte of its answer ([`EngineRefusal::Preempted`]), with the engine's
-/// retry hint. It bears the header by which a client tells a preemption
-/// from an overload, as the priority scheduler's own 503 does.
+/// What an answer under [`PREEMPTED_CODE`] says.
+const PREEMPTED: &str = "A request of a higher priority band took this request's place";
+
+/// The 503 for a placed request that was put out ahead of the first byte of
+/// its answer and could not be put back ([`EngineRefusal::Preempted`]), with
+/// the engine's retry hint: the engine could file the request no ticket, or
+/// the gateway is under a controller's address. It bears the header by
+/// which a client tells a preemption from an overload, as the priority
+/// scheduler's own 503 does.
 pub(crate) fn preempted(retry_after: Option<NonZeroU16>) -> Response {
-    let put_out = "A request of a higher priority band took this request's place";
-    let mut refusal = error::service_unavailable(PREEMPTED_CODE, put_out);
+    let mut refusal = error::service_unavailable(PREEMPTED_CODE, PREEMPTED);
     let marked = HeaderValue::from_static("true");
     refusal.headers_mut().insert(HEADER_X_SMG_PREEMPTED, marked);
     spec_refusal(refusal, retry_after)
 }
 
+/// How the body of a stream ends whose request was put out behind its first
+/// frame, which a queue's `preemptible: always` allows: the body's error
+/// ([`Evictable`]). Of an event stream it keeps the last bytes sent: the
+/// edge's body wrapper, which knows the route, ends such a stream with
+/// [`put_out_event`]. A stream of another type is cut by the error, so that
+/// a part of a document is never taken for the whole.
+#[derive(Debug, thiserror::Error)]
+#[error("a queue of the policy spec put the request out")]
+struct PutOut(Option<SentTail>);
+
+/// The event that ends an event stream of `route` whose body ended with
+/// `cut`, where a [`PutOut`] stands behind `cut`: the error event of the
+/// route's API, typed there as a 503 is, on its own frame behind the last
+/// bytes sent. `None` for any other error, and for a stream of another type.
+pub(crate) fn put_out_event(route: &str, cut: &axum::Error) -> Option<Bytes> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(cut);
+    let tail = loop {
+        let inner = source?;
+        if let Some(PutOut(tail)) = inner.downcast_ref() {
+            break tail.as_ref()?;
+        }
+        source = inner.source();
+    };
+    let overloaded = StatusCode::SERVICE_UNAVAILABLE;
+    let types = (
+        messages_error_type(overloaded),
+        error::error_type_for_status(overloaded),
+    );
+    let event = if route == RESPONSES_ROUTE {
+        responses_error_event(PREEMPTED_CODE, PREEMPTED)
+    } else {
+        error_event(route, PREEMPTED, types, Some(PREEMPTED_CODE))
+    };
+    Some(on_its_own_frame(event, tail.as_slice()))
+}
+
 /// The answer for a request Grand Central refused by a typed word of its
 /// own ([`Unplaced::refusal`]), built here once for every route: a limit's
 /// 429, a full hold's 429, the shutdown's 503 where the admission step is
-/// closed, and the 503 of a placed request that an arrival put out.
+/// closed, and the 503 of a placed request that was put out and not put
+/// back.
 /// `None` for a word this gateway answers by no status of its
 /// own: its judge reads the pool's state, as for a shed it has no word of.
 /// `amount` is the amount that a limit's refusal names, as the request
@@ -2182,14 +2248,61 @@ fn refusal_answer(refusal: EngineRefusal, amount: Option<LimitAmount>) -> Option
     }
 }
 
+/// What a handler's watch lends its request's task ([`watched`]). A placing
+/// call outside a watch finds no cell: a task of the route's own, a body's
+/// stream behind its head, a session's set-up.
+#[derive(Default)]
+struct Watch {
+    /// No placing call of the request is listed from here on: one placed
+    /// ([`consenting`]), its route let the wait go ([`committed`],
+    /// [`answered`]), or its second run took the word it was put back with.
+    closed: std::cell::Cell<bool>,
+    /// The wait of the call that placed, where the engine listed the
+    /// request as one that a queue with `can_preempt` may put out.
+    wait: std::cell::Cell<Option<Preemptible>>,
+    /// The engine's word for the request that was put back, a ticket that
+    /// stands first in its own queue, until the first placing call of its
+    /// second run answers by it.
+    back: std::cell::Cell<Option<Unplaced>>,
+    /// The request was put back: its second run is under way ([`again`]).
+    again: std::cell::Cell<bool>,
+    /// The tenant's open reservation that the first run left ([`keep`]).
+    reserved: std::cell::Cell<Option<Arc<SharedReservationHandle>>>,
+    /// The router family of the request's first run ([`family`]).
+    family: std::cell::Cell<Option<usize>>,
+    /// Whether a second run can come: this gateway decides the request,
+    /// under no controller's address ([`keep`]).
+    own: std::cell::Cell<bool>,
+}
+
+impl Drop for Watch {
+    /// A reservation that neither a second run nor a stream's body took
+    /// ends here, as an open one that is given up ends.
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reserved.take() {
+            drop(ReservationAttachment::new(reservation));
+        }
+    }
+}
+
 tokio::task_local! {
-    /// What a handler's watch lends its request's task ([`watched`]):
-    /// whether a placing call of the request has placed or its route let
-    /// the wait go ([`committed`]), and that call's wait where the engine
-    /// listed the request as one an arrival may put out ([`consenting`]). A
-    /// placing call outside a watch finds no cell: a task of the route's
-    /// own, a body's stream behind its head, a session's set-up.
-    static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+    /// The cell of the calling task's watch.
+    static PUT_OUT: Watch;
+}
+
+/// Whether a handler of this process ever ran its route under a watch
+/// ([`watched`]). Until one does no task carries a cell, and a question to
+/// the calling task's watch is this one load ([`watch`]): the gateway of a
+/// spec whose queues evict nothing pays no more for it.
+static WATCHES: AtomicBool = AtomicBool::new(false);
+
+/// The calling task's watch, asked `ask`. `None` outside a watch.
+#[inline]
+fn watch<R>(ask: impl FnOnce(&Watch) -> R) -> Option<R> {
+    if !WATCHES.load(Ordering::Relaxed) {
+        return None;
+    }
+    PUT_OUT.try_with(ask).ok()
 }
 
 /// `placing`, one placing call of the gateway's engine on the calling
@@ -2197,119 +2310,383 @@ tokio::task_local! {
 /// its handler's watch ([`watched`]). The engine's entry takes the call as
 /// the host's consent, and the watch is left the wait where the engine
 /// listed the request. One call of a watch is listed, the request's first
-/// that places. A later one follows work that a client's next ask would
-/// run again: a tool loop's next model call, a retry on another worker.
+/// that places. A later one follows work that a second run would repeat: a
+/// tool loop's next model call, a retry on another worker.
+///
+/// The first placing call of a request that was put back asks the engine
+/// nothing. Its answer is the engine's word for the put-back, a ticket
+/// that stands first in the request's own queue: the route's hold keeps it
+/// and waits for its turn, as for any ticket ([`RequestHold`]). No call of
+/// that second run is listed: a request is put back once.
+///
 /// Outside a watch the call is `placing` alone: nobody would hear the
-/// request being put out, so it is never listed. Under a spec that gives
-/// no band the right it is `placing` behind one load
+/// request being put out, so it is never listed. Under a spec whose queues
+/// evict nothing it is `placing` behind one load
 /// ([`InProcess::can_preempt`]).
 #[inline(always)]
 fn consenting<'a>(
     engine: &'static InProcess,
     placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
 ) -> Result<Placement<'a>, Unplaced> {
-    if !engine.can_preempt() || PUT_OUT.try_with(|(closed, _)| closed.get()).unwrap_or(true) {
+    if !engine.can_preempt() || PUT_OUT.try_with(|watch| watch.closed.get()).unwrap_or(true) {
         return placing();
+    }
+    if let Some(back) = taken_back() {
+        return Err(back);
     }
     let (placed, wait) = engine.preemptible(placing);
     // The watch closes behind the call that placed, and keeps its wait.
     PUT_OUT
-        .try_with(|(closed, kept)| {
-            closed.set(placed.is_ok());
-            kept.set(wait);
+        .try_with(|watch| {
+            watch.closed.set(placed.is_ok());
+            watch.wait.set(wait);
         })
         .unwrap_or_default();
     placed
 }
 
-/// A route's `work` under the watch for its request being put out: what a
-/// handler runs its route under. A band of the policy spec in force may
-/// have the right to put a placed request of a lower band out, ahead of
-/// the first byte of its answer (`can_preempt`). The watch answers such a
-/// request by [`preempted`] and ends its work there: the call to its
-/// worker ends, and the placement with it, whose end hands the request's
-/// room on. An answer whose head comes first bears the request's wait to
-/// the edge's body wrapper ([`BodyDuties::placed`]): put out behind its
-/// head, the body ends with no frame, as a stream that the priority
-/// scheduler preempts does.
+/// The engine's word for the calling task's request that was put back,
+/// taken once: the watch closes behind it. Out of line and with no part of
+/// a placing call in it, so that [`consenting`] is built as it was built
+/// without the word.
+#[inline(never)]
+fn taken_back() -> Option<Unplaced> {
+    let back = PUT_OUT.try_with(|watch| watch.back.take().inspect(|_| watch.closed.set(true)));
+    back.ok().flatten()
+}
+
+/// A route's work under the watch for its request being put out: what a
+/// handler runs `route` under, on the request's `body`. A queue of the
+/// policy spec in force may put a placed request of a lower queue out
+/// (`can_preempt`), where that queue's `preemptible` allows it.
 ///
-/// A gateway that started no engine is handed `work` itself, behind one
-/// test. So is one whose spec gives no band the right, behind one load
-/// more ([`InProcess::can_preempt`]): no cell is lent there.
-pub(crate) fn watched(
+/// A request whose client has received nothing is put back. The watch ends
+/// the route's work there: the call to its worker ends, and the placement
+/// with it, whose end hands the request's room on. The engine filed the
+/// request a ticket, first in its own queue, and the watch runs `route`
+/// again on the copy of `body` it kept. That run's first placing call is
+/// answered the ticket ([`consenting`]), so its route waits for the turn
+/// and asks again, as for any held request: the client waits on and is
+/// answered by that run. The wait lives until then: dropped ahead of the
+/// turn's taking, it gives the ticket up. The copy goes where a placing
+/// call placed the request and the engine listed it nowhere, and where the
+/// answer leaves.
+///
+/// The second run is the route's whole work again, so each act of a route
+/// ahead of its commit point is one of two kinds. It is safe to repeat: it
+/// leaves nothing behind where its run is dropped. Or the watch carries it
+/// across: the tenant's reservation ([`keep`]), the id that names the
+/// request to its worker ([`again`]) and its router family ([`family`]). A
+/// route says its commit point ahead of its first act that is neither
+/// ([`committed`]), and a whole answer is past it ([`answered`]).
+///
+/// The client has received nothing until its answer's first frame, so a
+/// stream's head is held until then and the engine is told the first byte
+/// there ([`headed`]). Behind that frame the answer's body keeps the wait
+/// ([`Evictable`]): under `preemptible: always` the stream may still be put
+/// out, and then ends with an error.
+///
+/// A request that cannot be put back is answered [`preempted`]: one that
+/// the engine could file no ticket, and every request of a gateway under a
+/// controller's address. There no copy is kept and no head is held.
+///
+/// A gateway that started no engine runs `route` itself, behind one test.
+/// So does one whose spec lets no queue evict, behind one load more
+/// ([`InProcess::can_preempt`]): no cell is lent and no body is copied.
+/// The watch of any other request stands in an allocation of its own, so
+/// that a handler's future holds its request once.
+pub(crate) fn watched<B: Clone, W: Future<Output = Response>>(
     policies: &PolicyRegistry,
-    work: impl Future<Output = Response>,
+    body: B,
+    route: impl Fn(B) -> W,
 ) -> impl Future<Output = Response> {
-    use std::{cell::Cell, task::Poll};
+    use std::task::Poll;
 
     use futures_util::future::Either;
 
-    if !policies.engine().is_some_and(InProcess::can_preempt) {
-        return Either::Left(work);
-    }
-    let watch = async move {
-        let mut work = std::pin::pin!(work);
-        let race = std::future::poll_fn(|cx| {
-            let polled = work.as_mut().poll(cx);
-            // The wait that a placing call left, read out of its cell.
-            let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
-            let put_out = match &wait {
-                Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
-                None => Poll::Pending,
-            };
-            match (put_out, polled) {
-                // Put out ahead of its first byte, whatever the work ended
-                // with: the watch ends here and its work with it. The call
-                // to the worker ends there, and the placement's end hands
-                // the request's room on.
-                (Poll::Ready(put_out), _) => {
-                    let word = put_out.refusal();
-                    let answer = word.and_then(|word| refusal_answer(word, None));
-                    Poll::Ready(answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN))))
-                }
-                // The answer's head: its body keeps the wait from here on.
-                (Poll::Pending, Poll::Ready(mut response)) => {
-                    if let Some(wait) = wait {
-                        BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
-                    }
-                    Poll::Ready(response)
-                }
-                // The wait stays in its cell for the watch's next poll.
-                (Poll::Pending, Poll::Pending) => {
-                    PUT_OUT
-                        .try_with(|(_, kept)| kept.set(wait))
-                        .unwrap_or_default();
-                    Poll::Pending
-                }
-            }
-        });
-        race.await
+    let Some(engine) = policies.engine().filter(|engine| engine.can_preempt()) else {
+        return Either::Left(route(body));
     };
-    Either::Right(PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch))
+    if !WATCHES.load(Ordering::Relaxed) {
+        WATCHES.store(true, Ordering::Relaxed);
+    }
+    let own = policies.controller().is_none();
+    let mut kept = own.then(|| body.clone());
+    let first = route(body);
+    let watch = async move {
+        let (wait, word) = {
+            let mut work = std::pin::pin!(first);
+            let raced = std::future::poll_fn(|cx| {
+                let polled = work.as_mut().poll(cx);
+                // The wait that a placing call left, read out of its cell.
+                let read = PUT_OUT.try_with(|watch| (watch.closed.get(), watch.wait.take()));
+                let (closed, wait) = read.unwrap_or((true, None));
+                let put_out = match (&polled, &wait) {
+                    (Poll::Pending, Some(wait)) => std::pin::pin!(wait.preempted()).poll(cx),
+                    // An answer in hand is past this race ([`headed`]).
+                    _ => Poll::Pending,
+                };
+                match (polled, put_out) {
+                    (Poll::Ready(response), _) => Poll::Ready(Ok((response, wait))),
+                    (_, put_out) => {
+                        // Placed and listed nowhere: nothing puts the
+                        // request out from here, and its copy goes.
+                        if closed && wait.is_none() {
+                            kept = None;
+                        }
+                        // The wait rests in its cell: for the next poll, or
+                        // while the work that was put out ends ([`keep`]).
+                        PUT_OUT
+                            .try_with(|watch| watch.wait.set(wait))
+                            .unwrap_or_default();
+                        put_out.map(Err)
+                    }
+                }
+            });
+            match raced.await {
+                Ok((response, None)) => return response,
+                Ok((response, Some(wait))) => match headed(response, wait, own).await {
+                    Ok(response) => return response,
+                    Err((wait, word)) => (Some(wait), word),
+                },
+                Err(word) => (None, word),
+            }
+        };
+        // The first run ended with its block: the call to its worker ended
+        // there, and the end of its placement handed the request's room on.
+        // Its wait lives on beside the second run: dropped ahead of the
+        // turn's taking, it gives the ticket up.
+        let rested = || PUT_OUT.try_with(|watch| watch.wait.take()).ok().flatten();
+        let mut wait = wait.or_else(rested);
+        let Some(body) = kept.filter(|_| matches!(word, Unplaced::Held(_))) else {
+            let answer = word.refusal().and_then(|word| refusal_answer(word, None));
+            return answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
+        };
+        // Open for the second run's first placing call ([`consenting`]).
+        PUT_OUT
+            .try_with(|watch| {
+                watch.closed.set(false);
+                watch.back.set(Some(word));
+                watch.again.set(true);
+            })
+            .unwrap_or_default();
+        let mut second = std::pin::pin!(route(body));
+        std::future::poll_fn(|cx| {
+            // A spec that lets no queue evict any more answers this run's
+            // placing call itself ([`consenting`]). The word is given up
+            // there with the wait, whose end gives the ticket up, and the
+            // request asks as a new arrival.
+            let given_up = |watch: &Watch| watch.back.take().inspect(|_| watch.closed.set(true));
+            if !engine.can_preempt() && PUT_OUT.try_with(given_up).is_ok_and(|back| back.is_some())
+            {
+                drop(wait.take());
+            }
+            second.as_mut().poll(cx)
+        })
+        .await
+    };
+    let lent = Watch::default();
+    lent.own.set(own);
+    Either::Right(Box::pin(PUT_OUT.scope(lent, watch)))
 }
 
-/// The calling task's request comes to work that no later ask of its client
-/// takes back: a tool loop's first tool, a pair's drain that runs on behind
-/// the answer. Its watch's wait is told the first byte there
-/// ([`Preemptible::first_byte`]) and let go, and no placing call of the
-/// request is listed from here on. `false` where an arrival put the request
-/// out first: the caller ends its work ahead of that act, and the watch
-/// answers [`preempted`]. `true` for every other request, and outside a
-/// watch. A route whose work runs on behind its answer says so ahead of its
-/// first placing call and is never listed: a background response.
+/// The answer of a request whose wait stands, sent on from where its client
+/// receives the first bytes: the engine is told the first byte there. Where
+/// `hold` says so, a stream's head waits here for its body's first frame,
+/// and goes out over a body that sends that frame first and keeps the wait
+/// ([`Evictable`]). A whole answer goes at once. `Err` where a queue put
+/// the request out first, with the wait and the engine's word that it ended
+/// with: the answer is dropped here, which ends the call to its worker.
+async fn headed(
+    response: Response,
+    wait: Preemptible,
+    hold: bool,
+) -> Result<Response, (Preemptible, Unplaced)> {
+    use std::task::Poll;
+
+    // A whole answer goes, and the wait with it: the request is answered
+    // in full, so it is past its commit point, whatever a queue did.
+    if response.body().size_hint().exact().is_some() {
+        return Ok(response);
+    }
+    let (head, mut rest) = response.into_parts();
+    let mut first = None;
+    if hold {
+        let frame = std::future::poll_fn(|cx| {
+            if let Poll::Ready(word) = std::pin::pin!(wait.preempted()).poll(cx) {
+                return Poll::Ready(Err(word));
+            }
+            Pin::new(&mut rest).poll_frame(cx).map(Ok)
+        });
+        match frame.await {
+            Ok(frame) => first = Some(frame),
+            Err(word) => return Err((wait, word)),
+        }
+    }
+    if !wait.first_byte() {
+        drop((first, rest));
+        let word = wait.preempted().await;
+        return Err((wait, word));
+    }
+    let Some(first) = first else {
+        return Ok(Response::from_parts(head, rest));
+    };
+    let content_type = head.headers.get(CONTENT_TYPE);
+    let events = content_type
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(names_event_stream)
+        .then(SentTail::default);
+    let (first, wait) = (Some(first), Some(wait));
+    // The reservation that the watch held for a second run rides in the
+    // body from here, as a stream's reservation does.
+    let reserved = PUT_OUT.try_with(|watch| watch.reserved.take());
+    let _reservation = reserved.ok().flatten().map(ReservationAttachment::new);
+    let body = Evictable {
+        first,
+        rest,
+        wait,
+        events,
+        _reservation,
+    };
+    Ok(Response::from_parts(head, Body::new(body)))
+}
+
+/// The body of a stream whose head the watch held for its first frame: that
+/// frame, then the rest, beside the request's wait. Under `preemptible:
+/// always` a queue may still put the request out. The worker's stream then
+/// goes at the body's next poll, whatever frames stand ready, which ends
+/// the call to the worker, and the end of its placement hands the request's
+/// room on. The body ends there with [`PutOut`].
+struct Evictable {
+    /// The first frame, or the stream's end, read ahead of the head.
+    first: Option<Option<Result<Frame<Bytes>, axum::Error>>>,
+    rest: Body,
+    /// The request's wait, until a queue puts the request out.
+    wait: Option<Preemptible>,
+    /// The last bytes sent of an event stream. `None` for any other stream.
+    events: Option<SentTail>,
+    /// The tenant's reservation that the watch held ahead of the first
+    /// frame ([`keep`]): it ends with the body.
+    _reservation: Option<ReservationAttachment>,
+}
+
+impl HttpBody for Evictable {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        use std::task::Poll;
+
+        let this = self.get_mut();
+        let frame = match this.first.take() {
+            Some(first) => first,
+            None => {
+                // Behind the first frame the wait is asked at every poll:
+                // put out, the stream ends here, whatever stands ready.
+                let asked = this.wait.as_ref();
+                if asked.is_some_and(|wait| std::pin::pin!(wait.preempted()).poll(cx).is_ready()) {
+                    (this.wait, this.rest) = (None, Body::empty());
+                    return Poll::Ready(Some(Err(PutOut(this.events.take()).into())));
+                }
+                std::task::ready!(Pin::new(&mut this.rest).poll_frame(cx))
+            }
+        };
+        let sent = frame.as_ref().and_then(|frame| frame.as_ref().ok());
+        if let (Some(tail), Some(data)) = (&mut this.events, sent.and_then(Frame::data_ref)) {
+            note_sent(tail, data);
+        }
+        // A failure of the worker's stream goes on as it came.
+        Poll::Ready(frame.map(|frame| frame.map_err(axum::Error::into_inner)))
+    }
+}
+
+/// The calling task's request comes to work that a second run must not
+/// repeat, ahead of its answer: a tool loop's first tool, a pair's drain
+/// that runs on behind the answer. Its watch's wait is told the first
+/// byte there ([`Preemptible::first_byte`]) and let go, and no placing call
+/// of the request is listed from here on: the request keeps its place,
+/// whatever its queue's `preemptible` says. `false` where a queue put the
+/// request out first: the wait stays for the watch, which ends the route's
+/// work there and puts the request back ([`watched`]), so the caller waits
+/// for good. `true` for every other request, and outside a watch.
+#[inline]
 pub(crate) fn committed() -> bool {
-    let told = PUT_OUT.try_with(|(closed, kept)| {
-        let wait = kept.take();
+    let told = watch(|watch| {
+        let wait = watch.wait.take();
         let goes = wait.as_ref().is_none_or(Preemptible::first_byte);
         if goes {
-            closed.set(true);
+            watch.closed.set(true);
         } else {
-            // The wait stays for the watch, which answers by it.
-            kept.set(wait);
+            // The wait stays for the watch, which ends this work by it.
+            watch.wait.set(wait);
         }
         goes
     });
     told.unwrap_or(true)
+}
+
+/// The calling task's request holds its answer in full: nothing puts it
+/// back from here, whatever a queue did. A route says so ahead of what a
+/// second run must not repeat behind a whole answer: the settle or close
+/// of its tenant's reservation, the store of its response. Its watch's
+/// wait is let go: a request that nobody put out leaves the engine's list,
+/// and one that a queue put out first gives its ticket up.
+#[inline]
+pub(crate) fn answered() {
+    watch(|watch| {
+        drop(watch.wait.take());
+        watch.closed.set(true);
+    });
+}
+
+/// Whether the calling task's request was put back and runs again. A second
+/// run names its request to its worker by an id of its own: the end of the
+/// first run's call may still be on its way there.
+pub(crate) fn again() -> bool {
+    watch(|watch| watch.again.get()).unwrap_or(false)
+}
+
+/// Leaves `reservation`, a tenant's open reservation of the calling task's
+/// request, with the request's watch, where its wait stands and a second
+/// run can come: a queue may yet put the request back, and that run goes
+/// on under the same reservation ([`second_run_reservation`]). `Some`
+/// anywhere else, under a controller's address too: the reservation, for
+/// its caller to end as it would, or one that the watch held before.
+pub(crate) fn keep(
+    reservation: Arc<SharedReservationHandle>,
+) -> Option<Arc<SharedReservationHandle>> {
+    let mut reservation = Some(reservation);
+    watch(|watch| {
+        let wait = watch.wait.take();
+        if wait.is_some() && watch.own.get() {
+            reservation = watch.reserved.replace(reservation.take());
+        }
+        watch.wait.set(wait);
+    });
+    reservation
+}
+
+/// What the second run of the calling task's request reserves under: `None`
+/// for a first run, and outside a watch. `Some` holds the open reservation
+/// that its first run left ([`keep`]), where it left one.
+pub(crate) fn second_run_reservation() -> Option<Option<Arc<SharedReservationHandle>>> {
+    watch(|watch| watch.again.get().then(|| watch.reserved.take())).flatten()
+}
+
+/// The router family of the calling task's request under a watch: `drawn`
+/// for its first run, and the same family for its second. The engine filed
+/// the ticket of a request that was put back by that family's pools.
+pub(crate) fn family(drawn: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    let kept = watch(|watch| {
+        if !watch.again.get() {
+            watch.family.set(drawn());
+        }
+        watch.family.get()
+    });
+    kept.flatten()
 }
 
 /// The client-visible code of [`decision_failed`].

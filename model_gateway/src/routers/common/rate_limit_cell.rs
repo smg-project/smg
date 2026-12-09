@@ -18,6 +18,7 @@ use crate::{
         rejection_response, RateLimitManager, Reservation, ReservationAttachment, ReserveRequest,
         SharedReservationHandle, UsageSettlement,
     },
+    routers::common::placement,
 };
 
 /// Outcome of the first reserve attempt for one logical request, cached so
@@ -88,8 +89,20 @@ impl RateLimitCell {
         model_id: &str,
         estimated_input_tokens: u32,
     ) -> Result<(), Response> {
+        // A request that a queue of the policy spec put back goes on under
+        // the reservation of its first run: one charge, settled once. Where
+        // that run left none, the end of its reservation may still be on
+        // its way to the backend, and this one bears a charge id of its own.
+        let request_charge_id = match placement::second_run_reservation() {
+            Some(Some(reservation)) => {
+                self.set(RateLimitOutcome::Admitted(reservation));
+                return Ok(());
+            }
+            Some(None) => uuid::Uuid::now_v7(),
+            None => tenant_meta.request_charge_id,
+        };
         let request = ReserveRequest {
-            request_charge_id: tenant_meta.request_charge_id,
+            request_charge_id,
             tenant_key: tenant_meta.tenant_key.clone(),
             model_id: Some(model_id),
             estimated_input_tokens,
@@ -111,7 +124,17 @@ impl RateLimitCell {
     /// handed off resolution responsibility so `Drop` doesn't race the
     /// attachment's own, correctly-timed resolution. No-op (returns `None`)
     /// if nothing was ever reserved or the request was denied.
+    ///
+    /// `None` too for a stream whose request a queue of the policy spec may
+    /// yet put back: its reservation rests with the request's watch
+    /// ([`placement::keep`]), for a second run or for the body behind its
+    /// first frame.
     pub(crate) fn take_for_streaming_handoff(&self) -> Option<Arc<SharedReservationHandle>> {
+        self.hand_off().and_then(placement::keep)
+    }
+
+    /// The admitted handle, with this cell marked as having handed off.
+    fn hand_off(&self) -> Option<Arc<SharedReservationHandle>> {
         match self.peek() {
             Some(RateLimitOutcome::Admitted(handle)) => {
                 self.handed_off.store(true, Ordering::Release);
@@ -121,14 +144,15 @@ impl RateLimitCell {
         }
     }
 
-    /// [`Self::take_for_streaming_handoff`] on the request's cell, if it has
-    /// one (only a unit test's context has none). A handle comes back only
-    /// when tenant rate limiting admitted the request: the gRPC streaming
-    /// processor settles it with real usage on success, and the safety net
-    /// it hands the response body (`ReservationAttachment`'s `Drop`)
-    /// abandons it on an early disconnect or error.
+    /// The handed-off handle of the request's cell, if it has one (only a
+    /// unit test's context has none). A handle comes back only when tenant
+    /// rate limiting admitted the request: the gRPC streaming processor
+    /// settles it with real usage on success, and the safety net it hands
+    /// the response body (`ReservationAttachment`'s `Drop`) abandons it on
+    /// an early disconnect or error. Both hold it whatever the request's
+    /// watch says.
     pub(crate) fn stream_reservation(cell: Option<&Self>) -> Option<Arc<SharedReservationHandle>> {
-        cell.and_then(Self::take_for_streaming_handoff)
+        cell.and_then(Self::hand_off)
     }
 
     /// Settle a buffered success's reservation with the engine's counts, if
@@ -138,6 +162,9 @@ impl RateLimitCell {
     /// a no-op once the handle is resolved.
     pub(crate) async fn settle(&self, usage: UsageSettlement) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
+            // The request holds its answer in full: no queue of the policy
+            // spec puts it back from here, so no second run settles again.
+            placement::answered();
             handle.settle_success(usage).await;
         }
     }
@@ -151,6 +178,8 @@ impl RateLimitCell {
     /// handle wins.
     pub(crate) async fn close_unsettled(&self) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
+            // Its answer stands too, as in [`Self::settle`].
+            placement::answered();
             handle.close_reserved_only().await;
         }
     }
@@ -162,6 +191,11 @@ impl Drop for RateLimitCell {
             return;
         }
         if let Some(RateLimitOutcome::Admitted(handle)) = self.outcome.get_mut().take() {
+            // A request that a queue of the policy spec may yet put back
+            // leaves its reservation with its watch, for its second run.
+            let Some(handle) = placement::keep(handle) else {
+                return;
+            };
             // `SharedReservationHandle::abandon_if_open` is private to the
             // rate_limit module; going through the public `ReservationAttachment`
             // RAII wrapper (construct then immediately drop) triggers the

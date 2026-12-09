@@ -2211,9 +2211,9 @@ impl PDRouter {
                 // The drain runs on behind this point, so a queue's
                 // `can_preempt` puts the pair out no more from here. A pair
                 // put out ahead of it ends with its drain: the handler's
-                // watch answers.
+                // watch ends this dispatch here and puts the pair back.
                 if !placement::committed() {
-                    return placement::preempted(None);
+                    return std::future::pending().await;
                 }
                 // Both response heads succeeded. Keep draining after a client
                 // disconnect, preserving the upstream KV-transfer behavior.

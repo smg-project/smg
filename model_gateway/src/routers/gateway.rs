@@ -60,6 +60,7 @@ use crate::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
             pair_index::PdWire,
+            placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -420,6 +421,10 @@ impl Gateway {
     /// A kind that a second binding places with no label keeps its pools'
     /// sizes beside the labelled one, and takes the model's every request
     /// where the labelled families hold no labelled worker.
+    ///
+    /// A request under a watch ([`placement::watched`]) is drawn its family
+    /// here. Put back, it keeps that family: another family's pools do not
+    /// fit the place it holds at the front of its queue.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,
@@ -505,11 +510,26 @@ impl Gateway {
             unheard[kind] = asked.is_none();
             *weight = asked.unwrap_or(*weight);
         }
-        if labelled.iter().all(|weight| *weight == 0) {
+        let weights = if labelled.iter().all(|weight| *weight == 0) {
             placed
         } else {
             labelled
-        }
+        };
+        // A request that a queue of the policy spec put back keeps the
+        // family of its first run while that family has weight. The first
+        // run's family is drawn here, and weighs alone.
+        let drawn = || {
+            let router = self.pick_router_by_weights(&weights)?;
+            let mounted = self.family_routers.load();
+            let same = |family: &Arc<dyn RouterTrait>| Arc::ptr_eq(family, &router);
+            mounted
+                .iter()
+                .position(|family| family.as_ref().is_some_and(same))
+        };
+        let kept = placement::family(drawn).filter(|kept| weights[*kept] > 0);
+        kept.map_or(weights, |kept| {
+            std::array::from_fn(|family| usize::from(family == kept))
+        })
     }
 
     /// One router drawn with probability proportional to its family's

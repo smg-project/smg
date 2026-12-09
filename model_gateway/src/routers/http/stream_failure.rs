@@ -233,54 +233,84 @@ impl RelaySource {
         );
     }
 
-    /// The SSE event that ends a response `cut` by the worker, in the shape
-    /// of the route's API. An OpenAI-style stream (Chat Completions,
-    /// Completions, generate, Responses) gets the error event the gRPC path
-    /// writes for a stream the worker failed, typed `stream_error`, under the
-    /// request timeout's code when that is what cut the body, then `[DONE]`;
-    /// a Messages stream gets the API's own `error` event, typed
-    /// `api_error` as the gRPC path types a worker's failure there, and no
-    /// `[DONE]`, which the protocol does not have.
+    /// The SSE event that ends a response `cut` by the worker
+    /// ([`error_event`]): typed `stream_error` on an OpenAI-style stream,
+    /// under the request timeout's code when that is what cut the body, and
+    /// `api_error` on a Messages stream, as the gRPC path types a worker's
+    /// failure on each.
     pub(crate) fn error_event(&self, cut: &UpstreamCut) -> Bytes {
         let message = format!("Stream error: {}", cut.cause);
-        if self.route == MESSAGES_ROUTE {
-            // The Messages API's error body: `{"type": "error", "error":
-            // {"type", "message"}}`, the shape of the protocol's error event.
-            let event = json!({
-                "type": "error",
-                "error": {"type": MESSAGES_API_ERROR_TYPE, "message": message},
-            });
-            Bytes::from(format!("event: error\ndata: {event}\n\n"))
-        } else {
-            let mut error = json!({"message": message, "type": STREAM_ERROR_TYPE});
-            if let Some(code) = cut.code {
-                error["code"] = json!(code);
-            }
-            let event = json!({"error": error});
-            Bytes::from(format!("data: {event}\n\ndata: [DONE]\n\n"))
-        }
+        let types = (MESSAGES_API_ERROR_TYPE, STREAM_ERROR_TYPE);
+        error_event(self.route, &message, types, cut.code)
     }
 
-    /// [`Self::error_event`] written on its own frame: when `sent_tail` (the
-    /// last bytes relayed, kept by [`note_sent`]) does not stand on a frame
-    /// boundary, a blank line opens one first, so a cut inside a frame
-    /// leaves the partial line as it is and the event parses on its own.
-    /// The regular relay and the disaggregated router's decode relay end a
-    /// cut SSE body with it.
+    /// [`Self::error_event`] written on its own frame behind `sent_tail`
+    /// ([`on_its_own_frame`]). The regular relay and the disaggregated
+    /// router's decode relay end a cut SSE body with it.
     pub(crate) fn error_event_on_its_own_frame(
         &self,
         cut: &UpstreamCut,
         sent_tail: &[u8],
     ) -> Bytes {
-        let event = self.error_event(cut);
-        if on_frame_boundary(sent_tail) {
-            return event;
-        }
-        let mut framed = Vec::with_capacity(event.len() + 2);
-        framed.extend_from_slice(b"\n\n");
-        framed.extend_from_slice(&event);
-        Bytes::from(framed)
+        on_its_own_frame(self.error_event(cut), sent_tail)
     }
+}
+
+/// The SSE event that ends a stream of `route` with an error, in the shape
+/// of the route's API. An OpenAI-style stream (Chat Completions,
+/// Completions, generate, Responses) gets the error event the gRPC path
+/// writes for a stream the worker failed, then `[DONE]`; a Messages stream
+/// gets the API's own `error` event and no `[DONE]`, which the protocol
+/// does not have. `types` are the event's `error.type`: on a Messages
+/// stream, then on an OpenAI-style one. `code` is named on an OpenAI-style
+/// stream alone: the Messages API's event has no field for it.
+pub(crate) fn error_event(
+    route: &str,
+    message: &str,
+    types: (&str, &str),
+    code: Option<&str>,
+) -> Bytes {
+    if route == MESSAGES_ROUTE {
+        // The Messages API's error body: `{"type": "error", "error":
+        // {"type", "message"}}`, the shape of the protocol's error event.
+        let event = json!({
+            "type": "error",
+            "error": {"type": types.0, "message": message},
+        });
+        Bytes::from(format!("event: error\ndata: {event}\n\n"))
+    } else {
+        let mut error = json!({"message": message, "type": types.1});
+        if let Some(code) = code {
+            error["code"] = json!(code);
+        }
+        let event = json!({"error": error});
+        Bytes::from(format!("data: {event}\n\ndata: [DONE]\n\n"))
+    }
+}
+
+/// The route of the Responses API.
+pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
+
+/// The Responses API's own `error` event, which ends a stream of that API:
+/// no `[DONE]` follows, which the protocol does not have. It bears no
+/// `sequence_number`: the gateway counts no event of a stream it relays.
+pub(crate) fn responses_error_event(code: &str, message: &str) -> Bytes {
+    let event = json!({"type": "error", "code": code, "message": message, "param": null});
+    Bytes::from(format!("event: error\ndata: {event}\n\n"))
+}
+
+/// `event` written on its own frame: when `sent_tail` (the last bytes sent,
+/// kept by [`note_sent`]) does not stand on a frame boundary, a blank line
+/// opens one first, so an end inside a frame leaves the partial line as it
+/// is and the event parses on its own.
+pub(crate) fn on_its_own_frame(event: Bytes, sent_tail: &[u8]) -> Bytes {
+    if on_frame_boundary(sent_tail) {
+        return event;
+    }
+    let mut framed = Vec::with_capacity(event.len() + 2);
+    framed.extend_from_slice(b"\n\n");
+    framed.extend_from_slice(&event);
+    Bytes::from(framed)
 }
 
 /// Whether a relayed SSE body stands on a frame boundary after `tail`, the

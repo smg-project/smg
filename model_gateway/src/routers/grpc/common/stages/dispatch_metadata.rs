@@ -1,15 +1,18 @@
 //! Dispatch metadata: per-attempt response metadata derived from the stamped
 //! plan and the attempt's worker selection.
 
+use super::helpers::IdStamp;
 use crate::routers::grpc::context::{DispatchMetadata, ExecutionPlan, WorkerSelection};
 
 /// Metadata for one dispatch attempt. `dispatch_model` was captured from the
 /// request at the build boundary (already canonical); the weight version
 /// comes from the attempt's selected worker ([`weight_version_of`]);
 /// `created` is the request's wall-clock second
-/// (`DispatchContext::created`), the same for every attempt.
+/// (`DispatchContext::created`), the same for every attempt. The answer's
+/// id is the plan's as `stamp` names it to a client ([`IdStamp::answer_id`]).
 pub(crate) fn prepare_dispatch_metadata(
     plan: &ExecutionPlan,
+    stamp: &IdStamp,
     dispatch_model: &str,
     workers: Option<&WorkerSelection>,
     created: u64,
@@ -17,7 +20,7 @@ pub(crate) fn prepare_dispatch_metadata(
     let weight_version = weight_version_of(workers);
 
     DispatchMetadata {
-        request_id: plan.request_id().to_string(),
+        request_id: stamp.answer_id(plan.request_id()).to_string(),
         model: dispatch_model.to_string(),
         created,
         weight_version: Some(weight_version),

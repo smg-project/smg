@@ -1,11 +1,18 @@
 //! A non-streamed Responses tool loop on a gateway whose policy spec lets a
 //! queue put a placed request out, through the gateway's own app, so that
 //! the handler's watch runs. A loop put out while its first model call runs
-//! reads the 503 under `policy_preempted`, and no tool of it runs. A loop
-//! whose first tool has run is put out no more: an arrival that finds no
-//! room waits for the loop's end.
+//! is stopped at its worker and put back: its client hears nothing of it,
+//! and its second run runs the loop's one tool once. A loop whose first
+//! tool has run is put out no more: an arrival that finds no room waits for
+//! the loop's end.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -20,14 +27,14 @@ use smg_test_harness::{
     grpc_harness::{
         grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
     },
-    held_worker::HeldWorker,
+    held_worker::{HeldWorker, WatchedWorker},
     mock_mcp_server::MockMCPServer,
     scripted_tokenizer::ScriptedTokenizer,
     test_app::create_test_app_with_context,
     wait_until,
 };
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
-use tokio::{net::TcpListener, task::AbortHandle};
+use tokio::{net::TcpListener, sync::Semaphore, task::AbortHandle};
 use tower::ServiceExt;
 
 const MODEL: &str = "responses-tool-loop-put-out-model";
@@ -48,6 +55,12 @@ struct Gateway {
     worker: Arc<dyn Worker>,
     tool: MockMCPServer,
     served: AbortHandle,
+    /// The worker's gate: one permit lets one generation speak.
+    gate: Arc<Semaphore>,
+    /// The generations the worker took.
+    taken: Arc<AtomicUsize>,
+    /// The aborts the worker heard.
+    aborted: Arc<AtomicUsize>,
 }
 
 impl Drop for Gateway {
@@ -58,14 +71,15 @@ impl Drop for Gateway {
 
 /// The gateway of the cases. Its spec gives the worker one place: a load
 /// limit of one sent request. A request of band 0 or above that finds no
-/// room may put a placed request of a lower band out (`can_preempt`). The
-/// model calls the hosted tool once and then answers.
+/// room may put a placed request of a lower band out (`can_preempt`), while
+/// that request's client has received nothing. The model calls the hosted
+/// tool once and then answers. The worker's gate holds `permits` permits.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted with the gateway"
 )]
-async fn gateway() -> Gateway {
+async fn gateway(permits: usize) -> Gateway {
     let tool = MockMCPServer::start().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -73,7 +87,10 @@ async fn gateway() -> Gateway {
         first_token_after: HELD,
         output_tokens: 2,
     };
-    let served = tokio::spawn(held.serve(listener)).abort_handle();
+    let watched = WatchedWorker::behind(held, permits);
+    let gate = Arc::clone(&watched.gate);
+    let (taken, aborted) = (Arc::clone(&watched.taken), Arc::clone(&watched.aborted));
+    let served = tokio::spawn(watched.serve(listener)).abort_handle();
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -123,6 +140,9 @@ async fn gateway() -> Gateway {
         worker,
         tool,
         served,
+        gate,
+        taken,
+        aborted,
     }
 }
 
@@ -167,74 +187,109 @@ fn completion() -> Request<Body> {
     post("/v1/completions", None, &body)
 }
 
-/// An answer's status, its `X-SMG-Preempted` and `Retry-After` headers, and
-/// its body.
+/// An answer's status, its `X-SMG-Preempted` header, and its body.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
-async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, Value) {
+async fn read(answer: Response) -> (StatusCode, Option<String>, Value) {
     let status = answer.status();
-    let header = |name: &str| {
-        let value = answer.headers().get(name)?;
-        Some(value.to_str().unwrap().to_owned())
-    };
-    let (preempted, retry) = (header("x-smg-preempted"), header("retry-after"));
+    let preempted = answer.headers().get("x-smg-preempted");
+    let preempted = preempted.map(|value| value.to_str().unwrap().to_owned());
     let bytes = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, preempted, retry, body)
+    (status, preempted, body)
+}
+
+/// Whether a loop's answer holds a completed call of the hosted tool: the
+/// loop that answered ran the tool itself.
+fn searched(body: &Value) -> bool {
+    let output = body["output"].as_array();
+    output.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["type"] == "web_search_call" && item["status"] == "completed")
+    })
 }
 
 /// A loop of a low band is placed, and its first model call is in flight.
-/// A request of a band that holds the right finds no room and puts it out:
-/// the loop reads the 503 under `policy_preempted`, with its two headers.
-/// The arrival takes its place and runs its own loop. So the one call the
-/// tool server took by the end is the arrival's: the loop that was put out
-/// ran no tool.
+/// A request of a band that holds the right finds no room and puts it out.
+/// The loop's model call is stopped at its worker, which hears one abort,
+/// and the loop is put back: its client hears nothing of that. The arrival
+/// takes its place and is answered, and the loop runs again at its turn.
+/// It reads 200, and its own answer holds the completed call of the hosted
+/// tool. The tool server took one call by the end: the run that was put
+/// out ran no tool, and the loop's second run ran its one tool once.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"
 )]
-async fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
-    let gateway = gateway().await;
+async fn a_tool_loop_put_out_ahead_of_its_first_tool_is_put_back_and_runs_its_tool_once() {
+    let gateway = gateway(Semaphore::MAX_PERMITS).await;
     let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
     let placed = || gateway.worker.load() == 1;
     wait_until("the loop's first model call is in flight", BOUND, placed).await;
-    let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
+    let arrival = tokio::spawn(gateway.app.clone().oneshot(completion()));
 
-    let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
-    assert_eq!(preempted.as_deref(), Some("true"));
-    assert_eq!(retry.as_deref(), Some("1"));
-
-    let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
+    let (status, _, body) = read(arrival.await.unwrap().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, preempted, body) = read(victim.await.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(preempted, None, "the loop hears nothing of the put-out");
+    assert!(
+        searched(&body),
+        "the loop's second run ran its tool: {body}"
+    );
     let calls = gateway.tool.call_count();
-    assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+    assert_eq!(calls, 1, "the loop ran its one tool once");
+    let aborted = gateway.aborted.load(Ordering::Acquire);
+    assert_eq!(aborted, 1, "the loop's first model call was stopped");
+    let taken = gateway.taken.load(Ordering::Acquire);
+    assert_eq!(
+        taken, 4,
+        "the call that was stopped, the arrival's, the loop's two"
+    );
 }
 
+/// How long the second case watches the arrival before it says that the
+/// arrival waits.
+const WATCHED: Duration = Duration::from_millis(300);
+
 /// A loop of a low band has run its first tool, and its second model call
-/// holds the worker's one place. A request of a band that holds the right
-/// finds no room and nobody to put out: it waits for the loop's end. The
-/// loop reads its own answer, and the arrival is answered behind it.
+/// holds the worker's one place: the worker's gate keeps that generation
+/// silent. A request of a band that holds the right finds no room and
+/// nobody to put out. It waits on a ticket: while the gate is closed the
+/// worker takes no third generation, and neither request ends. The case
+/// then opens the gate. The loop reads its own answer, the arrival is
+/// answered behind it, and the worker heard no abort.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"
 )]
 async fn a_tool_loop_behind_its_first_tool_is_put_out_no_more() {
-    let gateway = gateway().await;
+    let gateway = gateway(1).await;
     let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
-    let second = || gateway.tool.call_count() == 1 && gateway.worker.load() == 1;
+    let taken = || gateway.taken.load(Ordering::Acquire);
+    let second = || gateway.tool.call_count() == 1 && taken() == 2;
     wait_until("the loop's second model call is in flight", BOUND, second).await;
     let arrival = tokio::spawn(gateway.app.clone().oneshot(completion()));
+    tokio::time::sleep(WATCHED).await;
+    assert_eq!(taken(), 2, "the arrival waits on its ticket");
+    assert!(
+        !victim.is_finished(),
+        "the gate holds the loop's second call"
+    );
+    assert!(
+        !arrival.is_finished(),
+        "the arrival waits for the loop's end"
+    );
+    gateway.gate.add_permits(2);
 
-    let (status, preempted, _, body) = read(victim.await.unwrap().unwrap()).await;
-    let waited = !arrival.is_finished();
+    let (status, preempted, body) = read(victim.await.unwrap().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(preempted, None, "no arrival put the loop out");
-
-    let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
+    let (status, _, body) = read(arrival.await.unwrap().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(waited, "the arrival waited for the loop's end");
     assert_eq!(gateway.tool.call_count(), 1, "the loop ran its one tool");
+    let aborted = gateway.aborted.load(Ordering::Acquire);
+    assert_eq!(aborted, 0, "nobody was stopped at the worker");
 }

@@ -518,8 +518,12 @@ The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a qu
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
 A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
 A shutdown answers each held request 503 under `server_shutting_down`.
-A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+
+A placed request that a queue with `can_preempt` puts out while its client has received nothing is put back.
+The gateway stops it at its worker and places it again at its ticket's turn: the client reads no refusal.
+A stream's head is held until its first chunk.
+A request that cannot be put back answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`: under a controller, or where the engine could file no ticket.
+Under `preemptible: always` a stream that sent a chunk ends with the error event of its API under that code.
 
 The gateway's start refuses `enforce` beside its priority scheduler, where it refuses a pushed spec that states it too.
 With no controller it also refuses the admission at which the caps of the schedulers under `enforce` sum to `--max-concurrent-requests` or more.
@@ -767,7 +771,7 @@ A queue states what the scheduler keeps for a range of bands:
 - The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
   Its longest wait is the queue's `timeout_ms`, less what the request waited on a ticket before.
 
-- An SMG gateway puts no request back yet, and reads `always` as `before_first_byte`: a request put out is answered 503.
+- An SMG gateway alone puts a request back, and under `always` it ends a stream that sent text with an error event.
   Under a controller a queue's `never` holds, its `always` reads as `before_first_byte`, and no request is put back.
 
 - An arrival puts one request out, and only where its ticket stands first in its order.

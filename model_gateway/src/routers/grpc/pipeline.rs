@@ -571,6 +571,7 @@ impl RequestPipeline {
 
         dctx.dispatch = Some(prepare_dispatch_metadata(
             &attempt_plan,
+            &stamp.id,
             &dctx.dispatch_model,
             dctx.workers.as_ref(),
             dctx.created,

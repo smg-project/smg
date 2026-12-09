@@ -84,7 +84,10 @@ pub(super) async fn route_responses_internal(
     };
 
     // 5. Persist response to storage if store=true; a foreground response the
-    // client expects stored is answered as stored or not at all.
+    // client expects stored is answered as stored or not at all. A second
+    // run would store it again: the answer stands whole here, so no queue's
+    // `can_preempt` puts the request back from this store on.
+    placement::answered();
     persist_response_if_needed(
         ctx.conversation_storage.clone(),
         ctx.conversation_item_storage.clone(),
@@ -368,11 +371,11 @@ pub(super) async fn execute_tool_loop(
                 .collect();
             let (inputs, formats): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
 
-            // A client's next ask would run the tools again. A request that
-            // a queue's `can_preempt` put out ahead of them runs none: its
-            // handler's watch answers.
+            // A second run would run the tools again. A request that a
+            // queue's `can_preempt` put out ahead of them runs none: its
+            // handler's watch ends the loop here and puts it back.
             if !placement::committed() {
-                return Err(placement::preempted(None));
+                return std::future::pending().await;
             }
             let results = session.execute_tools(inputs).await;
             // `session.execute_tools` preserves input order and length; assert

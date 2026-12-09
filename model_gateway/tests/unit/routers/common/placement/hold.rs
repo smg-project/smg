@@ -39,7 +39,7 @@
 //! request passes the large one. The orders that choose among the tickets
 //! that fit have their cases in a file of their own ([`queue_orders`]).
 //!
-//! Twelve helpers serve the cases of other modules too. [`holding_spec`]
+//! Fourteen helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
 //! one band of such a spec its own words, [`tenant_bound_spec`] holds one
 //! tenant of it to the band zero, and [`limited_spec`] puts an admission's
@@ -49,7 +49,8 @@
 //! its gateway sent. [`read`] reads a refusal, [`placed_or_limited`] asks
 //! a single route's placement step under a limit, [`amount_with_no_room`]
 //! reads the amount that a limit's 429 names, and [`until`] waits for a
-//! step of another task.
+//! step of another task. [`in_a_second_run`] and [`in_two_runs`] run work
+//! under the watch of a request that was put back.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
@@ -188,6 +189,26 @@ fn started(
     )]
     let _upkeep = tokio::spawn(task);
     engine
+}
+
+/// `work` under the watch of a request that was put back, for the cases of
+/// what a second run does away from its watch.
+pub(crate) async fn in_a_second_run<T>(work: impl Future<Output = T>) -> T {
+    WATCHES.store(true, Ordering::Relaxed);
+    let watch = Watch::default();
+    watch.again.set(true);
+    PUT_OUT.scope(watch, work).await
+}
+
+/// `first` under a watch, as its request's first run, and then `second`
+/// under the same watch, as the second run of that request put back.
+pub(crate) fn in_two_runs<A, B>(first: impl FnOnce() -> A, second: impl FnOnce() -> B) -> (A, B) {
+    WATCHES.store(true, Ordering::Relaxed);
+    PUT_OUT.sync_scope(Watch::default(), || {
+        let first = first();
+        PUT_OUT.with(|watch| watch.again.set(true));
+        (first, second())
+    })
 }
 
 /// Waits until `reached` holds, or panics with `what` once twenty seconds

@@ -133,8 +133,11 @@ The gateway's answers:
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
-- A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
-  An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
+- A placed request that a queue with `can_preempt` puts out while its client has received nothing reads no refusal.
+  The gateway stops it at its worker, and it waits again at the front of its own queue.
+- Where it cannot be put back it answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+  That is under a controller, or where the engine could file no ticket.
+  Under `preemptible: always` a stream that sent a chunk ends with its API's error event, under the same code.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
   A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.

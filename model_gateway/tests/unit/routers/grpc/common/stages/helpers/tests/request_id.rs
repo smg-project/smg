@@ -6,7 +6,13 @@ use std::sync::Arc;
 use openai_protocol::chat::ChatCompletionRequest;
 
 use super::*;
-use crate::{routers::error::extract_error_code_from_response, tenant::TenantKey};
+use crate::{
+    routers::{
+        common::placement::hold::in_a_second_run, error::extract_error_code_from_response,
+        grpc::common::stages::prepare_dispatch_metadata,
+    },
+    tenant::TenantKey,
+};
 
 fn chat_request_type(rid: Option<&str>) -> RequestType {
     RequestType::Chat(Arc::new(ChatCompletionRequest {
@@ -290,4 +296,37 @@ fn batch_minted_shared_is_fresh_per_attempt() {
             format!("{restamped_shared}-p1")
         ]
     );
+}
+
+/// A request that a queue of the policy spec put back names itself to its
+/// worker by an id of its second run's own, and to its client by its own
+/// `rid`. Every answer and every frame of a stream reads the one id of
+/// the attempt's metadata. A second run that names a `rid` is sent
+/// `{rid}-{uuid}`, and that id names the bare `rid`, on a retry too. A
+/// second run that names none is stamped as a first run is: nothing of
+/// the put-back shows. A first run is sent its bare `rid`.
+#[tokio::test]
+async fn a_second_run_is_suffixed_for_its_worker_and_names_its_client_its_own_rid() {
+    let answers = |plan: &ExecutionPlan, stamp: &IdStamp| {
+        prepare_dispatch_metadata(plan, stamp, "model", None, 0).request_id
+    };
+    in_a_second_run(async {
+        let named = chat_request_type(Some("client-rid"));
+        let (sent, stamp) = resolve_request_id_stamp(&named, None, "chatcmpl-", false);
+        assert!(sent.starts_with("client-rid-"), "{sent}");
+        let mut plan = single_plan(&sent);
+        assert_eq!(answers(&plan, &stamp), "client-rid");
+        stamp.restamp(&mut plan).unwrap();
+        assert_eq!(plan.request_id(), sent, "a retry of that run keeps its id");
+        assert_eq!(answers(&plan, &stamp), "client-rid");
+        let unnamed = chat_request_type(None);
+        let (sent, stamp) = resolve_request_id_stamp(&unnamed, None, "chatcmpl-", false);
+        assert!(matches!(stamp, IdStamp::Minted { .. }));
+        assert_eq!(answers(&single_plan(&sent), &stamp), sent);
+    })
+    .await;
+    let named = chat_request_type(Some("client-rid"));
+    let (sent, stamp) = resolve_request_id_stamp(&named, None, "chatcmpl-", false);
+    assert_eq!(answers(&single_plan(&sent), &stamp), "client-rid");
+    assert!(matches!(stamp, IdStamp::Exact));
 }
