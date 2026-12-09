@@ -753,11 +753,20 @@ def test_mesh_without_peer_urls_keeps_finding_its_peers_through_kubernetes():
             "app.kubernetes.io/component=worker",
             "--router-selector",
             "app.kubernetes.io/component=router",
+            "app.kubernetes.io/instance=smg",
             "--service-discovery-namespace",
             "default",
         ],
     )
     assert "--discovery-provider" not in args
+    # The release's own routers only, not another release's in the namespace.
+    selector = launcher_args(args).router_selector
+    assert selector == {
+        "app.kubernetes.io/component": "router",
+        "app.kubernetes.io/instance": "smg",
+    }
+    # Every router pod of the release carries what the selector names.
+    assert selector.items() <= router_pod(documents)["metadata"]["labels"].items()
 
 
 @needs_helm
