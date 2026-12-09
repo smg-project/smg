@@ -124,7 +124,12 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     assert!(side.table.cell("only").is_some());
     assert_eq!(says(&side), "cell=small decisions=8\n");
 
-    // The base is the revision's tree, whatever the checkout holds.
+    // The base is the revision's tree, whatever the checkout holds. Its worktree stands
+    // beside the checkout, so cargo reads no configuration of the checkout for it: one
+    // that cargo cannot read, which fails every build under the checkout, fails none
+    // of the base.
+    fs::create_dir(repo.join(".cargo")).unwrap();
+    fs::write(repo.join(".cargo/config.toml"), "[build\n").unwrap();
     let base = dir.path().join("base");
     let target = dir.path().join("base-target");
     build_base(&repo, "HEAD", &base, Some(&target)).unwrap();
@@ -134,10 +139,12 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     assert!(side.table.cell("only").is_some());
     assert_eq!(says(&side), "cell=small decisions=7\n");
     // The worktree the base was built in is gone, and its record with it.
-    assert!(!repo.join("target/grand-central-perf/base-src").exists());
+    let beside = beside_checkout(&repo).unwrap();
+    assert!(beside.ends_with("repo.grand-central-perf-base"));
+    assert!(!beside.starts_with(&repo) && !beside.exists());
     assert!(!git(&repo, &["worktree", "list"])
         .unwrap()
-        .contains("base-src"));
+        .contains("grand-central-perf-base"));
 
     let error = build_base(&repo, "no-such-revision", &base, Some(&target)).unwrap_err();
     assert!(format!("{error:#}").contains("git rev-parse"), "{error:#}");
@@ -150,4 +157,74 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
         format!("{error:#}").contains("another `base` builds"),
         "{error:#}"
     );
+}
+
+/// A build is whole or it is not there, and a side that is open keeps its build. A
+/// build that fails behind its first program leaves the side as it was. A build that
+/// ends whole is what a later open reads, while a side opened before it runs its own
+/// program still. A build that no open side holds goes with the next build.
+#[test]
+fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    let out = dir.path().join("head");
+    let target = dir.path().join("target");
+    let build = |label: &str| build_side(&repo, Some(&target), &out, label);
+    let open = || Side::open("pr", &out).unwrap();
+    let says = |side: &Side| {
+        let said = Command::new(side.program("engine")).output().unwrap();
+        String::from_utf8_lossy(&said.stdout).into_owned()
+    };
+    let builds = || {
+        let folders = fs::read_dir(&out).unwrap().flatten();
+        folders
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("build-"))
+            .count()
+    };
+
+    build("first").unwrap();
+    let first = open();
+    assert_eq!(says(&first), "cell=small decisions=7\n");
+
+    // The tree moves on: its bench says another line, its table other sizes, and a
+    // second program of the table has no bench. The first program builds, the second
+    // fails, and the side is the first build still: its commit, its table, its program.
+    let bench = repo.join("benches/engine.rs");
+    let moved = fs::read_to_string(&bench).unwrap().replace("=7", "=8");
+    fs::write(&bench, moved).unwrap();
+    let table_file = repo.join(table::IN_TREE);
+    let resized = fs::read_to_string(&table_file)
+        .unwrap()
+        .replace("[4]", "[8]");
+    let absent =
+        "\n[program.zz]\npackage = \"small\"\nbench = \"absent\"\ncounted = \"decisions\"\n";
+    fs::write(&table_file, format!("{resized}{absent}")).unwrap();
+    let error = build("second").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("the build of zz failed"),
+        "{error:#}"
+    );
+    let still = open();
+    assert_eq!(still.commit, "first");
+    assert_eq!(still.table.sizes, [4]);
+    assert_eq!(says(&still), "cell=small decisions=7\n");
+    assert_eq!(builds(), 1);
+
+    // A whole build is what a later open reads. The sides opened before it run their
+    // own program still: the build they hold stays.
+    fs::write(&table_file, resized).unwrap();
+    build("third").unwrap();
+    let third = open();
+    assert_eq!(third.commit, "third");
+    assert_eq!(third.table.sizes, [8]);
+    assert_eq!(says(&third), "cell=small decisions=8\n");
+    assert_eq!(first.commit, "first");
+    assert_eq!(says(&first), "cell=small decisions=7\n");
+    assert_eq!(builds(), 2);
+
+    // A build that no open side holds goes with the next build.
+    drop((first, still, third));
+    build("fourth").unwrap();
+    assert_eq!((open().commit.as_str(), builds()), ("fourth", 1));
 }

@@ -328,12 +328,20 @@ pub fn measure(
 }
 
 /// Each cell read beside its control: the differences of [`added`] join the cell's
-/// figures, on both sides by the head's table.
-fn beside(records: &mut [CellRecord], controls: &BTreeMap<&str, &str>) {
+/// figures, on both sides by the head's table. A cell that the head's table reads
+/// beside none is read on the base beside the base's own (`lost`): its figures beside
+/// that control are then missing on the head, as a dropped cell's are.
+fn beside(
+    records: &mut [CellRecord],
+    controls: &BTreeMap<&str, &str>,
+    lost: &BTreeMap<&str, &str>,
+) {
     let found: Vec<Option<BTreeMap<String, f64>>> = records
         .iter()
         .map(|record| {
-            let control = controls.get(record.cell.as_str())?;
+            let cell = record.cell.as_str();
+            let own = lost.get(cell).filter(|_| record.side == "base");
+            let control = controls.get(cell).or(own)?;
             let other = records.iter().find(|other| {
                 other.cell == *control
                     && other.side == record.side
@@ -467,7 +475,7 @@ pub fn finished(
 /// cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let cells = head.selected(&settings.cells)?;
+    let mut cells = head.selected(&settings.cells)?;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -475,6 +483,33 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     };
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
+    }
+    // A whole run reads the cells that the head's table dropped, on the base alone:
+    // their ids are then missing on the head, and the gate fails a gated id that is.
+    let dropped = |cell: &&Cell| settings.cells.is_empty() && head.cell(&cell.name).is_none();
+    let mut gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
+    // A control that the head's table dropped from a cell it keeps is read on the base
+    // still: the cell's figures beside it are then missing on the head, and the gate
+    // fails a gated id that is. A run of named cells reads that control's cell too: by
+    // the head's table where it names the cell, on the base alone where it does not.
+    let lost: BTreeMap<&str, &str> = cells
+        .iter()
+        .copied()
+        .filter(|cell| cell.control.is_none())
+        .filter_map(|cell| {
+            let own = base.cell(&cell.name)?.control.as_deref()?;
+            Some((cell.name.as_str(), own))
+        })
+        .collect();
+    for &control in lost.values() {
+        let read = |cell: &&Cell| cell.name == control;
+        if cells.iter().any(read) || gone.iter().any(read) {
+            continue;
+        }
+        match head.cell(control) {
+            Some(cell) => cells.push(cell),
+            None => gone.extend(base.cell(control)),
+        }
     }
     for cell in &cells {
         if !settings.head.holds(&cell.program) {
@@ -486,10 +521,6 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             );
         }
     }
-    // A whole run reads the cells that the head's table dropped, on the base alone:
-    // their ids are then missing on the head, and the gate fails a gated id that is.
-    let dropped = |cell: &&Cell| settings.cells.is_empty() && head.cell(&cell.name).is_none();
-    let gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
     // A cell is new where the base's table has none of its name. A cell that table
     // names runs on the base: a folder without its program would read every cell as
     // new, and pass.
@@ -558,13 +589,14 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     }
     // A cell is read beside its control by the head's table, on both sides. A cell the
     // head's table dropped is read beside the base's: its figures beside its control
-    // are then missing on the head too.
+    // are then missing on the head too. So are those of a cell whose control alone the
+    // head's table dropped (`lost`).
     let controls: BTreeMap<&str, &str> = cells
         .iter()
         .chain(&gone)
         .filter_map(|cell| Some((cell.name.as_str(), cell.control.as_deref()?)))
         .collect();
-    beside(&mut records, &controls);
+    beside(&mut records, &controls, &lost);
     let results = results_of(settings, &records);
     let out = &settings.out;
     fs::write(

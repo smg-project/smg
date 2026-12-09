@@ -118,9 +118,42 @@ fn the_instructions_of_a_count_file_are_the_sum_of_its_instruction_lines() {
 
 #[test]
 fn a_run_asked_for_no_counters_counts_nothing() {
-    let (counts, note) = choose(Counters::Off).unwrap();
+    let (counts, note) = choose(Counters::Off, None).unwrap();
     assert!(!counts && note.contains("by request"));
     // Asked by `auto`, the answer is the machine's: a note either way, never an error.
-    let (_, note) = choose(Counters::Auto).unwrap();
+    let (_, note) = choose(Counters::Auto, None).unwrap();
     assert!(!note.is_empty());
+}
+
+/// The probe reads its output as a run's count is read: every row that names
+/// instructions, summed. A machine with two kinds of cores prints a row a kind, and
+/// the kind the probe did not run on is not counted: the other row's count stands.
+#[test]
+fn a_probe_counts_where_any_instruction_row_holds_a_count() {
+    let one = "3012345,,instructions:u,1000,100.00,,\n";
+    assert!(probe_says(one).0);
+    let first_kind_idle =
+        "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n912345,,cpu_core/instructions:u/,1000,100.00,,\n";
+    let (counts, note) = probe_says(first_kind_idle);
+    assert!(counts, "{note}");
+    // No row with a count: the machine counts none, and the note says so.
+    let none_counted =
+        "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n<not supported>,,cpu_core/instructions:u/,0,0.00,,\n";
+    let (counts, note) = probe_says(none_counted);
+    assert!(!counts && note.contains("no count"), "{note}");
+    let (counts, note) = probe_says("77,,cycles:u,1,100.00,,\n");
+    assert!(!counts && note.contains("no count"), "{note}");
+    // A row that counted nothing is no counter either.
+    let (counts, note) = probe_says("0,,instructions:u,0,100.00,,\n");
+    assert!(!counts && note.contains("no instruction"), "{note}");
+}
+
+/// The probe runs where the counted runs do: on the cores the run was given, by the
+/// event of a counted run.
+#[test]
+fn the_probe_is_pinned_to_the_runs_own_cores() {
+    let bare = probe_words(None).join(" ");
+    assert_eq!(bare, "perf stat -x, -e instructions:u -- true");
+    let pinned = probe_words(Some("2-5")).join(" ");
+    assert_eq!(pinned, format!("taskset -c 2-5 {bare}"));
 }

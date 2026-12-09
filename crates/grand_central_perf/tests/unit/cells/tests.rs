@@ -422,3 +422,49 @@ fn a_cell_that_moved_to_another_program_is_named_beside_one_whose_line_turned() 
         ["same", "moved", "turned", "new", "gone"]
     );
 }
+
+/// A control that the head's table drops from a cell it keeps is read on the base
+/// still, in a run of that cell alone too: the cell's figure beside the control is then
+/// missing on the head, and a gate of a user's on that id fails. A control that the
+/// head's table adds is read on both sides, and the id has a figure on each.
+#[test]
+fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
+    const ID: &str = "has-capacity/4/allocation_calls_added_per_decision";
+    let pair = cell("pair", "", "");
+    let with = format!("{pair}{}", cell("has-capacity", "", "control = \"pair\""));
+    let bare = format!("{pair}{}", cell("has-capacity", "", ""));
+    let program = stand_in("1.0000");
+    let gate = format!("[[gate]]\npattern = \"^{ID}$\"\nthreshold = 0.01\n");
+    for (old, new, dropped) in [(&with, &bare, true), (&bare, &with, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = side("base", &dir.path().join("base"), old, &program);
+        let head = side("pr", &dir.path().join("head"), new, &program);
+        let out = dir.path().join("out");
+        let asked = Settings {
+            cells: vec!["has-capacity".to_string()],
+            ..settings(&out, base, head)
+        };
+        let gates = dir.path().join("gates.toml");
+        fs::write(&gates, format!("{}\n{gate}", report::GATES)).unwrap();
+        let code = run_cells(&asked, Some(&gates), None).unwrap();
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+        let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
+        // The base read the cell beside its control, by the one table or the other.
+        for run in &results.base.runs {
+            assert_eq!(run[ID], 0.0);
+        }
+        for run in &results.pr.runs {
+            assert_eq!(run.contains_key(ID), !dropped);
+        }
+        if dropped {
+            let page = read("gate.md");
+            let start = format!("| {ID} |");
+            let row = page.lines().find(|line| line.starts_with(&start));
+            assert!(
+                row.is_some_and(|row| row.ends_with("| FAIL missing |")),
+                "{page}"
+            );
+            assert_eq!(code, 1);
+        }
+    }
+}

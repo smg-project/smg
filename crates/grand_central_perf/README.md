@@ -14,12 +14,17 @@ This one runs Grand Central's own bench programs: the engine in process, with th
 # The head's bench programs, from the checkout as it stands.
 cargo run --release -p grand-central-perf -- build
 
-# The base's, built by the same cargo lines in a detached worktree.
+# The base's, built by the same cargo lines in a detached worktree beside the checkout.
 cargo run --release -p grand-central-perf -- base origin/main
 
 # Every cell at every pool size, three interleaved repeats a side.
 cargo run --release -p grand-central-perf -- run
 ```
+
+The base's worktree stands at `<checkout>.grand-central-perf-base` while it builds, and goes with the build.
+Cargo reads the configuration of every folder above the one it starts in, so under the checkout the head's `.cargo/config.toml` would build the base too.
+Each build goes into a folder of its own under the side's, and the side names it once every program of it stands.
+A run keeps the build it opened, whatever is built meanwhile, and a later build removes the ones that no run holds.
 
 A run writes `cells.json`, `results.json`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
@@ -31,7 +36,7 @@ Useful switches of `run`:
 
 | Switch | What it does |
 |---|---|
-| `--cells plain,turn-fifo` | Runs these cells, and the cell each is read beside. |
+| `--cells plain,turn-fifo` | Runs these cells, and the cell each is read beside on either side. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
@@ -67,6 +72,8 @@ Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
 `has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
+Both sides read a cell beside the control that the head's table names.
+Where the head's table drops the control of a cell it keeps, the base reads the cell beside its own still: the figure is then missing on the head, and a gate on it fails.
 
 Every cell today is a line of the `in_process` bench: the engine in process, over a host's worker objects.
 Two parts have no cell yet: a controller round trip, whose bench is another program, and the speed bar's rates at 96 callers.
@@ -132,11 +139,12 @@ Instructions and allocation calls do not.
 ## What it shares with gateway-perf
 
 The harness uses these public names of the `gateway_perf` library as they are:
-the results file's shape (`cells::Results`), the interleaved order, `median`, the spread, the gate file's parser, the verdict rule and its table, and the `perf stat` probe and reader.
+the results file's shape (`cells::Results`), the interleaved order, `median`, the spread, the gate file's parser, the verdict rule and its table, and the `perf stat` reader.
 
-Five things it could not take from that library:
+Six things it could not take from that library:
 
 - `base::build_base` builds the gateway's binary alone. This crate builds bench programs by its own lines.
+- The `perf stat` probe there runs on any core and reads the first row that names instructions. This crate probes on the run's own cores and reads every row, as a counted run does: a machine with two kinds of cores prints a row a kind.
 - The reader of `/proc/<pid>/status` is private there.
 - `report::numbers_table` prints the gateway's own metrics alone.
 - The gate takes relative thresholds alone. The speed bar's bounds are numbers, so they have a file of their own.

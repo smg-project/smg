@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
-use gateway_perf::counters::{parse_perf_csv, perf_available};
+use gateway_perf::counters::parse_perf_csv;
 use serde::{Deserialize, Serialize};
 
 /// The pause between two reads of a run's memory.
@@ -39,16 +39,70 @@ pub enum Counters {
 }
 
 /// Whether a run counts instructions, and a sentence on why: counters asked for where
-/// `perf stat` cannot count are an error.
-pub fn choose(ask: Counters) -> Result<(bool, String)> {
+/// `perf stat` cannot count are an error. `cores` are the runs' own (`--cores`): the
+/// probe is pinned as each counted run is.
+pub fn choose(ask: Counters, cores: Option<&str>) -> Result<(bool, String)> {
     if ask == Counters::Off {
         return Ok((false, "instructions not counted, by request".to_string()));
     }
-    let (counts, note) = perf_available();
+    let (counts, note) = probed(cores);
     if ask == Counters::On && !counts {
         bail!("--counters on, but {note}");
     }
     Ok((counts, note))
+}
+
+/// Whether `perf stat` counts instructions here, and a sentence on why: one counted run
+/// of `true`, on the cores and by the event of every counted run ([`counted`]), read as
+/// a run's count is ([`probe_says`]). A tool that is not installed, a kernel that
+/// refuses and a machine with no counter are each a sentence, never an error.
+fn probed(cores: Option<&str>) -> (bool, String) {
+    let words = probe_words(cores);
+    let probe = Command::new(&words[0])
+        .args(&words[1..])
+        .env("DEBUGINFOD_URLS", "")
+        .stdin(Stdio::null())
+        .output();
+    let output = match probe {
+        Ok(output) => output,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (false, format!("{} is not installed", words[0]));
+        }
+        Err(err) => return (false, format!("perf stat failed: {err}")),
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        let said: String = text.trim().chars().take(200).collect();
+        let code = output.status.code().unwrap_or(-1);
+        return (false, format!("perf stat exited with {code}: {said}"));
+    }
+    probe_says(&text)
+}
+
+/// The probe's command line: a counted run's own over `true`, with no file for the
+/// count, and pinned as a run is.
+fn probe_words(cores: Option<&str>) -> Vec<String> {
+    let perf = ["perf", "stat", "-x,", "-e", PERF_EVENT, "--"];
+    argv(&perf, cores, Path::new("true"), &[])
+}
+
+/// What a probe's `perf stat -x,` output says: instructions are counted where the rows
+/// that name them sum above zero ([`instructions_of`]). A machine with two kinds of
+/// cores prints a row a kind, and the kind that the probe did not run on reads
+/// `<not counted>`: the other row is the count.
+pub fn probe_says(text: &str) -> (bool, String) {
+    match instructions_of(text) {
+        Some(count) if count > 0.0 => (true, "perf stat counts instructions".to_string()),
+        Some(_) => (false, "perf stat counted no instruction".to_string()),
+        None => (
+            false,
+            "perf stat printed no count of instructions".to_string(),
+        ),
+    }
 }
 
 /// The memory lines of a `/proc/<pid>/status`, in kB by name.
