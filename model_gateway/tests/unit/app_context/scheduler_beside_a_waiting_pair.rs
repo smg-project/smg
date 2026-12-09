@@ -3,8 +3,8 @@
 //! on the three roads that read a policy spec: a start, the check of a spec
 //! (`--check-policy-spec`), and the check of an edit to a watched spec
 //! file. A start that is handed a configuration nobody validated is held to
-//! the validator's rule, in its words, and so is the check. An edit is
-//! checked beside a supplied spec, where the rule reads nothing.
+//! the validator's rule, in its words. The check and an edit run beside a
+//! supplied spec alone, where the rule reads nothing.
 
 use smg_grand_central::document::PolicySpec;
 use smg_worker::identity::basic::ConnectionMode;
@@ -30,8 +30,8 @@ fn a_pair_that_waits_beside_both_switches() -> RouterConfig {
 }
 
 /// A start refuses the switch in the validator's words, though nobody
-/// validated the configuration it was handed. The same pair passes the
-/// start's step once its decode admission is disabled: it cannot wait.
+/// validated the configuration it was handed. Its first step alone answers
+/// the same (`AppContextBuilder::spec_checked`).
 #[tokio::test]
 async fn a_start_refuses_the_switch_in_the_validators_words() {
     let config = a_pair_that_waits_beside_both_switches();
@@ -41,50 +41,58 @@ async fn a_start_refuses_the_switch_in_the_validators_words() {
         .expect_err("the start is refused");
     assert_eq!(refused, format!("Grand Central: {words}"));
     assert!(
-        refused.contains("--priority-scheduler-enabled is refused together with --grand-central on"),
+        refused
+            .contains("--priority-scheduler-enabled is refused together with --grand-central on"),
         "{refused}"
     );
+    let first_step = AppContextBuilder::spec_checked(&config, None)
+        .map(drop)
+        .expect_err("the first step is refused");
+    assert_eq!(first_step, refused);
+}
 
+/// The start's step takes the same pair where the rule reads nothing. Its
+/// decode admission is disabled: the pair cannot wait. Or the gateway
+/// follows a controller, with the admission as it was: it starts as it did.
+#[test]
+fn the_starts_step_takes_a_pair_that_the_rule_passes() {
     let cannot_wait = RouterConfig {
         disable_pd_admission: true,
-        ..config
+        ..a_pair_that_waits_beside_both_switches()
     };
-    let step = AppContextBuilder::policy_in_force(&cannot_wait, None);
-    assert!(
-        matches!(step, Ok(Some(_))),
-        "a pair that cannot wait takes both switches"
-    );
+    let under_a_controller = RouterConfig {
+        grand_central_address: Some("controller:30100".to_owned()),
+        ..a_pair_that_waits_beside_both_switches()
+    };
+    for config in [cannot_wait, under_a_controller] {
+        let step = AppContextBuilder::policy_in_force(&config, None);
+        assert!(matches!(step, Ok(Some(_))), "the step takes both switches");
+    }
 }
 
-/// The check of a policy spec runs the start's first step alone
-/// (`AppContextBuilder::spec_checked`), so it refuses the switch where a
-/// start does, in the same words.
+/// The check of a spec and the check of an edit both run beside a supplied
+/// spec. The command line takes `--check-policy-spec` with `--policy-spec`
+/// alone, and a file is watched only where one was supplied
+/// (`AppContextBuilder::with_spec_watch`). There the rule reads nothing:
+/// the flags that a start refuses with no spec pass the check's step
+/// (`AppContextBuilder::spec_checked`) and an edit's
+/// (`AppContextBuilder::policy_in_force`, over the edited document in the
+/// supplied one's place).
 #[test]
-fn the_check_of_a_spec_refuses_the_switch_as_a_start_does() {
-    let config = a_pair_that_waits_beside_both_switches();
-    let words = config.validate().expect_err("the validator's refusal");
-    let refused = AppContextBuilder::spec_checked(&config, None)
-        .map(drop)
-        .expect_err("the check is refused");
-    assert_eq!(refused, format!("Grand Central: {words}"));
-}
-
-/// An edit of a watched spec file is checked by the start's step, over the
-/// edited document in the supplied one's place
-/// (`AppContextBuilder::with_spec_watch`). A file is watched beside a
-/// supplied spec alone, and there the rule reads nothing: the flags that a
-/// start refuses with no spec pass an edit's check.
-#[test]
-fn the_check_of_an_edit_reads_nothing_of_the_rule() {
+fn the_check_of_a_spec_and_of_an_edit_read_nothing_of_the_rule() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
-    let edited = RouterConfig {
+    let supplied = RouterConfig {
         policy_spec: Some(presets.expect("the pair presets")),
         ..a_pair_that_waits_beside_both_switches()
     };
-    ConfigValidator::validate_scheduler_beside_a_waiting_pair(&edited).expect("nothing to refuse");
-    let step = AppContextBuilder::policy_in_force(&edited, None);
+    ConfigValidator::validate_scheduler_beside_a_waiting_pair(&supplied)
+        .expect("nothing to refuse");
+    let (checked, _) =
+        AppContextBuilder::spec_checked(&supplied, None).expect("the check takes the spec");
     assert!(
-        matches!(step, Ok(Some(_))),
-        "the edit's check takes the document"
+        checked.is_some(),
+        "the check answers with the spec in force"
     );
+    let edit = AppContextBuilder::policy_in_force(&supplied, None);
+    assert!(matches!(edit, Ok(Some(_))), "an edit's check takes it too");
 }

@@ -2605,9 +2605,10 @@ class RouterArgs:
             help=(
                 "Enable the priority-aware admission scheduler. When unset (default),"
                 " the legacy concurrency-limit middleware stays wired. Refused together"
-                " with --grand-central on and no --policy-spec where the flags make a"
-                " pair wait: a prefill cap, or the decode admission (a pair over gRPC or"
-                " ZMQ, or --enable-igw, without --disable-pd-admission)."
+                " with --grand-central on, where no --policy-spec and no"
+                " --grand-central-address is given and the flags make a pair wait: a"
+                " prefill cap, or the decode admission (a pair over gRPC or ZMQ, or"
+                " --enable-igw, without --disable-pd-admission)."
             ),
         )
         scheduler_group.add_argument(

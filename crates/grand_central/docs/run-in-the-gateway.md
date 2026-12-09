@@ -249,7 +249,7 @@ It then refuses every single request: the answer is a 501 with the code `no_poli
 A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
 Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
-With no `--policy-spec`, the start also refuses `--priority-scheduler-enabled` where your other flags make a pair wait.
+With no `--policy-spec` and under no controller, the start also refuses `--priority-scheduler-enabled` where your other flags make a pair wait.
 They do where `--prefill-max-inflight-requests-per-worker` sets a prefill cap, or where the decode admission runs: the gateway's limit on what a decode worker runs at once.
 The decode admission runs for a pair over gRPC or ZMQ and under `--enable-igw`, unless you state `--disable-pd-admission`.
 A request waits in one hold alone, and the priority scheduler holds it already.

@@ -644,8 +644,8 @@ impl ConfigValidator {
     /// The switch is refused where all three hold:
     ///
     /// - Grand Central places this gateway's requests by the document that
-    ///   its own flags mean (`RouterConfig::engine_decides`, and no policy
-    ///   spec is supplied).
+    ///   its own flags mean (`RouterConfig::engine_decides`): no policy
+    ///   spec is supplied, and the gateway follows no controller.
     /// - That document plans a pair: the gateway is in a pair mode, or it
     ///   is one of many routers.
     /// - A pair can wait: a prefill cap is set, or the decode admission
@@ -660,16 +660,21 @@ impl ConfigValidator {
     /// Every other gateway starts as it did. A gateway of single workers
     /// takes both switches, and so does a pair gateway with no cap and no
     /// decode admission. Beside a supplied policy spec this rule reads
-    /// nothing. With Grand Central off it reads nothing either, and a
-    /// prefill cap beside the scheduler keeps the prefill admission's own
-    /// refusal ([`Self::validate_prefill_admission`]). This rule stands
+    /// nothing, and under a controller's address neither: the controller's
+    /// spec binds there. With Grand Central off it reads nothing either,
+    /// and a prefill cap beside the scheduler keeps the prefill admission's
+    /// own refusal ([`Self::validate_prefill_admission`]). This rule stands
     /// ahead of that one, so under Grand Central a cap is refused in these
     /// words.
     pub(crate) fn validate_scheduler_beside_a_waiting_pair(
         config: &RouterConfig,
     ) -> ConfigResult<()> {
-        let supplied = config.policy_spec.is_some() || config.policy_spec_path.is_some();
-        if !config.priority_scheduler_enabled || supplied || !config.engine_decides() {
+        // Where a spec is supplied, or a controller holds one, the document
+        // of this gateway's own flags is not the one that decides.
+        let from_elsewhere = config.policy_spec.is_some()
+            || config.policy_spec_path.is_some()
+            || config.grand_central_address.is_some();
+        if !config.priority_scheduler_enabled || from_elsewhere || !config.engine_decides() {
             return Ok(());
         }
         let pair_mode = matches!(

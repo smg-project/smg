@@ -123,16 +123,28 @@ fn a_gateway_of_many_routers_with_both_switches_is_refused() {
     }
 }
 
-/// A gateway that follows a controller runs the document of its own flags
-/// until the controller sends its spec: it is refused as any gateway that
-/// supplies no policy spec.
+/// A gateway that follows a controller takes both switches, as it did: the
+/// controller's spec binds there, and the rule reads nothing. The three
+/// flag sets that are refused with no controller all pass it.
 #[test]
-fn a_gateway_under_a_controller_is_refused_as_one_that_decides_alone() {
-    let config = RouterConfig {
-        grand_central_address: Some("controller:30100".to_owned()),
-        ..both_switches(pair(), ConnectionMode::Grpc)
+fn a_gateway_under_a_controller_takes_both_switches() {
+    let cap = RouterConfig {
+        prefill_max_inflight_requests_per_worker: 2,
+        ..both_switches(pair(), ConnectionMode::Http)
     };
-    refusal(&config);
+    let decode = both_switches(pair(), ConnectionMode::Grpc);
+    let many_routers = RouterConfig {
+        enable_igw: true,
+        ..both_switches(single_workers(), ConnectionMode::Http)
+    };
+    for config in [cap, decode, many_routers] {
+        refusal(&config);
+        let under = RouterConfig {
+            grand_central_address: Some("controller:30100".to_owned()),
+            ..config
+        };
+        taken(&under);
+    }
 }
 
 /// A gateway of single workers takes both switches, as it did: its flags
