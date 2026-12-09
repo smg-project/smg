@@ -61,8 +61,8 @@ Such a way holds a link: on the cell's folder, on its cell file or spec, or on w
 A run removes its earlier files in the run folder, so it would remove that file, or that link.
 Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
 A folder is known there by what it is on the file system, not by the spelling of its path.
-Two cells whose names differ by case alone still share one run folder where its file system folds case.
-Name cells apart by more than case.
+Each named cell's run folder is made before the first cell runs.
+Two cells that have one folder there refuse the run: a file system that folds case holds two such names for one.
 A run that is refused so ends with exit code 2, and so does a run with a name that no cell carries.
 
 ## A failed cell

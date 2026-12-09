@@ -122,7 +122,8 @@ fn same(one: &Path, other: &Path) -> bool {
 /// link on the cell's path there, whether it leads to a folder or to none
 /// yet. Such a link would lead the run to remove and write its files
 /// somewhere else: among the cells, the cell's own spec; in the run folder,
-/// another cell's files, once that cell has made its folder.
+/// another cell's files, once that cell has made its folder. `out` is the
+/// run folder made whole, so that each part beneath it can be read.
 fn inside(name: &str, out: &Path) -> Result<()> {
     ensure!(
         cell::plain(Path::new(name)),
@@ -149,6 +150,8 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// run folder ahead of its own, so it would remove such a file, or the link
 /// that leads to it. Every cell is read here before any cell runs: one
 /// cell's run would remove what another cell's file leads to as well.
+/// `out` is the run folder made whole: a path through a folder that does
+/// not stand yet names nothing to hold a file against.
 fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
         for file in [cell.dir.join(CELL_FILE), cell.spec()] {
@@ -243,23 +246,35 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
 /// leads to there. The run fails, and no cell runs, where one leads there,
 /// where a name names no cell, where no cell is left to run, or where the
 /// run folder of a named cell is not its own: its name is no path of plain
-/// names, two of them carry one name, or a link stands on its path.
+/// names, a link stands on its path, or another named cell has that folder.
 pub async fn run(
     mut cells: Vec<Loaded>,
     names: &[String],
-    settings: Settings,
+    mut settings: Settings,
 ) -> Result<Vec<Outcome>> {
+    // The run folder is made whole once: the guards and the cells read one
+    // path of it, whatever part of the path given stands yet.
+    settings.out = whole(&settings.out)?;
     known(&cells, names)?;
     outside(&cells, &settings.out)?;
     cells.retain(|cell| named(cell, names));
     ensure!(!cells.is_empty(), "no cell to run");
-    for (number, cell) in cells.iter().enumerate() {
+    // Each named cell's run folder is made here, ahead of every cell: two
+    // names are one where the file system of the run folder knows them as
+    // one folder, and only the folders that stand say so.
+    let mut made: Vec<(&str, PathBuf)> = Vec::new();
+    for cell in &cells {
         let of = || format!("the cell {}", cell.name);
-        // Two names of one path are one name: a path is its parts.
-        let (name, before) = (Path::new(&cell.name), &cells[..number]);
-        let alone = before.iter().all(|other| Path::new(&other.name) != name);
-        ensure!(alone, "two cells are named `{}`", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
+        let dir = settings.out.join(&cell.name);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        if let Some((twin, _)) = made.iter().find(|(_, other)| same(other, &dir)) {
+            let (name, dir) = (&cell.name, dir.display());
+            return Err(anyhow!(
+                "the cells `{twin}` and `{name}` have one run folder, {dir}"
+            ));
+        }
+        made.push((&cell.name, dir));
     }
     let client = http::client()?;
     let settings = Arc::new(settings);

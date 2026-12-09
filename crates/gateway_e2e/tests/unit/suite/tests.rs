@@ -48,7 +48,8 @@ async fn a_cell_whose_bed_does_not_come_up_fails_and_fails_the_run() {
         failed.findings
     );
     // The cell's logs stand in the run folder, under the cell's name.
-    assert_eq!(failed.dir, root.path().join("out/plans/only"));
+    let out = whole(&root.path().join("out")).unwrap();
+    assert_eq!(failed.dir, out.join("plans/only"));
     assert!(failed.dir.join("worker-only.log").is_file());
 
     // One failed cell fails the run, whatever passed beside it.
@@ -116,19 +117,25 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     assert_eq!(refused, "no cell is named `plans/onyl`");
     let refused = run(Vec::new(), &[], stand_ins(out.clone())).await;
     assert_eq!(format!("{:#}", refused.unwrap_err()), "no cell to run");
-    // Two cells of one name, by its letters or by another spelling of the
-    // same path: both would run in one folder.
+    // No run was made: its folder does not stand.
+    assert!(!out.exists());
+    // Two cells whose names are one folder in the run folder, by the same
+    // letters or by another spelling of the path: both would run in it. The
+    // folder is known by what it is once it stands, so a file system that
+    // holds two names for one, as one that folds case does, says so too.
     for twin in ["plans/only", "plans//only", "plans/./only", "plans/only/"] {
         let twin = Loaded {
             name: twin.to_string(),
             ..only.clone()
         };
-        let said = format!("two cells are named `{}`", twin.name);
+        let said = format!("the cells `plans/only` and `{}` have one", twin.name);
         let refused = run(vec![only.clone(), twin], &[], stand_ins(out.clone())).await;
-        assert_eq!(format!("{:#}", refused.unwrap_err()), said);
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.starts_with(&said), "{refused}");
     }
-    // No run was made: its folder does not stand.
-    assert!(!out.exists());
+    // The folder was made to be read, and no cell ran in it: it is empty.
+    let made = fs::read_dir(out.join("plans/only")).unwrap();
+    assert_eq!(made.count(), 0);
 }
 
 #[cfg(unix)]
@@ -147,13 +154,19 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     fs::create_dir_all(&out).unwrap();
     symlink(cells.join("plans"), out.join("plans")).unwrap();
     apart(&out, &cells).unwrap();
-    let refused = run(vec![only], &[], stand_ins(out)).await;
-    let refused = format!("{:#}", refused.unwrap_err());
-    assert!(
-        refused.starts_with("the cell plans/only: its run folder ")
-            && refused.contains("does not stand in the run folder"),
-        "{refused}"
-    );
+    // The run folder is read as the folder its path will name: by its own
+    // path, and by one through a folder that does not stand yet, which a
+    // run would make on its way.
+    for out in [out, root.path().join("not-there/../out")] {
+        let refused = run(vec![only.clone()], &[], stand_ins(out)).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(
+            refused.starts_with("the cell plans/only: its run folder ")
+                && refused.contains("does not stand in the run folder"),
+            "{refused}"
+        );
+    }
+    assert!(!root.path().join("not-there").exists());
     // No cell ran: its spec is whole, and no log stands beside it.
     assert_eq!(
         fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
@@ -248,20 +261,21 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
             "none" => linked(&spec, &shared),
             _ => {}
         }
-        // The run is handed its folder by another name than the links spell,
-        // a link to it: the folder is known by what it is.
+        // The run is handed its folder by another name than the links spell:
+        // a link to it, behind a folder that does not stand yet. The folder
+        // is known by what it is, and is read as the path will name it.
         let cells = match links {
             "spelled" => out.join("../cells"),
             _ => cells,
         };
-        let out = root.path().join("run");
-        symlink(root.path().join("out"), &out).unwrap();
+        symlink(&out, root.path().join("run")).unwrap();
+        let out = root.path().join("not-there/../run");
         apart(&out, &cells).unwrap();
         let dirs = cell::find(&cells).unwrap();
         let load = |dir: &PathBuf| cell::load(&cells, dir).unwrap();
         let loaded: Vec<Loaded> = dirs.iter().map(load).collect();
         if ["none", "spelled"].contains(&links) {
-            outside(&loaded, &out).unwrap();
+            outside(&loaded, &whole(&out).unwrap()).unwrap();
             continue;
         }
         // The run names the one cell: the cell beside it, whose spec that
