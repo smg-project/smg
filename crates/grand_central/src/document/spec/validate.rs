@@ -26,7 +26,7 @@ use super::{
     STOCK,
 };
 use crate::{
-    document::spec::routing_key::{KeySources, ISSUED_BYTES},
+    document::spec::routing_key::{BindingSources, KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{
@@ -1664,10 +1664,9 @@ fn check_estimated_alike(
         let place = positions.get(name).copied();
         place.and_then(|place| rings.get(usize::from(place))?.as_ref())
     };
-    // Each binding's sources, built at the first binding that matches by the
-    // estimate: the bindings of one rule share its list, and a document with
-    // no such match builds none.
-    let mut sources = None;
+    // A binding's sources are built where it is compared, a rule's own list
+    // once: a refusal keeps no name of a binding that it did not reach.
+    let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
@@ -1675,8 +1674,7 @@ fn check_estimated_alike(
         if let Some(refused) = named(first, earlier) {
             return Err(refused);
         }
-        let sources = sources.get_or_insert_with(|| KeySources::of_bindings(document));
-        let own = &sources[first];
+        let own = sources.of_binding(earlier);
         // The end where no binding takes the request states no key and no
         // place on a ring.
         if most != u32::MAX && beside.leaves_to_none(first) {
@@ -1698,7 +1696,7 @@ fn check_estimated_alike(
                 let other = first;
                 Err(SpecError::NotAlikeInBuild { path, what, other })
             };
-            if *own != sources[second] {
+            if own != sources.of_binding(later) {
                 let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
                 let field = if keyed { "routing_key" } else { "sessions" };
                 return differs(at.field(field), KEY_BY_ESTIMATE);

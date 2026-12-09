@@ -642,6 +642,15 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     };
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
     assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    // Asked one binding at a time, as a check that may refuse the document
+    // asks, the rule's list is still built once.
+    let mut each = BindingSources::of(&document);
+    let asked = document.bindings.iter().take(2);
+    let asked: Vec<_> = asked.map(|binding| each.of_binding(binding)).collect();
+    let [Some(one), Some(other)] = asked.as_slice() else {
+        panic!("two bindings with sources: {asked:?}");
+    };
+    assert!(Arc::ptr_eq(&one.sources, &other.sources));
     // An applied spec holds what that builder made.
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let of = |model| {

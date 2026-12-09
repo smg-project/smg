@@ -292,22 +292,46 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
     }
 }
 
+/// The sources of a document's bindings, each built when it is asked
+/// ([`KeySources::of_binding`]). The bindings that read one sessions rule's
+/// own headers share the rule's one list: it is built once, however many
+/// bindings name the rule. A binding that is never asked builds nothing, so
+/// a check that refuses a document keeps no name of a binding that it did
+/// not reach.
+pub(crate) struct BindingSources<'a> {
+    document: &'a PolicySpec,
+    by_rule: BTreeMap<&'a str, Option<KeySources>>,
+}
+
+impl<'a> BindingSources<'a> {
+    pub(crate) fn of(document: &'a PolicySpec) -> Self {
+        let by_rule = BTreeMap::new();
+        Self { document, by_rule }
+    }
+
+    /// The sources of `binding`, a binding of the document.
+    pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
+        let document = self.document;
+        match (&binding.routing_key, &binding.sessions) {
+            (None, Some(rule)) => self
+                .by_rule
+                .entry(rule.as_str())
+                .or_insert_with(|| KeySources::of_binding(binding, document))
+                .clone(),
+            _ => KeySources::of_binding(binding, document),
+        }
+    }
+}
+
 impl KeySources {
     /// The sources of each binding of `document`, place for place
-    /// ([`Self::of_binding`]). The bindings that read one sessions rule's own
-    /// headers share the rule's one list: it is built once, however many
-    /// bindings name the rule.
+    /// ([`BindingSources`]): what an applied spec holds, and what a check
+    /// that reads every binding asks.
     pub(crate) fn of_bindings(document: &PolicySpec) -> Box<[Option<Self>]> {
-        let mut by_rule = BTreeMap::new();
+        let mut sources = BindingSources::of(document);
         let bindings = document.bindings.iter();
         bindings
-            .map(|binding| match (&binding.routing_key, &binding.sessions) {
-                (None, Some(rule)) => by_rule
-                    .entry(rule.as_str())
-                    .or_insert_with(|| Self::of_binding(binding, document))
-                    .clone(),
-                _ => Self::of_binding(binding, document),
-            })
+            .map(|binding| sources.of_binding(binding))
             .collect()
     }
 

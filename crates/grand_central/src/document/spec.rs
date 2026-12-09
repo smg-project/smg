@@ -34,7 +34,7 @@ use serde::{
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
-    document::spec::routing_key::KeySources,
+    document::spec::routing_key::BindingSources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{registry::StageRegistry, scorers::LeastCost},
 };
@@ -3219,21 +3219,23 @@ impl PolicySpec {
 
     /// Each binding of this document whose sessions rule issues a session
     /// id, by the name of that rule, with the header its id comes back
-    /// under ([`KeySources::issues`]). A rule that two bindings name is
-    /// answered once for each. The document is read as it is written,
+    /// under ([`routing_key::KeySources::issues`]). A rule that two bindings
+    /// name is answered once for each. The document is read as it is written,
     /// checked or not, so a host's judge asks it
     /// ([`StageRegistry::judged_by`]): it answers for every document that
     /// parses. A host that writes a header of its own on every response
     /// refuses a rule there: an id handed out under that header would not
     /// reach its client.
     pub fn issued_session_headers(&self) -> impl Iterator<Item = (&str, String)> + '_ {
-        self.bindings.iter().filter_map(|binding| {
-            // The sources of a rule that says the word alone are built: no
-            // other binding's names are kept of a document not checked yet.
+        let mut sources = BindingSources::of(self);
+        self.bindings.iter().filter_map(move |binding| {
+            // The sources of a rule that says the word alone are built, a
+            // rule's own list once: no other binding's names are kept of a
+            // document not checked yet.
             if !self.sessions_of(binding)?.issue_session_id {
                 return None;
             }
-            let sources = KeySources::of_binding(binding, self)?;
+            let sources = sources.of_binding(binding)?;
             Some((binding.sessions.as_deref()?, sources.issues()?.to_owned()))
         })
     }
