@@ -89,12 +89,17 @@ pub(super) fn check_one_block_an_amount(
         let status = limit.refusal.status_or(RefusalSpec::RATE_LIMIT_STATUS);
         (status, &limit.refusal.headers)
     }
-    for (index, limit) in limits.iter().enumerate() {
-        for (earlier, before) in limits.iter().enumerate().take(index) {
+    // Each limit's amounts, read once: a limit's entries are walked here,
+    // and no pair of limits walks them again.
+    let amounts: Vec<_> = limits.iter().map(stated).collect();
+    let listed = || limits.iter().zip(&amounts).enumerate();
+    for (index, (limit, own)) in listed() {
+        for (earlier, (before, other)) in listed().take(index) {
             if answer(before) == answer(limit) {
                 continue;
             }
-            let shared = stated(limit).find(|amount| stated(before).any(|other| other == *amount));
+            let mut both = own.iter().zip(other);
+            let shared = both.find_map(|(name, also)| name.filter(|_| also.is_some()));
             if let Some(amount) = shared {
                 let at = At::new(format!("{}.rate_limits[{index}]", at.0));
                 let written = format!(
@@ -107,12 +112,20 @@ pub(super) fn check_one_block_an_amount(
     Ok(())
 }
 
-/// The amounts `limit` can refuse with, by their names: each one that it
-/// states, and each that a tenant's entry under it states.
-fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> + '_ {
+/// The amounts `limit` can refuse with, each by its name at its place in
+/// the order a refusal names them: one that the limit states, or that a
+/// tenant's entry under it states.
+fn stated(limit: &AdmissionRateLimit) -> [Option<&'static str>; 3] {
     let entries = limit.tenants.values().map(TenantRateLimit::amounts);
-    let amounts = iter::once(limit.amounts()).chain(entries).flatten();
-    amounts.filter_map(|(name, amount)| amount.map(|_| name))
+    let mut stated = [None; 3];
+    for amounts in iter::once(limit.amounts()).chain(entries) {
+        for (place, (name, amount)) in stated.iter_mut().zip(amounts) {
+            if amount.is_some() {
+                *place = Some(name);
+            }
+        }
+    }
+    stated
 }
 
 /// The path of the first `refusal` block that `admission`, under `at`,
