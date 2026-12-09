@@ -720,11 +720,11 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    It costs the evenness of its turns, and a placement where it takes no kept place: that request is shed.
    A build with debug assertions asks both lists again and panics there.
 
-   The picker's word and the scorers' are read by the request's model alone, ahead of the request's facts.
+   The picker's word and the scorers' are read by the request's model, ahead of the request's facts, where one binding takes the model's every request.
    For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those pickers takes turns.
    A request that is then decided under pickers that keep no order is decided among its rule's workers all the same.
-   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile, so its rule is asked of its decision's targets under any picker and any scorer.
-   A turn the rule refuses there goes to the next target (section 14).
+   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile: the call states the facts a binding's match reads, once for the hold, and reads the two words of the profile of the binding they find.
+   The decision behind the hold states the same facts, so the hold and the decision find one binding.
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.
    Where the session table alone takes them, that is all too: the table is told nothing of such a pick, whose binding names no sessions rule or whose request states no key.

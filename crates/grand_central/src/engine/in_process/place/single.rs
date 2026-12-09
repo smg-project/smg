@@ -1649,9 +1649,13 @@ pub(super) fn single<'a>(
 /// for a demand no worker meets ([`taken_by_none`]). Under a profile
 /// that holds no request so, the rule is asked of a decision's targets in
 /// their order, and of the list where none of them can be sent to
-/// ([`hold_to_rule`]). So it is, whatever its stages, for a request of a
-/// model whose first binding asks a fact of the request: the two words
-/// are read by the model alone, and no one profile is such a model's.
+/// ([`hold_to_rule`]).
+///
+/// The two words are read by the model where one binding takes the
+/// model's every request. A model whose first binding asks a fact of the
+/// request has no one profile: its request is held by the words of its
+/// own binding's profile, found by the facts a binding's match reads
+/// ([`turns_by_request`]).
 ///
 /// One request that such a scorer holds may never come here: a plain one
 /// that states no budget, over sixteen workers or more, under a document
@@ -1666,8 +1670,11 @@ pub(super) fn single<'a>(
 ///
 /// The hold is none of the call's asks ([`ASKS`]), and its time is the
 /// request's: the count of the budget starts ahead of it
-/// ([`Call::begin`]). The rule is asked of a pick all the same, and its
-/// answer there decides.
+/// ([`Call::begin`]). Under a document a binding of which matches by a
+/// request's estimate it starts ahead of the facts that find the
+/// request's binding: they hash its prompt and read its list's index
+/// ([`turns_by_request`]). The rule is asked of a pick all the same, and
+/// its answer there decides.
 ///
 /// Out of line: a request with no rule runs none of it.
 ///
@@ -1684,11 +1691,63 @@ fn ruled<'a>(
     if let Some(list) = list {
         let spec = engine.document.spec.engine();
         if call.admitted.is_none() {
-            if let Some(rotation) = spec.turns_for(request.model, request.phase()) {
+            // A model with no answer of its own is asked by the request
+            // under a document that asks a request a fact, and under no
+            // other: one read of that document's mark.
+            let turns = match spec.turns_for(request.model, request.phase()) {
+                None if spec.matches_requests() => turns_by_request(engine, request, call),
+                turns => turns,
+            };
+            if let Some(rotation) = turns {
                 call.begin(request);
                 hold_ahead(engine, request, list, call, rotation)?;
             }
         }
     }
     ask::<true, false>(engine, request, list, call)
+}
+
+/// Whether the profile of the binding `request` resolves to holds a
+/// request that states a route's rule
+/// ([`Engine::turns_by`](crate::engine::framework::Engine::turns_by)),
+/// asked where the request's model answers none
+/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for))
+/// under a document that asks a request a fact. It answers for a model
+/// whose first binding asks one: no one profile is such a model's, and
+/// the request's own binding is found by the facts a binding's match
+/// reads ([`Made::matched`]). No request is made for it.
+///
+/// The facts are stated as `call`'s own ([`Made::asked`]), as a pair's
+/// label states them ([`pair`](super::pair)): under a document a binding
+/// of which matches by a request's estimated uncached tokens they state
+/// the call's one count, which the decision behind the hold is made by
+/// too. So the hold reads the profile of the binding that decides the
+/// request. That estimate hashes the request's prompt and reads its
+/// list's index, and its time is the request's: the count of the budget
+/// starts ahead of it ([`Call::begin`]), whether or not a hold follows.
+/// Under any other document the facts are read off the request, and no
+/// clock is read for them.
+///
+/// `None`, with no fact stated, for a model one binding of which takes
+/// its every request: that model answered for itself.
+///
+/// Cold and out of line: a request whose model answers never comes here.
+#[cold]
+#[inline(never)]
+fn turns_by_request(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    call: &mut Call,
+) -> Option<bool> {
+    let spec = &engine.document.spec;
+    let own = spec.engine();
+    debug_assert!(own.matches_requests(), "asked where a binding asks a fact");
+    if own.binding(request.model, request.phase()).is_some() {
+        return None;
+    }
+    if own.matches_by_estimate() {
+        call.begin(request);
+    }
+    let asked = Made::asked(engine, request, call);
+    own.turns_by(&asked.matched(spec))
 }

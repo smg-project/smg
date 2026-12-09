@@ -132,14 +132,14 @@ The record writer and its tests are 3,354 more.
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.
   Classic asks no policy for such a request.
   Cases of the crate hold that, and no sheet's line.
-  Four corners stay under `round-robin`.
+  Three corners stay under `round-robin`.
   A ruled pair that names its worker by number is held to no rule's workers where that number is not read.
   Where its rule alone left nobody to count, its first decision takes no turn of a list, and a decision behind it that places the pair takes one, as classic does.
   Where the fleet's state did, its first decision is made over the lists whole: a pair that names its decode where no decode can be sent to takes its prefill by the list's turn, whatever its rule takes.
   A side that its binding's sessions rule or its picker's assignment places reads no word of the first decision: a keyed pair nobody can take, whose key the rule leaves to the rotation, takes that list's turn.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
-  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
+  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is held to its rule's workers too, by the word of its own binding's profile: 600 such requests go 300 and 300 over three workers with the first refused, as under a document that states no such fact.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).

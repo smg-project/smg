@@ -248,9 +248,11 @@ impl Call {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
     /// list there spends the request's time (`hold_ahead`), and so does
-    /// one asked of a pair's two lists (`pair::Ahead::of`). The first
-    /// decision is then given what is left ([`Self::left`]). No clock is
-    /// read for a request that states no budget.
+    /// one asked of a pair's two lists (`pair::Ahead::of`), and the
+    /// estimate that finds a ruled request's binding
+    /// (`turns_by_request`). The first decision is then given what is
+    /// left ([`Self::left`]), and a second start keeps the first one's
+    /// instant. No clock is read for a request that states no budget.
     pub(super) fn begin(&mut self, request: &PlaceRequest<'_>) {
         if request.budget_micros != 0 && self.began.is_none() {
             self.began = Some(Instant::now());

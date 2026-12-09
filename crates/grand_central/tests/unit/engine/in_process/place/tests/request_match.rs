@@ -630,47 +630,157 @@ fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
     );
 }
 
-/// A limit of record. A request that states a route's rule, of a model
-/// whose first binding asks a fact of the request, is not held ahead of
-/// its first decision. The picker's word of its turns is read by the
-/// model alone, and no one profile is such a model's. So its rule is
-/// asked of its decision's targets in their order, under the binding
-/// whose picker takes turns too, and the fault the hold cures stands for
-/// it. This case holds the fault as it stands: over three workers with
-/// the first refused, 600 such requests go 0, 400 and 200, where a
-/// document that states no request field sends them 300 and 300. The
-/// worker behind the refused one takes that worker's turns too. The rule
-/// is asked of the workers the decisions name and of no other: once for a
-/// turn of a worker it takes, and twice for a turn of the refused one.
-///
-/// The cure finds the request's own binding ahead of the hold, by facts
-/// of the request made once. The piece that brings it turns this case.
-#[test]
-fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_not_held_ahead() {
-    let engine = by_size();
-    let list = pool(3);
-    let members = PublishedList::new(Arc::clone(&list));
+/// Where 600 requests that state a route's rule go over `list`, three
+/// workers the first of which the rule refuses, the first six of them in
+/// their order, and how often the rule was asked. Each request states
+/// `prompt`, and `profile` decides each.
+fn ruled_600(
+    engine: &'static InProcess,
+    list: &Arc<[Arc<dyn Worker>]>,
+    prompt: Prompt<'_>,
+    profile: &str,
+) -> ([u32; 3], Vec<usize>, u32) {
+    let members = PublishedList::new(Arc::clone(list));
     let refused = worker_id(list[0].as_ref());
     let asked = Cell::new(0_u32);
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
         worker_id(worker) != refused
     };
-    // A request with no prompt is the second binding's, whose picker
-    // takes turns.
     let request = PlaceRequest {
+        prompt,
         admits: Some(&admits),
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
     let mut shares = [0; 3];
-    for _ in 0..600 {
+    let mut six = Vec::new();
+    for at in 0..600 {
         let placement = engine.place(&request).expect("a placement");
-        assert_eq!(placement.profile, "short");
+        assert_eq!(placement.profile, profile, "request {at}");
         let placed = |worker| Arc::ptr_eq(worker, &placement.worker);
-        shares[list.iter().position(placed).expect("a worker of the list")] += 1;
+        let place = list.iter().position(placed).expect("a worker of the list");
+        shares[place] += 1;
+        if at < 6 {
+            six.push(place);
+        }
     }
-    assert_eq!(shares, [0, 400, 200]);
-    assert_eq!(asked.get(), 800, "the list is never asked");
+    (shares, six, asked.get())
+}
+
+/// A request that states a route's rule, of a model whose first binding
+/// asks a fact of the request, is held to the workers its rule takes ahead
+/// of its first decision, by the word of its own binding's profile. No
+/// one profile is such a model's, so the call finds the request's binding
+/// by the facts a binding's match reads, stated once for the hold. Over
+/// three workers with the first refused, 600 requests of the second
+/// binding, whose picker takes turns, go 300 and 300, turn about, as they
+/// do under a document that states no request field. The rule is asked of
+/// the list once a request and then of the pick: four asks a request.
+#[test]
+fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_held_ahead() {
+    // A request with no prompt is the second binding's.
+    let (shares, six, asked) = ruled_600(by_size(), &pool(3), Prompt::NONE, "short");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
+}
+
+/// The hold reads the profile of the request's own binding, and of no
+/// other binding of its model. Here prompts of eight tokens or more are a
+/// binding's whose picker takes turns, and every other request is one's
+/// whose picker draws and holds no request. A ruled request of eight
+/// tokens is held: 600 go 300 and 300 over three workers with the first
+/// refused, and the rule is asked of the list once a request. A ruled
+/// request with no prompt is not held: its rule is asked of its
+/// decision's targets in their order and never of the list whole, and the
+/// refused worker takes none.
+#[test]
+fn a_ruled_request_is_held_by_the_profile_of_its_own_binding() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "turns":{"filter":["healthy","not-tried"],"pick":"round-robin"},
+          "draws":{"filter":["healthy","not-tried"],"pick":"random"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"draws"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(engine_of(&document));
+    let eight = [7_u32; 8];
+    let long = Prompt {
+        tokens: Some(&eight[..]),
+        ..Prompt::NONE
+    };
+    let (shares, six, asked) = ruled_600(engine, &pool(3), long, "turns");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
+    let (shares, _, asked) = ruled_600(engine, &pool(3), Prompt::NONE, "draws");
+    assert_eq!(shares[0], 0, "the refused worker");
+    assert_eq!(shares[1] + shares[2], 600);
+    assert!(asked < 1_800, "the list is never asked whole: {asked}");
+}
+
+/// A ruled request of such a model takes no turn of the whole list: the
+/// requests with no rule keep the list's turns to themselves. Over three
+/// workers with the first refused, 600 times two requests with no rule
+/// and one ruled request, all of the binding whose picker takes turns:
+/// the first go 400, 400 and 400, and the ruled ones 300 and 300, as
+/// under a document that states no request field.
+#[test]
+fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
+    let engine = by_size();
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let ruled = PlaceRequest {
+        admits: Some(&admits),
+        ..plain
+    };
+    let placed = |request: &PlaceRequest<'_>| {
+        let placement = engine.place(request).expect("a placement");
+        assert_eq!(placement.profile, "short");
+        let at = |worker| Arc::ptr_eq(worker, &placement.worker);
+        list.iter().position(at).expect("a worker of the list")
+    };
+    let (mut unruled, mut held) = ([0; 3], [0; 3]);
+    for _ in 0..600 {
+        unruled[placed(&plain)] += 1;
+        unruled[placed(&plain)] += 1;
+        held[placed(&ruled)] += 1;
+    }
+    assert_eq!(unruled, [400; 3], "the requests with no rule");
+    assert_eq!(held, [0, 300, 300], "the ruled ones");
+}
+
+/// Under a document a binding of which matches by a request's estimated
+/// uncached tokens, the hold finds the request's binding by the estimate,
+/// as the decision behind it does, and not by the prompt's whole size.
+/// Here a worker of the list holds a prompt of 1,600 token ids whole, by
+/// the model's index of cache events: a request of that prompt is
+/// estimated at nothing, and is the second binding's, whose picker takes
+/// turns. Its whole size would name the first binding, which holds no
+/// request. Ruled, 600 such requests go 300 and 300 over three workers
+/// with the first refused, and the rule is asked of the list once a
+/// request: the hold read the binding that decides them.
+#[test]
+fn a_ruled_request_bound_by_its_estimate_is_held_ahead() {
+    let (engine, index) = by_estimate();
+    let list = pool(3);
+    let long: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
+    let prompt = Prompt {
+        tokens: Some(&long),
+        ..Prompt::NONE
+    };
+    let (shares, six, asked) = ruled_600(engine, &list, prompt, "warm");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
 }
 
 /// Two profiles that read who holds a prompt by rows of their own decide
