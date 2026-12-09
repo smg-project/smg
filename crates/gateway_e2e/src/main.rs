@@ -104,7 +104,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-/// The cells of `root`, read and checked: every cell, or the named ones.
+/// The cells of `root`, read and checked: every cell, whichever `names`
+/// name. A name that no cell carries is refused.
 fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
     let dirs = cell::find(root)?;
     let mut cells = Vec::with_capacity(dirs.len());
@@ -114,15 +115,11 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
     if cells.is_empty() {
         bail!("no cell under {}", root.display());
     }
-    if names.is_empty() {
-        return Ok(cells);
-    }
     for name in names {
         if !cells.iter().any(|cell| &cell.name == name) {
             bail!("no cell is named `{name}` under {}", root.display());
         }
     }
-    cells.retain(|cell| names.contains(&cell.name));
     Ok(cells)
 }
 
@@ -144,9 +141,10 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         (cores / 2).clamp(1, 8)
     });
+    let named = |cell: &&Loaded| suite::named(cell, &args.names);
     println!(
         "{}, {jobs} at once; the run folder: {}",
-        counted(cells.len()),
+        counted(cells.iter().filter(named).count()),
         out.display()
     );
     let settings = Settings {
@@ -158,7 +156,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    let outcomes = runtime.block_on(suite::run(cells, settings))?;
+    let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
     Ok(report(&outcomes))
 }
 

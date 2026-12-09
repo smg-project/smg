@@ -36,7 +36,7 @@ async fn a_cell_whose_bed_does_not_come_up_fails_and_fails_the_run() {
     let cells = cells_under(root.path());
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
     let settings = stand_ins(root.path().join("out"));
-    let outcomes = run(vec![only], settings).await.unwrap();
+    let outcomes = run(vec![only], &[], settings).await.unwrap();
     assert_eq!(outcomes.len(), 1);
     let failed = &outcomes[0];
     assert_eq!(failed.name, "plans/only");
@@ -118,11 +118,11 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     fs::create_dir_all(&out).unwrap();
     symlink(cells.join("plans"), out.join("plans")).unwrap();
     apart(&out, &cells).unwrap();
-    let outcomes = run(vec![only], stand_ins(out)).await.unwrap();
+    let outcomes = run(vec![only], &[], stand_ins(out)).await.unwrap();
     let findings = &outcomes[0].findings;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].contains("leads out of the run folder"),
+        findings[0].contains("does not stand in the run folder"),
         "{findings:?}"
     );
     // The cell did not run: its spec is whole, and no log stands beside it.
@@ -133,50 +133,106 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     assert!(!own.join("worker-only.log").exists());
 
     // A run folder that is a link itself is the folder it leads to, and a
-    // cell's run folder lies inside it, whether it stands yet or not.
+    // cell's run folder stands in it, whether it stands yet or not.
     let (real, linked) = (root.path().join("real"), root.path().join("linked"));
-    fs::create_dir_all(&real).unwrap();
+    fs::create_dir_all(real.join("others")).unwrap();
     symlink(&real, &linked).unwrap();
-    inside(&linked.join("plans/only"), &linked).unwrap();
-    inside(
-        &root.path().join("new/plans/only"),
-        &root.path().join("new"),
-    )
-    .unwrap();
+    inside("plans/only", &linked).unwrap();
+    inside("plans/only", &root.path().join("new")).unwrap();
+    // A link there that leads the cell's group to another folder of the run
+    // folder is refused as well: the cell would write over the files of the
+    // cell whose own folder that is.
+    symlink(real.join("others"), real.join("plans")).unwrap();
+    let refusal = format!("{:#}", inside("plans/only", &linked).unwrap_err());
+    assert!(
+        refusal.contains("does not stand in the run folder"),
+        "{refusal}"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_cell_whose_spec_leads_into_the_run_folder_does_not_run() {
+async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     use std::os::unix::fs::symlink;
 
-    // A link on the cell's folder, to the cell's own run folder, or a link
-    // on the spec alone, to the copy in that folder: either way the spec
-    // that a run would copy is the copy it removes first.
-    for on_folder in [true, false] {
+    // What stands at `from` is moved to `to`, and `from` is a link to it.
+    let linked = |from: &Path, to: &Path| {
+        fs::rename(from, to).unwrap();
+        symlink(to, from).unwrap();
+    };
+    // The links that a run would remove a cell's file by, or the link that
+    // leads to it. The cell's folder is its own run folder. The spec alone
+    // is the copy in that folder. Both: the folder is the run folder, and
+    // the spec there is a link to a file elsewhere. A chain: the spec leads
+    // to a link of the run folder, which leads elsewhere. The cell file is
+    // a file of the run folder. Another cell's spec is the copy in this
+    // cell's run folder. The last two are none of them: a spec that is a
+    // link to a file elsewhere, and cells that are named by a path through
+    // the run folder and back out of it.
+    for links in [
+        "folder",
+        "spec",
+        "both",
+        "chain",
+        "cell file",
+        "other",
+        "none",
+        "spelled",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let cells = cells_under(root.path());
         let (out, own) = (root.path().join("out"), cells.join("plans/only"));
-        let kept = out.join("plans/only");
-        fs::create_dir_all(out.join("plans")).unwrap();
-        if on_folder {
-            fs::rename(&own, &kept).unwrap();
-            symlink(&kept, &own).unwrap();
-        } else {
-            fs::create_dir(&kept).unwrap();
-            fs::rename(own.join(SPEC_FILE), kept.join(SPEC_FILE)).unwrap();
-            symlink(kept.join(SPEC_FILE), own.join(SPEC_FILE)).unwrap();
+        let (kept, shared) = (out.join("plans/only"), root.path().join("shared.yaml"));
+        let spec = own.join(SPEC_FILE);
+        fs::create_dir_all(&kept).unwrap();
+        match links {
+            "folder" => linked(&own, &kept),
+            "spec" => linked(&spec, &kept.join(SPEC_FILE)),
+            "both" => {
+                linked(&own, &kept);
+                linked(&kept.join(SPEC_FILE), &shared);
+            }
+            "chain" => {
+                linked(&spec, &shared);
+                linked(&spec, &out.join("via"));
+            }
+            "cell file" => linked(&own.join(CELL_FILE), &kept.join(CELL_FILE)),
+            "other" => {
+                let other = cells.join("plans/other");
+                fs::create_dir(&other).unwrap();
+                fs::copy(own.join(CELL_FILE), other.join(CELL_FILE)).unwrap();
+                fs::copy(&spec, other.join(SPEC_FILE)).unwrap();
+                linked(&other.join(SPEC_FILE), &kept.join(SPEC_FILE));
+            }
+            "none" => linked(&spec, &shared),
+            _ => {}
         }
         apart(&out, &cells).unwrap();
-        let cell = cell::load(&cells, &own).unwrap();
-        let outcomes = run(vec![cell], stand_ins(out)).await.unwrap();
-        let findings = &outcomes[0].findings;
+        let cells = match links {
+            "spelled" => out.join("../cells"),
+            _ => cells,
+        };
+        let dirs = cell::find(&cells).unwrap();
+        let load = |dir: &PathBuf| cell::load(&cells, dir).unwrap();
+        let loaded: Vec<Loaded> = dirs.iter().map(load).collect();
+        if ["none", "spelled"].contains(&links) {
+            outside(&loaded, &out).unwrap();
+            continue;
+        }
+        // The run names the one cell: the cell beside it, whose spec that
+        // cell's run would write over, is read though no name names it.
+        let names = ["plans/only".to_string()];
+        let refused = run(loaded.clone(), &names, stand_ins(out)).await;
+        let refused = format!("{:#}", refused.unwrap_err());
         assert!(
-            findings[0].contains("leads into the run folder"),
-            "a link on the folder ({on_folder}): {findings:?}"
+            refused.contains("leads into the run folder"),
+            "{links}: {refused}"
         );
-        // The cell did not run: its spec stands.
-        let spec = fs::read_to_string(kept.join(SPEC_FILE)).unwrap();
-        assert_eq!(spec, "apiVersion: smg.policy/v1\n");
+        // No cell ran: no program left a log, and every spec reads as it did.
+        assert!(!kept.join("worker-only.log").exists(), "{links}");
+        for cell in &loaded {
+            let text = fs::read_to_string(cell.spec()).unwrap();
+            assert_eq!(text, "apiVersion: smg.policy/v1\n", "{links}");
+        }
     }
 }

@@ -53,9 +53,13 @@ The harness follows no redirect: a cell reads the answer of the program it asked
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
-A cell whose own folder there leads out of the run folder, by a link on its path, does not run.
-Nor does a cell whose spec leads into the run folder: a run would remove it.
-The link may stand on the cell's folder or on the spec itself.
+A cell's run folder is the folder of its name in the run folder itself.
+A cell with a link on that path does not run: its files would land somewhere else.
+No cell runs where a cell's file, or a link on the way to it, stands in the run folder.
+Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
+A run removes its earlier files in the run folder, so it would remove that file, or that link.
+Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
+A run that is refused so ends with exit code 2.
 
 ## A failed cell
 

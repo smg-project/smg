@@ -14,7 +14,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
     bed::{self, Bed, Programs},
-    cell::Loaded,
+    cell::{Loaded, CELL_FILE},
     expect, http,
     script::{self, Seen},
 };
@@ -23,6 +23,9 @@ use crate::{
 const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
 const SEEN_FILE: &str = "seen.json";
+/// How many links the way to a cell's file may hold: a system the harness
+/// runs on follows no more on one path.
+const LINKS: usize = 40;
 /// The exit code of a run in which every cell passed.
 pub const ALL_PASSED: u8 = 0;
 /// The exit code of a run in which a cell failed.
@@ -87,30 +90,74 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a cell's run folder that lies outside the run folder. A link
-/// that stands on the cell's path there would lead the run to remove and
-/// write its files somewhere else: among the cells, the cell's own spec.
-fn inside(dir: &Path, out: &Path) -> Result<()> {
+/// Refuses a cell's run folder that is not the folder of the cell's name
+/// in the run folder itself. A link that stands on the cell's path there
+/// would lead the run to remove and write its files somewhere else: among
+/// the cells, the cell's own spec; in the run folder, another cell's files.
+fn inside(name: &str, out: &Path) -> Result<()> {
+    let dir = out.join(name);
     ensure!(
-        whole(dir)?.starts_with(whole(out)?),
-        "its run folder {} leads out of the run folder {}: a link stands on its path",
+        whole(&dir)? == whole(out)?.join(name),
+        "its run folder {} does not stand in the run folder {} itself: a link stands on its path",
         dir.display(),
         out.display()
     );
     Ok(())
 }
 
-/// Refuses a cell whose spec leads into the run folder. With a link on the
-/// cell's path among the cells, or on the spec itself, the spec would be a
-/// file of the run folder, which a run removes ahead of its copy.
-fn outside(spec: &Path, out: &Path) -> Result<()> {
-    ensure!(
-        !whole(spec)?.starts_with(whole(out)?),
-        "its spec {} leads into the run folder {}: a link stands on its path",
-        spec.display(),
-        out.display()
-    );
+/// Refuses a run in which a cell's file, or a link on the way to it, stands
+/// in the run folder: by a link on the cell's folder, on the file, or on
+/// what either leads to. A run removes the files an earlier run left in the
+/// run folder ahead of its own, so it would remove such a file, or the link
+/// that leads to it. Every cell is read here before any cell runs: one
+/// cell's run would remove what another cell's file leads to as well.
+fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
+    let out = whole(out)?;
+    for cell in cells {
+        for file in [cell.dir.join(CELL_FILE), cell.spec()] {
+            let reading = || format!("reading {}", file.display());
+            let way = path::absolute(&file).with_context(reading)?;
+            let mut at = PathBuf::new();
+            let linked = walked(&mut at, &way, &out, &mut 0)?;
+            ensure!(
+                !linked && !at.starts_with(&out),
+                "the file {} of the cell {} leads into the run folder {}: a link stands on its way",
+                file.display(),
+                cell.name,
+                out.display()
+            );
+        }
+    }
     Ok(())
+}
+
+/// Walks the way `way` on from the folder `at`, a part at a time, and
+/// leaves `at` where the way ends. A link on the way is read and walked in
+/// its place, so `at` holds no link. Whether one of those links stands in
+/// the folder `out`, which is whole: the walk ends at the first that does.
+fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result<bool> {
+    for part in way.components() {
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                at.pop();
+                continue;
+            }
+            _ => at.push(part),
+        }
+        if let Ok(to) = fs::read_link(at.as_path()) {
+            *links += 1;
+            ensure!(*links <= LINKS, "over {LINKS} links stand on one way");
+            if at.starts_with(out) {
+                return Ok(true);
+            }
+            at.pop();
+            if walked(at, &to, out, links)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `path` made absolute, part by part: the links of every part that stands
@@ -137,9 +184,23 @@ fn whole(path: &Path) -> Result<PathBuf> {
     Ok(whole)
 }
 
-/// Runs the cells, `settings.jobs` at once. The outcomes stand in the
-/// cells' order.
-pub async fn run(cells: Vec<Loaded>, settings: Settings) -> Result<Vec<Outcome>> {
+/// Whether `names` name the cell: where they name none, every cell is named.
+pub fn named(cell: &Loaded, names: &[String]) -> bool {
+    names.is_empty() || names.contains(&cell.name)
+}
+
+/// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
+/// stand in the cells' order. `cells` are all the cells of their folder:
+/// every one is read for a link into the run folder, not the named ones
+/// alone, since a named cell's run would remove what a cell beside it
+/// leads to there. Where one leads there, no cell runs and the run fails.
+pub async fn run(
+    mut cells: Vec<Loaded>,
+    names: &[String],
+    settings: Settings,
+) -> Result<Vec<Outcome>> {
+    outside(&cells, &settings.out)?;
+    cells.retain(|cell| named(cell, names));
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.max(1)));
@@ -162,8 +223,9 @@ pub async fn run(cells: Vec<Loaded>, settings: Settings) -> Result<Vec<Outcome>>
 
 /// Runs one cell: its bed, its script, its checks. A cell that could not
 /// run to its end (a program that did not come up, a step that failed, the
-/// cell's time ran out) has that as its one finding.
-pub async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
+/// cell's time ran out) has that as its one finding. Only a run starts it,
+/// behind the run's own read of every cell's files.
+async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
     let start = Instant::now();
     let dir = settings.out.join(&cell.name);
     let findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
@@ -192,8 +254,7 @@ async fn findings(
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    inside(dir, &settings.out)?;
-    outside(&cell.spec(), &settings.out)?;
+    inside(&cell.name, &settings.out)?;
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::make_way(&dir.join(SEEN_FILE))?;

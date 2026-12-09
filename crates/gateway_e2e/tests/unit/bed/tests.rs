@@ -314,13 +314,20 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     bed.stop().await;
 }
 
-/// A program of a bed is handed none of the settings by which a gateway
-/// asks its callers for a key or a token: a gateway that took one would
-/// shut its worker list to the harness. The program here prints what it
-/// was handed, of an environment that holds those nine and one more alone.
+/// A program of a bed is handed no proxy setting, and none of the settings
+/// by which a gateway asks its callers for a key or a token: a gateway that
+/// took one would shut its worker list to the harness. The program here
+/// prints what it was handed, of an environment that holds those fifteen
+/// and one more alone.
 #[tokio::test]
-async fn a_program_is_handed_no_gateway_key_of_the_environment() {
-    let keys = [
+async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
+    let names = [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
         "SMG_API_KEY",
         "SMG_API_KEY_FILE",
         "SMG_TENANT_API_KEYS",
@@ -335,7 +342,7 @@ async fn a_program_is_handed_no_gateway_key_of_the_environment() {
     let mut bed = bed_of(&[]);
     let mut printer = Command::new("/usr/bin/env");
     printer.env_clear().env("KEPT", "c");
-    printer.envs(keys.map(|key| (key, "a")));
+    printer.envs(names.map(|name| (name, "a")));
     bed.spawn("gateway".to_string(), printer, dir.path())
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
