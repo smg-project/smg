@@ -1093,8 +1093,7 @@ impl Placement<'_> {
                 // split. One byte holds it with the profile's word on a
                 // routing key ([`Told`]), read off the profile's row with
                 // its label.
-                held.set_told(told);
-                held.take(index)?;
+                held.take_as_told(told, index)?;
                 // The word on the request's routing key stands with the
                 // lease ([`Self::key_read`]): its call states it here. A
                 // single request's joins the kind of its key's source to
@@ -1165,8 +1164,7 @@ impl Placement<'_> {
         if let Some(held) = held.guard_mut() {
             // A controller's answer carries no word of a rule's read: the
             // guard is told its end alone.
-            held.set_told(Told::of(true, false));
-            held.take(index)?;
+            held.take_as_told(Told::of(true, false), index)?;
         }
         Some(Self {
             worker,
@@ -1824,7 +1822,7 @@ impl Placement<'_> {
             self.encoders.send_said(side);
             return;
         };
-        let pair = held.target().pair.is_some();
+        let pair = held.pairs();
         match side {
             Side::Encode => {}
             Side::Decode if pair => {

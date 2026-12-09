@@ -410,7 +410,7 @@ impl Placement<'static> {
     fn shared(&self) -> (bool, bool) {
         let lease = self.held.guard();
         debug_assert!(
-            lease.is_none_or(|held| held.target().pair.is_some() == self.decode.is_some()),
+            lease.is_none_or(|held| held.pairs() == self.decode.is_some()),
             "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
         let leased = lease.is_some();

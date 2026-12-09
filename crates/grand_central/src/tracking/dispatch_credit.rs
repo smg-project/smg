@@ -481,8 +481,24 @@ impl DispatchCredit {
     /// one whose rows it took over, whose ended sends came with their
     /// sends.
     #[cfg(feature = "in-process")]
-    pub(crate) fn ends_carried(&self, since: u64) {
+    fn ends_carried(&self, since: u64) {
         self.ends_since.store(since, Ordering::Release);
+    }
+
+    /// What the count takes of ends behind a take-over of the standing
+    /// counts, under a document that states a load limit. `stood` is the
+    /// generation that the standing count under its settings took ends
+    /// from, where that count handed this one its rows or hands it each
+    /// later word: the count takes ends on from there
+    /// ([`Self::ends_carried`]). Any other count takes the ends of the
+    /// leases of `generation` and of later ones, and reads every send it
+    /// holds as ended ([`Self::ends_from`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_behind(&self, stood: Option<u64>, generation: u64) {
+        match stood {
+            Some(since) => self.ends_carried(since),
+            None => self.ends_from(generation),
+        }
     }
 
     /// The count takes the ends of the leases issued under `generation`
