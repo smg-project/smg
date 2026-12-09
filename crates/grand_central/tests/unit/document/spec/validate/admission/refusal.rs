@@ -111,10 +111,11 @@ fn a_status_is_held_from_400_to_599_at_its_path() {
 }
 
 /// A block's headers: each name is a lowercase header name that the
-/// answer's host does not write itself, and each text is printable ASCII.
-/// A name is refused at the block's `headers`, and a text at its own
-/// header. A block holds 64 headers at the most, and 8192 bytes of names
-/// and texts together.
+/// answer's host does not write itself, and each text is printable ASCII
+/// with no space at its start or its end. A text of no byte and a space
+/// inside a text stand. A name is refused at the block's `headers`, and a
+/// text at its own header. A block holds 64 headers at the most, and 8192
+/// bytes of names and texts together.
 #[test]
 fn a_header_is_held_to_its_name_its_text_and_the_blocks_bounds() {
     let headers = |headers: Value| limited(json!({ "headers": headers }));
@@ -132,7 +133,17 @@ fn a_header_is_held_to_its_name_its_text_and_the_blocks_bounds() {
         let refused = refused_field(&headers(json!({ name: "1" })));
         assert_eq!(refused, bad(&at, name), "{name}");
     }
-    for text in ["a\nb", "a\tb", "caf\u{e9}", "\u{7f}"] {
+    // A byte outside printable ASCII, then a space at either end: such a
+    // field's value is malformed where the answer leaves over HTTP/2.
+    for text in [
+        "a\nb",
+        "a\tb",
+        "caf\u{e9}",
+        "\u{7f}",
+        " queue",
+        "queue ",
+        " ",
+    ] {
         let refused = refused_field(&headers(json!({ "x-busy": text })));
         let told = bad(&format!("{at}.x-busy"), &format!("{text:?}"));
         assert_eq!(refused, told, "{text:?}");

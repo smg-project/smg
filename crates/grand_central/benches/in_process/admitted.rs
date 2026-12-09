@@ -294,7 +294,8 @@
 //! the document was applied. Under `written` each place of the run's
 //! admission that refuses writes a block of a status and two headers: the
 //! rate limits, and the scheduler. A run that a limit refuses takes the
-//! switch (`--limit-mode refused`), and so does a run of `enforced-issue`,
+//! switch (`--limit-mode refused`; not under `--limit no-tenant`, whose
+//! limit passes each request), and so does a run of `enforced-issue`,
 //! whose held request reads the scheduler's block with its ticket, and a
 //! run of `enforced-full`. The count beside the same run without the
 //! switch is what the hand-over costs a refusal, and the line's
@@ -464,11 +465,13 @@ pub(super) fn fits(run: &Run) {
         "--admission enforced-issue, -turn, -stopped, -reach and -full: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
     );
     // A turn that reads a block: a limit's refusal, a held request's
-    // ticket, or a full queue's refusal.
-    let read = refuses(run) || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
+    // ticket, or a full queue's refusal. A tenant's limit over requests
+    // that state no tenant passes each of them: it refuses none.
+    let refused = refuses(run) && !matches!(run.limit, Some(Limit::NoTenant));
+    let read = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
     assert!(
         run.block == Block::No || read,
-        "--refusal-block: a run that a limit refuses (--limit-mode refused), or a run of enforced-issue or enforced-full"
+        "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
     );
     assert!(
         run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),

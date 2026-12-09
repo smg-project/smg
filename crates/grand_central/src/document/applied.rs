@@ -162,9 +162,11 @@ pub struct AppliedSpec {
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
     /// The `refusal` blocks of the document's admissions, by a binding's
-    /// place ([`AppliedSpec::refusals`]).
+    /// place ([`AppliedSpec::refusals`]): one table, which the generation
+    /// of each profile that a request may name shares
+    /// ([`AppliedSpec::naming`]).
     #[cfg(feature = "in-process")]
-    refusals: Refusals,
+    refusals: Arc<Refusals>,
 }
 
 impl AppliedSpec {
@@ -286,7 +288,7 @@ impl AppliedSpec {
             held_under: 0,
             key_sources,
             #[cfg(feature = "in-process")]
-            refusals: Refusals::of(document),
+            refusals: Arc::new(Refusals::of(document)),
         }
     }
 
@@ -311,7 +313,9 @@ impl AppliedSpec {
     ///
     /// Each validation builds every profile's stages once more. The engine
     /// that takes this generation lets them go for this generation's own
-    /// ([`Self::take_named`]).
+    /// ([`Self::take_named`]). The `refusal` blocks are kept once: a named
+    /// profile rewrites no admission and no binding's admission, so its
+    /// generation shares this one's table and holds no copy of a header.
     #[cfg(feature = "in-process")]
     fn naming(
         mut self,
@@ -356,7 +360,9 @@ impl AppliedSpec {
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };
-                    Some(Self::of(&rewritten, digest, built))
+                    let mut variant = Self::of(&rewritten, digest, built);
+                    variant.refusals = Arc::clone(&self.refusals);
+                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,
@@ -414,7 +420,7 @@ impl AppliedSpec {
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
             #[cfg(feature = "in-process")]
-            refusals: Refusals::default(),
+            refusals: Arc::default(),
         }
     }
 

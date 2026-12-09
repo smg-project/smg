@@ -18,7 +18,7 @@ const KEPT_HEADER: &str =
     "a header that a refusal may add: the answer's host writes the retry hint, the headers of \
      the answer's body and those of its connection itself";
 
-const HEADER_TEXT: &str = "printable ASCII text";
+const HEADER_TEXT: &str = "printable ASCII text with no space at its start or its end";
 
 const HEADERS_COUNT: &str = "a map of at most 64 headers";
 
@@ -32,7 +32,10 @@ const ONE_ANSWER_AN_AMOUNT: &str =
 
 /// The `refusal` block of the place under `at`: a status from 400 to 599,
 /// and headers that the answer's host does not write itself, each a
-/// lowercase name with a printable text, within the block's bounds.
+/// lowercase name with a printable text, within the block's bounds. A
+/// text begins and ends with no space: a field's value that does is
+/// malformed where the answer leaves over HTTP/2, and its peer may refuse
+/// the whole answer. A text of no byte and a space inside a text stand.
 pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecError> {
     let at = at.sub("refusal");
     if let Some(status) = refusal.status {
@@ -51,7 +54,8 @@ pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecEr
         if RefusalSpec::KEPT_HEADERS.contains(&name.as_str()) {
             return Err(at.bad("headers", name, KEPT_HEADER));
         }
-        if !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        let printable = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+        if !printable || text.starts_with(' ') || text.ends_with(' ') {
             let path = format!("{}.headers.{name}", at.0);
             let value = format!("{text:?}");
             return Err(SpecError::BadField {

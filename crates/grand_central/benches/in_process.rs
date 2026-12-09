@@ -144,7 +144,8 @@
 //! (`--entry place` alone). `--refusal-block lent` has each request of a
 //! run that a limit refuses, or of a run of `enforced-issue` or
 //! `enforced-full`, lend the cell that the engine writes a refusal's block
-//! in, and its turn read the block. `--refusal-block written` has each
+//! in, and its turn read the block. A run under `--limit no-tenant` takes
+//! no such word: its limit refuses no request. `--refusal-block written` has each
 //! place of the admission that refuses write a block too, of a status and
 //! two headers (the bench's `admitted` file). `--labels N` has the cell's binding list one
 //! label, which the first worker of each `N` of the list carries: each

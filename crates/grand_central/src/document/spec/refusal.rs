@@ -35,10 +35,10 @@ pub struct RefusalSpec {
     /// written: none is counted from a budget. A name is a lowercase
     /// header name, and none that the answer's host writes itself: the
     /// retry hint, the headers of the answer's body, and those of its
-    /// connection. A text is printable ASCII. At most 64 headers, whose
-    /// names and texts together hold at most 8192 bytes. A name written
-    /// twice is refused where the document is read, in whatever form it
-    /// came.
+    /// connection. A text is printable ASCII, with no space at its start
+    /// or its end. At most 64 headers, whose names and texts together hold
+    /// at most 8192 bytes. A name written twice is refused where the
+    /// document is read, in whatever form it came.
     #[serde(
         default,
         deserialize_with = "super::keyed_once",
