@@ -133,6 +133,10 @@ pub struct Config {
     /// over gRPC, while the engines keep their prefix cache and the load
     /// records alone stay served. The ZMQ publishers are not touched.
     pub grpc_kv_events: bool,
+    /// The API key every gRPC call must carry as `authorization: Bearer KEY`,
+    /// on every service, health included; a call without it, or with another,
+    /// is refused `UNAUTHENTICATED`. `None`, the default, asks for no key.
+    pub grpc_api_key: Option<ApiKey>,
     /// vLLM-wire ZMQ KV-event publishers (realistic engines only): the first
     /// PUB port; worker `i` publishes on `base + 2i` and answers replay on
     /// `base + 2i + 1`. Off when `None`.
@@ -204,6 +208,17 @@ pub struct Config {
     pub pairing_protocol: Option<String>,
     /// Settings for replay testing (gRPC workers only).
     pub replay: ReplayConfig,
+}
+
+/// A worker's API key, its debug form redacted, so no print of a [`Config`]
+/// holds it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey(pub String);
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(<redacted>)")
+    }
 }
 
 /// Settings for replaying recorded requests through the gateway against
@@ -455,6 +470,7 @@ impl Default for Config {
             media_tokens_per_item: 0,
             grpc_max_message_bytes: usize::MAX,
             grpc_kv_events: true,
+            grpc_api_key: None,
             kv_events_zmq_base_port: None,
             kv_events_replay: true,
             kv_events_topic: String::new(),

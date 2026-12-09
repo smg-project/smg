@@ -1197,6 +1197,43 @@ impl std::str::FromStr for MmProcessingMode {
     }
 }
 
+// ── Engine dial ─────────────────────────────────────────────────────
+
+/// What a dial to a worker's gRPC engine brings beside its address: the
+/// worker's API key, where its registration states one.
+///
+/// A connection made with a key sends it on every call, as
+/// `authorization: Bearer KEY`, the form an HTTP worker's key takes on
+/// every request to it. A dial with no key ([`EngineDial::default`]) sends
+/// none. The key never prints: the debug form writes `<redacted>`.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct EngineDial {
+    api_key: Option<String>,
+}
+
+impl EngineDial {
+    /// This dial with `key` as the worker's API key.
+    #[must_use]
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    /// The worker's API key, `None` for a worker that states none.
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+}
+
+impl std::fmt::Debug for EngineDial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineDial")
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED_API_KEY))
+            .finish()
+    }
+}
+
 // ── API types ───────────────────────────────────────────────────────
 
 /// Worker information for API responses.
@@ -2976,7 +3013,21 @@ mod constrained_decoding_tests {
 
 #[cfg(test)]
 mod debug_tests {
-    use super::{WorkerSpec, WorkerUpdateRequest};
+    use super::{EngineDial, WorkerSpec, WorkerUpdateRequest};
+
+    #[test]
+    fn an_engine_dial_prints_no_api_key() {
+        let marker = "pebble";
+        let dial = EngineDial::default().with_api_key(marker);
+        assert_eq!(dial.api_key(), Some(marker));
+        for text in [format!("{dial:?}"), format!("{dial:#?}")] {
+            assert!(!text.contains(marker), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+        let bare = EngineDial::default();
+        assert_eq!(bare.api_key(), None);
+        assert_eq!(format!("{bare:?}"), "EngineDial { api_key: None }");
+    }
 
     #[test]
     fn a_spec_prints_no_api_key() {
