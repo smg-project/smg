@@ -191,3 +191,52 @@ fn a_failed_client_build_is_reported_on_the_worker() {
     let err = info.control_client.expect_err("no client");
     assert!(err.contains("client identity"), "{err}");
 }
+
+#[test]
+fn stale_pool_tls_policy_invalidates_rl_control_client() {
+    use smg_worker::{
+        connection::{
+            backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::server::http_client;
+
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "llama").unwrap();
+    let policy_v1 = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-v1".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    let policy_v2 = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-v2".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    tls_registry.replace(HashMap::from([(pool.clone(), Arc::clone(&policy_v1))]));
+    let guard =
+        PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool.clone(), policy_v1.digest());
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.1:8443")
+            .http_client(Arc::new(http_client()))
+            .http_client_policy_guard(guard)
+            .build(),
+    );
+    let view = view_over(vec![worker]);
+
+    // Current policy yields the worker's initialized HTTP client.
+    let current = view.list().pop().expect("registered");
+    assert!(current.control_client.is_ok());
+
+    // Rotating or removing the policy immediately invalidates RL control calls.
+    tls_registry.replace(HashMap::from([(pool, policy_v2)]));
+    let rotated = view.list().pop().expect("registered");
+    let err = rotated
+        .control_client
+        .expect_err("rotated pool TLS policy must invalidate RL control client");
+    assert_eq!(err, STALE_POOL_TLS_POLICY);
+}

@@ -34,7 +34,11 @@
 //! - when `client_identity` is set, it must contain a certificate chain and
 //!   exactly one private key, installed for mTLS.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use arc_swap::ArcSwap;
 use rustls::{
@@ -191,23 +195,39 @@ fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+#[derive(Clone)]
+enum PoolTlsEntry {
+    Configured {
+        policy: Arc<BackendTlsPolicyConfig>,
+        digest: [u8; 32],
+    },
+    Blocked,
+}
+
 /// Process-local registry mapping Gateway API [`InferencePoolKey`]s to their
-/// active [`BackendTlsPolicyConfig`].
+/// active [`BackendTlsPolicyConfig`] and cached 32-byte BLAKE3 digest.
 ///
 /// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh
 /// sync and the admin API) so TLS key material never leaves the process.
 /// Readers take lock-free snapshots via [`ArcSwap`]; reconcilers publish
-/// complete snapshots atomically via [`Self::replace`].
+/// complete snapshots atomically via [`Self::replace`] or
+/// [`Self::replace_with_blocked`], precomputing each policy's digest once on
+/// publish so [`PoolTlsPolicyGuard::is_current`] is an O(1) snapshot lookup
+/// and 32-byte compare.
 #[derive(Default)]
 pub struct PoolBackendTlsRegistry {
-    policies: ArcSwap<HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>>,
+    entries: ArcSwap<HashMap<InferencePoolKey, PoolTlsEntry>>,
 }
 
 impl fmt::Debug for PoolBackendTlsRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let snapshot = self.policies.load();
+        let snapshot = self.entries.load();
+        let pool_count = snapshot
+            .values()
+            .filter(|entry| matches!(entry, PoolTlsEntry::Configured { .. }))
+            .count();
         f.debug_struct("PoolBackendTlsRegistry")
-            .field("pool_count", &snapshot.len())
+            .field("pool_count", &pool_count)
             .finish()
     }
 }
@@ -220,37 +240,95 @@ impl PoolBackendTlsRegistry {
 
     /// Return the active TLS policy for `key`, if any.
     pub fn get(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
-        self.policies.load().get(key).cloned()
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { policy, .. }) => Some(Arc::clone(policy)),
+            Some(PoolTlsEntry::Blocked) | None => None,
+        }
     }
 
-    /// Atomically replace the entire policy map with `policies`.
+    /// Return the active TLS policy and its precomputed BLAKE3 digest for
+    /// `key`, if any.
+    pub fn get_with_digest(
+        &self,
+        key: &InferencePoolKey,
+    ) -> Option<(Arc<BackendTlsPolicyConfig>, [u8; 32])> {
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { policy, digest }) => {
+                Some((Arc::clone(policy), *digest))
+            }
+            Some(PoolTlsEntry::Blocked) | None => None,
+        }
+    }
+
+    /// Return the precomputed BLAKE3 digest of the active TLS policy for `key`,
+    /// if any, without recomputing BLAKE3.
+    pub fn get_digest(&self, key: &InferencePoolKey) -> Option<[u8; 32]> {
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { digest, .. }) => Some(*digest),
+            Some(PoolTlsEntry::Blocked) | None => None,
+        }
+    }
+
+    /// Whether `key` currently permits plaintext transport (neither configured
+    /// with a `BackendTLSPolicy` nor blocked fail-closed due to an invalid or
+    /// unsupported policy).
+    pub fn is_plaintext(&self, key: &InferencePoolKey) -> bool {
+        self.entries.load().get(key).is_none()
+    }
+
+    /// Atomically replace the entire policy map with `policies` (with no
+    /// blocked pools).
     ///
-    /// Already-registered `https://` `InferencePool` workers carrying a
-    /// [`PoolTlsPolicyGuard`] observe policy rotations and removals immediately
-    /// on subsequent probe, load-read, and admin client lookups so superseded
-    /// TLS roots or client credentials are not reused if replacement fails.
+    /// Already-registered `InferencePool` workers carrying a
+    /// [`PoolTlsPolicyGuard`] observe policy transitions and removals
+    /// immediately on subsequent probe, load-read, metrics, RL, and outbound
+    /// client lookups so superseded credentials or disallowed plaintext paths
+    /// are never reused if replacement fails.
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
-        self.policies.store(Arc::new(policies));
+        self.replace_with_blocked(policies, HashSet::new());
+    }
+
+    /// Atomically replace the entire policy map with `policies` and record
+    /// `blocked` pools (pools with invalid or unsupported `BackendTLSPolicy`
+    /// configurations) so plaintext workers for those pools are invalidated
+    /// immediately without waiting for discovery removal to finish draining.
+    pub fn replace_with_blocked(
+        &self,
+        policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>,
+        blocked: HashSet<InferencePoolKey>,
+    ) {
+        let mut next = HashMap::with_capacity(policies.len() + blocked.len());
+        for (key, policy) in policies {
+            let digest = policy.digest();
+            next.insert(key, PoolTlsEntry::Configured { policy, digest });
+        }
+        for key in blocked {
+            next.entry(key).or_insert(PoolTlsEntry::Blocked);
+        }
+        self.entries.store(Arc::new(next));
     }
 }
 
-/// Live policy-freshness guard attached to an `https://` `InferencePool`
-/// worker registered from [`PoolBackendTlsRegistry`].
+/// Live policy-freshness guard attached to a discovery-owned `InferencePool`
+/// HTTP worker registered against [`PoolBackendTlsRegistry`].
 ///
-/// When the pool's active [`BackendTlsPolicyConfig`] rotates to a different
-/// digest or is removed, [`Self::is_current`] returns `false`, invalidating the
-/// stale worker's client until discovery upserts a replacement built against
-/// the current policy.
+/// - For `https://` TLS pool workers (`expected_digest = Some(d)`),
+///   [`Self::is_current`] returns `true` only while the pool resolves to the
+///   exact cached digest `d`.
+/// - For plaintext `http://` pool workers (`expected_digest = None`),
+///   [`Self::is_current`] returns `true` only while the pool remains plaintext
+///   (neither requiring TLS nor blocked fail-closed by an invalid/unsupported
+///   policy).
 #[derive(Clone, Debug)]
 pub struct PoolTlsPolicyGuard {
     registry: Arc<PoolBackendTlsRegistry>,
     pool_key: InferencePoolKey,
-    expected_digest: [u8; 32],
+    expected_digest: Option<[u8; 32]>,
 }
 
 impl PoolTlsPolicyGuard {
-    /// Create a guard asserting that `pool_key` in `registry` still resolves to
-    /// `expected_digest`.
+    /// Create a TLS guard asserting that `pool_key` in `registry` still
+    /// resolves to `expected_digest`.
     pub fn new(
         registry: Arc<PoolBackendTlsRegistry>,
         pool_key: InferencePoolKey,
@@ -259,16 +337,29 @@ impl PoolTlsPolicyGuard {
         Self {
             registry,
             pool_key,
-            expected_digest,
+            expected_digest: Some(expected_digest),
         }
     }
 
-    /// Whether `registry` still holds the exact policy digest this worker's TLS
-    /// client was built with.
+    /// Create a plaintext guard asserting that `pool_key` in `registry` remains
+    /// plaintext (no active `BackendTLSPolicy` and not blocked fail-closed).
+    pub fn plaintext(registry: Arc<PoolBackendTlsRegistry>, pool_key: InferencePoolKey) -> Self {
+        Self {
+            registry,
+            pool_key,
+            expected_digest: None,
+        }
+    }
+
+    /// Whether `registry` still matches the transport/policy state this
+    /// worker's HTTP client was built against (O(1) snapshot lookup).
     pub fn is_current(&self) -> bool {
-        self.registry
-            .get(&self.pool_key)
-            .is_some_and(|policy| policy.digest() == self.expected_digest)
+        let snapshot = self.registry.entries.load();
+        match (self.expected_digest, snapshot.get(&self.pool_key)) {
+            (Some(expected), Some(PoolTlsEntry::Configured { digest, .. })) => *digest == expected,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// The `InferencePool` guarded by this instance.
@@ -276,8 +367,9 @@ impl PoolTlsPolicyGuard {
         &self.pool_key
     }
 
-    /// The policy digest this worker's TLS client was built with.
-    pub fn expected_digest(&self) -> [u8; 32] {
+    /// The TLS policy digest this worker's client was built with, or `None` for
+    /// a plaintext `InferencePool` guard.
+    pub fn expected_digest(&self) -> Option<[u8; 32]> {
         self.expected_digest
     }
 }
@@ -2318,5 +2410,27 @@ mod tests {
         registry.replace(HashMap::new());
         assert!(!guard.is_current());
         assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+
+        // Plaintext guard is current when pool is absent, and immediately
+        // invalidated when the pool switches to TLS or becomes blocked.
+        let plain_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_a.clone());
+        let plain_lazy = LazyHttpClient::ready_with_policy_guard(
+            Arc::new(worker_client_builder().build().unwrap()),
+            plain_guard.clone(),
+        );
+        assert!(plain_guard.is_current());
+        assert!(plain_lazy.try_client().is_ok());
+
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v1))]));
+        assert!(!plain_guard.is_current());
+        assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+        assert_eq!(registry.get_digest(&pool_a), Some(policy_v1.digest()));
+
+        registry.replace_with_blocked(HashMap::new(), HashSet::from([pool_a.clone()]));
+        assert!(registry.get(&pool_a).is_none());
+        assert!(registry.get_digest(&pool_a).is_none());
+        assert!(!registry.is_plaintext(&pool_a));
+        assert!(!plain_guard.is_current());
+        assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
     }
 }

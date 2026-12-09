@@ -13,7 +13,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{is_https_url, registration_client, require_host, WorkflowHost},
+    host::{is_https_url, registration_client, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     reach::{http_reachable_with, try_grpc_reachable},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
@@ -224,6 +224,13 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         }
         context.data.connection_mode = Some(connection_mode);
         Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message.contains(POOL_TLS_SUPERSEDED)
+        )
     }
 }
 

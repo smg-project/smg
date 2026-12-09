@@ -107,23 +107,19 @@ async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
         routers::common::snapshot::WorkerRegistry, workflow::create_worker_workflow_data,
     };
 
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let app = Router::new().fallback(move || {
-        let counter = Arc::clone(&counter);
-        async move {
-            counter.fetch_add(1, Ordering::SeqCst);
-            StatusCode::OK
-        }
-    });
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted_conns);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     #[expect(
         clippy::disallowed_methods,
-        reason = "test-only server verifying ClassifyWorkerTypeStep sends zero probes"
+        reason = "test-only TCP acceptor verifying ClassifyWorkerTypeStep opens zero connections"
     )]
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
     });
 
     let mut spec = WorkerSpec::new(format!("https://{addr}"));
@@ -155,8 +151,8 @@ async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
     assert!(matches!(result, StepResult::Success));
     assert_eq!(context.data.worker_kind, Some(WorkerKind::Local));
     assert_eq!(
-        hits.load(Ordering::SeqCst),
+        accepted_conns.load(Ordering::SeqCst),
         0,
-        "ClassifyWorkerTypeStep must never probe a discovery-owned InferencePool worker with the unconfigured client"
+        "ClassifyWorkerTypeStep must never open a TCP connection to a discovery-owned InferencePool worker"
     );
 }

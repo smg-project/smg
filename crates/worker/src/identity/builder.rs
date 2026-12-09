@@ -169,6 +169,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
+            builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {

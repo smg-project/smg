@@ -15,7 +15,10 @@ use crate::{
         engine::EngineConnector,
         http_client::WorkerHttpClientCache,
     },
-    inference_pool::{is_https_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    inference_pool::{
+        is_https_inference_pool_spec, is_inference_pool_spec, InferencePoolKey,
+        INFERENCE_POOL_LABEL,
+    },
     registry::{Generation, WorkerRegistry},
     settings::RegistrationSettings,
     worker::WorkerSpec,
@@ -87,6 +90,15 @@ pub(crate) fn is_https_url(url: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
+/// Error marker included when an `InferencePool` registration is rejected
+/// because its `BackendTLSPolicy` changed (or became required/removed) while
+/// the registration job was queued.
+///
+/// [`super::detect_connection::DetectConnectionModeStep::is_retryable`] matches
+/// this marker so superseded registrations terminate immediately instead of
+/// retrying and blocking the URL from fresh discovery reconciliation.
+pub(crate) const POOL_TLS_SUPERSEDED: &str = "rotated while registration was queued";
+
 /// Build or fetch the worker-directed HTTP client (and optional SNI-origin
 /// request base URL) used for registration probes and stored on the registered
 /// worker for subsequent health checks, load reads, label refresh, and admin
@@ -127,21 +139,33 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                     )
                 })
             })?;
-        let Some(policy) = host.pool_backend_tls(&key) else {
-            return Err(format!("no BackendTLSPolicy for InferencePool {key}"));
+        let registry = host.pool_backend_tls_registry();
+        let resolved = registry
+            .as_ref()
+            .and_then(|reg| reg.get_with_digest(&key))
+            .or_else(|| {
+                host.pool_backend_tls(&key).map(|policy| {
+                    let digest = policy.digest();
+                    (policy, digest)
+                })
+            });
+        let Some((policy, actual_digest)) = resolved else {
+            return Err(if expected_pool_tls_digest.is_some() {
+                format!("no BackendTLSPolicy for InferencePool {key} ({POOL_TLS_SUPERSEDED})")
+            } else {
+                format!("no BackendTLSPolicy for InferencePool {key}")
+            });
         };
-        let actual_digest = policy.digest();
         if let Some(expected) = expected_pool_tls_digest {
             if actual_digest != expected {
                 return Err(format!(
-                    "BackendTLSPolicy for InferencePool {key} rotated while registration was \
-                     queued; deferring registration for discovery retry"
+                    "BackendTLSPolicy for InferencePool {key} {POOL_TLS_SUPERSEDED}; \
+                     deferring registration for discovery retry"
                 ));
             }
         }
-        let policy_guard = host
-            .pool_backend_tls_registry()
-            .map(|registry| PoolTlsPolicyGuard::new(registry, key.clone(), actual_digest));
+        let policy_guard =
+            registry.map(|reg| PoolTlsPolicyGuard::new(reg, key.clone(), actual_digest));
         let parsed = Url::parse(&spec.url)
             .map_err(|err| format!("invalid https InferencePool worker URL: {err}"))?;
         let port = parsed
@@ -173,6 +197,37 @@ pub(crate) fn registration_client<H: WorkflowHost>(
         }?;
         target.policy_guard = policy_guard;
         return Ok(target);
+    }
+
+    if is_inference_pool_spec(spec) {
+        let key = spec
+            .labels
+            .get(INFERENCE_POOL_LABEL)
+            .ok_or_else(|| {
+                format!("missing {INFERENCE_POOL_LABEL} label for InferencePool worker")
+            })
+            .and_then(|raw| {
+                InferencePoolKey::parse(raw).map_err(|err| {
+                    format!(
+                        "invalid {INFERENCE_POOL_LABEL} label {raw:?} for InferencePool worker: {err}"
+                    )
+                })
+            })?;
+        let registry = host.pool_backend_tls_registry();
+        let tls_required_or_blocked = registry.as_ref().is_some_and(|reg| !reg.is_plaintext(&key))
+            || host.pool_backend_tls(&key).is_some();
+        if tls_required_or_blocked {
+            return Err(format!(
+                "BackendTLSPolicy for InferencePool {key} {POOL_TLS_SUPERSEDED}; \
+                 refusing plaintext registration"
+            ));
+        }
+        let client = cache.get(&spec.http_pool, http2)?;
+        return Ok(RegistrationHttpTarget {
+            client,
+            request_base_url: None,
+            policy_guard: registry.map(|reg| PoolTlsPolicyGuard::plaintext(reg, key)),
+        });
     }
 
     let client = cache.get(&spec.http_pool, http2)?;

@@ -130,7 +130,7 @@ struct Queue {
     held: HashMap<String, Hold>,
     held_after_a_read: HashSet<String>,
     slow: HashSet<String>,
-    waiting: Vec<WorkerSpec>,
+    waiting: Vec<(WorkerSpec, WorkerRegistrationMode)>,
 }
 
 /// A job queue that records the jobs it took, in order, and the additions it
@@ -188,15 +188,18 @@ impl RecordedJobs {
 
     /// End the hold on `url`. A slow registration of it lands now.
     pub fn release(&self, url: &str) {
-        let landed: Vec<WorkerSpec> = {
+        let landed: Vec<(WorkerSpec, WorkerRegistrationMode)> = {
             let mut queue = self.queue.lock();
             queue.held.remove(url);
-            let (landed, waiting) = queue.waiting.drain(..).partition(|spec| spec.url == url);
+            let (landed, waiting) = queue
+                .waiting
+                .drain(..)
+                .partition(|(spec, _)| spec.url == url);
             queue.waiting = waiting;
             landed
         };
-        for spec in landed {
-            self.register(spec);
+        for (spec, mode) in landed {
+            self.register_with_mode(spec, &mode);
         }
     }
 
@@ -212,10 +215,6 @@ impl RecordedJobs {
                 }
             }
         }
-    }
-
-    fn register(&self, spec: WorkerSpec) {
-        self.register_with_mode(spec, &WorkerRegistrationMode::Upsert);
     }
 }
 
@@ -279,7 +278,7 @@ impl WorkerJobs for RecordedJobs {
             });
             if queue.slow.remove(&spec.url) {
                 queue.held.insert(spec.url.clone(), Hold::Registration);
-                queue.waiting.push(spec.clone());
+                queue.waiting.push((spec.clone(), mode_for_apply.clone()));
                 false
             } else {
                 true

@@ -14,7 +14,7 @@
 //!   and fail closed (`503`) otherwise.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -54,6 +54,7 @@ use smg_service_discovery::{
 };
 use smg_worker::{
     connection::backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry},
+    identity::basic::ConnectionMode,
     inference_pool::InferencePoolKey,
 };
 use thiserror::Error;
@@ -533,6 +534,22 @@ pub fn plan_inference_pools(
     (targets, policies)
 }
 
+/// Pools whose planned transport forbids plaintext traffic even though no
+/// active HTTP TLS policy is installed in [`PoolBackendTlsRegistry`] (invalid
+/// or unsupported policies such as `sectionName`, broken CA/client certs, or
+/// gRPC+TLS).
+fn blocked_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<InferencePoolKey> {
+    targets
+        .iter()
+        .filter(|target| {
+            matches!(target.transport(), PoolTransport::Invalid)
+                || (matches!(target.transport(), PoolTransport::Tls { .. })
+                    && target.connection_mode() == ConnectionMode::Grpc)
+        })
+        .map(|target| target.key().clone())
+        .collect()
+}
+
 /// Converts valid compiled `InferencePool`s from a snapshot into
 /// [`InferencePoolTarget`] specs for Kubernetes Pod/EndpointSlice projection,
 /// resolving each pool's effective `BackendTLSPolicy` for `target_gateway`.
@@ -703,6 +720,48 @@ impl GatewayApiRuntime {
         options: GatewayApiRuntimeOptions,
         shutdown: CancellationToken,
     ) -> Result<Self, GatewayApiRuntimeError> {
+        Self::start_with_snapshot_inner(
+            snapshot,
+            endpoint_slices,
+            service_ports,
+            inference_router,
+            options,
+            shutdown,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_snapshot_observed(
+        snapshot: GatewaySnapshotHandle,
+        endpoint_slices: Arc<EndpointSliceStore>,
+        service_ports: Arc<ServicePortStore>,
+        inference_router: Option<Router>,
+        options: GatewayApiRuntimeOptions,
+        shutdown: CancellationToken,
+        on_targets_published: TargetPublishObserver,
+    ) -> Result<Self, GatewayApiRuntimeError> {
+        Self::start_with_snapshot_inner(
+            snapshot,
+            endpoint_slices,
+            service_ports,
+            inference_router,
+            options,
+            shutdown,
+            Some(on_targets_published),
+        )
+    }
+
+    fn start_with_snapshot_inner(
+        snapshot: GatewaySnapshotHandle,
+        endpoint_slices: Arc<EndpointSliceStore>,
+        service_ports: Arc<ServicePortStore>,
+        inference_router: Option<Router>,
+        options: GatewayApiRuntimeOptions,
+        shutdown: CancellationToken,
+        #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
+    ) -> Result<Self, GatewayApiRuntimeError> {
         // The dispatcher reads a private, Gateway-scoped copy of the compiled
         // snapshot containing only listeners that pass fail-closed binding
         // validation; the reconciler republishes it only when a new compiled
@@ -735,11 +794,16 @@ impl GatewayApiRuntime {
 
         let (initial_targets, initial_pool_tls) =
             plan_inference_pools(&initial_state, options.target_gateway.as_ref());
+        let initial_blocked = blocked_pools_from_targets(&initial_targets);
         let pool_backend_tls = options.pool_backend_tls;
-        // Publish initial TLS policies before creating the discovery target
-        // channel so any consumer sees the policy before registering `https://`
-        // workers.
-        pool_backend_tls.replace(initial_pool_tls);
+        // Publish initial TLS policies and blocked-pool markers before creating
+        // the discovery target channel so any consumer sees the policy before
+        // registering workers.
+        pool_backend_tls.replace_with_blocked(initial_pool_tls, initial_blocked);
+        #[cfg(test)]
+        if let Some(observer) = &on_targets_published {
+            observer(&initial_targets);
+        }
         let (pool_targets_tx, pool_targets_rx) = watch::channel(initial_targets);
         let reconciler_task = spawn_snapshot_reconciler(
             snapshot,
@@ -751,6 +815,8 @@ impl GatewayApiRuntime {
             options.target_gateway,
             options.reserved_ports,
             shutdown.clone(),
+            #[cfg(test)]
+            on_targets_published,
         );
 
         Ok(Self {
@@ -1119,6 +1185,9 @@ fn next_bind_retry_delay(previous: Option<Duration>) -> Duration {
     previous.map_or(BIND_RETRY_MIN, |delay| (delay * 2).min(BIND_RETRY_MAX))
 }
 
+#[cfg(test)]
+pub(crate) type TargetPublishObserver = Arc<dyn Fn(&[InferencePoolTarget]) + Send + Sync>;
+
 /// Snapshot-driven listener reconciler state, including the bind-retry
 /// schedule for ports that failed to bind.
 struct SnapshotReconciler {
@@ -1132,6 +1201,8 @@ struct SnapshotReconciler {
     reserved_ports: BTreeSet<u16>,
     retry_delay: Option<Duration>,
     retry_at: Option<Instant>,
+    #[cfg(test)]
+    on_targets_published: Option<TargetPublishObserver>,
 }
 
 impl SnapshotReconciler {
@@ -1146,12 +1217,24 @@ impl SnapshotReconciler {
             plan_listeners(&state, self.target_gateway.as_ref(), &self.reserved_ports);
         if !Arc::ptr_eq(&self.last_published_state, &state) {
             let (targets, pool_tls) = plan_inference_pools(&state, self.target_gateway.as_ref());
-            // Update process-local backend TLS policies BEFORE publishing the
-            // updated discovery targets so registration workflows always see
-            // the policy before probing `https://` endpoints.
-            self.pool_backend_tls.replace(pool_tls);
+            let blocked = blocked_pools_from_targets(&targets);
+            // Update process-local backend TLS policies and blocked-pool
+            // markers BEFORE publishing the updated discovery targets so
+            // registration workflows always see the policy before probing
+            // `https://` endpoints and plaintext pool workers stop probing
+            // immediately.
+            self.pool_backend_tls
+                .replace_with_blocked(pool_tls, blocked);
             self.scoped_publisher.publish(scoped_state);
-            self.pool_targets_tx.send_replace(targets);
+            #[cfg(test)]
+            let observer = self.on_targets_published.clone();
+            self.pool_targets_tx.send_modify(|current| {
+                *current = targets;
+                #[cfg(test)]
+                if let Some(observer) = &observer {
+                    observer(current);
+                }
+            });
             self.last_published_state = state;
         }
         match self.listener_manager.reconcile(bindings).await {
@@ -1199,6 +1282,7 @@ fn spawn_snapshot_reconciler(
     target_gateway: Option<ObjectKey>,
     reserved_ports: BTreeSet<u16>,
     shutdown: CancellationToken,
+    #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
 ) -> JoinHandle<()> {
     let mut rx = snapshot.subscribe();
     let mut reconciler = SnapshotReconciler {
@@ -1212,6 +1296,8 @@ fn spawn_snapshot_reconciler(
         reserved_ports,
         retry_delay: None,
         retry_at: None,
+        #[cfg(test)]
+        on_targets_published,
     };
     #[expect(
         clippy::disallowed_methods,

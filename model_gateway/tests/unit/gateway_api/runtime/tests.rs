@@ -557,7 +557,27 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
     publisher.publish(state_with_ca(Some(b"ca-v1"), None));
 
     let registry = Arc::new(PoolBackendTlsRegistry::new());
-    let runtime = GatewayApiRuntime::start_with_snapshot(
+    // Synchronously capture PoolBackendTlsRegistry at the exact moment
+    // pool_targets is published (inside send_modify), so reversing
+    // `pool_backend_tls.replace_with_blocked` and `pool_targets_tx` fails
+    // deterministically even on a single-threaded Tokio runtime.
+    let observed = Arc::new(parking_lot::Mutex::new(Vec::<(
+        PoolTransport,
+        Option<Vec<Vec<u8>>>,
+        bool,
+    )>::new()));
+    let observer = {
+        let registry = Arc::clone(&registry);
+        let pool_key = pool_key.clone();
+        let observed = Arc::clone(&observed);
+        Arc::new(move |targets: &[InferencePoolTarget]| {
+            let transport = targets[0].transport().clone();
+            let cas = registry.get(&pool_key).map(|p| p.ca_certificates.clone());
+            let plaintext = registry.is_plaintext(&pool_key);
+            observed.lock().push((transport, cas, plaintext));
+        })
+    };
+    let runtime = GatewayApiRuntime::start_with_snapshot_observed(
         snapshot,
         Arc::new(EndpointSliceStore::new()),
         Arc::new(ServicePortStore::new()),
@@ -573,19 +593,23 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
             ..GatewayApiRuntimeOptions::default()
         },
         CancellationToken::new(),
+        observer,
     )
     .unwrap();
 
-    // 1. Initial policy is visible immediately on start_with_snapshot return.
+    // 1. Initial policy is visible synchronously at initial target publication.
     let mut targets_rx = runtime.pool_targets();
-    let v1_policy = registry
-        .get(&pool_key)
-        .expect("initial policy populated before targets");
-    assert_eq!(v1_policy.ca_certificates, vec![b"ca-v1".to_vec()]);
     let v1_digest = match targets_rx.borrow()[0].transport() {
         PoolTransport::Tls { digest } => *digest,
         other => panic!("expected Tls transport, got {other:?}"),
     };
+    {
+        let log = observed.lock();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, PoolTransport::Tls { digest: v1_digest });
+        assert_eq!(log[0].1, Some(vec![b"ca-v1".to_vec()]));
+        assert!(!log[0].2);
+    }
 
     // 2. CA rotation updates PoolBackendTlsRegistry BEFORE pool_targets fires.
     publisher.publish(state_with_ca(Some(b"ca-v2"), None));
@@ -593,27 +617,271 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
         .await
         .expect("timed out waiting for rotated targets")
         .unwrap();
-    let v2_policy = registry
-        .get(&pool_key)
-        .expect("rotated policy must already be visible when targets change");
-    assert_eq!(v2_policy.ca_certificates, vec![b"ca-v2".to_vec()]);
     let v2_digest = match targets_rx.borrow()[0].transport() {
         PoolTransport::Tls { digest } => *digest,
         other => panic!("expected rotated Tls transport, got {other:?}"),
     };
     assert_ne!(v1_digest, v2_digest);
+    {
+        let log = observed.lock();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1].0, PoolTransport::Tls { digest: v2_digest });
+        assert_eq!(
+            log[1].1,
+            Some(vec![b"ca-v2".to_vec()]),
+            "registry must already hold ca-v2 at target publication boundary"
+        );
+        assert!(!log[1].2);
+    }
 
-    // 3. Invalid policy clears PoolBackendTlsRegistry BEFORE publishing Invalid.
+    // 3. Invalid policy clears PoolBackendTlsRegistry and marks pool blocked
+    //    BEFORE publishing Invalid targets.
     publisher.publish(state_with_ca(None, Some("broken CA")));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
         .expect("timed out waiting for invalid targets")
         .unwrap();
-    assert!(
-        registry.get(&pool_key).is_none(),
-        "invalid policy must clear process-local registry before targets fire"
+    {
+        let log = observed.lock();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2].0, PoolTransport::Invalid);
+        assert_eq!(
+            log[2].1, None,
+            "invalid policy must clear registry before publishing Invalid targets"
+        );
+        assert!(
+            !log[2].2,
+            "invalid policy must mark pool blocked (non-plaintext) before publishing targets"
+        );
+    }
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_switches_to_tls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use serde_json::json;
+    use smg_worker::{
+        connection::http_client::STALE_POOL_TLS_POLICY,
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        jobs::{WorkerJobAsker, WorkerRegistrationMode},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+        workflow::WORKER_REGISTRATION_WORKFLOW,
+    };
+    use wfaas::{WorkflowEngine, WorkflowId, WorkflowStatus};
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        routers::common::snapshot::WorkerRegistry,
+        workflow::{create_worker_registration_workflow, create_worker_workflow_data},
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hit_health = Arc::clone(&hits);
+    let hit_server = Arc::clone(&hits);
+    let hit_model = Arc::clone(&hits);
+    let hit_models = Arc::clone(&hits);
+    let plain_app = Router::new()
+        .route(
+            "/health",
+            get(move || {
+                hit_health.fetch_add(1, Ordering::SeqCst);
+                async { "ok" }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                hit_server.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({ "model_path": "plain-pool-model", "version": "0.5" })) }
+            }),
+        )
+        .route(
+            "/get_model_info",
+            get(move || {
+                hit_model.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({ "model_path": "plain-pool-model", "is_generation": true })) }
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(move || {
+                hit_models.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({ "data": [{ "id": "plain-pool-model" }] })) }
+            }),
+        );
+    let addr = spawn_mock_upstream(plain_app).await;
+    let http_url = format!("http://{addr}");
+
+    let gw = ObjectKey::new("ml", "gw");
+    let pool_obj = ObjectKey::new("ml", "plain-to-tls");
+    let build_state = |tls_entry: Option<Result<Arc<CompiledBackendTls>, String>>| {
+        let mut state = CompiledGatewayState {
+            gateways: vec![CompiledGateway {
+                key: gw.clone(),
+                backend_client_certificate: None,
+                backend_client_certificate_error: None,
+            }],
+            inference_pools: BTreeMap::from([(
+                pool_obj.clone(),
+                CompiledInferencePool {
+                    key: pool_obj.clone(),
+                    selector: LabelSelector {
+                        match_labels: Some(BTreeMap::from([("app".to_owned(), "vllm".to_owned())])),
+                        ..Default::default()
+                    },
+                    target_ports: vec![addr.port()],
+                    app_protocol: AppProtocol::Http,
+                    referenced_by: BTreeSet::from([gw.clone()]),
+                },
+            )]),
+            ..Default::default()
+        };
+        if let Some(entry) = tls_entry {
+            state.backend_tls.insert(
+                BackendTlsTargetKey::inference_pool("ml", "plain-to-tls", None),
+                entry,
+            );
+        }
+        state
+    };
+
+    let mut router_cfg = RouterConfig {
+        worker_startup_timeout_secs: 2,
+        worker_startup_check_interval_secs: 1,
+        ..RouterConfig::default()
+    };
+    router_cfg.health_check.timeout_secs = 2;
+    let app_ctx = app_context_for_tests(router_cfg, Arc::new(WorkerRegistry::new()));
+
+    let (publisher, snapshot) = snapshot_channel();
+    publisher.publish(build_state(None));
+    let runtime = GatewayApiRuntime::start_with_snapshot(
+        snapshot,
+        Arc::new(EndpointSliceStore::new()),
+        Arc::new(ServicePortStore::new()),
+        None,
+        GatewayApiRuntimeOptions {
+            target_gateway: Some(gw.clone()),
+            pool_backend_tls: Arc::clone(&app_ctx.pool_backend_tls),
+            listener_config: ListenerSetConfig {
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                graceful_shutdown_timeout: Duration::from_secs(1),
+                ..ListenerSetConfig::default()
+            },
+            ..GatewayApiRuntimeOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let mut targets_rx = runtime.pool_targets();
+
+    let register_plain = |ctx: Arc<crate::app_context::AppContext>, url: &str| {
+        let url = url.to_owned();
+        async move {
+            let mut spec = WorkerSpec::new(&url);
+            spec.api_key = Some("bearer-secret".to_owned());
+            spec.max_connection_attempts = 1;
+            spec.labels.insert(
+                DISCOVERY_PROVIDER_LABEL.to_owned(),
+                INFERENCE_POOL_DISCOVERY_PROVIDER.to_owned(),
+            );
+            spec.labels.insert(
+                INFERENCE_POOL_LABEL.to_owned(),
+                "ml/plain-to-tls".to_owned(),
+            );
+            let engine = WorkflowEngine::new();
+            engine
+                .register_workflow(create_worker_registration_workflow(&ctx.router_config))
+                .unwrap();
+            let data = create_worker_workflow_data(
+                spec,
+                WorkerRegistrationMode::Upsert,
+                ctx,
+                WorkerJobAsker::Discovery,
+            );
+            let id = engine
+                .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
+                .await
+                .unwrap();
+            engine
+                .wait_for_terminal_state(id, &url, Duration::from_secs(30))
+                .await
+                .unwrap()
+                .status
+        }
+    };
+
+    // 1. Plaintext pool registers and passes health check.
+    assert_eq!(
+        register_plain(Arc::clone(&app_ctx), &http_url).await,
+        WorkflowStatus::Completed
     );
-    assert_eq!(targets_rx.borrow()[0].transport(), &PoolTransport::Invalid);
+    let worker = app_ctx
+        .worker_registry
+        .get_by_url(&http_url)
+        .expect("plaintext pool worker registered");
+    worker
+        .check_health_async()
+        .await
+        .expect("plaintext pool health check succeeds while pool is plaintext");
+    let hits_before_tls = hits.load(Ordering::SeqCst);
+    assert!(hits_before_tls > 0);
+
+    // 2. Pool switches to TLS (backend still only speaks HTTP, so HTTPS
+    //    registration would fail). The already-registered HTTP worker MUST stop
+    //    probing immediately with 0 bearer-key hits, and queued plaintext
+    //    registrations MUST fail closed with 0 hits.
+    let ca_cert = generate_cert("vllm.ml.svc", 99);
+    publisher.publish(build_state(Some(Ok(Arc::new(CompiledBackendTls::new(
+        vec![ca_cert.cert_pem],
+        false,
+        "vllm.ml.svc".to_owned(),
+        vec![],
+        None,
+    ))))));
+    timeout(Duration::from_secs(3), targets_rx.changed())
+        .await
+        .expect("timed out waiting for TLS transition")
+        .unwrap();
+
+    let err = worker.check_health_async().await.expect_err(
+        "existing plaintext worker must immediately fail closed when pool requires TLS",
+    );
+    assert!(
+        err.to_string().contains(STALE_POOL_TLS_POLICY),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        register_plain(Arc::clone(&app_ctx), &http_url).await,
+        WorkflowStatus::Failed,
+        "queued plaintext registration must fail closed once pool requires TLS"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_before_tls,
+        "zero plaintext probes may hit the backend after pool switches to TLS"
+    );
+
+    // 3. Invalid BackendTLSPolicy keeps the plaintext worker blocked with 0 hits.
+    publisher.publish(build_state(Some(Err("broken CA".to_owned()))));
+    timeout(Duration::from_secs(3), targets_rx.changed())
+        .await
+        .expect("timed out waiting for Invalid transition")
+        .unwrap();
+    let invalid_err = worker
+        .check_health_async()
+        .await
+        .expect_err("invalid BackendTLSPolicy must keep plaintext worker blocked");
+    assert!(
+        invalid_err.to_string().contains(STALE_POOL_TLS_POLICY),
+        "unexpected error: {invalid_err}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_tls);
 
     runtime.shutdown().await;
 }

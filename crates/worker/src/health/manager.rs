@@ -108,21 +108,19 @@ async fn fan_out(
     let futures: Vec<_> = workers
         .iter()
         .map(|worker| {
-            let client = try_http_client(worker.as_ref())
-                .cloned()
-                .map_err(str::to_owned);
+            let worker = Arc::clone(worker);
             let url = worker.base_url().to_string();
             let full_url = format!("{}/{endpoint}", worker.http_base_url());
             let api_key = worker.api_key().cloned();
             let method = method.clone();
 
             async move {
-                let client = match client {
-                    Ok(client) => client,
+                let client = match try_http_client(worker.as_ref()) {
+                    Ok(client) => client.clone(),
                     Err(reason) => {
                         return WorkerResponse {
                             url,
-                            result: Err(FanOutError::Client(reason)),
+                            result: Err(FanOutError::Client(reason.to_owned())),
                         };
                     }
                 };

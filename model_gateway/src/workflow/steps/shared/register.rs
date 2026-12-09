@@ -7,7 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use smg_worker::{
-    connection::http_client::STALE_POOL_TLS_POLICY,
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
     registry::WorkerId,
@@ -101,7 +101,7 @@ fn check_batch(
                 .as_any()
                 .downcast_ref::<BasicWorker>()
                 .and_then(BasicWorker::http_client_policy_guard)
-                .map(|guard| guard.expected_digest());
+                .and_then(PoolTlsPolicyGuard::expected_digest);
             if guard_digest != Some(expected_digest) {
                 return Err(step_failed(format!(
                     "Worker {} lacks a matching InferencePool BackendTLSPolicy guard before \
