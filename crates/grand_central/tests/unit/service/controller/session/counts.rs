@@ -219,10 +219,10 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     assert_eq!(session.frame().await, count_alone(2, 1));
 }
 
-/// A pass of the sweep that finds the count moved wakes each session, and
-/// one whose gateway reads its counts asks the fence first. Under a later
-/// term it ends as at an election's step, and is told no count: the term's
-/// own first period states none.
+/// A pass of the sweep that finds the count moved wakes each session whose
+/// gateway reads its counts, and the session asks the fence first. Under a
+/// later term it ends as at an election's step, and is told no count: the
+/// term's own first period states none.
 #[tokio::test]
 async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     let mut bed = counting().await;
@@ -288,6 +288,15 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
         panic!("a push: {push:?}");
     };
     assert_eq!((push.seq, push.gateways), (2, Some(3)));
+    // The reading session's push is read here, ahead of the next gateway:
+    // it states the count that stands now, and the session owes a frame
+    // for the next one that moves.
+    let told_push = second.frame().await;
+    assert!(
+        matches!(told_push.frame, Some(controller_frame::Frame::Spec(_))),
+        "{told_push:?}"
+    );
+    assert_eq!((told_push.seq, told_push.gateways), (3, Some(3)));
 
     // Its answer to the push stands for no word: a gateway comes behind
     // it, and the pass tells the reading session alone.
@@ -299,8 +308,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     silent.send(frame(0, Some(Frame::SpecAck(ack)))).await;
     let _fourth = counted_in(&bed, "gateway-d", 4).await;
     assert_eq!(pass(&bed), 0);
-    let told_push = second.frame().await;
-    assert_eq!((told_push.seq, told_push.gateways), (3, Some(3)));
     assert_eq!(second.frame().await, count_alone(4, 4));
     applied(&bed, &spec(true));
     let next = silent.frame().await;
@@ -328,7 +335,9 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
 /// `Hello` states no generation, no document is pushed to it and it sends
 /// no answer: its `Hello` says that it reads its counts, and that word
 /// alone has its session told. The `Welcome` inside the period states no
-/// count, and the link holds none until the pass behind the period.
+/// count, and the link holds none until the pass behind the period. A
+/// second gateway stands beside it: the count told is two, which no link
+/// holds by itself, since one that hears no controller holds one host.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_document() {
@@ -350,9 +359,18 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
         "the Welcome states no count"
     );
 
-    // The pass behind the period finds the count moved from none to one.
+    // A second gateway comes inside the period, and is stated no count
+    // either.
+    let mut second = open_as(bed.addr, "gateway-b").await;
+    second.send(reading("gateway-b")).await;
+    let welcome = second.frame().await;
+    assert_eq!((welcome.seq, welcome.gateways), (1, Some(0)), "{welcome:?}");
+
+    // The pass behind the period finds the count moved from none to two,
+    // and tells each session by a frame with no member.
     assert_eq!(bed.shared.gateways.sweep(Instant::now() + GRACE_PERIOD), 0);
-    let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 1));
+    assert_eq!(second.frame().await, count_alone(2, 2));
+    let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 2));
     let held = told.await.expect("a count within 20 s").map(|held| *held);
-    assert_eq!(held.ok(), Some(1));
+    assert_eq!(held.ok(), Some(2));
 }

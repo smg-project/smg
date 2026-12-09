@@ -222,9 +222,10 @@ pub(crate) struct Gateways {
     /// ([`Self::stated`]): written under the table's lock, wherever a row
     /// comes or goes and at each pass of the sweep, and read under none.
     stated: AtomicU32,
-    /// How many passes of the sweep found the count moved: each standing
-    /// session reads the word ([`Self::counts`]), and one whose gateway
-    /// reads its counts states the count anew.
+    /// How many passes of the sweep found the count moved: a standing
+    /// session whose gateway reads its counts waits on the word
+    /// ([`Self::counts`]), and states the count anew. A pass wakes no
+    /// other session.
     passes: watch::Sender<u64>,
 }
 
@@ -510,11 +511,12 @@ impl Gateways {
     }
 
     /// A receiver of the passes of the sweep that found the count moved
-    /// ([`Self::sweep`]). A standing session waits on it, and one whose
-    /// gateway reads its counts states the count anew where its last frame
-    /// stated another ([`Self::stated`]): one frame a session a pass,
-    /// whatever came and went meanwhile. A count told where it moved would
-    /// wake every session at each `Hello` of a wave of gateways.
+    /// ([`Self::sweep`]). A standing session whose gateway reads its counts
+    /// waits on it, and states the count anew where its last frame stated
+    /// another ([`Self::stated`]): one frame a session a pass, whatever
+    /// came and went meanwhile. No other session waits on it. A count told
+    /// where it moved would wake each such session at each `Hello` of a
+    /// wave of gateways.
     pub(crate) fn counts(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
     }

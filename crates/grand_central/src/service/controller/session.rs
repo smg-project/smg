@@ -233,12 +233,6 @@ struct Answers {
     /// anew where a pass of the sweep left the table at another
     /// ([`Self::moved`]).
     told: u32,
-    /// Whether the session's `Hello` said that its gateway reads its
-    /// counts (`Hello.reads_counts`): such a gateway reads its frames, and
-    /// its engine parts by the count. The count's own frame goes to no
-    /// other session ([`Self::moved`]): a client that reads no frame
-    /// behind its `Welcome` would keep each one in its stream's window.
-    reads: bool,
 }
 
 impl Answers {
@@ -250,7 +244,6 @@ impl Answers {
             seq: 0,
             gateways: Arc::clone(gateways),
             told: 0,
-            reads: false,
         }
     }
 
@@ -262,12 +255,12 @@ impl Answers {
     }
 
     /// The count that the table states, where it is another than the
-    /// session's last frame stated and the session's gateway reads its
-    /// counts ([`Self::reads`]): the count a frame with no member is owed
-    /// for ([`Self::alone`]). One load.
+    /// session's last frame stated: the count a frame with no member is
+    /// owed for ([`Self::alone`]), on a session whose gateway reads its
+    /// counts. One load.
     fn moved(&self) -> Option<u32> {
         let gateways = self.gateways.stated();
-        (self.reads && gateways != self.told).then_some(gateways)
+        (gateways != self.told).then_some(gateways)
     }
 
     /// Sends one frame with no member under `term`: its envelope tells
@@ -649,11 +642,11 @@ async fn session(
     // ahead of the Welcome, which states the count first: a pass between
     // the two is told by the wake.
     let mut counts = shared.gateways.counts();
-    let mut counting = true;
     // A gateway that reads its counts says so in its `Hello`: its session
     // is told each count that moves from here, whether or not a document
-    // is ever pushed to it.
-    answers.reads = hello.reads_counts;
+    // is ever pushed to it. No other session waits on the passes: a client
+    // that reads no frame would keep each one in its stream's window.
+    let mut counting = hello.reads_counts;
     let (generation, needs, hashing) = applied(shared);
     let welcome = proto::Welcome {
         protocol,
