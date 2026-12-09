@@ -717,8 +717,8 @@ fn another_bands_line_raises_no_issue() {
     let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
     let later = Duration::from_millis(2);
     let higher = |seed, tenant, part| Asked {
-        tenant,
         part,
+        tenant,
         ..asked(HIGHER, seed)
     };
     file_one(&tickets, &spec, now + later, large(1, A));
