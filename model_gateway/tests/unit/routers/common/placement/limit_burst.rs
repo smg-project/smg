@@ -20,10 +20,9 @@ use super::{
 };
 use crate::config::types::PolicyConfig;
 
-/// One limit by admission in `enforce`, as a spec writes it: `amount` of
-/// `unit` a minute, in a bucket of `seconds` of them.
+/// One limit of `amount` of `unit` a minute with `seconds` of burst.
 fn bursting(unit: &str, amount: u32, seconds: u32) -> serde_json::Value {
-    serde_json::json!([{ "by": "admission", unit: amount, "burst_s": seconds, "mode": "enforce" }])
+    serde_json::json!([{ unit: amount, "burst_s": seconds }])
 }
 
 /// The `Retry-After` of the limit's 429 that a single route answers one
@@ -70,9 +69,7 @@ fn a_request_past_a_limits_bucket_is_answered_429_with_the_buckets_hint() {
 /// no `Retry-After`.
 #[test]
 fn a_request_over_a_gateways_share_is_placed_from_a_full_counter() {
-    let limits = serde_json::json!([
-        { "by": "admission", "tokens_per_minute": 60_000, "mode": "enforce" }
-    ]);
+    let limits = serde_json::json!([{ "tokens_per_minute": 60_000 }]);
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let stock = PolicySpec::preset("round_robin").expect("a stock preset");

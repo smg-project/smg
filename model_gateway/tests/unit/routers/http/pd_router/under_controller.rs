@@ -2441,12 +2441,40 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_pair_it_left() 
     served.expect("the controller stops clean");
 }
 
+/// A chat that states no caller, read to the end of its answer.
+async fn chat_without_a_caller(router: &PDRouter, stream: bool) -> String {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": (!stream).then_some(50),
+        "stream": stream,
+    }))
+    .expect("a chat request");
+    let request = super::super::chat_for_upstream(request);
+    let context = PDRequestContext {
+        route: ChatCompletionRequest::ROUTE,
+        batch_size: request.batch_size(),
+        is_stream: stream,
+        return_logprob: request.returns_logprob(),
+        model_id: MODEL,
+        headers: None,
+        caller: None,
+        samples: request.samples_per_prompt(),
+        keeps_frame: false,
+    };
+    let dispatch =
+        router.execute_dual_dispatch(None, None, request, RoutingDerivatives::default(), context);
+    let response = Box::pin(dispatch).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    String::from_utf8(body.expect("the decode's answer").to_vec()).expect("a chat answer")
+}
+
 /// A pair is charged once in a limit its controller counts: at its first
 /// ask. The controller's spec picks a pair's decode behind its prefill
-/// ([`later_decode`]), under one limit of its admission's requests in
-/// `enforce` with room for far more pairs than the case asks. The pair
-/// route then asks its controller twice for one pair: for the pair, and for
-/// its decode again behind the prefill's send. The controller's admin page
+/// ([`later_decode`]). Its request limit has room for far more pairs than
+/// the case asks. The pair route asks for the pair, then for its decode
+/// again behind the prefill's send. The controller's admin page
 /// tells what the limit passed ([`limit_counted`]).
 ///
 /// Each ask for a pair is counted there once, whether its answer comes in
@@ -2465,7 +2493,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
         routers::common::placement::hold::limited_spec,
     };
 
-    let limits = json!([{ "by": "admission", "requests_per_minute": 64, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 64 }]);
     let document = limited_spec(later_decode(), limits);
     let (controller, [address, control], _file) = controller_holding(&document).await;
     let admin = controller.addresses().admin;
@@ -2537,7 +2565,7 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
 
         // A whole chat asks for its pair and for its decode again: one
         // request more, whoever decided it.
-        assert_eq!(one_chat(&router).await, StatusCode::OK);
+        chat_without_a_caller(&router, false).await;
         let counted = tokio::time::timeout(WITHIN, async {
             loop {
                 let counted = limit_counted(admin, "passed").await;
@@ -2567,13 +2595,13 @@ async fn a_pair_is_charged_once_in_a_limit_its_controller_counts() {
 /// stream with none.
 #[tokio::test]
 async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_token_limit() {
-    use super::usage_frame::{chat_stream, prefill_options};
+    use super::usage_frame::prefill_options;
     use crate::routers::{
         common::placement::hold::limited_spec,
         http::router::usage_frame::{stream_of, streaming_worker, Writes},
     };
 
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 1_000_000, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 1_000_000 }]);
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let document = limited_spec(document.expect("the pair presets"), limits);
     let (controller, [address, control], _file) = controller_holding(&document).await;
@@ -2596,7 +2624,7 @@ async fn a_chat_streams_decode_is_asked_for_the_usage_frame_under_a_controllers_
         let (_, took, refused) = answer_at(control).await;
         assert!(took, "the gateway takes the pushed spec: {refused}");
 
-        let read = chat_stream(&router, MODEL, None).await;
+        let read = chat_without_a_caller(&router, true).await;
         assert_eq!(read, stream_of(Writes::NoMember, false));
 
         let decode_asked = {

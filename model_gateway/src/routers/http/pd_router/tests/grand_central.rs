@@ -1045,7 +1045,7 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
     }
 }
 
-// ---- a limit in `enforce` ------------------------------------------------------------------
+// ---- a rate limit --------------------------------------------------------------------------
 
 /// A prefill server that keeps each request until `gate` holds a permit,
 /// and counts in `asked` the requests it took. It answers the handoff.
@@ -1068,16 +1068,16 @@ async fn spawn_prefill_behind(
     .await
 }
 
-/// A pair gateway whose own start takes a document with a limit in
-/// `enforce`: the stock pair document under one admission, whose limit
-/// passes two requests a minute. Its prefill takes one send at a time, and
-/// one pair waits for it. Beside the router and the monitor stands that
-/// prefill admission.
+/// A pair gateway whose own start takes a document with a rate limit: the
+/// stock pair document under one admission, whose limit passes two
+/// requests a minute. Every chat of these cases spends the same budget.
+/// Its prefill takes one send at a time, and one pair waits for it. Beside
+/// the router and the monitor stands that prefill admission.
 fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 2 }]);
     let document = limited_spec(document, limits);
     let stages = StageRegistry::builtin();
     let (mut router, monitor) = pair_router_started(&pair_config(document, false), &stages);
@@ -1086,7 +1086,7 @@ fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
     (router, monitor, admission)
 }
 
-/// A chat that waits for a prefill's slot under a limit in `enforce` is
+/// A chat that waits for a prefill's slot under a rate limit is
 /// answered, and the chat behind it reads the limit's 429. Two requests a
 /// minute pass. The first chat takes the prefill's one send, and its
 /// prefill keeps it. The second takes the limit's last unit as it arrives
@@ -1095,7 +1095,7 @@ fn pair_router_limiting() -> (PDRouter, WorkerMonitor, Arc<PrefillAdmission>) {
 /// chats are answered. A third chat is over the budget and reads the 429
 /// under the limit's code, with a `Retry-After`.
 #[tokio::test]
-async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+async fn a_chat_that_waits_for_a_prefills_slot_is_not_refused_by_its_own_charge() {
     let (router, _monitor, admission) = pair_router_limiting();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let asked = Arc::new(AtomicUsize::new(0));

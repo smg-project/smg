@@ -4,7 +4,7 @@
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
 //! read what a pair that waits for a prefill's slot is charged, what a
-//! request over a limit in `enforce` is answered (the limit's 429, whose
+//! request over a limit is answered (the limit's 429, whose
 //! message says the amount that had no room), and where a limit leaves a
 //! plain request to one pick.
 
@@ -146,16 +146,13 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
 }
 
 /// What the one limit of the admission `batch` counted under the engine
-/// of `policies`, as the engine's page of series says it: the requests
-/// it passed, and those over it. The page counts the second under `over`:
-/// `would-refuse` for a limit that does not enforce, `refused` for one in
-/// `enforce`. The page tells each of those two by the amount that had no
-/// room, a row an amount the limit states: the count is their sum.
-fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
+/// of `policies`. The page counts the requests it passed and those it
+/// refused. The refusal count sums the rows for the amounts with no room.
+pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
     engine.render_series(&mut page);
-    ["passed", over].map(|result| {
+    ["passed", "refused"].map(|result| {
         let row = format!(
             r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
         );
@@ -167,11 +164,6 @@ fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
         };
         rows.iter().map(count).sum()
     })
-}
-
-/// [`counted_as`] for a limit that does not enforce.
-pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
-    counted_as(policies, "would-refuse")
 }
 
 /// `document` under `limits` ([`limited_spec`]), checked as the engine
@@ -219,8 +211,7 @@ fn selection<'a>(
 /// An ask that says nothing is a new request's.
 #[tokio::test]
 async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
-    let limits = serde_json::json!([{ "by": "admission", "requests_per_minute": 2 }]);
-    let (registry, policies) = pair_under(limits);
+    let (registry, policies) = pair_under(per_minute("requests_per_minute", 2));
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
@@ -271,34 +262,33 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     assert_eq!(counted(&policies), [2, 0], "the later run charges nothing");
     drop(second);
 
-    // The word alone decides. The limit's unit comes back in half a
-    // minute, so a new request's count is read on either side.
+    // The repeated ask passes. A new request finds the budget spent.
     let ask = |asked_again: bool| {
         let inputs = PlacementInputs {
             asked_again,
             ..Default::default()
         };
         let stated = Stated::nothing;
-        let placed = select_pair(
+        select_pair(
             &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
-        );
-        assert!(placed.is_ok(), "the pair is placed");
+        )
     };
-    ask(true);
+    assert!(ask(true).is_ok(), "the pair is placed");
     assert_eq!(
         counted(&policies),
         [2, 0],
         "an ask that says so charges nothing"
     );
-    ask(false);
-    let [passed, over] = counted(&policies);
-    assert_eq!(passed + over, 3, "and one that says nothing is counted");
+    let Err(failure) = ask(false) else {
+        panic!("a new pair is over the budget");
+    };
+    assert!(hint(&refusal(failure.verdict)).is_some());
+    assert_eq!(counted(&policies), [2, 1], "the new request is refused");
 }
 
-/// One limit by admission in `enforce`, as a spec writes it: `amount` of
-/// `unit` a minute.
-fn enforced(unit: &str, amount: u32) -> serde_json::Value {
-    serde_json::json!([{ "by": "admission", unit: amount, "mode": "enforce" }])
+/// One limit of `amount` of `unit` a minute, as a spec writes it.
+fn per_minute(unit: &str, amount: u32) -> serde_json::Value {
+    serde_json::json!([{ unit: amount }])
 }
 
 /// A gateway of one regular worker whose engine runs the stock single
@@ -340,13 +330,13 @@ pub(super) fn refusal(verdict: PlacementFailure) -> Response {
     answer
 }
 
-/// The engine itself refuses a single request over a limit in `enforce`.
+/// The engine itself refuses a single request over a limit.
 /// One request a minute passes: the first is placed, and the route answers
 /// the second the limit's 429, with the seconds until the limit has room
 /// as its `Retry-After`, a minute at the most.
 #[test]
-fn a_single_request_over_its_budget_in_enforce_is_answered_429_with_a_hint() {
-    let gateway = single_under(enforced("requests_per_minute", 1));
+fn a_single_request_over_its_budget_is_answered_429_with_a_hint() {
+    let gateway = single_under(per_minute("requests_per_minute", 1));
     let first = single_asked(&gateway, Stated::nothing);
     assert!(first.is_ok(), "the budget has room for one");
     let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
@@ -356,7 +346,7 @@ fn a_single_request_over_its_budget_in_enforce_is_answered_429_with_a_hint() {
     let secs = hint(&answer).expect("a hint").parse::<u16>();
     let secs = secs.expect("whole seconds");
     assert!((1..=60).contains(&secs), "{secs}");
-    assert_eq!(counted_as(&gateway.1, "refused"), [1, 1]);
+    assert_eq!(counted(&gateway.1), [1, 1]);
 }
 
 /// A request larger than a limit's whole budget is refused for good: no
@@ -365,7 +355,7 @@ fn a_single_request_over_its_budget_in_enforce_is_answered_429_with_a_hint() {
 /// refused and charges nothing, so a body of four then passes.
 #[test]
 fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
-    let gateway = single_under(enforced("tokens_per_minute", 4));
+    let gateway = single_under(per_minute("tokens_per_minute", 4));
     let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
         panic!("the body asks more than the whole budget");
     };
@@ -387,7 +377,7 @@ async fn a_limits_429_says_the_amount_that_had_no_room() {
         body["error"]["message"].as_str().map(str::to_owned)
     };
     // One request a minute: the second request finds no room in the requests.
-    let gateway = single_under(enforced("requests_per_minute", 1));
+    let gateway = single_under(per_minute("requests_per_minute", 1));
     assert!(single_asked(&gateway, Stated::nothing).is_ok());
     let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
         panic!("the second request is over the budget");
@@ -396,7 +386,7 @@ async fn a_limits_429_says_the_amount_that_had_no_room() {
     assert_eq!(message(refusal(*verdict)).await, Some(of_requests.clone()));
 
     // Four tokens a minute: a body of five finds no room in the tokens.
-    let gateway = single_under(enforced("tokens_per_minute", 4));
+    let gateway = single_under(per_minute("tokens_per_minute", 4));
     let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
         panic!("the body asks more than the whole budget");
     };
@@ -404,7 +394,7 @@ async fn a_limits_429_says_the_amount_that_had_no_room() {
     assert_eq!(message(refusal(*verdict)).await, Some(of_tokens));
 
     // A pair over its admission's one request a minute.
-    let (registry, policies) = pair_under(enforced("requests_per_minute", 1));
+    let (registry, policies) = pair_under(per_minute("requests_per_minute", 1));
     let pairs = pairs_of(&registry, &policies);
     let asked = || {
         let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
@@ -451,8 +441,8 @@ fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
 
 /// A limit of tokens beside a pick keeps a plain single request its turn
 /// of the rotation. The stock document's one profile takes turns, and its
-/// binding's admission states a rate limit in `enforce` and no load limit: four
-/// tokens a minute. Such a limit is trued up at a request's end, so no
+/// binding's admission limits the rate to four tokens a minute and states
+/// no load limit. Such a limit is trued up at a request's end, so no
 /// pick is charged ahead of it: the engine makes each request and charges
 /// it at its whole decision. The requests the limit passes take the
 /// rotation's turns over the two workers, as the same requests do through
@@ -465,7 +455,7 @@ fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
 /// counts each request it passed once, and each refusal once.
 #[test]
 fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
-    let limited = turns_under(Some(enforced("tokens_per_minute", 4)));
+    let limited = turns_under(Some(per_minute("tokens_per_minute", 4)));
     let free = turns_under(None);
     let asked = |gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32| {
         single_asked(gateway, || Stated::nothing().sized(tokens))
@@ -497,7 +487,7 @@ fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
     let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
     let told = (ends(&here), ends(&there));
     assert_eq!(told, (vec![true; 4], vec![false; 4]), "a limit of tokens");
-    let counted = counted_as(&limited.1, "refused");
+    let counted = counted(&limited.1);
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
 }
 
@@ -570,8 +560,8 @@ fn asked_beside(
 
 /// What the two cases below read of the gateways of [`turns_beside`] whose
 /// other place stands under the stock profile `beside`. The model's own
-/// binding states a rate limit in `enforce` and no load limit: four
-/// requests a minute. A limit of requests owes a request's end nothing, so
+/// binding limits the rate to four requests a minute and states no load
+/// limit. A limit of requests owes a request's end nothing, so
 /// its charge stands ahead of a pick. The four requests the limit passes
 /// take the rotation's turns over the two workers, as four requests do
 /// under no admission. Each placement keeps the engine's side of its
@@ -586,7 +576,7 @@ fn asked_beside(
 /// refused with a hint. The limit counts each request it passed once, and
 /// each refusal once.
 fn picked_beside(beside: &str) {
-    let limited = turns_beside(beside, Some(enforced("requests_per_minute", 4)));
+    let limited = turns_beside(beside, Some(per_minute("requests_per_minute", 4)));
     let free = turns_beside(beside, None);
     let asked = |gateway| asked_beside(gateway, Stated::nothing);
     for gateway in [&limited, &free] {
@@ -608,7 +598,7 @@ fn picked_beside(beside: &str) {
             "the seconds until the limit has room"
         );
     }
-    let counted = counted_as(&limited.1, "refused");
+    let counted = counted(&limited.1);
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
 }
 
@@ -634,8 +624,8 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 
 /// What the two cases below read of the gateways of [`turns_beside`] whose
 /// other place stands under the stock profile `beside`. The model's own
-/// binding states a rate limit in `enforce` and no load limit: four tokens
-/// a minute. Such a limit is trued up at a request's end, so no pick is
+/// binding limits the rate to four tokens a minute and states no load
+/// limit. Such a limit is trued up at a request's end, so no pick is
 /// charged ahead of it: the engine makes each request and charges it at its
 /// whole decision.
 ///
@@ -649,7 +639,7 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 /// A fifth body is over what is left, and is refused with a hint. The
 /// limit counts each request it passed once, and the refusal once.
 fn whole_beside(beside: &str) {
-    let limited = turns_beside(beside, Some(enforced("tokens_per_minute", 4)));
+    let limited = turns_beside(beside, Some(per_minute("tokens_per_minute", 4)));
     let free = turns_beside(beside, None);
     let asked = |gateway| asked_beside(gateway, || Stated::nothing().sized(1));
     for (gateway, counts) in [(&limited, (1, 0)), (&free, (0, 1))] {
@@ -669,7 +659,7 @@ fn whole_beside(beside: &str) {
         hint(&answer).is_some(),
         "the seconds until the limit has room"
     );
-    let counted = counted_as(&limited.1, "refused");
+    let counted = counted(&limited.1);
     assert_eq!(counted, [4, 1], "one count a request passed and a refusal");
 }
 
@@ -690,16 +680,13 @@ fn a_limit_of_tokens_beside_a_count_of_sends_takes_a_whole_decision() {
     whole_beside("least_load");
 }
 
-/// Under a limit in `enforce` a pair that waits for a prefill's slot is
-/// not refused by its own charge. Two requests a minute pass, and the
-/// second pair takes the last unit as it arrives. The run at the queue's
-/// head says that it asks again, so the engine neither charges nor refuses
-/// it, and the pair is placed. A pair that arrives then is a new
-/// request's: it is over the budget, and is answered the limit's 429 for
-/// no side.
+/// A pair that waits for a prefill's slot passes under its first charge.
+/// Two requests a minute pass. The second takes the last unit as it
+/// arrives. At the head of the queue it asks again and keeps its charge.
+/// The pair is placed. A new pair gets the limit's 429 for no side.
 #[tokio::test]
-async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
-    let (registry, policies) = pair_under(enforced("requests_per_minute", 2));
+async fn a_pair_that_waits_for_a_prefills_slot_is_placed_with_its_budget_spent() {
+    let (registry, policies) = pair_under(per_minute("requests_per_minute", 2));
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
@@ -722,11 +709,7 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     tokio::pin!(waiting);
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     let spent = [2, 0];
-    assert_eq!(
-        counted_as(&policies, "refused"),
-        spent,
-        "charged as it arrives"
-    );
+    assert_eq!(counted(&policies), spent, "charged as it arrives");
 
     // The slot opens, and the run at the queue's head asks again with the
     // budget spent.
@@ -734,11 +717,7 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let Ok(second) = waiting.await else {
         panic!("the pair that waited is placed: its own charge does not refuse it");
     };
-    assert_eq!(
-        counted_as(&policies, "refused"),
-        spent,
-        "the later run is not judged"
-    );
+    assert_eq!(counted(&policies), spent, "the later run is not judged");
     drop(second);
 
     let inputs = PlacementInputs::default();
@@ -756,5 +735,5 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
         hint(&answer).is_some(),
         "the seconds until the limit has room"
     );
-    assert_eq!(counted_as(&policies, "refused"), [2, 1]);
+    assert_eq!(counted(&policies), [2, 1]);
 }

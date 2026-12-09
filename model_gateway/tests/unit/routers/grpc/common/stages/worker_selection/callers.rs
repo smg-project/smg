@@ -3,11 +3,15 @@
 //! the meta and the headers the build kept. The spec in force gives one
 //! tenant a profile of its own, and the bands over `default` another.
 //!
-//! The last three cases hold shapes a binding of one profile takes: a hash
-//! ring by the routing key beside a match, two ring profiles of one rule
-//! beside a match, and a limit beside the binding's labels. Each spec is
-//! checked by the gateway's own check over its own table, and requests are
-//! placed under it.
+//! Three cases behind them hold shapes a binding of one profile takes: a
+//! hash ring by the routing key beside a match, two ring profiles of one
+//! rule beside a match, and a limit beside the binding's labels. Each spec
+//! is checked by the gateway's own check over its own table, and requests
+//! are placed under it.
+//!
+//! The last case holds what the stage states of a request of no tenant
+//! under a limit of tokens: no size, so the limit takes its tokens at its
+//! end.
 
 use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
@@ -27,7 +31,7 @@ use crate::{
                 asking, callers_engine_on, callers_spec_behind, leasing_callers_engine_on,
                 unmatched_engine_on, Said, OWN_TENANT,
             },
-            placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
+            placement::{hold::limited_spec, tests::engine_on, RequestEnd, POLICY_RATE_LIMIT_CODE},
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -315,8 +319,8 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
 /// [`hosting`] a spec whose one binding lists the label `tier=gold` and
-/// stands under a rate limit: its admission passes two requests a minute, in
-/// `enforce`, and states no load limit. The worker at [`GOLD`] carries the
+/// stands under a rate limit. Its admission passes two requests a minute
+/// and states no load limit. The worker at [`GOLD`] carries the
 /// label, and the profile takes its workers in turn.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -324,9 +328,7 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
-    let limits = serde_json::json!([
-        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
-    ]);
+    let limits = serde_json::json!([{ "requests_per_minute": 2 }]);
     let limited = serde_json::to_string(&limited_spec(document, limits));
     let (stage, registry) = hosting(&limited.expect("the spec's text"));
     let plain = registry.get_by_url(GOLD).expect("the second worker");
@@ -358,4 +360,62 @@ async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one(
     assert_eq!(code, POLICY_RATE_LIMIT_CODE);
     assert!(refused.headers().contains_key(RETRY_AFTER));
     assert!(late.state.workers.is_none());
+}
+
+/// [`hosting`] the stock single spec under one limit of its one admission:
+/// `budget` tokens a minute.
+fn tokens_limited_stage(budget: u32) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = serde_json::json!([{ "tokens_per_minute": budget }]);
+    let limited = serde_json::to_string(&limited_spec(document, limits));
+    hosting(&limited.expect("the spec's text"))
+}
+
+/// What the stage makes of one request of no tenant whose prompt is twelve
+/// token ids: its placement, or the stage's refusal.
+async fn asked_by_no_tenant(
+    (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
+) -> Result<Placed, Box<Response>> {
+    let mut ctx = prepared_ctx(Arc::clone(registry), None);
+    ctx.input.tenant_request_meta = None;
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; 12],
+    });
+    stage.execute(&mut ctx).await.map_err(Box::new)?;
+    match ctx.state.workers.take().expect("a selection") {
+        WorkerSelection::Single { worker } => Ok(worker),
+        WorkerSelection::Disaggregated { .. } => panic!("a single request"),
+    }
+}
+
+/// A request of no tenant under a limit of tokens is charged its tokens at
+/// its end. The stage states a body's size beside a tenant alone, so the
+/// ask of such a request states none. Under eight tokens a minute a prompt
+/// of twelve token ids is placed all the same: it is charged one request
+/// and no token, and a second passes behind it. The first one's answer
+/// took four tokens and gave six. Its end states both counts, and the
+/// limit takes the ten: a third request is answered the limit's 429 with a
+/// `Retry-After`.
+#[tokio::test]
+async fn a_request_of_no_tenant_is_charged_its_tokens_at_its_end() {
+    let limited = tokens_limited_stage(8);
+    let Ok(first) = asked_by_no_tenant(&limited).await else {
+        panic!("an ask that states no size is charged no token");
+    };
+    let second = asked_by_no_tenant(&limited).await;
+    assert!(second.is_ok(), "no token is spent at an ask");
+    assert!(first.tells_end(), "a limit of tokens takes the end");
+    let guard = first.guard(None);
+    let end = RequestEnd::of(&guard);
+    end.add_tokens(4, 6);
+    end.report(200, || true);
+    drop((end, guard));
+    let Err(refused) = asked_by_no_tenant(&limited).await else {
+        panic!("ten of eight are spent");
+    };
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&refused);
+    assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
 }

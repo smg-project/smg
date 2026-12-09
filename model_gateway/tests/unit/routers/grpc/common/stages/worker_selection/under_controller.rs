@@ -34,9 +34,6 @@
 //! controller's spec finds the request's binding by it: a single request's
 //! and a pair's.
 //!
-//! A limit of the controller's spec under `count-only` refuses no request:
-//! the controller counts what the limit would refuse.
-//!
 //! A shadow of the controller's spec is decided beside each request the
 //! controller decides: it counts each shadow decision.
 //!
@@ -111,7 +108,6 @@ use crate::{
 };
 
 mod canary_by_request;
-mod count_only_by_tenant;
 mod pair_decodes;
 mod put_out;
 mod tenant_band;
@@ -2833,9 +2829,9 @@ async fn turn_counted(
 }
 
 /// One turn of the single stage for a generate request of [`MODEL`], a
-/// tenant's request of three token ids ([`accepted_now`]). A request that
-/// is `sized` carries the tenant limiter's cell, so its ask states its
-/// body's size under a limit of tokens: the count of those ids. For a
+/// request of three token ids ([`accepted_now`]). A request that is
+/// `sized` carries its tenant and the tenant limiter's cell, so its ask
+/// states the count of those ids. An unsized request states no tenant. For a
 /// request the stage placed the answer is whether its controller's answer
 /// placed it, as the selection series counts it ([`turn_counted`]). For
 /// one the stage refused it is the refusal, and the request holds no
@@ -2850,6 +2846,8 @@ async fn single_turn(
     let mut ctx = accepted_now(app);
     if sized {
         ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
+    } else {
+        ctx.input.tenant_request_meta = None;
     }
     let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
     if let Err(refusal) = executed {
@@ -2914,8 +2912,8 @@ async fn asked_until_refused(
 }
 
 /// A limit its controller counts refuses a gRPC single request. The
-/// controller's spec takes three requests a minute by admission, in
-/// `enforce`, and the controller charges every ask of the gateway. So its
+/// requests state no tenant and share a budget of three a minute.
+/// The controller charges every ask of the gateway. So its
 /// answers place three requests at the most, and an ask behind its budget
 /// is refused: the stage answers the limit's 429 under the limit's own
 /// code, with the seconds until the limit has room as its `Retry-After`,
@@ -2944,7 +2942,7 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
 /// A limit of tokens its controller counts charges a gRPC request the size
 /// its frame states. A request the tenant limiter charges states its
 /// body's size, the count of its token ids: three for the request of these
-/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
+/// cases. The controller's spec takes seven tokens a minute for the tenant,
 /// so its answers place two such requests at the most, and an ask behind
 /// them is over the budget. A frame that stated no size would be charged
 /// no token, and its controller would refuse no ask.
@@ -2969,7 +2967,7 @@ async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_s
 /// An encode request is charged once in a limit its controller counts: at
 /// its first ask. The controller's spec picks the pair's decode behind its
 /// prefill ([`picking_the_decode_later`]), under one limit of its
-/// admission's requests in `enforce` with room for far more requests than
+/// admission's requests with room for far more requests than
 /// the case asks. The request carries one image. The stage then asks its
 /// controller twice for it: for its encoder and its pair, and for its
 /// decode again behind the prefill's send. The controller's admin page
@@ -2988,8 +2986,7 @@ async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_s
 async fn an_encode_request_is_charged_once_in_a_limit_its_controller_counts() {
     use crate::app_context::worker_follower_tests::limit_counted;
 
-    let limits =
-        serde_json::json!([{ "by": "admission", "requests_per_minute": 64, "mode": "enforce" }]);
+    let limits = serde_json::json!([{ "requests_per_minute": 64 }]);
     let document = placement::hold::limited_spec(picking_the_decode_later(), limits);
     let served = served_under(document).await;
     let encoder = fit(9190, WorkerType::Encode);
@@ -3321,17 +3318,6 @@ async fn a_pair_under_a_controller_is_taken_by_the_binding_its_band_names() {
     Box::pin(a_request_is_taken_by_the_binding_its_band_names(mode)).await;
 }
 
-/// The stock single spec under one limit of its one admission
-/// ([`placement::hold::limited_spec`]): `amount` requests a minute by
-/// admission, under `count-only`.
-fn counting_to(amount: u32) -> PolicySpec {
-    let document = PolicySpec::preset("round_robin").expect("a stock preset");
-    let limits = serde_json::json!([
-        { "by": "admission", "requests_per_minute": amount, "mode": "count-only" }
-    ]);
-    placement::hold::limited_spec(document, limits)
-}
-
 /// One request of `stage`, of `asker` ([`turn_as`]), counted in `asked`.
 /// The stage must place it, whoever decides it: a refusal fails the case
 /// with the refusal's words. Says whether its controller's own answer
@@ -3395,48 +3381,6 @@ async fn asked_until_answered(
         "its controller answers {wanted} asks: {answered} of {asked} asked"
     );
     asked
-}
-
-/// A limit its controller counts under `count-only` refuses no gRPC
-/// request. The controller's spec takes three requests a minute by
-/// admission, under `count-only` ([`counting_to`]). The case asks until
-/// the controller's own answer has placed two requests more than that
-/// budget holds ([`asked_until_answered`]): the stage places every request
-/// and refuses none.
-///
-/// The controller's admin page tells what its limit counted
-/// (`worker_follower_tests::limit_counted`): each request the controller
-/// decided once, under `passed` while the budget had room and under
-/// `would-refuse` behind it, and none under `refused`. The budget refills
-/// evenly, one request in twenty seconds, and the asks end inside twenty.
-/// So one at least of the five requests the controller's answer placed
-/// stands under `would-refuse`.
-#[tokio::test]
-async fn a_limit_its_controller_counts_under_count_only_refuses_no_grpc_request() {
-    use crate::app_context::worker_follower_tests::limit_counted;
-
-    const BUDGET: u32 = 3;
-    const ANSWERED: u64 = 5;
-    let served = served_under(counting_to(BUDGET)).await;
-    let (app, stage) = single_under(&served, "grpc://127.0.0.1:8444").await;
-
-    let asked = asked_until_answered(&stage, &app, ANSWERED, || Asker::Nobody).await;
-    let passed = limit_counted(served.admin, "passed").await;
-    let would = limit_counted(served.admin, "would-refuse").await;
-    assert!(passed >= u64::from(BUDGET), "the budget's room: {passed}");
-    assert!(
-        would >= 1,
-        "a request behind the budget is counted: {would}"
-    );
-    assert!(
-        (ANSWERED..=asked).contains(&(passed + would)),
-        "each request is counted once: {passed} and {would} of {asked} asked"
-    );
-    let refused = limit_counted(served.admin, "refused").await;
-    assert_eq!(refused, 0, "none is refused");
-    assert!(stands(&app), "the session stood throughout");
-
-    served.stopped().await;
 }
 
 /// A spec whose one `single` binding names a shadow: `next`, a twin of its

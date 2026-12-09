@@ -106,8 +106,7 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     let refusal = refused("a", "scheduler.size", "16", HOLDS_REACH_IN_FLIGHT);
     assert_eq!(RouterConfig::holds_fit(&alone, None, Some(16)), refusal);
     let mut limited = alone;
-    let limits = r#"{"rate_limits":
-        [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
+    let limits = r#"{"rate_limits":[{"requests_per_minute":100000}]}"#;
     let limits = serde_json::from_str(limits).expect("an admission of rate limits alone");
     limited.admissions.insert("a".to_owned(), limits);
     assert_eq!(RouterConfig::holds_fit(&limited, None, Some(16)), Ok(()));

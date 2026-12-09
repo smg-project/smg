@@ -4,10 +4,10 @@
 //! ticket is no part of the queue bound. A wait that runs out answers the
 //! hold's 429. The encode mode's pair is that of a request with no item.
 //! One case ahead of the last asks an encode request with an item of its
-//! `epd` binding's limit in `enforce`.
+//! `epd` binding's rate limit.
 //!
 //! One case is of a pair that waits in the stage for a prefill's slot
-//! under an admission's limit in `enforce`.
+//! under an admission's rate limit.
 //!
 //! A request with an item waits the same way under an admission of an
 //! `epd` binding, and the engine is asked for it once ahead of its turn.
@@ -122,8 +122,7 @@ async fn a_held_pair_of_the_encode_mode_whose_wait_runs_out_is_answered_429() {
 
 /// A stage of the encode mode over one encoder, one prefill and one decode
 /// of [`MODEL`]. Its engine runs the stock encode document, every side by
-/// turns, under an admission whose one limit passes one request a minute,
-/// in `enforce`.
+/// turns, under an admission whose one limit passes one request a minute.
 fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = tests::ec_registry(
         MODEL,
@@ -136,9 +135,7 @@ fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let mut stage = round_robin_pd_stage(Arc::clone(&registry));
     stage.mode = WorkerSelectionMode::EncodePrefillDecode;
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let limits = serde_json::json!([
-        { "by": "admission", "requests_per_minute": 1, "mode": "enforce" }
-    ]);
+    let limits = serde_json::json!([{ "requests_per_minute": 1 }]);
     let document = placement::hold::limited_spec(presets.expect("the encode presets"), limits);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&stage.policy_registry, spec);
@@ -146,7 +143,7 @@ fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
 }
 
 /// An encode request is asked of its `epd` binding's admission, through
-/// the stage. The limit passes one request a minute, in `enforce`. The
+/// the stage. The limit passes one request a minute. The
 /// first request carries an image: one unit passes the whole request, and
 /// the stage places its encoder and its pair. A second request with an
 /// image is over the budget: the stage answers it the limit's 429 with a
@@ -185,7 +182,7 @@ async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
 /// A stage of the pair mode over one prefill and one decode of [`MODEL`].
 /// The prefill takes one send at a time, and one pair waits for it. The
 /// stage's engine runs the stock pair document under an admission whose
-/// one limit passes two requests a minute, in `enforce`.
+/// one limit passes two requests a minute.
 fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
@@ -193,25 +190,20 @@ fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let wait = Duration::from_secs(5);
     stage.prefill_admission = Some(Arc::new(PrefillAdmission::new(1, 1, wait)));
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
-    let limits = serde_json::json!([
-        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
-    ]);
+    let limits = serde_json::json!([{ "requests_per_minute": 2 }]);
     let document = placement::hold::limited_spec(presets.expect("presets"), limits);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&stage.policy_registry, spec);
     (stage, registry)
 }
 
-/// A pair that waits in the stage for a prefill's slot under a limit in
-/// `enforce` is placed when the slot opens: its own charge does not refuse
-/// it. The first pair takes the prefill's one send and keeps it with its
-/// context. The second takes the limit's last unit as it arrives, and
-/// waits. The stage asks the engine again at the queue's head and says so,
-/// and the pair is placed. A third pair is a new request's, over the
-/// budget: the stage answers it the limit's 429 with a `Retry-After`, and
-/// no worker.
+/// A pair that waits in the stage for a prefill's slot under a rate limit
+/// is placed when the slot opens. The first pair keeps the prefill's one
+/// send. The second takes the limit's last unit as it arrives and waits.
+/// At the head of the queue it asks again and is placed. A third pair
+/// gets the limit's 429 with a `Retry-After` and no worker.
 #[tokio::test]
-async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
+async fn a_pair_that_waits_for_a_prefills_slot_is_placed_with_its_budget_spent() {
     let (stage, registry) = limiting_stage();
     let mut first = accepted_now(&registry);
     let placed = stage.execute(&mut first).await;

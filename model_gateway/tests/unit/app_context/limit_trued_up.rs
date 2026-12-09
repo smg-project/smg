@@ -7,14 +7,9 @@
 //! a generation of the regular gRPC router, and a chat of the regular HTTP
 //! router whose whole answer states its usage.
 //!
-//! Each case serves a controller whose spec gives every tenant
-//! [`BUDGET`] tokens a minute, in `enforce`, and reads the second request
-//! of a round: two requests of one tenant, the second behind the first
-//! one's end at the controller ([`second_of_a_round`]).
-//!
-//! A budget for one kind of token is trued up the same way, by the cached
-//! part of the answer's prompt too: its cases stand in a file of their own
-//! ([`kinds`]).
+//! Each case reads the second of two requests from one tenant, after the
+//! controller hears the first request's end ([`second_of_a_round`]).
+//! A limit of output tokens charges the output at that end.
 
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::chat::ChatCompletionRequest;
@@ -26,8 +21,6 @@ use crate::routers::{
     grpc::{mode::Mode, router::GrpcRouter},
     http::tenant_rate_limit::TenantCharge,
 };
-
-mod kinds;
 
 /// The tokens a minute that the cases' spec gives each tenant.
 const BUDGET: u32 = 60;
@@ -88,20 +81,29 @@ fn output_takes_the_budget(stated: u32, counts: Counts) {
     );
 }
 
+/// An answer of `used` output tokens leaves the output budget in debt
+/// throughout a round. Its refusal's hint fits in a minute.
+fn takes_the_budget(used: u32) {
+    let debt = used.saturating_sub(BUDGET);
+    assert!(debt > REFILL, "the count leaves the budget in debt: {debt}");
+    assert!(
+        debt <= BUDGET,
+        "the refill pays the debt in a minute: {debt}"
+    );
+}
+
 /// A controller that leads under the cases' spec, as a gateway and a case
-/// reach it: its gateway listener, its admin listener, its control listener,
-/// and the store and the holder a case tells it a worker through.
+/// reach it. It holds the gateway and control listeners, the store and
+/// the holder a case tells it a worker through.
 struct Limiting {
     address: SocketAddr,
-    admin: SocketAddr,
     control: SocketAddr,
     store: Arc<MemoryStore>,
     holder: Arc<Objects<worker_host::Members>>,
 }
 
 /// Serves a controller whose spec gives each tenant [`BUDGET`] tokens a
-/// minute, in `enforce`, runs `gateway` beside it once it leads, and stops
-/// it: what `gateway` answered.
+/// minute. Runs `gateway` beside it once it leads and returns its answer.
 fn beside_a_limiting_controller<Gateway, Read>(
     gateway: Gateway,
 ) -> impl std::future::Future<Output = Read::Output>
@@ -109,7 +111,7 @@ where
     Gateway: FnOnce(Limiting) -> Read,
     Read: std::future::Future,
 {
-    let spec = limited_by("tenant", "tokens_per_minute", BUDGET);
+    let spec = limited_to("tokens_per_minute", BUDGET);
     beside_a_controller_limiting(spec, gateway)
 }
 
@@ -124,7 +126,7 @@ where
     Gateway: FnOnce(Limiting) -> Read,
     Read: std::future::Future,
 {
-    let (mut controller, [address, admin], _file) = controller_limiting(&spec).await;
+    let (mut controller, [address, _], _file) = controller_limiting(&spec).await;
     // A case reads the controller's leases as its operator does, by name.
     controller
         .identity_as_told("control")
@@ -142,7 +144,6 @@ where
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let limiting = Limiting {
             address,
-            admin,
             control,
             store,
             holder,
@@ -180,17 +181,11 @@ fn usage_of(counts: Counts) -> serde_json::Value {
 
 /// A loopback worker that answers every chat with one whole answer, whose
 /// `usage` states `counts`.
-async fn chat_worker(counts: Counts) -> String {
-    chat_worker_stating(usage_of(counts)).await
-}
-
-/// A loopback worker that answers every chat with one whole answer under
-/// `usage`.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn chat_worker_stating(usage: serde_json::Value) -> String {
+async fn chat_worker(counts: Counts) -> String {
     let answer = serde_json::json!({
         "id": "chatcmpl-1",
         "object": "chat.completion",
@@ -200,7 +195,7 @@ async fn chat_worker_stating(usage: serde_json::Value) -> String {
             "message": { "role": "assistant", "content": "ok" },
             "finish_reason": "stop",
         }],
-        "usage": usage,
+        "usage": usage_of(counts),
     });
     let answer = answer.to_string();
     let answers = axum::Router::new().route(
@@ -394,7 +389,7 @@ fn tenant_of(name: &str) -> RouteRequestMeta {
 }
 
 /// One round through `sent` that its controller decided whole: a request of
-/// `first`, then one of `second` sent behind the first one's end at the
+/// `tenant`, then another sent behind the first one's end at the
 /// controller, and the answer to that second request. The first is
 /// answered: the budget it is charged to is whole. The controller's
 /// operator then reads no lease on its control listener `control`: the
@@ -405,9 +400,9 @@ async fn a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
     control: SocketAddr,
-    (first, second): (&RouteRequestMeta, &RouteRequestMeta),
+    tenant: &RouteRequestMeta,
 ) -> Option<Answered> {
-    let (answer, by_controller) = deciders.decided(sent, first).await;
+    let (answer, by_controller) = deciders.decided(sent, tenant).await;
     if !by_controller {
         return None;
     }
@@ -415,7 +410,7 @@ async fn a_round(
     assert_eq!(status, StatusCode::OK, "a whole budget has room: {code}");
     let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
     leases_the_controller_holds(control, "the first request's end", none).await;
-    let (answer, by_controller) = deciders.decided(sent, second).await;
+    let (answer, by_controller) = deciders.decided(sent, tenant).await;
     by_controller.then_some(answer)
 }
 
@@ -439,8 +434,7 @@ async fn second_of_a_round(
     let rounds = async {
         for round in 1..=ROUNDS {
             let tenant = tenant_of(&format!("round-{round}"));
-            let both = (&tenant, &tenant);
-            if let Some(second) = a_round(sent, deciders, control, both).await {
+            if let Some(second) = a_round(sent, deciders, control, &tenant).await {
                 return Some(second);
             }
             late += 1;
@@ -466,15 +460,8 @@ async fn second_of_a_round(
 /// answers every chat with `counts` as its usage.
 async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    second_chat_at(limiting, &url, chat).await
-}
-
-/// The second answer of a round of `chat`s ([`second_of_a_round`]) through
-/// the regular HTTP router of a gateway under `limiting`, whose one worker
-/// is the chat worker at `url`.
-async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
-    tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
+    tell(&limiting.store, &limiting.holder, &url, Role::Single, MODEL);
+    let (app, router) = gateway_reading_the_limit(&limiting, &url).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();
@@ -496,7 +483,7 @@ async fn second_generation(
     generation: &GenerateRequest,
 ) -> Answered {
     let url = engine_writing(output).await;
-    second_generation_at(limiting, &url, generation).await
+    Box::pin(second_generation_at(limiting, &url, generation)).await
 }
 
 /// The second answer of a round of `generation`s ([`second_of_a_round`])
@@ -508,34 +495,6 @@ async fn second_generation_at(
     url: &str,
     generation: &GenerateRequest,
 ) -> Answered {
-    let second = generations_at(limiting, url, generation, Askers::OneTenant);
-    let second = Box::pin(second).await;
-    second.expect("rounds of one tenant each end in an answer")
-}
-
-/// Who asks the two requests of a round, by what the cases' limit counts by.
-#[derive(Clone, Copy)]
-enum Askers {
-    /// One tenant asks both, and each round is another tenant's
-    /// ([`second_of_a_round`]): a limit by tenant keeps each a budget.
-    OneTenant,
-    /// Two tenants ask one each, in one round alone ([`a_round`]): a limit
-    /// by admission keeps one budget for every request, so no later round
-    /// of its controller finds that budget whole.
-    TwoTenants,
-}
-
-/// The second answer of a round of `generation`s that `askers` ask through
-/// the regular gRPC router of a gateway under `limiting`, whose one worker
-/// is the mock engine at `url`. The gateway decodes an answer by the mock
-/// tokenizer. `None` where the one round of two tenants came late: the
-/// gateway's own engine decided a request of it.
-async fn generations_at(
-    limiting: Limiting,
-    url: &str,
-    generation: &GenerateRequest,
-    askers: Askers,
-) -> Option<Answered> {
     tell_engine(&limiting, url);
     let (app, _http) = gateway_reading_the_limit(&limiting, url).await;
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> =
@@ -553,15 +512,7 @@ async fn generations_at(
         series: &series,
     };
     let sent = Sent::Generation(&router, generation);
-    match askers {
-        Askers::OneTenant => Some(second_of_a_round(&sent, &deciders, limiting.control).await),
-        Askers::TwoTenants => {
-            let (first, second) = (tenant_of("first"), tenant_of("second"));
-            let round = a_round(&sent, &deciders, limiting.control, (&first, &second));
-            let round = tokio::time::timeout(WITHIN, round).await;
-            round.expect("the round of two tenants ends inside the wait")
-        }
-    }
+    second_of_a_round(&sent, &deciders, limiting.control).await
 }
 
 /// The second request of a round was answered: its controller gave back
@@ -575,9 +526,8 @@ fn passes(second: Answered) {
     );
 }
 
-/// The second request of a round was answered the limit's 429, under the
-/// limit's own code and with its hint ([`limits_refusal`]): its controller
-/// took what the first answer's output used beyond the request's charge.
+/// The second request of a round gets the limit's 429 under its own code
+/// and with its hint ([`limits_refusal`]).
 fn is_refused(second: Answered) {
     let (second, _) = second;
     assert_eq!(
@@ -586,6 +536,14 @@ fn is_refused(second: Answered) {
         "the controller takes what the answer's output used beyond the charge"
     );
     limits_refusal(second);
+}
+
+/// The refusal names the output tokens as the amount with no room.
+fn output_has_no_room(second: Answered) {
+    let named = "A rate limit of the policy spec in force refused this request: \
+                 no room in its output_tokens";
+    assert_eq!(second.1.as_deref(), Some(named));
+    is_refused(second);
 }
 
 /// A gRPC generation that stated more than its answer counts leaves its
@@ -678,4 +636,60 @@ async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     });
 
     is_refused(Box::pin(second).await);
+}
+
+/// The generation charges its output at its end. Its 85 output tokens
+/// spend the tenant's budget of 60 and the next generation gets a 429.
+#[tokio::test]
+async fn a_grpc_generations_output_takes_its_tenants_output_budget() {
+    const WRITTEN: u32 = 85;
+    takes_the_budget(WRITTEN);
+    let generation = &generation_of(3);
+    let spec = limited_to("output_tokens_per_minute", BUDGET);
+    let second = beside_a_controller_limiting(spec, |limiting| async move {
+        second_generation(limiting, WRITTEN, generation).await
+    });
+
+    output_has_no_room(Box::pin(second).await);
+}
+
+/// The controller charges 45 prompt tokens. The answer counts one prompt
+/// token and 85 output tokens. The total budget then fits the next prompt
+/// exactly. The refusal names the output tokens.
+#[tokio::test]
+async fn a_limit_of_tokens_and_output_refuses_a_grpc_generation_by_its_output() {
+    const IDS: u32 = 45;
+    const WRITTEN: u32 = 85;
+    takes_the_budget(WRITTEN);
+    let generation = &generation_of(IDS);
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = serde_json::json!([{
+        "tokens_per_minute": engine_counts(WRITTEN).both() + IDS,
+        "output_tokens_per_minute": BUDGET,
+    }]);
+    let spec = placement::hold::limited_spec(document, limits);
+    let second = beside_a_controller_limiting(spec, |limiting| async move {
+        second_generation(limiting, WRITTEN, generation).await
+    });
+
+    output_has_no_room(Box::pin(second).await);
+}
+
+/// The chat's usage reports 85 output tokens. Its end spends the tenant's
+/// output budget of 60 and the next chat gets a 429.
+#[tokio::test]
+async fn an_http_chat_answers_output_takes_its_tenants_output_budget() {
+    const WRITTEN: u32 = 85;
+    takes_the_budget(WRITTEN);
+    let counts = Counts {
+        prompt: 3,
+        output: WRITTEN,
+    };
+    let chat = &chat_of(2);
+    let spec = limited_to("output_tokens_per_minute", BUDGET);
+    let second = beside_a_controller_limiting(spec, |limiting| async move {
+        second_chat(limiting, counts, chat).await
+    });
+
+    output_has_no_room(Box::pin(second).await);
 }

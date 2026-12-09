@@ -345,12 +345,10 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
 /// A spec of two bindings that the estimate of a prompt's uncached tokens
 /// tells apart. A request estimated at [`BOUND`] tokens or more takes the
 /// first, under the admission `cold`, and every other request the second,
-/// under the admission `warm`. Each admission counts its requests under one
-/// limit in `count-only` that refuses none, so the controller's page tells
-/// which binding took a request.
+/// under the admission `warm`. Each has room for every request in the
+/// case. Their counts show which binding took a request.
 fn told_apart_by_the_estimate() -> PolicySpec {
-    let counting = r#"{"rate_limits":
-        [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
+    let counting = r#"{"rate_limits":[{"requests_per_minute":100000}]}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},

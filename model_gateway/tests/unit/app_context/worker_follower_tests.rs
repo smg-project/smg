@@ -96,7 +96,6 @@ use crate::{
 };
 
 mod heard_cache_events;
-mod limit_count_only;
 mod limit_trued_up;
 mod unproven_list;
 
@@ -5804,17 +5803,11 @@ async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_o
 }
 
 /// The stock single spec under one limit of its one admission
-/// ([`placement::hold::limited_spec`]): `amount` of `unit` a minute by
-/// admission, in `enforce`.
+/// ([`placement::hold::limited_spec`]). Each tenant gets `amount` of
+/// `unit` a minute.
 pub(crate) fn limited_to(unit: &str, amount: u32) -> PolicySpec {
-    limited_by("admission", unit, amount)
-}
-
-/// [`limited_to`], whose limit counts by `by`: `admission` keeps one budget
-/// for every request, and `tenant` one for each tenant.
-fn limited_by(by: &str, unit: &str, amount: u32) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
-    let limits = serde_json::json!([{ "by": by, unit: amount, "mode": "enforce" }]);
+    let limits = serde_json::json!([{ unit: amount }]);
     placement::hold::limited_spec(document, limits)
 }
 
@@ -5832,8 +5825,7 @@ pub(crate) fn counted_here(app: &AppContext, result: &str) -> Option<u64> {
 
 /// The sum of the rows that `page` tells of the one limit of the admission
 /// `batch` under `result`, and `None` where it tells none. Under `refused`
-/// and `would-refuse` the series holds a row for each amount that the
-/// limit states.
+/// the series holds a row for each amount that the limit states.
 fn limit_rows(page: &str, result: &str) -> Option<u64> {
     let row = format!(
         r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
@@ -6062,7 +6054,7 @@ async fn controller_limiting(
     controller
         .spec_file(file.path())
         .await
-        .expect("the controller takes a limit in enforce");
+        .expect("the controller takes the limit");
     let addresses = controller.addresses();
     let gateway = addresses.of(Scope::Gateway);
     let gateway = gateway.expect("the gateway scope is mounted");
@@ -6093,13 +6085,11 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
 }
 
 /// A limit its controller counts refuses a single request of the regular
-/// HTTP router. The controller's spec takes three requests a minute by
-/// admission, in `enforce`, and the controller charges every ask of the
-/// gateway. So its answers place three requests at the most, and an ask
-/// behind its budget is refused: the request is answered the limit's 429
-/// under the limit's own code, with the seconds until the limit has room as
-/// its `Retry-After`, and it is sent to nobody. The refusal the case reads
-/// is the controller's ([`generated_until_refused`]).
+/// HTTP router. Requests that state no tenant share three requests a
+/// minute. The controller charges every ask of the gateway. So its
+/// answers place three requests at the most. The next gets the limit's
+/// 429 with its own code and `Retry-After`. It reaches no worker. The
+/// refusal the case reads is the controller's ([`generated_until_refused`]).
 #[tokio::test]
 async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
     const BUDGET: u32 = 3;
@@ -6147,7 +6137,7 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
 /// answers the ask, the wire carries it (`Shed.amount`), and the gateway
 /// writes it in its 429 by the word a limit's series labels the amount by,
 /// as it does where its own engine refuses. The controller's spec takes
-/// one request a minute by admission, in `enforce`, and the refusal the
+/// one request a minute for requests that state no tenant. The refusal the
 /// case reads is the controller's ([`generated_until_refused`]).
 #[tokio::test]
 async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room() {
@@ -6178,24 +6168,21 @@ async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room
     served.expect("the controller stops clean");
 }
 
-/// A limit by tenant its controller counts refuses the tenant over it, and
-/// that tenant alone. The controller's spec takes three requests a minute
-/// for each tenant, in `enforce`, and under such a spec the gateway states
-/// each request's tenant in its ask. So the controller counts one tenant's
+/// The controller refuses a tenant over its budget. Its spec takes three
+/// requests a minute for each tenant. The gateway states each request's
+/// tenant in its ask. So the controller counts one tenant's
 /// requests together: an ask behind that tenant's budget is answered the
 /// limit's 429 ([`generated_until_refused`]). The controller's admin page
 /// then counts that budget as passed and no ask more, and the refused
 /// request is sent to nobody. Another tenant's request is answered behind
 /// it: its budget is its own.
 ///
-/// A request whose route hands no caller states no tenant. It passes the
-/// limit uncounted, and the controller's admin page counts it under
-/// `no-tenant` ([`limit_counted`]). A gateway that stated no tenant would
-/// have every request pass so, and its controller would refuse nobody.
+/// Requests whose route hands no caller share one budget. They pass until
+/// that budget runs out.
 #[tokio::test]
-async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alone() {
+async fn a_limit_its_controller_counts_refuses_the_tenant_over_it_alone() {
     const BUDGET: u32 = 3;
-    let spec = limited_by("tenant", "requests_per_minute", BUDGET);
+    let spec = limited_to("requests_per_minute", BUDGET);
     let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -6237,24 +6224,14 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
             "the controller refused"
         );
 
-        // Another tenant's budget is its own, and a request of no tenant
-        // passes uncounted: each is answered behind the first tenant's
-        // refusal, whoever decided it.
+        // Requests that state no tenant spend their shared budget.
+        let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
+        limits_refusal(refusal);
+        assert!(answered >= budget, "the shared budget had room: {answered}");
+        assert_eq!(limit_counted(admin, "passed").await, 2 * budget);
+
+        // Another tenant has its own budget.
         assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
-        assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
-        assert_eq!(generate_as(&router, None).await, StatusCode::OK);
-        let uncounted = tokio::time::timeout(WITHIN, async {
-            loop {
-                let uncounted = limit_counted(admin, "no-tenant").await;
-                if uncounted != 0 {
-                    break uncounted;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let uncounted = uncounted.await;
-        let uncounted = uncounted.expect("the controller counts a request of no tenant");
-        assert_eq!(uncounted, 1, "one request stated no tenant");
 
         stop.send(()).expect("the controller still serves");
     };

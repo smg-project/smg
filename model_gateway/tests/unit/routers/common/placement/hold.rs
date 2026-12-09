@@ -295,7 +295,7 @@ fn judged(registry: &WorkerRegistry, miss: SingleMiss) -> Response {
 
 /// What a single route's placement step makes of one request over the
 /// regular gRPC pool of `registry`, under a spec whose admission states a
-/// rate limit in `enforce`: its placement, or the limit's own 429. That
+/// rate limit. It returns the placement or the limit's own 429. That
 /// answer is read once here ([`read`]): its status, the limit's code, and
 /// the end of the gateway's own retries.
 pub(crate) fn placed_or_limited(

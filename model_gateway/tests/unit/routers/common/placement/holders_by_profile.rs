@@ -4,9 +4,7 @@
 //! profile: the gateway's check takes such a spec, and each request is
 //! placed by the rows of the profile that decides it. A request that a
 //! ring's walk places beside such a profile is named no holder, and
-//! nothing takes its prompt. Under such a profile a rate limit charges a
-//! request's prompt by the part that a worker holds of it: the cases of
-//! that charge stand in a file of their own ([`charged_by_estimate`]).
+//! nothing takes its prompt.
 
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
@@ -17,8 +15,6 @@ use super::{
     *,
 };
 use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuilder};
-
-mod charged_by_estimate;
 
 /// The tokens from which a prompt stands under the first binding of
 /// [`supplied`]: a shorter prompt stands under the second.

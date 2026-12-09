@@ -127,8 +127,13 @@ async fn chat_stream(router: &Router, options: Option<Value>) -> String {
         written["stream_options"] = options;
     }
     let request: ChatCompletionRequest = serde_json::from_value(written).expect("a chat request");
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let response = router.route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID);
+    let response = router.route_typed_request(
+        None,
+        None,
+        super::super::chat_for_upstream(request),
+        "/v1/chat/completions",
+        UNKNOWN_MODEL_ID,
+    );
     read(response.await).await
 }
 
@@ -236,7 +241,7 @@ async fn a_spec_whose_admission_limits_tokens_asks_a_chat_streams_worker() {
     for (unit, asked) in rounds {
         let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;
         let document = PolicySpec::preset("round_robin").expect("a stock preset");
-        let limits = json!([{"by": "admission", unit: 1_000_000, "mode": "enforce"}]);
+        let limits = json!([{unit: 1_000_000}]);
         let spec = AppliedSpec::validate(&limited_spec(document, limits));
         engine_on(&router.policy_registry, spec.expect("a valid document"));
 
