@@ -924,7 +924,7 @@ Decision 57 gave the block these three parts.
   A request that no count holds, where a report already states its send, stands beside each bound with no slack: no count goes under 0, and none gives up another request's part.
   From thousands of times a ceiling on, a size beside it can read a step off, either way.
   The look can then pass a request over whose end leaves the room, or put one out whose end does not.
-  Whole counts of the sends that the workers hold would end both: none is kept yet.
+  A worker's part states such a request in one sum with its other load, so no whole count gives it up.
   Under a `share` below 1 the host's other parts stand inside its share behind that end, by the booking's own test.
   A request whose end would leave the load limit at its ceiling is not put out: the booking closes there.
 

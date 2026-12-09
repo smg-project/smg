@@ -731,10 +731,10 @@ impl Lack {
     /// From thousands of times a ceiling on, the step of such a size is
     /// over the bound's slack, and the look can read a step off either
     /// way: it can pass a request over whose end leaves the room, and put
-    /// one out whose end does not. No cutoff by size ends that: no whole
-    /// count holds a send that a restate read, and such a count alone
-    /// lets the request leave as it leaves the host's own. Where the
-    /// host's counts hold the request, every size passes.
+    /// one out whose end does not. No cutoff by size ends that: a
+    /// worker's part states such a request in one sum with its other
+    /// load, and no whole count gives it up. Where the host's counts hold
+    /// the request, every size passes.
     fn ends_with(&self, limits: &LoadLimits, rule: &LoadLimitRule, freed: [i64; 3]) -> bool {
         if !self.sizes {
             return true;
