@@ -670,7 +670,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request so placed by a pick names no routing value in its placement, as a plain request's names none (step 2).
    Where a worker fails the demand and another meets it, under the built-in `round-robin` the pick is made among the workers that meet it: those that are eligible take turns by a rotation of their own, and the request takes no turn of the whole list.
    It is the worker the full path names, held to the same workers.
-   Under a spec a binding of which names a routing-value source, such a request takes the full path, and its placement names the value.
+   Under a spec that names a routing-value source, such a request takes the full path, and its placement names the value.
    Under any other picker a request whose demand a worker fails takes the full path among the workers that meet it.
    So does one whose place asks more of a request than its profile's pick: the charge of an admission, a binding's labels, a key of a sessions rule.
    So do a retry, a request that states a rule too, one whose demand no worker meets, and a list's first request, whose decision makes the list's records.

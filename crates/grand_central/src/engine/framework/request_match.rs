@@ -44,6 +44,7 @@
 //! document's `tenants` states it (`TenantBands`): the walk of the
 //! bindings cuts the band that it reads by that table.
 
+use std::collections::BTreeSet;
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -146,11 +147,15 @@ impl HeaderAsked {
 
     /// Whether no request carries what both ask: the two name one header,
     /// each with values, and share none of them. A request is read one
-    /// value of a header ([`Self::carried_by`]).
+    /// value of a header ([`Self::carried_by`]). One list is held as a set
+    /// and each value of the other is asked of it: two long lists cost one
+    /// pass each, and no value is held against every other.
     fn apart_from(&self, other: &Self) -> bool {
-        let named = |values: &[Box<str>]| !values.is_empty();
-        let shared = || self.values.iter().any(|value| other.values.contains(value));
-        self.at == other.at && named(&self.values) && named(&other.values) && !shared()
+        if self.at != other.at || self.values.is_empty() || other.values.is_empty() {
+            return false;
+        }
+        let own: BTreeSet<&str> = self.values.iter().map(|value| &**value).collect();
+        !other.values.iter().any(|value| own.contains(&**value))
     }
 }
 

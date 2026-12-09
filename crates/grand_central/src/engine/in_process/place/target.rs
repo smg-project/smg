@@ -734,8 +734,8 @@ fn sides_reading(
 /// carries ([`sides_reading`]): the host's own engine holds such a pair
 /// to the workers it names ([`held_sides`]). `taken` is the place
 /// [`stated`] answered beside the number. The call that asks a
-/// controller asks it of an encode request with items, whose frame
-/// states no number.
+/// controller asks it of an encode request with items: one that a side
+/// reads the number of stays with its host.
 pub(super) fn a_side_reads(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,

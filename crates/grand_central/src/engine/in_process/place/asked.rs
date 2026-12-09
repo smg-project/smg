@@ -299,8 +299,8 @@ impl InProcess {
     ///   or in either of a pair's two;
     /// - the number the request carries under the spec's target source,
     ///   whatever profile decides it: the controller says whether it
-    ///   holds the request. An encode request's frame states its items,
-    ///   and no number.
+    ///   holds the request. An encode request's frame states its items
+    ///   and the number alike.
     ///
     /// The future this call answers holds the frame and nothing of
     /// `request`: it is [`Send`] where the request is not. It sends the
@@ -882,12 +882,13 @@ fn frame<G: Generation>(
         }
         target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
     };
-    // No frame of an encode request states the number: the host's engine
-    // holds the pair of one that names its worker to that worker. Such a
-    // request names its worker where a side of its pair reads the number
-    // under the document that decides the request (`side_named`): a
-    // number that neither side reads is carried for nothing, and the
-    // request is asked as one that carries none.
+    // The host's engine holds the pair of an encode request with items
+    // that names its worker to that worker. Such a request names its
+    // worker where a side of its pair reads the number under the document
+    // that decides the request (`side_named`). One whose number neither
+    // side reads is asked, and its frame states the number as the request
+    // carries it: its controller judges it by the document it decides the
+    // frame under, which may be another than this host's.
     let items = request.encode.filter(|_| decode_of.is_none());
     if let Some(cause) = refused {
         // The call's own rule states no cause here either, and this one is
@@ -952,7 +953,7 @@ fn frame<G: Generation>(
     // document's word cut it: its controller reads that one frame's list
     // by its own word.
     let names_profile = crosses(link, name);
-    let mut named = names(own)?;
+    let named = names(own)?;
     if let (Some((_, taken)), Some(_)) = (named, items) {
         // Read ahead of the request's making: one that its host keeps is
         // made once, in that engine's own call.
@@ -960,7 +961,6 @@ fn frame<G: Generation>(
         if side_named(engine, &document, request, taken, crossing) {
             return Err(None);
         }
-        named = None;
     }
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
@@ -1013,10 +1013,14 @@ fn frame<G: Generation>(
             &digest
         }
     };
+    // The number as the request carries it. An encode request with items
+    // left above where a side of its pair reads the number under this
+    // host's deciding document: the one asked states a number that no
+    // side reads here.
+    let number = named.map(|(number, _)| number);
     let (mut asked, left_out) = match items {
-        // Left above where the request names its worker: no number is stated.
-        Some(items) => wire::encode_request(&stated, items, None),
-        None => wire::request(&stated, named.map(|(number, _)| number)),
+        Some(items) => wire::encode_request(&stated, items, number),
+        None => wire::request(&stated, number),
     };
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
@@ -1079,10 +1083,12 @@ fn crosses(link: &Link, name: &[u8]) -> bool {
 /// worker, under a binding whose own sides read no number: it stays with
 /// its host, which holds its pair to that worker. One that names another
 /// profile under a binding of the ring's sides carries its number for
-/// nothing, and is asked. `document` itself answers for a frame that
-/// states no name, for the name of the binding's own profile and under a
-/// locked binding. A name the binding cannot take reads no number here:
-/// its controller declines that frame.
+/// nothing here, and is asked: its frame states the number, and its
+/// controller judges it by the document it decides the frame under.
+/// `document` itself answers for a frame that states no name, for the
+/// name of the binding's own profile and under a locked binding. A name
+/// the binding cannot take reads no number here: its controller declines
+/// that frame.
 ///
 /// Out of line and cold: only an encode request with items that carries a
 /// number comes here.

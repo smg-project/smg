@@ -515,14 +515,16 @@ fn named_three(own: &str) -> InProcess {
 /// An encode request with items that names its profile is read for the
 /// number it carries by the document that decides it: the one its host
 /// holds for the name, as its controller decides its frame under the one
-/// it holds for that name. No frame of the encode phase states the number,
-/// so a request that names its worker stays with its host. Under a binding
-/// whose own sides take turns, a request that names the plain hash ring
-/// names its worker and is not asked: its host's engine holds its pair to
-/// that worker, by the name. Under a binding whose own sides are that
-/// ring, a request that names the rotation carries its number for nothing:
-/// it is asked, and its frame states its items, the name and no number. A
-/// request that names no profile, or its binding's own, goes by the
+/// it holds for that name. A request that names its worker stays with its
+/// host. Under a binding whose own sides take turns, a request that names
+/// the plain hash ring names its worker and is not asked: its host's
+/// engine holds its pair to that worker, by the name. Under a binding
+/// whose own sides are that ring, a request that names the rotation
+/// carries its number for nothing here: it is asked, and its frame states
+/// its items, the name and the number as the request carries it. A
+/// controller that decides the frame under another document, one whose
+/// binding takes no name, holds the pair to that number by its own sides.
+/// A request that names no profile, or its binding's own, goes by the
 /// binding's own sides each way.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides() {
@@ -581,7 +583,7 @@ async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides
             said.push((own, name, frame));
         }
     }
-    let asked = Some((None, true));
+    let asked = Some((Some(1), true));
     let stated = [
         ("turns", "ring", None),
         ("turns", "", asked),

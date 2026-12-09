@@ -507,7 +507,7 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
 /// and the decode takes its turns: the frame's decision is held to the
 /// prefill's place alone. A pair none of whose sides is the ring is read
 /// for no number, though its view names a target source, and neither is
-/// one under a document whose binding names none: sixteen frames that name
+/// one under a document whose view names none: sixteen frames that name
 /// one place take their turns on both sides, and the widest number sheds
 /// none. Two rings under a view that names no target source read no
 /// number either: a frame goes to its key's owners, whatever number it
@@ -637,7 +637,7 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
 /// frame states a demand, as where it states none: the frame is decided as
 /// one that names no worker. Three such pairs: two presets that take
 /// turns, the same two under a view that names a target source, and two
-/// rings whose binding names none. One prefill and one decode meet every
+/// rings whose view names none. One prefill and one decode meet every
 /// demand asked. A frame that states the number 1, past the one worker of
 /// each side, is answered that pair with no demand, and with each of five:
 /// a runtime, media by reference, an input of 32 tokens, a completion of

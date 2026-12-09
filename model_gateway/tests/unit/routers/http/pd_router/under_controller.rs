@@ -4,8 +4,8 @@
 //! the controller is gone, the gateway's own engine decides the pair.
 //! Under a spec whose bindings facts of the request tell apart, the
 //! controller's answer places a pair by its request's own binding. Where
-//! such bindings state a routing key each, it decodes a pair by the key of
-//! the pair's own binding.
+//! such bindings state a sessions rule each, it decodes a pair by the key
+//! of the pair's own binding.
 //! Each side's shadow of the controller's spec is decided beside each pair
 //! the controller decides, and a canary by `tenants` takes its tenant's
 //! pairs whole.
@@ -887,7 +887,7 @@ async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() 
     served.expect("the controller stops clean");
 }
 
-/// Under a controller whose spec states a routing key on each of two
+/// Under a controller whose spec states a sessions rule on each of two
 /// `pd-pair` bindings, beside a match on a header of the request
 /// ([`keyed_by_binding`]), the controller decodes a pair of the pair route
 /// by the key of the pair's own binding. The route's ask states that key,

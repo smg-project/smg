@@ -1295,7 +1295,8 @@ fn a_target_source_stands_over_two_bindings_that_share_no_request() {
 /// values for one header that share none. Two ranges that meet at one
 /// number part no two matches. Neither does a match that states no such
 /// fact, a header asked for with no value, or two headers. Neither do two
-/// ranges of estimated uncached tokens: the estimate is what moves.
+/// ranges of estimated uncached tokens: the estimate is what moves. Two
+/// lists of ten thousand values are told in one pass each.
 #[test]
 fn two_matches_are_apart_where_no_request_holds_for_both() {
     let sized = |least, most| RequestMatch {
@@ -1349,6 +1350,16 @@ fn two_matches_are_apart_where_no_request_holds_for_both() {
         assert_eq!(one.apart_from(&other), apart, "{one:?} and {other:?}");
         assert_eq!(other.apart_from(&one), apart, "{other:?} and {one:?}");
     }
+    // Ten thousand values from `first` on, under one header.
+    let long = |first: u32| {
+        let values: Vec<String> = (first..first + 10_000).map(|n| n.to_string()).collect();
+        RequestMatch {
+            header: Some(HeaderAsked::of(0, &values)),
+            ..RequestMatch::default()
+        }
+    };
+    assert!(long(0).apart_from(&long(10_000)), "no value in common");
+    assert!(!long(0).apart_from(&long(9_999)), "one value in common");
 }
 
 /// The profile of the `cache_aware` preset: its stages read who holds a

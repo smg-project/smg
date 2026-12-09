@@ -334,6 +334,10 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 
 A canary sets exactly one of `percent`, `tenants` and `header`.
 
+A canary whose profile alone scores by `consistent-hash` with no `prefix_tokens` has a limit beside a target entry.
+By `percent` it holds every single request of its binding to the number, also those the binding's own profile decides.
+By `tenants` or `header` the number holds the canary's requests alone.
+
 ## `explain`
 
 | Field | Type | Bounds | Default | Meaning |

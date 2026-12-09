@@ -1853,7 +1853,9 @@ fn sides_named(
 /// is the plain hash ring
 /// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)).
 /// Where that is a canary's profile alone, the canary is asked of the
-/// frame's own facts, which its decision asks it by too. It is the word
+/// frame's own facts, which its decision asks it by too: no spec that a
+/// controller serves reaches that arm, since its check refuses a canary
+/// that reads a ring by a place of its own. It is the word
 /// of a pair's sides ([`sides_named`]) for a frame of one list, and a
 /// host's own call asks its request the same. A frame that it does not
 /// hold is decided as one that states no number: it names its entry and

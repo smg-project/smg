@@ -3155,6 +3155,13 @@ impl PolicySpec {
         // to the requests whose frames state a place: its one list is the
         // deciding profile's, the binding's own or a named one's, and no
         // canary profile's.
+        //
+        // A stated limit of such a canary beside a target source of the
+        // view: by `percent` it holds every single request of its binding
+        // to the request's number, also those that the binding's own
+        // profile decides, since a share is drawn inside the decision. By
+        // `tenants` and by `header` the number holds the canary's requests
+        // alone (`Engine::names_worker_alone_at`).
         let places_apart = !catalog.states_places_by_frames() && states_deciding_places(catalog);
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {

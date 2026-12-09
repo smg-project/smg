@@ -516,9 +516,11 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
 }
 
 /// An encode request with items whose number no side of its pair reads
-/// is asked as one that carries none. Under the stock rotation on every
-/// side, with the target source in the view, the header is carried for
-/// nothing: the frame holds the request's items and states no number.
+/// is asked, and its frame states the number as the request carries it.
+/// Under the stock rotation on every side, with the target source in the
+/// view, the header is carried for nothing under this host's document.
+/// The frame holds the request's items and the number: its controller
+/// judges the number by the document it decides the frame under.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     let mut peer = Peer::new(1);
@@ -543,5 +545,5 @@ async fn an_encode_request_whose_number_no_side_reads_is_asked() {
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
     let sent = host.frame(&mut peer, &with_items);
-    assert_eq!((sent.named_worker, sent.encode.is_some()), (None, true));
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
 }

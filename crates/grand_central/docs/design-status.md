@@ -66,8 +66,8 @@ The record writer and its tests are 3,354 more.
 - Bindings can match a request's `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` or `match.header`.
   A second profile that reads a ring must be named by a binding or a request.
   No shadow may name a profile that reads who holds a prompt.
-  A target source beside `match.uncached_tokens.max` requires a later binding that takes every request the bound leaves.
-  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target` if a whole prompt could find no binding there.
+  A target source beside `match.uncached_tokens` is refused where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
+  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target`.
   Profiles that read who holds a prompt for one model's requests must read the same rows.
   A host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`) can instead keep each profile's own table of holders.
   two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by the profile that decides its request;
