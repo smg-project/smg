@@ -83,7 +83,7 @@ use tracing::{error, info, warn};
 
 pub(crate) use self::admin::VERSION;
 #[cfg(feature = "discovery")]
-use self::workers::{discovery, membership};
+use self::workers::discovery;
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
@@ -795,12 +795,7 @@ impl Controller {
             .map(|settings| {
                 // The replica's own writes are admitted as a control call's
                 // are: under the term its store leads, read at each write.
-                let own = Service::new(Vec::new(), Arc::clone(&shared));
-                let door = membership::ReplicaMembershipWriter::new(
-                    Arc::clone(&shared.door),
-                    principal::Principal::replica(&config.controller_id),
-                    move || own.leading(std::time::Instant::now()),
-                );
+                let door = shared.replica_writer();
                 discovery::Discovery::registering(
                     settings,
                     &workers.holder(),
