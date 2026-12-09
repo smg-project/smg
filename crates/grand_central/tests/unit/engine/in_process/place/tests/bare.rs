@@ -102,7 +102,7 @@ pub(super) fn leveled(
 /// The `power_of_two` preset under `scorers`, as an operator writes it.
 /// `least-requests` costs a row by its count in flight and says it reads no
 /// fact of a request, as the preset's own `least-load` does.
-fn two_by(scorers: &[&str]) -> InProcess {
+pub(super) fn two_by(scorers: &[&str]) -> InProcess {
     let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     document.generation = 1;
     let profile = document.profiles.get_mut("power_of_two");
@@ -200,7 +200,8 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
 /// `least-requests` in that scorer's place, which says it reads no fact of
 /// a request, no stage takes a lease's word and neither is issued one. Under
 /// the two scorers together the place is decided bare too, as under the
-/// preset's own.
+/// preset's own. The list's workers hold different counts in flight, so a
+/// scorer that costs a row by its count tells them apart in both decisions.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -216,15 +217,28 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
         Prompt::NONE,
     ];
     let (level, noted) = leveled(true, |_| {});
+    // Each engine, whether the made request's decision is issued a lease,
+    // and what the engine's own scorer noted. A count of sends takes a
+    // lease's word under `least-load`, and nothing does under
+    // `least-requests` alone.
     let engines = [
-        (hosted(preset("power_of_two")), None),
-        (hosted(two_by(&["least-requests"])), None),
-        (hosted(two_by(&["least-load", "least-requests"])), None),
-        (level, Some(noted)),
+        (hosted(preset("power_of_two")), true, None),
+        (hosted(two_by(&["least-requests"])), false, None),
+        (
+            hosted(two_by(&["least-load", "least-requests"])),
+            true,
+            None,
+        ),
+        (level, true, Some(noted)),
     ];
-    for (engine, noted) in engines {
+    for (engine, leased, noted) in engines {
         assert_eq!(word_under(engine), Some(AloneAsks::Bare));
+        // Each worker holds as many requests in flight as its place in the
+        // list: a scorer that costs a row by its count tells the rows apart.
         let list = pool(8);
+        for (at, worker) in list.iter().enumerate() {
+            (0..at).for_each(|_| worker.increment_load());
+        }
         let members = PublishedList::new(Arc::clone(&list));
         let loaded = engine.loaded();
         let own = loaded.members_of(members.lent());
@@ -260,16 +274,16 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 assert_eq!(bare.decision, whole.decision, "seed {seed}");
                 assert_eq!(bare.decode_session, whole.decode_session);
                 let pick = whole.decision.pick().expect("a pick");
-                let picked = pick.targets.first().expect("a target").id;
-                drawn.insert(picked);
+                let picked = *pick.targets.first().expect("a target");
+                drawn.insert(picked.position);
+                assert_eq!(whole.lease.is_some(), leased, "the made request's lease");
                 // Under a scorer no word of a lease reaches, neither
                 // decision is issued one.
                 let Some(whole) = whole.lease else {
                     assert!(bare.lease.is_none(), "no stage takes a lease's word");
-                    assert!(noted.is_none(), "an operator's scorer");
                     continue;
                 };
-                assert_eq!(whole.lease.booked, picked, "the lease books the pick");
+                assert_eq!(whole.lease.booked, picked.id, "the lease books the pick");
                 // Where a count of sends is all that takes a lease's word
                 // the bare decision is issued none ([`single::issued_bare`]):
                 // its targets and its trace are the made request's all the
@@ -290,6 +304,9 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
         }
         // The seeds draw over the list: the decisions are not one worker's.
         assert!(drawn.len() > 2, "{drawn:?}");
+        // A built-in scorer costs the busiest worker most, by both
+        // decisions: it wins no draw.
+        assert!(noted.is_some() || !drawn.contains(&7), "{drawn:?}");
         let Some(noted) = noted else { continue };
         let issued = noted.issued.lock();
         assert_eq!(issued.len(), 2 * 64 * prompts.len());
