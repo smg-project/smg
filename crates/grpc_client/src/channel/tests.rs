@@ -20,6 +20,7 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
+    bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
@@ -553,6 +554,21 @@ fn the_key_is_made_once_a_channel_and_marked_sensitive() {
             Channel::unconnected_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
                 .expect("a plain origin");
         assert!(channel.shared.authorization.is_none());
+    }
+}
+
+/// Beneath the dial's own rule, the header's maker refuses a key that is no
+/// valid header value (a space or tab at its end, a line break), in words
+/// that hold no part of it.
+#[test]
+fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
+    for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {
+        let Err(refused) = bearer(key) else {
+            panic!("a key that is no header value was taken");
+        };
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains("made-up"), "{text}");
+        assert!(text.contains("API key"), "{text}");
     }
 }
 
