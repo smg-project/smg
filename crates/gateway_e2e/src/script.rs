@@ -155,7 +155,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                         // limit, is none of them, and its answer is still
                         // read against the cell.
                         let now = bed.received(client, bed.worker(worker)?).await?;
-                        now.saturating_sub(before)
+                        own_rise(worker, before, now, sent).with_context(at)?
                     };
                     *own.entry(worker.as_str()).or_default() += of_this_step;
                 }
@@ -239,6 +239,20 @@ async fn until_counted(
             COUNT_TIMEOUT.as_secs()
         ),
     }
+}
+
+/// What a read send to a worker itself added to that worker's count: the
+/// rise of the count over the step. No request of the gateway is on its
+/// way then, so a count that fell, or that rose by more than the step sent,
+/// holds a request of some other sender, and fails the run.
+fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
+    let rise = now.checked_sub(before).filter(|rise| *rise <= sent);
+    rise.with_context(|| {
+        format!(
+            "`{worker}` counted {before} requests before a step that sent it {sent} itself, \
+             and {now} after it"
+        )
+    })
 }
 
 /// The gateway's share of the requests a worker counted: all of them less

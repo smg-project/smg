@@ -225,6 +225,24 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
 }
 
 #[tokio::test]
+async fn an_open_request_whose_task_failed_fails_the_run_and_none_is_left_open() {
+    let client = http::client().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    // A task that failed by itself, as a stopped one does not, beside a
+    // request that is still open.
+    let mut open = JoinSet::new();
+    open.spawn(held_open("held".to_string(), 0, client.post(&silent)));
+    let failed = open.spawn(async { panic!("the task failed") });
+    while !failed.is_finished() {
+        sleep(POLL).await;
+    }
+    let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());
+    assert!(ended.contains("panicked"), "{ended}");
+    assert!(open.is_empty());
+}
+
+#[tokio::test]
 async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     // The worker's own count rises by one with each read of it, from 0.
     let admin = serving(|read| json!({ "workers": [{ "worker": "http:7002", "requests": read }] }));
@@ -238,6 +256,26 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     // them, so this read is the fifth.
     let busy = bed.worker("busy").unwrap();
     assert_eq!(bed.received(&client, busy).await.unwrap(), 4);
+}
+
+#[test]
+fn a_read_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
+    assert_eq!(own_rise("busy", 5, 8, 3).unwrap(), 3);
+    // A request the worker refused ahead of its generation route is none
+    // it counted.
+    assert_eq!(own_rise("busy", 5, 7, 3).unwrap(), 2);
+    assert_eq!(own_rise("busy", 5, 5, 3).unwrap(), 0);
+    // A rise above what the step sent, and a count that fell: a request of
+    // some other sender would hide in either.
+    for now in [9, 4] {
+        let other = format!("{:#}", own_rise("busy", 5, now, 3).unwrap_err());
+        assert_eq!(
+            other,
+            format!(
+                "`busy` counted 5 requests before a step that sent it 3 itself, and {now} after it"
+            )
+        );
+    }
 }
 
 #[test]
