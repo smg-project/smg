@@ -16,7 +16,7 @@ use smg_worker::{
 
 use super::{
     super::{
-        place::{HeaderRead, PlaceRequest, Prompt},
+        request::{HeaderRead, PlaceRequest, Prompt},
         single::tests::{pool, request, ruled_ahead, Asks, MODEL},
     },
     *,
@@ -148,6 +148,43 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
         let names = record.names(handle.engine()).expect("its names");
         let named = (names.plan, names.profile.as_str(), names.picker.as_str());
         assert_eq!(named, ("single", "round_robin", "round-robin"));
+    }
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
+}
+
+/// A ruled request that was held to the workers its route's rule takes
+/// is one pick among them, and is kept as that pick: every second such
+/// request over three workers with the first refused leaves a record that
+/// names the worker the request was placed on alone, a worker the rule
+/// takes. The answer is still a place: no lease takes an id.
+#[test]
+fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
+    let engine = hosted(&sampling("round_robin", 2));
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    for n in 0..8 {
+        let id = format!("r-{n}");
+        let request = PlaceRequest {
+            request_id: Some(id.as_str()),
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert_ne!(placement.id(), refused, "request {n}");
+        let record = engine.explained(id.as_bytes());
+        assert_eq!(record.is_some(), n % 2 == 1, "request {n}");
+        let Some(record) = record else { continue };
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "the worker at the place alone");
+        let target = pick.targets.first().expect("the target");
+        assert_eq!(target.id, placement.id(), "request {n}");
+        assert_eq!(pick.trace.survivors.get(), None, "no survivor counted");
     }
     assert_eq!(
         engine.leases.0.load(Ordering::Relaxed),
@@ -522,6 +559,39 @@ fn a_noted_place_is_kept_as_it_was_noted() {
     }
 }
 
+/// Under a document a count of sends of which takes a word on a lease, a
+/// ruled request that was held to the workers its route's rule takes is
+/// noted as a plain one is: the decision its lease is issued for names the
+/// one worker picked, and the request is placed on it. Over three workers
+/// with the first refused, six such requests go to the two others turn
+/// about, and each one's record names its worker alone.
+#[test]
+fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
+    let engine = hosted(&noting(1));
+    let beside = engine.in_force().hears_leases_of(SessionVerdict::None);
+    assert!(beside, "a count takes a word");
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let request = PlaceRequest {
+        request_id: Some("request"),
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let mut turns = Vec::new();
+    for _ in 0..6 {
+        let placement = engine.place(&request).expect("a placement");
+        let record = engine.explained(b"request").expect("the pick is kept");
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "the worker picked alone");
+        let target = pick.targets.first().expect("the target");
+        assert_eq!(target.id, placement.id());
+        turns.push(target.position);
+    }
+    assert_eq!(turns, [2, 1, 2, 1, 2, 1], "turn about");
+}
+
 /// Under a document that keeps a sample and whose session table alone takes
 /// a word on a lease, a plain request of a place one pick decides is
 /// answered the place and counted toward the sample, as under a document
@@ -638,4 +708,36 @@ fn a_document_put_in_force_starts_with_an_empty_ring() {
     }
     let kept = ["b-1", "b-2"].map(|id| engine.explained(id.as_bytes()).is_some());
     assert_eq!(kept, [false, true]);
+}
+
+/// A plain request whose profile holds a scorer that its picker leaves
+/// unasked is one pick's, and is kept as that pick: the record names the
+/// one worker the request was placed on, at no score, as the record of a
+/// place under the preset does. No row was scored for it.
+#[test]
+fn a_kept_place_under_a_scorer_left_unasked_names_its_worker_at_no_score() {
+    let mut document = sampling("round_robin", 1);
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let profile = document.profiles.get_mut("round_robin");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec![serde_json::from_str(cost).expect("a scorer")];
+    let engine = hosted(&document);
+    let handle = engine.spec();
+    let alone = handle.place_for(MODEL, Phase::Single);
+    assert!(matches!(alone, Place::Alone(_)), "{alone:?}");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    for n in 0..4 {
+        let id = format!("r-{n}");
+        let place = placed(engine, &list, &members, Some(id.as_str()));
+        let record = engine.explained(id.as_bytes()).expect("a kept record");
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "no alternate");
+        let worker = worker_id(list[place].as_ref());
+        assert!(pick.trace.drew_first(), "a drawn pick's trace");
+        assert_eq!(pick.trace.survivors.get(), None, "no survivor counted");
+        assert_eq!(pick.trace.top_len, 1, "the one worker");
+        assert_eq!(pick.trace.top[0], (worker, 0.0), "at no score");
+    }
 }

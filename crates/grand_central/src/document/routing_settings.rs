@@ -10,19 +10,21 @@ use serde_json::Value;
 
 use self::translation::{
     both_families, override_lands, presets, three_sided, written, written_from, written_with,
+    Planned,
 };
 // The metric is named only by a doc link of this module and by its cases.
 #[cfg(any(test, doc))]
 use crate::policies::power_of_two::PowerOfTwoMetric;
 use crate::{
     document::spec::{
-        Assignment, IndexKind, Pairing, PolicySpec, SpecError, MANUAL_SESSION_HEADER,
-        OVERLOAD_WAITING_REQUESTS,
+        Assignment, IndexKind, Pairing, PlanName, PolicySpec, SpecError, MANUAL_SESSION_HEADER,
+        OVERLOAD_WAITING_REQUESTS, STOCK,
     },
     policies::cache_aware::{
         DEFAULT_WARMUP_BLOCKS, DEFAULT_WARMUP_DIVERT_EVERY, DEFAULT_WARMUP_SECS,
         DEFAULT_WARMUP_SHARE, DEFAULT_WARMUP_THIN_RATIO,
     },
+    stages::StageRegistry,
 };
 
 /// A gateway's routing settings, and the policy document they mean.
@@ -47,55 +49,35 @@ use crate::{
 ///
 /// - A policy name lands on the controller's preset of that name. A
 ///   prefill-decode mode lands on the pair plan, with one profile a side.
-/// - A gateway in the prefill-decode mode places one single request beside
-///   its pairs over HTTP, a token count that takes one prefill worker, and
-///   a gateway of many routers serves pairs and single workers over its one
-///   document. Either document binds both: pairs first, over the prefill
-///   and decode phases, and single requests behind. The sides of a pair run
-///   under the mode's side policies and single requests under the main
-///   policy, as under the gateway's own policies. Over gRPC or ZMQ the mode
-///   counts tokens with no worker, so a gateway of one router plans the
-///   pair alone there ([`ConnectionModeSetting`]).
-/// - A gateway of many routers mounts its three-sided router in every
-///   mode, and a model with an encode pool goes to it. Its document's
-///   first binding therefore plans three sides, over the encode, prefill
-///   and decode phases: the pair's two as above, and an encode side under
-///   the mode's encode policy, or under `consistent_hashing` where the mode
-///   names none.
-/// - A policy's own setting lands in the stage of the preset that reads it,
-///   and only where it differs from the number that stage runs at when its
-///   document names none. The controller names those numbers and this
-///   module reads them, so a configuration at them is the preset itself.
-/// - The overload veto's switch and its shed word land on every binding,
-///   the pairing mode on the pair plan, the index settings under every
-///   model, and the block size and the cache boundaries in the view.
-/// - The manual policy's settings land in the binding's session rule. The
-///   rule places a single request, or the two sides of a pair, with an
-///   encode side ahead of them or with none. Where one side of the pair is
-///   manual, the rule names that side and covers it alone. A manual encode
-///   side is refused by its setting's name: no rule places an item.
+///   Which plans a gateway's document binds is
+///   [`RoutingSettings::policy_document`]'s to say.
+/// - A policy's own setting lands in the stage of the preset that reads
+///   it. It lands only where it differs from the number that stage runs at
+///   when its document names none. The controller names those numbers and
+///   this module reads them, so a configuration at them is the preset
+///   itself.
+/// - The overload veto's switch and its shed word land on every binding.
+///   The pairing mode lands on the pair plan, the index settings under
+///   every model, and the block size and the cache boundaries in the view.
+/// - The manual policy's settings land in the binding's session rule.
 /// - A keyed policy's key sources land on the binding. The two rings name
 ///   them under `routing_key`. The manual policy names them in its session
-///   rule while they are headers alone, and under `routing_key` once the
-///   override adds the request's own id, or the pair's other side is the
-///   hash ring's.
+///   rule while they are headers alone. It names them under `routing_key`
+///   once the override adds the request's own id, or the pair's other side
+///   is the hash ring's.
 /// - The sticky override lands as a session rule on the binding of every
 ///   policy but `manual` and `consistent_hashing`, which place by the key
-///   themselves (`override_places` says why of each):
-///   the override's own assignment and times, its two requests of a key a
-///   worker, and the configured headers then the request's own id under
-///   `routing_key`. The rule runs under the single plan and under the
-///   pair's, in a gateway of one router and of many. Under a plan with an
-///   encode side it places the pair's two sides and no item.
+///   themselves (`override_places` says why of each). The rule holds the
+///   override's own assignment and times and its two requests of a key a
+///   worker. Under `routing_key` stand the configured headers, then the
+///   request's own id.
 /// - A number that means never lands as the largest its place holds: a
 ///   balance threshold past the document's width, and the sweep interval of
 ///   an index the configuration never sweeps. The gateway's own policy
 ///   trims an index at its sweep alone, so that index's size bound lands as
 ///   the largest too.
 /// - A worker's `policy` label is no setting, and a host hands it beside
-///   them ([`RoutingSettings::policy_document_with_labels`]). It lands as a
-///   binding of its model's single requests, ahead of the binding of every
-///   model, under the policy it names.
+///   them ([`RoutingSettings::policy_document_with_labels`]).
 ///
 /// # What is refused
 ///
@@ -105,55 +87,31 @@ use crate::{
 ///
 /// # What is left out
 ///
-/// A document of two families plans one where the other has no document.
-/// Single requests are left out of a pair gateway of one router that
-/// reaches its workers over gRPC or ZMQ: it places none.
-/// They are left out of a pair configuration whose main policy reads a
-/// setting no document says: a gateway of one router then refuses its token
-/// count, which its own policies place. That gateway and the encode mode of
-/// many routers leave them out as well where one family's policy names a
-/// block size and the other places by a prefix ring whose depth, or a cache
-/// boundary, does not end on a whole block of that size: the size would
-/// end the ring's key at another token. Beside a size its depths end on,
-/// the ring counts its key in that size and both families are bound. The
-/// encode mode of many routers also leaves them out where the controller's
-/// check refuses the document of both families, whatever it refuses: a main
-/// prefix ring the view carries no block for and a main policy setting the
-/// build does not run are two such. The mode's own document is checked
-/// where it is applied.
-/// Under the sticky override a gateway of many routers leaves a family out
-/// the same way in every mode, where the override places the main policy
-/// or a side of the pair: the controller's check refuses the document of
-/// both families, and the mode's own stands. Before the rule had a
-/// document under many routers such a gateway said that document, or none.
-/// A request of the family left out is refused.
-///
-/// The encode side is left out of a gateway of many routers, outside the
-/// encode mode, where the plan of three sides has no document. The
-/// settings then say what they said before that plan, and an encode
-/// request meets no binding with an encode side. A document of three
-/// sides the controller's check refuses is left out too. The sticky
-/// override leaves no side out: its rule places the pair's two sides
-/// under that plan, and the binding of three sides holds it.
+/// A document of two families plans one where the other has no document,
+/// or where the controller's check refuses the document of both. A plan of
+/// three sides gives way on the same two causes
+/// ([`RoutingSettings::policy_document`]). A request of the family left
+/// out is refused. [`RoutingSettings::left_out`] names the families and
+/// each one's cause.
 ///
 /// # What is not read
 ///
 /// What the gateway keeps for itself under the controller is no part of the
-/// document: the pools and their addresses, discovery, the probes and the
-/// load poll, retries and the breaker, the prefill queue and the decode
-/// rooms. The two overload thresholds are the gateway's too: the default it
-/// builds its worker objects with, under each worker's own registration. No
-/// document carries a threshold, so one off its default means the same
-/// document. Both at none leave no default to veto by, and the settings' own
-/// document switches the block off. Beside a supplied document the two are
-/// no difference, whatever they are: its host says what a block that is on
-/// means over no threshold. The pin of a sticky key to one engine of a
-/// grouped worker is the dispatch's as well: it runs behind the decision, on
-/// the worker the decision names. Its key is the gateway's own, read from
-/// the routing-key headers. A supplied document names its own key sources,
-/// which need not be that key, so the pin is refused beside one. The copy
-/// of the cache boundaries at the top of the configuration decides nothing
-/// either: each policy reads its own.
+/// document. That is the pools and their addresses, discovery, the probes
+/// and the load poll, retries and the breaker, the prefill queue and the
+/// decode rooms. The two overload thresholds are the gateway's too: the
+/// default it builds its worker objects with, under each worker's own
+/// registration. No document carries a threshold, so one off its default
+/// means the same document. Both at none leave no default to veto by, and
+/// the settings' own document switches the block off. Beside a supplied
+/// document the two are no difference, whatever they are: its host says
+/// what a block that is on means over no threshold. The pin of a sticky key
+/// to one engine of a grouped worker is the dispatch's as well: it runs
+/// behind the decision, on the worker the decision names. Its key is the
+/// gateway's own, read from the routing-key headers. A supplied document
+/// names its own key sources, which need not be that key, so the pin is
+/// refused beside one. The copy of the cache boundaries at the top of the
+/// configuration decides nothing either: each policy reads its own.
 ///
 /// The record is closed, so a gateway can name every setting in one literal:
 /// a setting that joins then stops its build until the gateway states it. A
@@ -270,7 +228,7 @@ impl RoutingSettings {
 /// How a gateway reaches its workers, as the configuration names it. One
 /// thing follows from it here: whether a gateway of one router in the pair
 /// mode places a single request, which its document then binds
-/// ([`RoutingSettings`], where a setting lands).
+/// ([`RoutingSettings::policy_document`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConnectionModeSetting {
@@ -349,7 +307,7 @@ pub enum ModeSettings {
         /// the encoder the gateway's own policy of that name answers for
         /// an item. The profiles written for round robin and random are
         /// held to the shape of the gateway's picks, each item on a ready
-        /// encoder, and not to its sequence: round robin can start at
+        /// encoder, and not to its sequence. Round robin can start at
         /// another encoder, and a random draw is the item's own. A manual
         /// encode side is refused by its setting's name: no rule places an
         /// item. Any other policy lands on its preset as it does on every
@@ -424,6 +382,8 @@ pub enum PolicySettings {
         /// The KV usage of one worker past which affinity is given up.
         overload_token_usage_threshold: f32,
         /// The decay of an overlap score by the worker's waiting prefill.
+        /// The document carries it under the tree index alone: the
+        /// classic hash index reads no decay.
         overlap_decay: f32,
         /// The temperature of the pick. Zero takes the best candidate.
         selection_temperature: f32,
@@ -508,7 +468,7 @@ impl PolicySettings {
     }
 
     /// The policy a worker's `policy` label names, by the name of its
-    /// preset: that policy with the settings a gateway's own registry
+    /// preset. It is that policy with the settings a gateway's own registry
     /// builds it with from the name alone (`PolicyFactory::create_by_name`,
     /// `model_gateway/src/policies/factory.rs:118-134`). `None` for a name
     /// with no preset.
@@ -521,10 +481,10 @@ impl PolicySettings {
     /// of the name's preset. For two they are not, by seven numbers:
     ///
     /// - `cache_aware` (`CacheAwareConfig::default`,
-    ///   `model_gateway/src/policies/mod.rs:359-385`): a cache threshold of
-    ///   0.5, a balance threshold of 32 requests and of 1.1 times the mean,
-    ///   a sweep every 30 seconds and an index trimmed to 10,000. Its preset
-    ///   runs 0.3, 64, 1.5, 120 seconds and 67,108,864.
+    ///   `model_gateway/src/policies/mod.rs:359-385`) runs a cache
+    ///   threshold of 0.5 and a balance threshold of 32 requests and of 1.1
+    ///   times the mean. It sweeps every 30 seconds and trims its index to
+    ///   10,000. Its preset runs 0.3, 64, 1.5, 120 seconds and 67,108,864.
     /// - `bucket` (`BucketConfig::default`,
     ///   `model_gateway/src/policies/mod.rs:394-402`): a balance rule that
     ///   starts at a load difference of 32 booked tokens, or characters,
@@ -642,23 +602,150 @@ pub enum RoutingSettingsError {
     },
 }
 
-/// The document a plan was written into, where that plan is taken: `None`
-/// where the next plan stands in its place. A setting that the plan's
-/// other family reads and that no document says leaves that plan. So does
-/// a document the controller's check refuses, for a plan that is `checked`:
-/// one that binds more than the gateway's document bound before it, so the
-/// binding costs the gateway no document that was taken. The check is
-/// [`PolicySpec::validate`], over the stock stages and the built-in list
-/// of denied headers: a header its host alone denies is judged where the
-/// document is applied.
+/// The families of requests that a gateway serves and that its policy
+/// document binds no plan for, by one cause
+/// ([`RoutingSettings::left_out`]): each request of them is declined for
+/// its binding.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LeftOut {
+    /// The families, each by the narrowest plan that binds it: `single`
+    /// for a single request, `pd-pair` for a pair, `epd` for an encode
+    /// request. Never empty. They stand in the order the settings' plans
+    /// left them out, and the families of one plan in the order above.
+    pub plans: Vec<PlanName>,
+    /// Why the settings' own document leaves them out: the refusal of the
+    /// plan the settings passed over, the last that binds them. Plans
+    /// passed over for equal refusals share one record. `None` where the
+    /// settings passed no such plan over, as under a supplied document.
+    pub refusal: Option<RoutingSettingsError>,
+}
+
+/// A record as one line for a person: its families by the names a document
+/// spells their plans with, then the settings' refusal in parentheses where
+/// the record holds one. A host that decides reads [`LeftOut::plans`] and
+/// [`LeftOut::refusal`], not this text.
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plans: Vec<&str> = self.plans.iter().map(|plan| plan.name()).collect();
+        let plans = plans.join(", ");
+        match &self.refusal {
+            Some(refusal) => write!(f, "{plans} ({refusal})"),
+            None => f.write_str(&plans),
+        }
+    }
+}
+
+/// The families of requests, each by the narrowest plan that binds it, in
+/// the order [`RoutingSettings::left_out`] answers them.
+const FAMILIES: [PlanName; 3] = [PlanName::Single, PlanName::PdPair, PlanName::Epd];
+
+/// What the settings' planner tried ([`RoutingSettings::decided`]), for the
+/// call that says what its document leaves out. Each list of families is
+/// in the order of [`FAMILIES`].
+#[derive(Default)]
+struct Tried {
+    /// The families the first plan that applies binds: the ones a gateway
+    /// of the settings serves.
+    served: Option<[bool; 3]>,
+    /// The plans passed over, in the order they were tried: the families
+    /// each binds, and its refusal.
+    passed: Vec<([bool; 3], RoutingSettingsError)>,
+}
+
+impl Tried {
+    /// The families the plan's document binds, noted as the ones served
+    /// where the plan is the first tried.
+    fn plan(&mut self, (document, _): &Planned<'_>) -> [bool; 3] {
+        let binds = FAMILIES.map(|family| document.binds(family));
+        self.served.get_or_insert(binds);
+        binds
+    }
+
+    /// Notes a plan as passed over: the families it binds ([`Self::plan`]),
+    /// and its refusal.
+    fn passed_over(&mut self, binds: [bool; 3], refusal: RoutingSettingsError) {
+        self.passed.push((binds, refusal));
+    }
+
+    /// Forgets the plans passed over. Under a supplied document the
+    /// settings passed none over for it, so no record carries a refusal.
+    fn none_passed(&mut self) {
+        self.passed.clear();
+    }
+
+    /// The records of what `document` leaves out of the families served
+    /// ([`RoutingSettings::left_out`]). A family stands under the last
+    /// plan passed over that binds it. Plans passed over for equal
+    /// refusals are one cause: the later value is dropped, and its
+    /// families join the earlier record. A family no plan passed over
+    /// binds stands in a last record, with no refusal.
+    fn left_out(self, document: &PolicySpec) -> Vec<LeftOut> {
+        // Each family, in the order of `FAMILIES`: whether it is left out
+        // and no record holds it yet.
+        let mut left = self.served.unwrap_or_default();
+        for (out, family) in left.iter_mut().zip(FAMILIES) {
+            *out = *out && !document.binds(family);
+        }
+        // The families still left that `binds` holds: they leave `left`
+        // for one record.
+        let mut claimed = |binds: [bool; 3]| -> Vec<PlanName> {
+            let mut plans = Vec::new();
+            for ((out, bound), family) in left.iter_mut().zip(binds).zip(FAMILIES) {
+                if *out && bound {
+                    *out = false;
+                    plans.push(family);
+                }
+            }
+            plans
+        };
+        // From the last plan passed over: a family is that plan's, and
+        // no earlier plan's.
+        let mut passed = Vec::with_capacity(self.passed.len());
+        for (binds, refusal) in self.passed.into_iter().rev() {
+            passed.push((claimed(binds), Some(refusal)));
+        }
+        let mut records: Vec<LeftOut> = Vec::new();
+        for (plans, refusal) in passed.into_iter().rev() {
+            if plans.is_empty() {
+                continue;
+            }
+            match records.iter_mut().find(|record| record.refusal == refusal) {
+                Some(record) => record.plans.extend(plans),
+                None => records.push(LeftOut { plans, refusal }),
+            }
+        }
+        let plans = claimed([true; 3]);
+        if !plans.is_empty() {
+            let refusal = None;
+            records.push(LeftOut { plans, refusal });
+        }
+        records
+    }
+}
+
+/// The document a plan was written into, where that plan is taken: its
+/// refusal where the next plan stands in its place. A setting that the
+/// plan's other family reads and that no document says leaves that plan,
+/// by its own refusal. So does a document the controller's check refuses,
+/// for a plan that is `checked`. Such a plan binds more than the gateway's
+/// document bound before it, so the binding costs the gateway no document
+/// that was taken. Its refusal is the check's. The check is
+/// [`PolicySpec::validate_in`], over `stages`, the catalog of the host that
+/// asks, and the built-in list of denied headers. A header its host alone
+/// denies is judged where the document is applied.
 fn taken(
     said: Result<PolicySpec, RoutingSettingsError>,
     checked: bool,
-) -> Option<Result<PolicySpec, RoutingSettingsError>> {
+    stages: &StageRegistry,
+) -> Result<Result<PolicySpec, RoutingSettingsError>, RoutingSettingsError> {
     match said {
-        Err(RoutingSettingsError::UnsupportedSetting { .. }) => None,
-        Ok(document) if checked && document.validate().is_err() => None,
-        said => Some(said),
+        Err(refusal @ RoutingSettingsError::UnsupportedSetting { .. }) => Err(refusal),
+        Ok(document) if checked => match document.validate_in(stages, &[]) {
+            Ok(_) => Ok(Ok(document)),
+            Err(refused) => Err(RoutingSettingsError::Document(refused)),
+        },
+        said => Ok(said),
     }
 }
 
@@ -680,39 +767,68 @@ impl RoutingSettings {
     ///
     /// A gateway of many routers mounts its three-sided router in every
     /// mode, so its document plans the three sides first: one `epd`
-    /// binding ahead of the main policy's own. Where a setting has no
-    /// document under that plan, or the controller's check refuses the
-    /// plan's document, the settings say what they said before it: no
-    /// gateway loses a document it has, and a refusal keeps its words.
-    /// Under the sticky override the binding of three sides holds the
-    /// override's rule where the override places a side of the pair, and
-    /// so does the binding of every other request where it places the
-    /// main policy. Where the check refuses the document of three sides
-    /// the pair's plan stands, and an encode request then meets no binding
-    /// with an encode side. Where the override places the main policy or a
-    /// side of the pair, the plan of two families is checked as well:
-    /// where the check refuses its document the mode's own plan stands,
-    /// and in a pair mode a single request then meets no binding with a
-    /// single side. Such a gateway said that document, or none, before the
-    /// rule had one under many routers. The override's rule reads no
-    /// block: the plan of two families keeps under it the one size it has
-    /// without it.
+    /// binding ahead of the main policy's own. An encode side that names no
+    /// policy is placed by `consistent_hashing`. A gateway of one router
+    /// plans its mode's own sides. Over HTTP its pair mode binds single
+    /// requests behind the pair too, for the token count
+    /// ([`ConnectionModeSetting`]).
     ///
-    /// The manual policy on both sides of a pair runs under the plan of
-    /// three sides, and under the encode mode's own plan. Its rule places
-    /// the pair's two sides, each by its own session, and the encode side
-    /// places an item by its own policy.
+    /// Where a setting has no document under a plan, or the controller's
+    /// check refuses the plan's document, the settings say what they said
+    /// before that plan. So no gateway loses a document it has, and a
+    /// refusal keeps its words. A plan of three sides gives way to the plan
+    /// of two families, and that one to the mode's own. [`Self::left_out`]
+    /// names the families that the document so decided binds no plan for.
     ///
     /// A pure function of the settings. The document is not validated
-    /// here, two plans of a gateway of many routers apart: one with an
-    /// encode side, and the plan of two families where the sticky override
-    /// places one of the settings' policies. The controller validates a
-    /// document where it is applied, and names there a stage its build
-    /// does not run yet.
+    /// here, two plans of a gateway of many routers apart. One is a plan
+    /// with an encode side. The other is the plan of two families where the
+    /// sticky override places one of the settings' policies. The controller
+    /// validates a document where it is applied, and names there a stage
+    /// its build does not run yet.
+    ///
+    /// The planner is asked here as a host that lends no ring asks it, over
+    /// the stock stages. A host with a catalog of its own asks
+    /// [`Self::policy_document_in`].
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
+        self.policy_document_in(&STOCK)
+    }
+
+    /// [`Self::policy_document`] as the host of `stages` says it. The
+    /// planner reads that catalog twice. Where it checks a plan's document,
+    /// it checks it over `stages`. And it reads the host's word that it
+    /// lends its ring to every request a ring places
+    /// ([`StageRegistry::lending_rings`]). Under that word a prefix ring is
+    /// held to no block size: the ring keys a prompt by its heads, cut in
+    /// tokens, as the gateway's own policy does. So both families are
+    /// bound beside any size another policy names, and the check takes the
+    /// ring's depth as the tokens it is. A catalog that does not say the
+    /// word answers what [`Self::policy_document`] answers.
+    ///
+    /// A host asks every call of the planner over one catalog, the one its
+    /// document is validated over. The other three calls are
+    /// [`Self::left_out_in`], [`Self::policy_document_with_labels_in`] and
+    /// [`Self::policy_document_in_force_in`].
+    pub fn policy_document_in(
+        &self,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        self.decided(stages, &mut None)
+    }
+
+    /// The settings' planner: the plans in the order they are tried, and
+    /// the document of the first that stands
+    /// ([`Self::policy_document`]). Where `tried` is handed, it is told
+    /// the families each plan binds and the refusal of each plan passed
+    /// over ([`Self::left_out`]): no refusal is dropped there.
+    fn decided(
+        &self,
+        stages: &StageRegistry,
+        tried: &mut Option<&mut Tried>,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
         refuse_unsupported(self)?;
         if let Some(three) = three_sided(&self.mode, &self.policy, self.enable_igw)? {
-            if let Some(said) = taken(written(self, three), true) {
+            if let Some(said) = self.plan_tried(three, true, stages, tried) {
                 return said;
             }
         }
@@ -723,11 +839,88 @@ impl RoutingSettings {
             let encode_mode = matches!(self.mode, ModeSettings::EncodePrefillDecode { .. });
             let overridden = self.routing_key_override.enabled;
             let ruled = override_lands(&self.mode, &self.policy, overridden, self.enable_igw);
-            if let Some(said) = taken(written(self, both), encode_mode || ruled) {
+            if let Some(said) = self.plan_tried(both, encode_mode || ruled, stages, tried) {
                 return said;
             }
         }
-        written(self, presets(self)?)
+        let own = presets(self)?;
+        if let Some(tried) = tried {
+            tried.plan(&own);
+        }
+        written(self, own, stages.lends_rings())
+    }
+
+    /// One plan of the planner, written: its document where the plan is
+    /// taken ([`taken`]), and `None` where the next plan stands in its
+    /// place. `tried` is told the plan either way, with its refusal where
+    /// it is passed over.
+    fn plan_tried(
+        &self,
+        planned: Planned<'_>,
+        checked: bool,
+        stages: &StageRegistry,
+        tried: &mut Option<&mut Tried>,
+    ) -> Option<Result<PolicySpec, RoutingSettingsError>> {
+        let binds = tried.as_deref_mut().map(|tried| tried.plan(&planned));
+        let said = written(self, planned, stages.lends_rings());
+        match taken(said, checked, stages) {
+            Ok(said) => Some(said),
+            Err(refusal) => {
+                if let (Some(tried), Some(binds)) = (tried, binds) {
+                    tried.passed_over(binds, refusal);
+                }
+                None
+            }
+        }
+    }
+
+    /// The families of requests that a gateway of these settings serves
+    /// and that `document`, its document in force, binds no plan for.
+    /// Each request of such a family is declined for its binding: a
+    /// gateway answers it 501 `no_policy_plan_for_model`.
+    ///
+    /// A family is named by the narrowest plan that binds it
+    /// ([`LeftOut::plans`]). The families served are the ones the
+    /// settings' first plan binds: the plan of three sides, else the plan
+    /// of two families, else the mode's own. [`Self::policy_document`] says
+    /// which gateway mounts what. Whether a document binds a family is the
+    /// engine's rule, read off its bindings. No model is read, so a family
+    /// that some models alone are bound for is not answered.
+    ///
+    /// A record is one cause. Where the settings' own document is in
+    /// force, a family stands under the last plan the settings passed
+    /// over that binds it, with that plan's refusal. The refusal is the
+    /// setting no document says, or the check's own refusal of the plan's
+    /// document. [`Self::policy_document`] answers the next plan's document
+    /// there and says no refusal. The records stand in the order the plans
+    /// were tried, and so do a record's families. A supplied document that
+    /// leaves families out answers one record with no refusal: the settings
+    /// passed no plan over for it.
+    ///
+    /// A worker's `policy` label needs no word here. The settings' own
+    /// document is decided with no label, so a label never changes which
+    /// families it binds ([`Self::policy_document_with_labels`]).
+    ///
+    /// The settings' own refusal, where they have no document at all.
+    pub fn left_out(&self, document: &PolicySpec) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        self.left_out_in(document, &STOCK)
+    }
+
+    /// [`Self::left_out`] as the host of `stages` is answered. The planner
+    /// is asked again over that catalog ([`Self::policy_document_in`]), so
+    /// the families served and each plan's refusal are the ones that
+    /// host's own document was decided by.
+    pub fn left_out_in(
+        &self,
+        document: &PolicySpec,
+        stages: &StageRegistry,
+    ) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        let mut tried = Tried::default();
+        self.decided(stages, &mut Some(&mut tried))?;
+        if self.policy_spec.is_some() {
+            tried.none_passed();
+        }
+        Ok(tried.left_out(document))
     }
 
     /// [`Self::policy_document`] where workers' `policy` labels name the
@@ -752,15 +945,6 @@ impl RoutingSettings {
     /// policy. A label's is named for its policy and its model
     /// ([`Self::label_profile`]), so each labelled model has a profile of
     /// its own.
-    ///
-    /// A profile's stages are its own. So a stage that keeps a history
-    /// keeps one for each labelled model, as a gateway's own registry
-    /// builds a policy for each. Models with no label share the main
-    /// policy's profile, as they share the registry's default policy.
-    ///
-    /// Two stock stages keep a history. Round robin draws the start of a
-    /// list it sees first from a count of its own. The cache-aware warm-up
-    /// counts its misses and its hits and marks a shallow hit.
     ///
     /// A label that names the main policy is a label too. Its model gets a
     /// profile of its own with the settings' options: the main profile's
@@ -802,35 +986,48 @@ impl RoutingSettings {
     /// without it: the settings' one entry, or the defaults.
     ///
     /// A label the document has no binding for is refused by its model and
-    /// its policy ([`RoutingSettingsError::Label`]): a model's id that is
-    /// empty or holds a `*`, a name with no preset, a policy that cannot
-    /// stand beside the settings' own, and headers that would take the
-    /// view's list past its bound. The call then answers that refusal and
-    /// no document: a host leaves the label out and calls again. The
-    /// settings' own document is decided first, with no label, so a label
-    /// never changes which families it binds. Short of the document's two
-    /// bounds, of its profiles and of its view's headers, two labels never
-    /// refuse one another: each stands or falls beside the settings alone,
-    /// so every subset of labels that build builds too. At a bound the
-    /// label that would pass it is refused, whatever it would be alone. A
-    /// preset this module has parted from is no label's refusal: it is
-    /// answered as itself
-    /// ([`RoutingSettingsError::NoStage`], [`RoutingSettingsError::NoPart`],
+    /// its policy ([`RoutingSettingsError::Label`]). Its cause is a model's
+    /// id that is empty or holds a `*`, a name with no preset, or a policy
+    /// that cannot stand beside the settings' own. Headers that would take
+    /// the view's list past its bound are one more. The call then answers
+    /// that refusal and no document: a host leaves the label out and calls
+    /// again. The settings' own document is decided first, with no label,
+    /// so a label never changes which families it binds. Short of the
+    /// document's two bounds, of its profiles and of its view's headers,
+    /// two labels never refuse one another. Each stands or falls beside the
+    /// settings alone, so every subset of labels that build builds too. At
+    /// a bound the label that would pass it is refused, whatever it would
+    /// be alone. A preset this module has parted from is no label's
+    /// refusal: it is answered as itself
+    /// ([`RoutingSettingsError::NoStage`],
+    /// [`RoutingSettingsError::NoPart`],
     /// [`RoutingSettingsError::Document`]), under a label too.
     ///
     /// A pure function of the settings and the labels. Like
     /// [`Self::policy_document`] it answers the document the settings mean
-    /// and reads no supplied document: where one is in force
+    /// and reads no supplied document. Where one is in force
     /// ([`Self::policy_document_in_force`]), that document decides, and a
     /// host hands this function no label. It does not run the document's
-    /// own check on what the labels add: that check judges the whole
+    /// own check on what the labels add. That check judges the whole
     /// document and names no label, so a host that adds one label at a time
     /// knows whose document it refused.
     pub fn policy_document_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        let document = self.policy_document()?;
+        self.policy_document_with_labels_in(labels, &STOCK)
+    }
+
+    /// [`Self::policy_document_with_labels`] as the host of `stages` says
+    /// it ([`Self::policy_document_in`]). Under a host that lends its ring
+    /// a label's prefix ring is held to no block size either: it is taken
+    /// beside any size.
+    pub fn policy_document_with_labels_in(
+        &self,
+        labels: &BTreeMap<String, String>,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        let document = self.policy_document_in(stages)?;
         let labels = labelled(self, labels)?;
         if labels.is_empty() {
             return Ok(document);
@@ -844,7 +1041,7 @@ impl RoutingSettings {
                 _ => presets(self)?,
             },
         };
-        written_with(self, plan, &labels)
+        written_with(self, plan, &labels, stages.lends_rings())
     }
 
     /// The name of the profile a labelled model runs: the label's policy, a
@@ -868,11 +1065,11 @@ impl RoutingSettings {
     /// text behind it.
     ///
     /// `None` for a name with no colon, as the settings' own profiles
-    /// bear, and for a name with nothing behind its first colon: the
-    /// settings build no labelled model's profile for an empty id, so
-    /// such a name is a supplied document's own. The engine labels a
-    /// labelled model's profile by its policy
-    /// (`engine::in_process::labels`), so no host reads the rule.
+    /// bear, and for a name with nothing behind its first colon. The
+    /// settings build no labelled model's profile for an empty id, so such
+    /// a name is a supplied document's own. The engine labels a labelled
+    /// model's profile by its policy (`engine::in_process::labels`), so no
+    /// host reads the rule.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn label_policy(profile: &str) -> Option<(&str, &str)> {
@@ -890,12 +1087,12 @@ impl RoutingSettings {
     /// values.
     ///
     /// The two overload thresholds are no part of the comparison with the
-    /// document of `defaults`: no document carries one, so beside settings
-    /// that state nothing else they stand beside a supplied document
-    /// whatever they are, both at none too. Settings that state a policy of
-    /// their own are held to their whole document, whose block is off for
-    /// both at none. What a supplied document's switch means over no
-    /// threshold is its host's to say.
+    /// document of `defaults`, since no document carries one. So beside
+    /// settings that state nothing else they stand beside a supplied
+    /// document whatever they are, both at none too. Settings that state a
+    /// policy of their own are held to their whole document, whose block is
+    /// off for both at none. What a supplied document's switch means over
+    /// no threshold is its host's to say.
     ///
     /// Both launchers refuse a routing setting beside a document before
     /// this runs, so the comparison judges a configuration built by hand.
@@ -907,7 +1104,19 @@ impl RoutingSettings {
         &self,
         defaults: &Self,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        let mut said = self.policy_document()?;
+        self.policy_document_in_force_in(defaults, &STOCK)
+    }
+
+    /// [`Self::policy_document_in_force`] as the host of `stages` says it
+    /// ([`Self::policy_document_in`]). The settings' own document and the
+    /// one of `defaults` are planned over that catalog, and a supplied
+    /// document's last check is made over it.
+    pub fn policy_document_in_force_in(
+        &self,
+        defaults: &Self,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        let mut said = self.policy_document_in(stages)?;
         let Some(given) = &self.policy_spec else {
             return Ok(said);
         };
@@ -938,7 +1147,7 @@ impl RoutingSettings {
             worker_overload_token_usage: self.worker_overload_token_usage,
             ..defaults.clone()
         }
-        .policy_document()?;
+        .policy_document_in(stages)?;
         if said == plain {
             return Ok(given);
         }
@@ -959,7 +1168,7 @@ impl RoutingSettings {
 
         // A field the reader accepts to report a validation error can be
         // absent from the written form. Let the document name that error.
-        given.validate()?;
+        given.validate_in(stages, &[])?;
         Err(RoutingSettingsError::Disagreement {
             at: "document".to_owned(),
             flags: flags.to_string(),

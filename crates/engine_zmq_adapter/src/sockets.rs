@@ -172,9 +172,10 @@ fn tcp_socket_addresses(
             )
         })?;
     let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_unspecified())
+    if unbracketed == "*"
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
     {
         return Err(format!(
             "ZMQ worker {} names a wildcard host; the gateway hands its engines the addresses \
@@ -628,7 +629,7 @@ mod tests {
     /// are each refused.
     #[test]
     fn a_tcp_worker_refuses_a_wildcard_host_a_missing_port_and_an_override() {
-        for url in ["tcp://0.0.0.0:31000", "tcp://[::]:31000"] {
+        for url in ["tcp://*:31000", "tcp://0.0.0.0:31000", "tcp://[::]:31000"] {
             let err = zmq_socket_addresses(url, Handshake::Derived).unwrap_err();
             assert!(err.contains("wildcard"), "{err}");
         }

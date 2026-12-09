@@ -13,8 +13,8 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{connect_info::ConnectInfo, Request, State},
-    http::{header::InvalidHeaderName, Extensions, HeaderMap, HeaderName},
+    extract::{connect_info::ConnectInfo, FromRequestParts, Request, State},
+    http::{header::InvalidHeaderName, request::Parts, Extensions, HeaderMap, HeaderName},
     middleware::Next,
     response::Response,
 };
@@ -22,6 +22,8 @@ use futures_util::future::{ready, Either, Ready};
 use tower::{Layer, Service};
 
 use super::{logging::AccessLogRecord, request_id::RequestId};
+#[cfg(feature = "gateway-api")]
+use crate::routers::inference_pool::InferencePoolScope;
 use crate::{
     config::{RouterConfig, TenantResolutionConfig},
     routers::error,
@@ -181,6 +183,11 @@ pub fn resolve_route_request_meta(
     {
         meta = meta.with_extension(AuthenticatedTenantId::new(Arc::clone(tenant_id)));
     }
+    // Carry the Gateway API InferencePool scope when the dispatcher attached one.
+    #[cfg(feature = "gateway-api")]
+    if let Some(scope) = request.extensions().get::<Arc<InferencePoolScope>>() {
+        meta = meta.with_extension(Arc::clone(scope));
+    }
     // Carry the middleware request id so backend request ids derive from it
     // (RequestIdLayer runs outside this middleware).
     Ok(match request.extensions().get::<RequestId>() {
@@ -213,6 +220,26 @@ fn attach_route_request_meta(
     }
     request.extensions_mut().insert(request_meta);
     Ok(())
+}
+
+/// The request's route meta, taken off the request for a handler whose
+/// route only lends it on, as a realtime session's set-up does. No copy is
+/// made, where the `Extension` extractor clones the meta. A request that
+/// carries none gives none.
+///
+/// Nothing behind such a handler reads the request for its meta: the
+/// extractor of the body is all that follows.
+pub(crate) struct TakenRouteRequestMeta(pub(crate) Option<RouteRequestMeta>);
+
+impl<S> FromRequestParts<S> for TakenRouteRequestMeta
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        Ok(Self(parts.extensions.remove::<RouteRequestMeta>()))
+    }
 }
 
 impl TenantResolutionState {

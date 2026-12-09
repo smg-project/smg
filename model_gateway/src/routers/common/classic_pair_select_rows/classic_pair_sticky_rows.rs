@@ -197,6 +197,7 @@ impl Sticky {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )))
             }
             Step::Down(side, place) => {

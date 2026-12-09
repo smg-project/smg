@@ -294,6 +294,171 @@ async fn a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle: Stora
     assert_eq!(list(SortOrder::Asc).await, std::slice::from_ref(&ids[1]));
 }
 
+/// A listing asked for no item lists none, in both orders, over a conversation
+/// that holds items; asked for one item it lists one. Every backend reads the
+/// count as it stands.
+async fn a_listing_asked_for_no_item_lists_none(bundle: StorageBundle) {
+    let conversation = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage;
+
+    // Two linked items, their ids unique to this run through the conversation's.
+    let base = Utc::now();
+    for (s, seconds) in [("a", 0), ("b", 1)] {
+        let id = ConversationItemId::from(format!("msg_{s}_{}", conversation.id.0).as_str());
+        items
+            .create_item(NewConversationItem {
+                id: Some(id.clone()),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("user".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        items
+            .link_item(&conversation.id, &id, base + TimeDelta::seconds(seconds))
+            .await
+            .expect("link item");
+    }
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        for (limit, rows) in [(0, 0), (1, 1)] {
+            let listed = items
+                .list_items(
+                    &conversation.id,
+                    ListParams {
+                        limit,
+                        order,
+                        after: None,
+                    },
+                )
+                .await
+                .expect("list items");
+            assert_eq!(listed.len(), rows, "limit {limit} under {order:?}");
+        }
+    }
+}
+
+/// A listing behind a cursor lists the rows behind the row the cursor names
+/// and nothing else, in both orders: not that row, no row before it and no
+/// row twice; behind the last row of an order it lists none. The page read
+/// lists the same rows and says the list ended exactly where no row follows
+/// the last one it lists. Every backend reads a cursor the conversation holds
+/// the same way.
+async fn a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle: StorageBundle) {
+    let conversation = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage;
+
+    // Four linked items a second apart, their ids unique to this run through
+    // the conversation's, kept in link order.
+    let base = Utc::now();
+    let mut ids = Vec::new();
+    for (s, seconds) in [("a", 0), ("b", 1), ("c", 2), ("d", 3)] {
+        let id = ConversationItemId::from(format!("msg_{s}_{}", conversation.id.0).as_str());
+        items
+            .create_item(NewConversationItem {
+                id: Some(id.clone()),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("user".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        items
+            .link_item(&conversation.id, &id, base + TimeDelta::seconds(seconds))
+            .await
+            .expect("link item");
+        ids.push(id);
+    }
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        // The ids in the order of the listing.
+        let mut ordered = ids.clone();
+        if matches!(order, SortOrder::Desc) {
+            ordered.reverse();
+        }
+        for cursor in &ordered {
+            for limit in [1, 2, 10] {
+                let listed: Vec<ConversationItemId> = items
+                    .list_items(
+                        &conversation.id,
+                        ListParams {
+                            limit,
+                            order,
+                            after: Some(cursor.0.clone()),
+                        },
+                    )
+                    .await
+                    .expect("list items")
+                    .into_iter()
+                    .map(|item| item.id)
+                    .collect();
+                // The rows behind the cursor's row in that order, as many as asked.
+                let behind: Vec<ConversationItemId> = ordered
+                    .iter()
+                    .skip_while(|id| *id != cursor)
+                    .skip(1)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    listed, behind,
+                    "behind {cursor:?} with a limit of {limit} under {order:?}"
+                );
+
+                // The same page by the page read, with its end flag.
+                let (page, ended) = items
+                    .list_page(
+                        &conversation.id,
+                        ListParams {
+                            limit,
+                            order,
+                            after: Some(cursor.0.clone()),
+                        },
+                    )
+                    .await
+                    .expect("list page");
+                let page: Vec<ConversationItemId> = page.into_iter().map(|item| item.id).collect();
+                assert_eq!(
+                    page, behind,
+                    "the page behind {cursor:?} with a limit of {limit} under {order:?}"
+                );
+                let follow = ordered
+                    .iter()
+                    .skip_while(|id| *id != cursor)
+                    .skip(1)
+                    .count();
+                assert_eq!(
+                    ended,
+                    follow <= limit,
+                    "the end flag behind {cursor:?} with a limit of {limit} under {order:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A response and a conversation keep the tenant they were stored under, and
 /// the queries by safety identifier are scoped at the store: a caller of a
 /// tenant lists and deletes that tenant's records and the untenanted ones,
@@ -611,6 +776,16 @@ async fn the_memory_store_keeps_the_link_contract() {
 }
 
 #[tokio::test]
+async fn the_memory_store_keeps_the_list_count_contract() {
+    a_listing_asked_for_no_item_lists_none(memory_store().await).await;
+}
+
+#[tokio::test]
+async fn the_memory_store_keeps_the_cursor_contract() {
+    a_listing_behind_a_cursor_lists_the_rows_behind_it(memory_store().await).await;
+}
+
+#[tokio::test]
 async fn the_memory_store_keeps_the_tenant_contract() {
     responses_and_conversations_keep_their_tenant_and_the_identifier_queries_are_scoped(
         memory_store().await,
@@ -642,6 +817,24 @@ async fn the_redis_store_keeps_the_link_contract() {
         return;
     };
     a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_redis_store_keeps_the_list_count_contract() {
+    let Some(bundle) = redis_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_redis_store_keeps_the_cursor_contract() {
+    let Some(bundle) = redis_store().await else {
+        return;
+    };
+    a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle).await;
 }
 
 #[tokio::test]
@@ -683,6 +876,24 @@ async fn the_postgres_store_keeps_the_link_contract() {
 
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
+async fn the_postgres_store_keeps_the_list_count_contract() {
+    let Some(bundle) = postgres_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
+async fn the_postgres_store_keeps_the_cursor_contract() {
+    let Some(bundle) = postgres_store().await else {
+        return;
+    };
+    a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn the_postgres_store_keeps_the_tenant_contract() {
     let Some(bundle) = postgres_store().await else {
         return;
@@ -716,6 +927,24 @@ async fn the_oracle_store_keeps_the_link_contract() {
         return;
     };
     a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Oracle database; set DATA_CONNECTOR_TEST_ORACLE_URL and run with -- --ignored"]
+async fn the_oracle_store_keeps_the_list_count_contract() {
+    let Some(bundle) = oracle_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Oracle database; set DATA_CONNECTOR_TEST_ORACLE_URL and run with -- --ignored"]
+async fn the_oracle_store_keeps_the_cursor_contract() {
+    let Some(bundle) = oracle_store().await else {
+        return;
+    };
+    a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle).await;
 }
 
 #[tokio::test]

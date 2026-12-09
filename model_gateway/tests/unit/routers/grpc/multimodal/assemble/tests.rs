@@ -1375,18 +1375,413 @@ fn qwen_audio_batched_layout_slices_items_not_mel_bins() {
         ]),
     );
 
-    let second = encoder_input_for_item(&preprocessed, &layouts.encoder_input, 1).unwrap();
+    let second = encoder_input_for_item(
+        &preprocessed,
+        &layouts.encoder_input,
+        1,
+        &mut FlatItemSpans::default(),
+    )
+    .unwrap();
     assert_eq!(second.shape(), &[1, 3, 4]);
     assert_eq!(
         second.to_owned().flat_f32().into_owned(),
         (12..24).map(|v| v as f32).collect::<Vec<_>>()
     );
 
-    let extras =
-        serialize_model_specific_for_item(&preprocessed.model_specific, &layouts.model_specific, 1)
-            .unwrap();
+    let extras = serialize_model_specific_for_item(
+        &preprocessed.model_specific,
+        &layouts.model_specific,
+        1,
+        &mut FlatItemSpans::default(),
+    )
+    .unwrap();
     assert_eq!(extras["feature_attention_mask"].shape, vec![1, 4]);
     assert_eq!(extras["audio_feature_lengths"].shape, vec![1]);
+}
+
+#[test]
+fn a_value_with_no_layout_reaches_every_item_whole() {
+    let model_specific = HashMap::from([
+        (
+            "item_rows".to_string(),
+            ModelSpecificValue::int_2d(vec![1, 2, 3, 4], 2, 2),
+        ),
+        (
+            "shared_counts".to_string(),
+            ModelSpecificValue::IntVec(vec![7, 9]),
+        ),
+    ]);
+    let layouts = HashMap::from([("item_rows".to_string(), FieldLayout::Batched)]);
+    let le_bytes =
+        |values: &[i64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut flat_spans = FlatItemSpans::default();
+
+    for item_index in 0..2 {
+        let extras = serialize_model_specific_for_item(
+            &model_specific,
+            &layouts,
+            item_index,
+            &mut flat_spans,
+        )
+        .unwrap();
+        let shared = &extras["shared_counts"];
+        assert_eq!(shared.data, le_bytes(&[7, 9]));
+        assert_eq!(shared.shape, vec![2]);
+        assert_eq!(shared.dtype, "int64");
+        let row = &extras["item_rows"];
+        let first = 1 + 2 * item_index as i64;
+        assert_eq!(row.data, le_bytes(&[first, first + 1]));
+        assert_eq!(row.shape, vec![1, 2]);
+    }
+}
+
+fn flat_sizes(sizes: Vec<i64>) -> HashMap<String, ModelSpecificValue> {
+    HashMap::from([("sizes".to_string(), ModelSpecificValue::int_1d(sizes))])
+}
+
+/// The item loop walks the items in prompt order, so a span is found by the
+/// item index alone, whatever was asked before it.
+#[test]
+fn flat_spans_do_not_depend_on_the_order_of_the_asks() {
+    let model_specific = flat_sizes(vec![3, 0, 5, 2]);
+    let mut flat_spans = FlatItemSpans::default();
+    let mut span = |item_index| flat_spans.span(&model_specific, "sizes", item_index);
+
+    assert_eq!(span(2).unwrap(), (3, 5));
+    assert_eq!(span(0).unwrap(), (0, 3));
+    assert_eq!(span(3).unwrap(), (8, 2));
+    assert_eq!(span(1).unwrap(), (3, 0));
+    assert_eq!(
+        span(4).unwrap_err().to_string(),
+        "missing flat size for item 4"
+    );
+}
+
+/// A size list that is missing or malformed is refused at every ask, as it
+/// was when each item read the list for itself.
+#[test]
+fn flat_spans_refuse_a_bad_size_list_at_every_ask() {
+    let missing = HashMap::new();
+    let mut flat_spans = FlatItemSpans::default();
+    for item_index in 0..2 {
+        assert_eq!(
+            flat_spans
+                .span(&missing, "sizes", item_index)
+                .unwrap_err()
+                .to_string(),
+            "missing flat sizes tensor sizes"
+        );
+    }
+
+    let negative = flat_sizes(vec![2, -1]);
+    assert_eq!(
+        FlatItemSpans::default()
+            .span(&negative, "sizes", 0)
+            .unwrap_err()
+            .to_string(),
+        "invalid flat sizes tensor sizes"
+    );
+}
+
+/// Only the rows ahead of an item decide whether its span overflows: the item
+/// whose own rows pass `usize::MAX` still gets its span, the next one does not.
+#[test]
+fn flat_row_totals_refuse_only_the_items_behind_an_overflow() {
+    let totals = FlatRowTotals::new(vec![usize::MAX - 1, 1, 7, 1]);
+
+    assert_eq!(totals.span(0).unwrap(), (0, usize::MAX - 1));
+    assert_eq!(totals.span(1).unwrap(), (usize::MAX - 1, 1));
+    assert_eq!(totals.span(2).unwrap(), (usize::MAX, 7));
+    assert_eq!(
+        totals.span(3).unwrap_err().to_string(),
+        "flat size offset overflow"
+    );
+    assert_eq!(
+        totals.span(4).unwrap_err().to_string(),
+        "missing flat size for item 4"
+    );
+}
+
+/// Each item's rows are encoded in place: the answer is the one a copy of
+/// the rows gives, for every kind and both layouts.
+#[test]
+fn an_item_encodes_its_rows_as_a_copy_of_them_would() {
+    use super::super::serialize::model_specific_to_tensor_bytes;
+
+    let model_specific = HashMap::from([
+        (
+            "grid".to_string(),
+            ModelSpecificValue::int_2d(vec![1, 2, 3, 4, 5, 6], 2, 3),
+        ),
+        (
+            "pos".to_string(),
+            ModelSpecificValue::Tensor {
+                data: (0..16).map(|v| v as f32).collect(),
+                shape: vec![2, 4, 2],
+            },
+        ),
+        (
+            "ids".to_string(),
+            ModelSpecificValue::UintTensor {
+                data: vec![8, 9],
+                shape: vec![2],
+            },
+        ),
+        ("ints".to_string(), ModelSpecificValue::IntVec(vec![10, 11])),
+        (
+            "uints".to_string(),
+            ModelSpecificValue::UintVec(vec![12, 13]),
+        ),
+        (
+            "floats".to_string(),
+            ModelSpecificValue::FloatVec(vec![1.5, 2.5]),
+        ),
+        (
+            "pairs".to_string(),
+            ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4)]),
+        ),
+        ("count".to_string(), ModelSpecificValue::Int(5)),
+        ("sizes".to_string(), ModelSpecificValue::int_1d(vec![3, 1])),
+        (
+            "flat".to_string(),
+            ModelSpecificValue::IntTensor {
+                data: (0..8).collect(),
+                shape: vec![4, 2],
+            },
+        ),
+        (
+            "shared".to_string(),
+            ModelSpecificValue::IntVec(vec![7, 8, 9]),
+        ),
+    ]);
+    let mut layouts: HashMap<String, FieldLayout> = model_specific
+        .keys()
+        .map(|key| (key.clone(), FieldLayout::Batched))
+        .collect();
+    layouts.insert(
+        "flat".to_string(),
+        FieldLayout::Flat {
+            sizes_key: "sizes".to_string(),
+        },
+    );
+    layouts.remove("shared");
+    let mut flat_spans = FlatItemSpans::default();
+    for (item_index, (start, len)) in [(0, 3), (3, 1)].into_iter().enumerate() {
+        let item = serialize_model_specific_for_item(
+            &model_specific,
+            &layouts,
+            item_index,
+            &mut flat_spans,
+        )
+        .unwrap();
+        let mut copied = HashMap::new();
+        for (key, value) in &model_specific {
+            let rows = match layouts.get(key) {
+                Some(FieldLayout::Batched) => value.slice_first_dim(item_index, 1).unwrap(),
+                Some(FieldLayout::Flat { .. }) => value.slice_first_dim(start, len).unwrap(),
+                None => value.clone(),
+            };
+            if let Some(tensor) = model_specific_to_tensor_bytes(&rows) {
+                copied.insert(key.clone(), tensor);
+            }
+        }
+        let mut keys: Vec<&String> = item.keys().collect();
+        keys.sort();
+        let mut want: Vec<&String> = copied.keys().collect();
+        want.sort();
+        assert_eq!(keys, want, "item {item_index}");
+        assert!(!item.contains_key("pairs") && !item.contains_key("count"));
+        for key in keys {
+            let (got, want) = (&item[key], &copied[key]);
+            assert_eq!(
+                (&got.data, &got.shape, &got.dtype),
+                (&want.data, &want.shape, &want.dtype),
+                "item {item_index} key {key}"
+            );
+        }
+    }
+    let grid = HashMap::from([("grid".to_string(), model_specific["grid"].clone())]);
+    let err = serialize_model_specific_for_item(&grid, &layouts, 2, &mut FlatItemSpans::default())
+        .unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "failed to slice model_specific tensor grid: tensor first-dimension slice 2..3 exceeds 2"
+    );
+}
+
+/// An item's rows are read in place: one item of a batched tensor asks
+/// about the bytes it hands back, not a copy of its rows on top.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_item_reads_its_rows_in_place() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let model_specific = HashMap::from([(
+        "positions".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: vec![7; 2 * 2520 * 2],
+            shape: vec![2, 2520, 2],
+        },
+    )]);
+    let layouts = HashMap::from([("positions".to_string(), FieldLayout::Batched)]);
+    let mut handed = 0;
+    let asked = bytes_allocated_during(|| {
+        let item = serialize_model_specific_for_item(
+            &model_specific,
+            &layouts,
+            1,
+            &mut FlatItemSpans::default(),
+        )
+        .unwrap();
+        handed = item["positions"].data.len() as u64;
+    });
+    assert_eq!(handed, 2520 * 2 * 8);
+    assert!(
+        asked < handed + handed / 2,
+        "one item asked {asked} bytes to hand back {handed}"
+    );
+}
+
+/// A flat layout reads its size list once a batch: eight times the items cost
+/// about eight times the bytes, where a list read again for every item costs
+/// their square.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn flat_items_read_their_size_list_once_a_batch() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let bytes_for = |items: usize| {
+        let model_specific = HashMap::from([
+            (
+                "sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![4; items]),
+            ),
+            (
+                "flat".to_string(),
+                ModelSpecificValue::IntTensor {
+                    data: vec![7; items * 8],
+                    shape: vec![items * 4, 2],
+                },
+            ),
+        ]);
+        let layouts = HashMap::from([
+            ("sizes".to_string(), FieldLayout::Batched),
+            (
+                "flat".to_string(),
+                FieldLayout::Flat {
+                    sizes_key: "sizes".to_string(),
+                },
+            ),
+        ]);
+        bytes_allocated_during(|| {
+            let mut flat_spans = FlatItemSpans::default();
+            for item_index in 0..items {
+                let item = serialize_model_specific_for_item(
+                    &model_specific,
+                    &layouts,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(item["flat"].shape, vec![4, 2]);
+            }
+        })
+    };
+
+    let (small, medium, large) = (bytes_for(16), bytes_for(128), bytes_for(1024));
+    assert!(
+        medium <= small * 9 && large <= medium * 9,
+        "16, 128 and 1,024 items allocated {small}, {medium} and {large} bytes"
+    );
+}
+
+/// A batch whose input and whose flat field name two sizes keys reads each
+/// list once: the two readers ask in turn at every item, and neither ask
+/// makes the list of the other key be read again.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn flat_items_read_the_size_list_of_each_key_once_a_batch() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let bytes_for = |items: usize| {
+        let model_specific = HashMap::from([
+            (
+                "input_sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![2; items]),
+            ),
+            (
+                "field_sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![4; items]),
+            ),
+            (
+                "flat".to_string(),
+                ModelSpecificValue::IntTensor {
+                    data: vec![7; items * 8],
+                    shape: vec![items * 4, 2],
+                },
+            ),
+        ]);
+        let preprocessed = PreprocessedEncoderInputs {
+            encoder_input: ArrayD::from_shape_vec(IxDyn(&[items * 2, 2]), vec![1.0; items * 4])
+                .unwrap()
+                .into(),
+            feature_token_counts: vec![2; items],
+            item_sizes: vec![(1, 1); items],
+            model_specific,
+        };
+        let input_layout = FieldLayout::Flat {
+            sizes_key: "input_sizes".to_string(),
+        };
+        let layouts = HashMap::from([
+            ("input_sizes".to_string(), FieldLayout::Batched),
+            ("field_sizes".to_string(), FieldLayout::Batched),
+            (
+                "flat".to_string(),
+                FieldLayout::Flat {
+                    sizes_key: "field_sizes".to_string(),
+                },
+            ),
+        ]);
+        bytes_allocated_during(|| {
+            let mut flat_spans = FlatItemSpans::default();
+            for item_index in 0..items {
+                let input = encoder_input_for_item(
+                    &preprocessed,
+                    &input_layout,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(input.shape()[0], 2);
+                let item = serialize_model_specific_for_item(
+                    &preprocessed.model_specific,
+                    &layouts,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(item["flat"].shape, vec![4, 2]);
+            }
+        })
+    };
+
+    let (small, medium, large) = (bytes_for(16), bytes_for(128), bytes_for(1024));
+    assert!(
+        medium <= small * 9 && large <= medium * 9,
+        "16, 128 and 1,024 items allocated {small}, {medium} and {large} bytes"
+    );
 }
 
 #[test]

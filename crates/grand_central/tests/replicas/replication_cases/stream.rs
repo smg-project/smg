@@ -96,13 +96,11 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         // A position past the head and a position that names no term: each
         // is told to re-sync and restored on the stream it holds, at the
         // leader's head, with no load row, and reads on from there.
-        for lost in [
-            place(nth(70), term),
-            proto::ReplicaHello {
-                last_applied_term: 0,
-                ..place(nth(5), term)
-            },
-        ] {
+        for lost in [place(nth(70), term), {
+            let mut replica_hello = place(nth(5), term);
+            replica_hello.last_applied_term = 0;
+            replica_hello
+        }] {
             let mut stream = replicate(leader.replication, lost.clone())
                 .await
                 .expect("a stream");
@@ -118,18 +116,18 @@ async fn a_standby_is_sent_the_log_from_its_place_and_restored_from_any_other() 
         // A second hello ends the stream.
         joined
             .frames
-            .send(proto::ReplicaFrame {
-                frame: Some(Frame::Hello(place(nth(6), term))),
+            .send({
+                let mut replica_frame = proto::ReplicaFrame::default();
+                replica_frame.frame = Some(Frame::Hello(place(nth(6), term)));
+                replica_frame
             })
             .await
             .expect("the stream's own channel");
         assert_eq!(joined.ended().await, Some(Code::FailedPrecondition));
 
         // A standby that saw a later term than this replica leads under.
-        let later = proto::ReplicaHello {
-            term_seen: term + 1,
-            ..place(nth(5), term)
-        };
+        let mut later = place(nth(5), term);
+        later.term_seen = term + 1;
         let Err(deposed) = replicate(leader.replication, later).await else {
             panic!("a standby that saw a later term is not served");
         };
@@ -192,10 +190,8 @@ async fn a_standby_that_acknowledges_nothing_is_cut_at_its_backlog() {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
         let id = writes(&leader, 0);
-        let hello = proto::ReplicaHello {
-            max_backlog: 300,
-            ..place(0, 0)
-        };
+        let mut hello = place(0, 0);
+        hello.max_backlog = 300;
         // Rounds of 100 turns of the status, each read whole before the
         // next is written. A standby that acknowledges each round is never
         // 300 behind, were its acknowledgement a whole round late.
@@ -212,8 +208,14 @@ async fn a_standby_that_acknowledges_nothing_is_cut_at_its_backlog() {
             steady.until(head).await;
             steady
                 .frames
-                .send(proto::ReplicaFrame {
-                    frame: Some(Frame::Ack(proto::ReplicationAck { seq: head })),
+                .send({
+                    let mut replica_frame = proto::ReplicaFrame::default();
+                    replica_frame.frame = Some(Frame::Ack({
+                        let mut replication_ack = proto::ReplicationAck::default();
+                        replication_ack.seq = head;
+                        replication_ack
+                    }));
+                    replica_frame
                 })
                 .await
                 .expect("the stream's own channel");
@@ -242,10 +244,8 @@ async fn a_standby_that_acknowledges_nothing_is_cut_at_its_backlog() {
 
         // A bound under one batch: a standby that acknowledges each batch
         // is sent the same log to its head, 64 events a batch at the most.
-        let small = proto::ReplicaHello {
-            max_backlog: 64,
-            ..place(0, 0)
-        };
+        let mut small = place(0, 0);
+        small.max_backlog = 64;
         let mut patient = replicate(leader.replication, small)
             .await
             .expect("a stream");
@@ -319,10 +319,8 @@ async fn a_standby_is_the_principal_its_call_states() {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
         writes(&leader, 1);
-        let other = proto::ReplicaHello {
-            replica_id: "replication-2".to_owned(),
-            ..place(0, 0)
-        };
+        let mut other = place(0, 0);
+        other.replica_id = "replication-2".to_owned();
         let refused = replicate(leader.replication, other)
             .await
             .err()
@@ -356,14 +354,22 @@ async fn a_frame_out_of_the_streams_order_is_refused_and_a_frame_of_no_kind_is_i
         // The first frame: an ack is out of order, no kind is malformed.
         for (frame, code) in [
             (
-                Some(Frame::Ack(proto::ReplicationAck { seq: 1 })),
+                Some(Frame::Ack({
+                    let mut replication_ack = proto::ReplicationAck::default();
+                    replication_ack.seq = 1;
+                    replication_ack
+                })),
                 Code::FailedPrecondition,
             ),
             (None, Code::InvalidArgument),
         ] {
             let (frames, sent) = mpsc::channel(1);
             frames
-                .send(proto::ReplicaFrame { frame })
+                .send({
+                    let mut replica_frame = proto::ReplicaFrame::default();
+                    replica_frame.frame = frame;
+                    replica_frame
+                })
                 .await
                 .expect("the stream's own channel");
             let refused = client(leader.replication)
@@ -379,7 +385,11 @@ async fn a_frame_out_of_the_streams_order_is_refused_and_a_frame_of_no_kind_is_i
             .expect("a stream");
         joined
             .frames
-            .send(proto::ReplicaFrame { frame: None })
+            .send({
+                let mut replica_frame = proto::ReplicaFrame::default();
+                replica_frame.frame = None;
+                replica_frame
+            })
             .await
             .expect("the stream's own channel");
         assert_eq!(joined.ended().await, Some(Code::InvalidArgument));
@@ -389,14 +399,14 @@ async fn a_frame_out_of_the_streams_order_is_refused_and_a_frame_of_no_kind_is_i
         let mut joined = replicate(leader.replication, place(0, 0))
             .await
             .expect("a stream");
-        let wide = proto::ReplicaHello {
-            replica_id: "r".repeat(5 << 20),
-            ..place(0, 0)
-        };
+        let mut wide = place(0, 0);
+        wide.replica_id = "r".repeat(5 << 20);
         joined
             .frames
-            .send(proto::ReplicaFrame {
-                frame: Some(Frame::Hello(wide)),
+            .send({
+                let mut replica_frame = proto::ReplicaFrame::default();
+                replica_frame.frame = Some(Frame::Hello(wide));
+                replica_frame
             })
             .await
             .expect("the stream's own channel");
@@ -504,8 +514,10 @@ async fn a_leader_that_loses_its_lease_ends_its_stream_and_joins_no_other() {
         assert_eq!(ended, Some(Code::Aborted));
         // The fence is closed, and the hello names a place past the head.
         let lost = place(base.replication_seq + 1_000, base.replication_term);
-        late.send(proto::ReplicaFrame {
-            frame: Some(Frame::Hello(lost)),
+        late.send({
+            let mut replica_frame = proto::ReplicaFrame::default();
+            replica_frame.frame = Some(Frame::Hello(lost));
+            replica_frame
         })
         .await
         .expect("the call's own channel");
@@ -535,7 +547,11 @@ async fn a_leader_that_loses_its_lease_ends_its_stream_and_joins_no_other() {
 
 /// A frame that acknowledges `seq`.
 fn ack(seq: u64) -> proto::ReplicaFrame {
-    proto::ReplicaFrame {
-        frame: Some(Frame::Ack(proto::ReplicationAck { seq })),
-    }
+    let mut replica_frame = proto::ReplicaFrame::default();
+    replica_frame.frame = Some(Frame::Ack({
+        let mut replication_ack = proto::ReplicationAck::default();
+        replication_ack.seq = seq;
+        replication_ack
+    }));
+    replica_frame
 }

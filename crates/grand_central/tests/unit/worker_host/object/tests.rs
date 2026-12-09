@@ -463,3 +463,80 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
     let read = crate::worker_host::facts(made.as_ref(), Some(&empty));
     assert_eq!(read.labels, empty.labels);
 }
+
+/// A controller's number of a row's wire is one number for one runtime
+/// over one transport. Two rows have one number exactly where their
+/// objects state one runtime and speak one wire: over every runtime's
+/// name, a name no runtime has and no name at all, and over every set of
+/// wires. No number is under [`WIRE_NUMBERS_FROM`]: none is zero, which
+/// states none, and none is a number of a registering party's own.
+///
+/// The number goes out on the wire, so each runtime's part of it and each
+/// transport's are their own by name: neither moves with the order of the
+/// worker crate's lists.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {
+    let runtimes = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    let named = runtimes.iter().map(|runtime| runtime.as_str().to_owned());
+    let mut kinds: Vec<String> = named.collect();
+    kinds.extend(["no-such-runtime".to_owned(), String::new()]);
+    let (http, grpc, local) = (WireModes::HTTP, WireModes::GRPC, WireModes::ZMQ);
+    let sets = [
+        WireModes::NONE,
+        http,
+        grpc,
+        local,
+        http.union(grpc),
+        http.union(local),
+        grpc.union(local),
+    ];
+    let mut rows = Vec::new();
+    for kind in &kinds {
+        for modes in sets {
+            let made = object(&row(WorkerFacts {
+                engine_kind: kind.clone(),
+                wire_modes: modes,
+                ..at(URL)
+            }));
+            let stated = (made.metadata().spec.runtime_type, *made.connection_mode());
+            let number = wire_number(kind, modes);
+            assert!(number >= WIRE_NUMBERS_FROM, "{kind:?} over {modes:?}");
+            rows.push((stated, number));
+        }
+    }
+    for (stated, number) in &rows {
+        for (other, theirs) in &rows {
+            assert_eq!(
+                number == theirs,
+                stated == other,
+                "{stated:?} beside {other:?}"
+            );
+        }
+    }
+    let told = |runtime: RuntimeType| {
+        [http, grpc, local].map(|wire| wire_number(runtime.as_str(), wire) - WIRE_NUMBERS_FROM)
+    };
+    assert_eq!(
+        runtimes.map(told),
+        [
+            [0x001, 0x002, 0x003],
+            [0x101, 0x102, 0x103],
+            [0x201, 0x202, 0x203],
+            [0x301, 0x302, 0x303],
+            [0x401, 0x402, 0x403],
+            [0x501, 0x502, 0x503],
+            [0x601, 0x602, 0x603],
+            [0x701, 0x702, 0x703],
+        ]
+    );
+}

@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -148,30 +147,6 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    ///
-    /// NOTE: This is used by the Harmony router only. The Regular router uses
-    /// responses_to_chat() conversion and goes through the chat pipeline.
-    pub fn build_generate_request_from_responses(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params from ResponsesRequest
-        let sampling_params = Self::build_grpc_sampling_params_from_responses(body, constraint)?;
-
-        Ok(Self::tokenized_request(
-            request_id,
-            processed_text,
-            token_ids,
-            sampling_params,
-            body.stream.unwrap_or(false),
-            None,
-        ))
-    }
-
     /// Build gRPC SamplingParams from ChatCompletionRequest
     #[expect(
         deprecated,
@@ -284,40 +259,10 @@ impl VllmEngineClient {
         }
     }
 
-    /// Build gRPC SamplingParams from ResponsesRequest
-    fn build_grpc_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::SamplingParams, String> {
-        // Used by Harmony models only. Regular models use Chat API path.
-        // Constraints come from Harmony preparation stage (structural_tag) or tool handling.
-
-        let max_tokens = request.max_output_tokens;
-
-        Ok(proto::SamplingParams {
-            temperature: request.temperature,
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k.max(0) as u32,
-            min_p: request.min_p,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty,
-            max_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_for_responses(constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
@@ -559,7 +504,7 @@ impl VllmEngineClient {
 
 #[cfg(test)]
 mod tests {
-    use openai_protocol::{common::StringOrArray, completion::CompletionPrompt};
+    use openai_protocol::completion::CompletionPrompt;
 
     use super::*;
     use crate::channel::testing::refused_endpoint;
@@ -813,65 +758,6 @@ mod tests {
             .expect("build sampling params");
             assert_eq!(sentinel_params.seed, Some(i32::MIN), "{seed}");
         }
-    }
-
-    #[test]
-    fn test_responses_sampling_params_are_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&request, None)
-            .expect("build sampling params");
-
-        assert_eq!(params.top_k, 40);
-        assert!((params.min_p - 0.05).abs() < 1e-6);
-        assert!((params.repetition_penalty - 1.2).abs() < 1e-6);
-        assert!((params.frequency_penalty - 0.3).abs() < 1e-6);
-        assert!((params.presence_penalty - (-0.4)).abs() < 1e-6);
-
-        // Negative top_k is clamped to 0 (vLLM's "disabled" sentinel).
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_params =
-            VllmEngineClient::build_grpc_sampling_params_from_responses(&disabled, None)
-                .expect("build sampling params");
-        assert_eq!(disabled_params.top_k, 0);
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // The list form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(StringOrArray::Array(vec![
-                "STOP".to_string(),
-                "\n\n".to_string(),
-            ])),
-            ..Default::default()
-        };
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&request, None)
-            .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP", "\n\n"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = VllmEngineClient::build_grpc_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
     }
 
     #[test]

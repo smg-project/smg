@@ -32,6 +32,7 @@ pub mod factory;
 pub mod gateway;
 pub mod grpc;
 pub mod http;
+pub(crate) mod inference_pool;
 pub(crate) mod message_threads;
 pub(crate) mod provider_support;
 
@@ -300,9 +301,14 @@ pub trait RouterTrait: Send + Sync + Debug {
     }
 
     /// Route a realtime session create request (/v1/realtime/sessions)
+    ///
+    /// `caller` is the route meta of the set-up's request, lent by its
+    /// handler. A router that places the set-up by Grand Central states the
+    /// caller there, and no other router reads it.
     async fn route_realtime_session(
         &self,
         _headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         _body: &RealtimeSessionCreateRequest,
     ) -> Response {
         error::not_implemented(
@@ -315,6 +321,7 @@ pub trait RouterTrait: Send + Sync + Debug {
     async fn route_realtime_client_secret(
         &self,
         _headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         _body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         error::not_implemented(
@@ -327,6 +334,7 @@ pub trait RouterTrait: Send + Sync + Debug {
     async fn route_realtime_transcription_session(
         &self,
         _headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         _body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         error::not_implemented(

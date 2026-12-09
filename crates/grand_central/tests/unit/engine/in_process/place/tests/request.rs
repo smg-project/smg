@@ -139,10 +139,12 @@ fn a_request_is_made_of_what_its_caller_states() {
 
 /// A request states its id with no making. An engine that keeps a sample of
 /// its decisions asks it of a plain request, which is never made. A request
-/// with no id states an empty one.
+/// with no id states an empty one. The case's view lists a header: a making
+/// fills the request's list of them, and a view that lists none has no list
+/// made.
 #[test]
 fn a_request_states_its_id_with_no_making() {
-    let engine = preset("round_robin");
+    let engine = preset("manual");
     let request = PlaceRequest {
         request_id: Some("request-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::None)
@@ -152,6 +154,13 @@ fn a_request_states_its_id_with_no_making() {
     assert!(made.headers.get().is_none(), "the request was not made");
     let _ = made.make(engine.standing_spec());
     assert!(made.headers.get().is_some(), "a making fills its headers");
+    let listless = preset("round_robin");
+    let made = Made::new(&listless, &request, &[]);
+    let _ = made.make(listless.standing_spec());
+    assert!(
+        made.headers.get().is_none(),
+        "a view that lists none has no list made"
+    );
     let bare = PlaceRequest::of(MODEL, WorkerLists::None);
     let made = Made::new(&engine, &bare, &[]);
     assert!(made.request_id(engine.standing_spec()).is_empty());
@@ -700,7 +709,7 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
         "filter":["healthy",{"has-room":{
             "used":{"candidate.in_flight":100,"request.max_output_tokens":1},
-            "capacity":1000}}],
+            "capacity_per_worker":1000}}],
         "pick":"passthrough"}}}"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     let engine = hosted(engine_of(&document));

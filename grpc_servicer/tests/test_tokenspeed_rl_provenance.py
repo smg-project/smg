@@ -13,7 +13,7 @@ import enum
 from types import SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.tokenspeed import redact
+from smg_grpc_servicer import redact
 
 pytest.importorskip("smg_grpc_proto")
 servicer_mod = pytest.importorskip("smg_grpc_servicer.tokenspeed.servicer")

@@ -16,6 +16,8 @@ HARNESS = ROOT / "e2e_test"
 # The folders CI runs with no conftest.
 UNIT_TEST_FOLDERS = ("infra", "fixtures")
 READER = "get_startup_profile"
+# The constant that holds the name of the variable, as the reader's module names it.
+VARIABLE = "ENV_STARTUP_PROFILE"
 FIXTURE = "infra.no_startup_profile.no_startup_profile"
 
 
@@ -50,23 +52,49 @@ def _source(name: str, node: ast.ImportFrom) -> str:
     return ".".join([*package[: len(package) - node.level + 1], *filter(None, [node.module])])
 
 
+def _chain(node: ast.AST) -> list[str]:
+    """`infra.worker.start` as its parts; nothing where no bare name begins it."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return [node.id, *reversed(parts)] if isinstance(node, ast.Name) else []
+
+
 def _imports(name: str, tree: ast.Module) -> set[str]:
     """Every dotted name module `name` imports: by a statement, absolute or
-    relative, or by a call of `import_module` or `importorskip`."""
+    relative, or by a call of `import_module` or `importorskip`; and each
+    attribute it names of a name such a statement binds: `infra.Worker`
+    behind `import infra`."""
     names: set[str] = set()
+    # What a bound name may stand for: two functions may bind it to two modules.
+    bound: dict[str, set[str]] = {}
+    chains: list[list[str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name for alias in node.names)
+            for alias in node.names:
+                # `import infra.worker` binds `infra`; under `as` the module itself.
+                top = alias.name.partition(".")[0]
+                stem = alias.name if alias.asname else top
+                bound.setdefault(alias.asname or top, set()).add(stem)
         elif isinstance(node, ast.ImportFrom):
             source = _source(name, node)
             names.add(source)
             names.update(f"{source}.{alias.name}" for alias in node.names)
+            for alias in node.names:
+                bound.setdefault(alias.asname or alias.name, set()).add(f"{source}.{alias.name}")
         elif isinstance(node, ast.Call) and _called(node) in ("import_module", "importorskip"):
             names.update(
                 arg.value
                 for arg in node.args[:1]
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
             )
+        elif isinstance(node, ast.Attribute) and (chain := _chain(node)):
+            chains.append(chain)
+    names.update(
+        ".".join([stem, *parts]) for root, *parts in chains for stem in bound.get(root, ())
+    )
     return names
 
 
@@ -86,44 +114,60 @@ def _without_fixture(sources: dict[str, str]) -> list[str]:
     """The test modules of `sources` (dotted name to source text) that reach a
     profile reader and do not import the fixture by a statement of their body.
 
-    A reader is a module that names `get_startup_profile`, of the module that
-    defines it each top-level function that names it, and each name the
-    `__init__` of a package imports from one of those. A test module reaches
-    one by naming `get_startup_profile` or one of those functions itself, as
-    an attribute of their module or behind a star import of it too, or by
-    importing a reader: by a statement, a star import of a module too, or by
-    a call of `import_module` or `importorskip`.
+    What reads is `get_startup_profile` and, of the module that defines it,
+    each top-level function that names the variable (`ENV_STARTUP_PROFILE`),
+    the reader or another function that reads. A reader is another module
+    that names one of those, each of those functions under the module that
+    defines them, and each name the `__init__` of a package imports from a
+    reader. A test module reaches one by naming `get_startup_profile` or one
+    of those functions itself, as an attribute of their module or behind a
+    star import of it too, or by importing a reader: by a statement, a star
+    import of a module too, by a call of `import_module` or `importorskip`,
+    or as an attribute of a name an import statement binds (`import infra`,
+    then `infra.Worker`).
 
     Not followed, so a file that reaches a reader only so is not found: code
-    that reads the environment and names no reader; in the defining module a
-    method, an `async` function, and a function that reaches the reader
-    through another; a module that names no `get_startup_profile` itself,
-    though it calls one of those functions or imports a reader; an
-    attribute of a package (`import infra`, then `infra.Worker`); a star
-    import of a package or in one; a name a second package hands on or a
-    package answers by `__getattr__`; a module named by a computed value, a
-    keyword, a relative name handed to `import_module`, `__import__`, a path
-    or a plugin name; a reader outside these folders or in a test module. A
-    read at import, or in a fixture of a wider scope, is one this fixture
-    cannot undo: the search does not look for it.
+    that reads the environment and names none of those; in the defining
+    module a method, an `async` function, and a function that spells the
+    name of the variable out; a module that names none of those itself,
+    though it imports a reader; an attribute of a name no import statement
+    binds (`harness = infra`, then `harness.Worker`); a star import of a
+    package or in one; a name a second package hands on or a package answers
+    by `__getattr__`; a module named by a computed value, a keyword, a
+    relative name handed to `import_module`, `__import__`, a path or a
+    plugin name; a reader outside these folders or in a test module. A read
+    at import, or in a fixture of a wider scope, is one this fixture cannot
+    undo: the search does not look for it.
     """
     modules = {name: ast.parse(source) for name, source in sources.items()}
     tests = {name for name in modules if name.rpartition(".")[2].startswith("test_")}
-    readers: set[str] = set()
+    functions = {
+        name: [node for node in modules[name].body if isinstance(node, ast.FunctionDef)]
+        for name in modules.keys() - tests
+    }
+    # Nearly every file imports a constant from the module that defines the
+    # reader: of that module only the functions that read count.
+    defining = {
+        name for name in functions if any(function.name == READER for function in functions[name])
+    }
     # What reads by its own name: the reader, and each function of its module
-    # that names it. A test file may reach one with no import that names it:
-    # by an attribute of that module, or behind a star import of it.
-    reading = {READER}
-    for name in modules.keys() - tests:
-        tree = modules[name]
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
-        if any(function.name == READER for function in functions):
-            # Nearly every file imports a constant from the module that defines
-            # the reader: of that module only the functions that read count.
-            reading |= {function.name for function in functions if _names_reader(function)}
-            readers.update(f"{name}.{function}" for function in reading)
-        elif _names_reader(tree):
-            readers.add(name)
+    # that names the variable, the reader or a function that reads. A test
+    # file may reach one with no import that names it: by an attribute of
+    # that module, or behind a star import of it.
+    reading: set[str] = set()
+    found = {READER}
+    while found - reading:
+        reading |= found
+        found = {
+            function.name
+            for name in defining
+            for function in functions[name]
+            if _names_reader(function, {VARIABLE, *reading})
+        }
+    readers = {f"{name}.{function}" for name in defining for function in reading}
+    readers |= {
+        name for name in functions.keys() - defining if _names_reader(modules[name], reading)
+    }
     assert readers, "no module reads the startup profile: this search is broken"
     # A package hands on what its modules define: `from infra import Worker`
     # names the reader `infra.worker` as surely as `from infra.worker import Worker`.
@@ -183,18 +227,23 @@ def test_a_file_that_imports_a_profile_reader_holds_the_fixture() -> None:
 
 
 def test_a_reader_is_found_by_each_way_a_file_imports_it() -> None:
-    """The search itself, over a made-up harness: three readers, one that calls
-    the reader under another name and one that hands it on, one package, and
-    beside the reader a function that reads and one that reads nothing."""
+    """The search itself, over a made-up harness: four readers, one that calls
+    the reader under another name, one that hands it on and one that calls
+    another function that reads, two packages, and beside the reader a
+    function that names it, one that names the variable, one that reads
+    through that one and one that reads nothing."""
     fixture = "from infra.no_startup_profile import no_startup_profile  # noqa: F401\n"
     harness = {
         "infra.constants": f"def {READER}(): ...\n\ndef bound():\n    return {READER}()\n"
-        "\ndef plain(): ...\n",
+        f"\ndef declared():\n    return os.environ.get({VARIABLE})\n"
+        "\ndef selected():\n    return declared()\n\ndef plain(): ...\n",
         "infra.worker": f"from infra.constants import {READER}\n\ndef start():\n    {READER}()\n",
-        "infra.gateway": "def launch(): ...\n",
+        "infra.gateway": "def launch(): ...\n\ndef start(): ...\n",
         "infra.pool": f"from infra.constants import {READER} as read\n\ndef fill():\n    read()\n",
         "infra.fleet": f"from infra import constants\n\ndef grow(read=constants.{READER}): ...\n",
+        "infra.picker": "from infra import constants\n\ndef pick():\n    constants.selected()\n",
         "infra.__init__": "from .gateway import launch\nfrom .worker import start\n",
+        "infra.tools.__init__": "from ..worker import start\n",
         # CI runs these folders with no conftest: one holds the fixture for no file.
         "infra.conftest": fixture,
         "infra.test_by_alias": "from infra.pool import fill\n",
@@ -209,8 +258,19 @@ def test_a_reader_is_found_by_each_way_a_file_imports_it() -> None:
         "infra.test_by_the_reader_itself": f"from infra import constants\n\nconstants.{READER}()\n",
         "infra.test_by_function_attribute": "from infra import constants\n\nconstants.bound()\n",
         "infra.test_by_function_star": "from infra.constants import *\n\nbound()\n",
+        "infra.test_by_variable_function": "from infra import constants\n\nconstants.declared()\n",
+        "infra.test_by_function_through_another": "from infra.constants import selected\n",
+        "infra.test_by_module_of_such_a_function": "from infra.picker import pick\n",
+        "infra.test_by_package_attribute": "import infra\n\ninfra.start()\n",
+        "infra.test_by_package_behind_a_submodule": "import infra.gateway\n\ninfra.start()\n",
+        "infra.test_by_package_under_a_name": "import infra as harness\n\nharness.start()\n",
+        "infra.test_by_subpackage_attribute": "from infra import tools\n\ntools.start()\n",
+        "infra.test_by_a_name_bound_twice": "def test_one():\n    import infra as kit\n"
+        "    kit.start()\n\ndef test_two():\n    import infra.gateway as kit\n    kit.launch()\n",
         "infra.test_no_reader": "from infra import launch\nfrom .gateway import launch as other\n",
         "infra.test_no_reading_function": "from infra import constants\n\nconstants.plain()\n",
+        "infra.test_no_reading_attribute": "import infra\n\ninfra.launch()\n",
+        "infra.test_no_reading_submodule_alias": "import infra.gateway as kit\n\nkit.start()\n",
         "infra.test_holds_the_fixture": "from infra import start\n" + fixture,
         "infra.test_fixture_in_a_function": "from infra import start\n\ndef test_it():\n    "
         + fixture,
@@ -218,18 +278,26 @@ def test_a_reader_is_found_by_each_way_a_file_imports_it() -> None:
         "from infra import start\n\nif TYPE_CHECKING:\n    " + fixture,
     }
     assert _without_fixture(harness) == [
+        "infra.test_by_a_name_bound_twice",
         "infra.test_by_a_value_handed_on",
         "infra.test_by_alias",
         "infra.test_by_function_attribute",
         "infra.test_by_function_star",
+        "infra.test_by_function_through_another",
         "infra.test_by_importorskip",
         "infra.test_by_module",
         "infra.test_by_module_attribute",
+        "infra.test_by_module_of_such_a_function",
         "infra.test_by_package",
+        "infra.test_by_package_attribute",
+        "infra.test_by_package_behind_a_submodule",
+        "infra.test_by_package_under_a_name",
         "infra.test_by_relative_module",
         "infra.test_by_relative_package",
         "infra.test_by_star",
+        "infra.test_by_subpackage_attribute",
         "infra.test_by_the_reader_itself",
+        "infra.test_by_variable_function",
         "infra.test_fixture_in_a_function",
         "infra.test_fixture_under_type_checking",
     ]

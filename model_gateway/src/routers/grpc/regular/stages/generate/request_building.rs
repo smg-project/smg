@@ -9,7 +9,7 @@ use crate::routers::{
         common::stages::helpers,
         context::{
             stage_output, AttemptStamp, BuildOutput, ClientSelection, ExecutionPlan, PlanSettings,
-            RequestContext,
+            PreparationOutput, RequestContext,
         },
         spec::{GenerateResponseSpec, ResponseSpec},
     },
@@ -34,7 +34,12 @@ impl GenerateRequestBuildingStage {
     /// The stage's work, a plain function (nothing in it awaits); the
     /// chat+generate dispatcher calls it directly.
     pub(crate) fn build_plan(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
-        let prep = stage_output(ctx.state.preparation.as_ref(), FUNCTION)?;
+        // The build is the preparation's last reader: its ids move into the
+        // engine's request.
+        let token_ids = match stage_output(ctx.state.preparation.take(), FUNCTION)? {
+            PreparationOutput::Generate { token_ids, .. } => token_ids,
+            prep => prep.token_ids().to_vec(),
+        };
 
         let clients = stage_output(ctx.state.clients.as_ref(), FUNCTION)?;
 
@@ -58,12 +63,7 @@ impl GenerateRequestBuildingStage {
         // carries no media: the ids are the prompt and the text stays off the
         // wire (see `helpers::wire_prompt_text`).
         let mut proto_request = builder_client
-            .build_generate_request(
-                request_id,
-                &generate_request,
-                None,
-                prep.token_ids().to_vec(),
-            )
+            .build_generate_request(request_id, &generate_request, None, token_ids)
             .map_err(|e| {
                 error!(function = FUNCTION, error = %e, "Failed to build generate request");
                 error::bad_request("build_request_failed", e)
@@ -119,3 +119,7 @@ impl GenerateRequestBuildingStage {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/generate/request_building/tests.rs"]
+mod tests;

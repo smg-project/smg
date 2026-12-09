@@ -114,6 +114,20 @@ pub enum Lease<'a> {
     Own,
 }
 
+/// A new folder for a case's lease file, removed with the value. A lease
+/// file's write returns once the file and its folder are synced, and a case
+/// that elects loses its leader's fence to a sync that a busy filesystem
+/// holds past the renew deadline, the design's own as well as a fifth of
+/// it. Such a case holds the election's order, not a filesystem's
+/// speed: its folder stands in memory where the host has a place for one
+/// (`/dev/shm`), and a sync there waits on nothing. A host with none gets a
+/// folder under the temp folder, and its syncs stay in the case's clock.
+pub fn lease_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("a temp dir")
+}
+
 /// A measurement's timings: `default`, or the three of
 /// `SMG_REPLICAS_TIMINGS_MS` (`duration,renew period,renew deadline`, in
 /// milliseconds), printed first so a table names what it measured.
@@ -434,13 +448,26 @@ impl Replica {
     }
 
     /// The terms of this replica's takes, in order, from its "leading"
-    /// lines.
+    /// lines. A take's line is written at a step of its holder that ends
+    /// inside its fence: a holder held past its renew deadline writes none.
     pub fn takes(&self) -> Vec<u64> {
+        self.terms_of("leading")
+    }
+
+    /// The terms of the leases this replica lost, in order, from its lines
+    /// of a lease that moved: a holder held past the lease's duration reads
+    /// the lease under another name at its next step.
+    pub fn losses(&self) -> Vec<u64> {
+        self.terms_of("the lease moved; the fence is closed")
+    }
+
+    /// The term of each log line whose message is `message`, in order.
+    fn terms_of(&self, message: &str) -> Vec<u64> {
         self.lines
             .lock()
             .iter()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|entry| entry["fields"]["message"] == "leading")
+            .filter(|entry| entry["fields"]["message"] == message)
             .filter_map(|entry| entry["fields"]["term"].as_u64())
             .collect()
     }
@@ -547,17 +574,17 @@ impl Replica {
                 .map_err(|_| "no answer".to_owned())?
                 .map_err(|status| format!("{:?}", status.code()))?
                 .into_inner();
-        let hello = Hello {
-            gateway_id: gateway.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = gateway.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = term_floor;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .map_err(|_| "the stream closed".to_owned())?;

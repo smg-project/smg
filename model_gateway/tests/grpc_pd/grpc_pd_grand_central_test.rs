@@ -1,7 +1,9 @@
 //! A gRPC pair Grand Central places, through the sequential dispatch:
 //! the decode is asked again behind its prefill, and the engine's stages
 //! hear each side of the pair where the route sends and ends it. A pair
-//! the route refuses ahead of its prefill's send is heard as a release.
+//! the route refuses ahead of its prefill's send is heard as a release. A
+//! pair whose prefill worker is registered again while its prefill is out
+//! takes no decode at that ask, and its first decode serves it.
 //!
 //! The gateway is built by the test harness with Grand Central on,
 //! a table that holds one scorer of the test's own, and a pair document
@@ -10,6 +12,7 @@
 //! into one record, in the order things happen.
 
 use std::{
+    fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,11 +21,15 @@ use axum::http::StatusCode;
 use common::{
     decode_stream::{chunk, complete, complete_with},
     engine_answers::{VllmAnswers, VllmGenerateStream},
-    grpc_harness::{build_grpc_router, grpc_router_config, grpc_worker, serve_engine},
+    grpc_harness::{
+        build_grpc_router, grpc_router, grpc_router_config, grpc_test_context, grpc_worker,
+        serve_engine,
+    },
 };
 use openai_protocol::model_card::ModelCard;
 use smg::{
-    config::RouterConfig, middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey,
+    app_context::AppContext, config::RouterConfig, middleware::TenantRequestMeta,
+    routers::RouterTrait, tenant::TenantKey,
 };
 use smg_grand_central::{
     document::{DecodePick, PolicySpec},
@@ -35,6 +42,7 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::common;
 
@@ -147,6 +155,73 @@ impl VllmAnswers for Prefill {
         note(&self.heard, "the prefill answered".to_owned());
         let _ = tx.try_send(Ok(complete_with("stop", Vec::new())));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+/// A prefill worker to register again, where a case arms it: the gateway
+/// whose registry takes the worker, and the worker's new object.
+type Again = Arc<Mutex<Option<(Arc<AppContext>, Arc<dyn Worker>)>>>;
+
+/// A [`Prefill`] engine whose worker is registered again while its request
+/// is out, once a case arms it. The gateway's registry then holds another
+/// worker object at the engine's address, noted where it takes it, ahead
+/// of the engine's hold and of its answer.
+#[derive(Clone)]
+struct RegisteredAgain {
+    prefill: Prefill,
+    again: Again,
+}
+
+#[tonic::async_trait]
+impl VllmAnswers for RegisteredAgain {
+    async fn generate(
+        &self,
+        request: Request<proto::GenerateRequest>,
+    ) -> Result<Response<VllmGenerateStream>, Status> {
+        let armed = self.again.lock().ok().and_then(|mut armed| armed.take());
+        if let Some((gateway, worker)) = armed {
+            gateway.worker_registry.register_or_replace(worker);
+            let word = "the prefill was registered again";
+            note(&self.prefill.heard, word.to_owned());
+        }
+        self.prefill.generate(request).await
+    }
+}
+
+/// The gateway's word where a pair's decode call takes no decode.
+const DECODE_STANDS: &str = "A pair's decode stands as first decided";
+
+/// What the gateway said of each decode call that took no decode: the
+/// engine's refusal, as the gateway's own event of the call shows it. An
+/// event of another word is passed over, whatever fields it holds.
+#[derive(Clone, Default)]
+struct Refusals(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Refusals {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        /// The event's word and its `unplaced` field, where it holds one.
+        #[derive(Default)]
+        struct Said {
+            word: String,
+            unplaced: Option<String>,
+        }
+        impl tracing::field::Visit for Said {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                match field.name() {
+                    "message" => self.word = format!("{value:?}"),
+                    "unplaced" => self.unplaced = Some(format!("{value:?}")),
+                    _ => {}
+                }
+            }
+        }
+        let mut said = Said::default();
+        event.record(&mut said);
+        if said.word != DECODE_STANDS {
+            return;
+        }
+        if let (Some(refusal), Ok(mut refusals)) = (said.unplaced, self.0.lock()) {
+            refusals.push(refusal);
+        }
     }
 }
 
@@ -411,6 +486,106 @@ async fn a_sequential_pair_whose_decode_moves_is_served_by_the_decode_it_moved_t
     let said = heard.lock().expect("the record").clone();
     assert_eq!(said, [served_by_b, served_by_b].concat());
     assert_eq!((decode_a.load(), decode_b.load()), (0, 0));
+}
+
+/// A pair whose prefill worker is registered again while its prefill is out
+/// is served by its first decode. The first request is decode B's from its
+/// first decision on, so the gateway holds B's client. The second names
+/// decode A first. While its prefill is out the prefill worker is
+/// registered again: the gateway's registry holds another worker object at
+/// that address. The prefill's answer turns the test's stage to decode B,
+/// as in the case above, where the request moves to B.
+///
+/// Here the route's ask takes no decode. The engine sheds the call
+/// `NoEndpoints` under `prefill-gone`, as the gateway's own event of the
+/// call says, and issues no decode at it. The request stays A's: the
+/// engine books A where the route says its send, and says the prefill's
+/// end behind that, which waited for the decode side's word. A's engine is
+/// asked for this request and B's is not, and the client is answered. No
+/// count is left on either decode, nor on the prefill.
+#[tokio::test]
+async fn a_sequential_pair_whose_prefill_was_registered_again_is_served_by_its_first_decode() {
+    // A second subscriber beside the capture, for the whole process. With
+    // the capture alone, an event's callsite reads its interest once, from
+    // the subscriber of the thread that reaches it first: one that another
+    // case's thread reached first is then never read again. This one hears
+    // nothing, and leaves the process's logger alone.
+    let quiet = tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF);
+    let _ = tracing::subscriber::set_global_default(quiet);
+    let refusals = Refusals::default();
+    let capture = tracing_subscriber::registry().with(refusals.clone());
+    let _captured = tracing::subscriber::set_default(capture);
+
+    let (heard, preferred) = (Heard::default(), Preferred::default());
+    let decode_a = serve_engine(Decode(Arc::clone(&heard), "decode A").into_server()).await;
+    let decode_b = serve_engine(Decode(Arc::clone(&heard), "decode B").into_server()).await;
+    let [decode_a, decode_b] = [decode_a, decode_b].map(|port| worker(port, WorkerType::Decode));
+    let (a, b) = (worker_id(decode_a.as_ref()), worker_id(decode_b.as_ref()));
+    // The prefill's answer turns the test's stage to decode B.
+    let again = Again::default();
+    let prefill = RegisteredAgain {
+        prefill: Prefill {
+            heard: Arc::clone(&heard),
+            preferred: Arc::clone(&preferred),
+            then: Some(b),
+        },
+        again: Arc::clone(&again),
+    };
+    let prefill = serve_engine(prefill.into_server()).await;
+    // The prefill's first object, and the one its address is registered
+    // again with.
+    let first = worker(prefill, WorkerType::Prefill);
+    let registered = worker(prefill, WorkerType::Prefill);
+    let workers = vec![
+        Arc::clone(&first),
+        Arc::clone(&decode_a),
+        Arc::clone(&decode_b),
+    ];
+
+    common::with_policy_stages(stages_hearing(&heard, &preferred), async {
+        let config = pair_config(DecodePick::AfterPrefill);
+        let gateway = grpc_test_context(config, MODEL).await;
+        let router = grpc_router(&gateway, workers).await;
+        // Decode B's from its first decision on: the gateway holds B's
+        // client behind this request.
+        prefer(&preferred, Some(b));
+        chat(router.as_ref(), &heard).await;
+        heard.lock().expect("the record").clear();
+        // Decode A's by its first decision. The prefill worker is
+        // registered again while this request's prefill is out.
+        *again.lock().expect("the slot") = Some((Arc::clone(&gateway), Arc::clone(&registered)));
+        prefer(&preferred, Some(a));
+        chat(router.as_ref(), &heard).await;
+    })
+    .await;
+
+    let said = heard.lock().expect("the record").clone();
+    assert_eq!(
+        said,
+        [
+            "issued Prefill",
+            "dispatched Prefill",
+            "the prefill was registered again",
+            "the prefill answered",
+            "issued Decode",
+            "dispatched Decode",
+            "ended Prefill",
+            "decode A was asked",
+            "ended Decode",
+        ]
+    );
+    let refused = refusals.0.lock().expect("the refusals").clone();
+    assert_eq!(
+        refused.len(),
+        1,
+        "one decode call took no decode: {refused:?}"
+    );
+    assert!(refused[0].contains("NoEndpoints"), "{refused:?}");
+    assert!(refused[0].contains("prefill-gone"), "{refused:?}");
+    assert_eq!((decode_a.load(), decode_b.load()), (0, 0));
+    // The prefill's two objects read one count: a registration hands the
+    // new object the first one's.
+    assert_eq!((first.load(), registered.load()), (0, 0));
 }
 
 /// A decode asked again behind its prefill is not counted against itself.

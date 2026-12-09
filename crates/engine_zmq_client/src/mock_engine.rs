@@ -328,7 +328,8 @@ pub async fn wait_for_endpoint(endpoint: &str) -> Result<()> {
 pub struct MockEngineHandshake {
     handshake: DealerSocket,
     identity: PeerIdentity,
-    init: HandshakeInitMessage,
+    /// The INIT message the frontend sent in response to HELLO.
+    pub init: HandshakeInitMessage,
 }
 
 /// Dial a frontend-owned handshake endpoint and complete HELLO → INIT,

@@ -1,8 +1,5 @@
-//! A model family's marker tokens are spelled in up to five crates (the
-//! tokenizer's renderer, Symphony's format table and the tags its assembler
-//! reads, the multimodal registry's placeholder, the two legacy parsers),
-//! each copy right today. This test is the one place that spells them: a
-//! revision of one copy fails here, naming the file, instead of parting the
+//! Check marker spellings shared by tokenizer renderers, Symphony tables and assemblers,
+//! and the multimodal registry. A revision of one copy fails here, naming the file, instead of parting the
 //! renderer from the reader. The copies stay where they are until the
 //! families' markers have a single source.
 
@@ -36,49 +33,6 @@ const FAMILIES: &[Family] = &[
             "crates/tokenizer/src/encoders/kimi_k3_xtml.rs",
             "crates/symphony/src/formats/kimi_k3.rs",
             "crates/symphony/src/tagged/attributed.rs",
-            "crates/reasoning_parser/src/parsers/kimi_k3.rs",
-            "crates/tool_parser/src/parsers/kimi_k3.rs",
-        ],
-    },
-    Family {
-        name: "inkling message markers",
-        markers: &[
-            "<|content_invoke_tool_json|>",
-            "<|content_model_end_sampling|>",
-            "<|message_model|>",
-            "<|content_text|>",
-            "<|content_thinking|>",
-            "<|end_message|>",
-        ],
-        files: &[
-            "crates/symphony/src/formats/inkling.rs",
-            "crates/reasoning_parser/src/parsers/inkling.rs",
-            "crates/tool_parser/src/parsers/inkling.rs",
-        ],
-    },
-    Family {
-        name: "inkling text tool call marker",
-        markers: &["<|content_invoke_tool_text|>"],
-        files: &[
-            "crates/reasoning_parser/src/parsers/inkling.rs",
-            "crates/tool_parser/src/parsers/inkling.rs",
-        ],
-    },
-    Family {
-        name: "gemma tool call tag",
-        markers: &["<|tool_call>"],
-        files: &[
-            "crates/symphony/src/formats/gemma4.rs",
-            "crates/reasoning_parser/src/parsers/gemma4.rs",
-            "crates/tool_parser/src/parsers/gemma4.rs",
-        ],
-    },
-    Family {
-        name: "minimax tool namespace",
-        markers: &["]<]minimax[>["],
-        files: &[
-            "crates/symphony/src/formats/minimax_m3.rs",
-            "crates/tool_parser/src/parsers/minimax_m3.rs",
         ],
     },
     Family {
@@ -107,8 +61,6 @@ const FAMILIES: &[Family] = &[
             "crates/symphony/src/formats/deepseek_v3_2.rs",
             "crates/symphony/src/formats/deepseek_v4.rs",
             "crates/symphony/src/formats/deepseek_v4_1.rs",
-            "crates/reasoning_parser/src/parsers/deepseek_v41.rs",
-            "crates/reasoning_parser/src/parsers/deepseek_r1.rs",
         ],
     },
     Family {
@@ -117,8 +69,6 @@ const FAMILIES: &[Family] = &[
         files: &[
             "crates/tokenizer/src/encoders/deepseek_common.rs",
             "crates/symphony/src/formats/deepseek_v4.rs",
-            "crates/tool_parser/src/parsers/deepseek31.rs",
-            "crates/tool_parser/src/parsers/deepseek_dsml.rs",
         ],
     },
     Family {
@@ -130,8 +80,6 @@ const FAMILIES: &[Family] = &[
             "crates/symphony/src/formats/deepseek_v4.rs",
             "crates/symphony/src/formats/deepseek_v4_1.rs",
             "crates/symphony/src/tagged/attributed.rs",
-            "crates/reasoning_parser/src/parsers/deepseek_v41.rs",
-            "crates/tool_parser/src/parsers/deepseek_dsml.rs",
         ],
     },
     Family {
@@ -141,8 +89,6 @@ const FAMILIES: &[Family] = &[
             "crates/tokenizer/src/encoders/glm53.rs",
             "crates/symphony/src/formats/glm.rs",
             "crates/symphony/src/formats/glm4.rs",
-            "crates/reasoning_parser/src/parsers/glm45.rs",
-            "crates/tool_parser/src/parsers/glm4_moe.rs",
         ],
     },
     Family {
@@ -152,7 +98,6 @@ const FAMILIES: &[Family] = &[
             "crates/tokenizer/src/encoders/glm53.rs",
             "crates/symphony/src/formats/glm.rs",
             "crates/symphony/src/formats/glm4.rs",
-            "crates/tool_parser/src/parsers/glm4_moe.rs",
         ],
     },
     Family {
@@ -161,7 +106,6 @@ const FAMILIES: &[Family] = &[
         files: &[
             "crates/tokenizer/src/encoders/glm53.rs",
             "crates/symphony/src/tagged/keyed.rs",
-            "crates/tool_parser/src/parsers/glm4_moe.rs",
         ],
     },
     Family {

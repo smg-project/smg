@@ -28,6 +28,8 @@
 //! little touches little, and a thread that encodes much pays the pages of
 //! one table, not of every table it grew through.
 
+use super::run_fits;
+
 /// Longest piece the table keys: its bytes and length fit a `u128`.
 pub(super) const SHORT_PIECE_MAX_BYTES: usize = 15;
 /// Ids an entry keeps inline; an encoding with more goes to the spill.
@@ -282,7 +284,8 @@ impl ShortPieceTable {
     /// fill bound stands in half those slots and grows once more. One with
     /// more slots is made anew, every entry stored again in slot order (a
     /// piece keeps its ids; it may lie nearer to its home slot or further
-    /// from it than an insert in id order puts it).
+    /// from it than an insert in id order puts it), but one its insert
+    /// refuses ([`PROBE_SLOTS`](super::PROBE_SLOTS)): its length then falls.
     pub(super) fn fitted(mut self) -> Self {
         let slots = Self::slots_for(self.len);
         if slots >= self.slots() {
@@ -541,7 +544,9 @@ impl ShortPieceTable {
     /// in every table, so the copy is the insert. False, with nothing stored,
     /// for an entry whose ids are in the other table's spill, for a table
     /// grown since the probe or at its fill bound, and for a slot taken
-    /// since: [`Self::insert_at`] takes those. As for [`Self::insert_at`],
+    /// since: [`Self::insert_at`] takes those. False as well where the copy
+    /// would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots,
+    /// which [`Self::insert_at`] refuses too. As for [`Self::insert_at`],
     /// the vacancy must be of this table as it is, with no [`Self::clear`]
     /// between the probe that made it and this call: a cleared table keeps
     /// its slots, and the copy would sit off its key's probe path.
@@ -552,6 +557,7 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
+            || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
         }
@@ -572,7 +578,10 @@ impl ShortPieceTable {
     /// stays), so a table starts small and grows with use; at the bound it
     /// refuses, as it does ids that are not 1..=15 in number, and
     /// the piece is merged again on every encode. A piece already stored
-    /// keeps its ids (they are the model's for that piece either way).
+    /// keeps its ids (they are the model's for that piece either way). It
+    /// refuses as well a piece that would make a run of
+    /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`]
+    /// and [`Self::keep`] do.
     pub(super) fn insert(&mut self, key: ShortPieceKey, ids: &[u32], bound: usize) -> bool {
         if ids.is_empty() || ids.len() > MAX_IDS {
             return false;
@@ -589,6 +598,9 @@ impl ShortPieceTable {
                 return true;
             }
             slot = (slot + 1) & self.mask;
+        }
+        if !run_fits(&self.tags, self.mask, slot, self.len) {
+            return false;
         }
         self.store(slot, tag, key, ids);
         true
@@ -609,6 +621,9 @@ impl ShortPieceTable {
             && !ids.is_empty()
             && ids.len() <= MAX_IDS
         {
+            if !run_fits(&self.tags, self.mask, slot, self.len) {
+                return false;
+            }
             debug_assert!(
                 self.occupied_up_to(vacancy.key, slot),
                 "a vacancy of the table as it is: no clear between the probe and the insert"
@@ -754,6 +769,51 @@ impl ShortPieceTable {
     }
 }
 
+/// The pieces of a vocabulary of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes with
+/// their ids, in a packed table seeded at load: a direct encoder asks it for
+/// a candidate text that short before the model's map. Where the seed took
+/// every such piece, a short text the table lacks is no piece of the
+/// vocabulary and the map is not asked; where the table refused one, the map
+/// answers every short text the table lacks. About 2 MiB for a vocabulary of
+/// 30,000 short pieces.
+pub(crate) struct ShortVocab {
+    table: ShortPieceTable,
+    /// Whether the table took every piece of 1 to
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes the seed read.
+    took_every: bool,
+}
+
+impl ShortVocab {
+    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes.
+    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)>) -> Self {
+        let short: Vec<(ShortPieceKey, u32)> = vocab
+            .filter_map(|(piece, id)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id)))
+            .collect();
+        let mut table = ShortPieceTable::for_entries(short.len());
+        let mut took_every = true;
+        for &(key, id) in &short {
+            took_every &= table.insert(key, &[id], short.len());
+        }
+        Self { table, took_every }
+    }
+
+    /// The id of `text`: from the table where it has 1 to
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes and the table holds it; none for such
+    /// a text the table lacks once the seed took every short piece; from
+    /// `map` for every other text.
+    #[inline]
+    pub(crate) fn id(&self, text: &str, map: impl FnOnce(&str) -> Option<u32>) -> Option<u32> {
+        let Some(key) = ShortPieceKey::of(text.as_bytes()) else {
+            return map(text);
+        };
+        match self.table.probe(key) {
+            Ok(entry) => Some(entry.ids[0]),
+            Err(_) if self.took_every => None,
+            Err(_) => map(text),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +825,158 @@ mod tests {
     fn ids_of(table: &ShortPieceTable, piece: &[u8]) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         table.ids_into(key(piece), &mut out).then_some(out)
+    }
+
+    /// For each `(home, count)`, `count` pieces of eight bytes whose first
+    /// slot in a table of `slots` slots (a power of two) is `home`.
+    fn homed(slots: usize, wanted: &[(usize, usize)]) -> Vec<Vec<[u8; 8]>> {
+        let mut group = vec![usize::MAX; slots];
+        for (i, &(home, _)) in wanted.iter().enumerate() {
+            group[home] = i;
+        }
+        let mut found = vec![Vec::new(); wanted.len()];
+        let mut left: usize = wanted.iter().map(|&(_, count)| count).sum();
+        for piece in (0u64..).map(u64::to_le_bytes) {
+            if left == 0 {
+                break;
+            }
+            let i = group[ShortPieceTable::hash_of(key(&piece)) as usize & (slots - 1)];
+            if i != usize::MAX && found[i].len() < wanted[i].1 {
+                found[i].push(piece);
+                left -= 1;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_probe_reads_no_more_slots_than_its_count() {
+        use super::super::PROBE_SLOTS;
+        const BOUND: usize = 1 << 20;
+        // Pieces with one first slot in 4,096 slots and in every smaller table:
+        // one run of taken slots that ends a slot short of the count.
+        let sharing = homed(4_096, &[(0, PROBE_SLOTS)]).remove(0);
+        let (stored, past) = sharing.split_at(PROBE_SLOTS - 1);
+        let mut table = ShortPieceTable::new();
+        for (i, piece) in stored.iter().enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], BOUND));
+        }
+        assert_eq!(table.slots(), 4_096);
+        let vacancy = table
+            .lookup(key(&past[0]), &mut Vec::new())
+            .expect("a miss");
+        assert!(!table.insert_at(vacancy, &[7], BOUND));
+        assert_eq!(table.len(), PROBE_SLOTS - 1);
+        assert_eq!(ids_of(&table, &past[0]), None);
+        let last = stored.last().expect("stored pieces");
+        assert_eq!(ids_of(&table, last), Some(vec![PROBE_SLOTS as u32 - 2]));
+    }
+
+    #[test]
+    fn a_store_between_two_runs_counts_the_run_it_would_join() {
+        use super::super::PROBE_SLOTS;
+        const BOUND: usize = 1 << 20;
+        // In 4,096 slots, two pairs of runs of taken slots, one empty slot
+        // between the runs of a pair, every run well short of the count: a
+        // store between the first pair would join a run of the count, one
+        // between the second pair a run a slot short of it.
+        let half = PROBE_SLOTS / 2;
+        let found = homed(
+            4_096,
+            &[
+                (0, half),
+                (half + 1, half - 1),
+                (2_048, half),
+                (2_048 + half + 1, half - 2),
+                (half, 1),
+                (2_048 + half, 1),
+            ],
+        );
+        let mut table = ShortPieceTable::new();
+        for (i, piece) in found[..4].iter().flatten().enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], BOUND));
+        }
+        assert_eq!(table.slots(), 4_096);
+        let (joins, short_of) = (&found[4][0], &found[5][0]);
+        let mut other = ShortPieceTable::new();
+        assert!(other.insert(key(joins), &[7], BOUND));
+        let Ok(entry) = other.probe(key(joins)) else {
+            panic!("the other table holds the piece");
+        };
+        let vacancy = table.lookup(key(joins), &mut Vec::new()).expect("a miss");
+        assert!(!table.keep(vacancy, entry));
+        assert!(!table.insert(key(joins), &[7], BOUND));
+        assert_eq!(ids_of(&table, joins), None);
+        assert!(table.insert(key(short_of), &[8], BOUND));
+        assert_eq!(ids_of(&table, short_of), Some(vec![8]));
+        assert_eq!(table.len(), 2 * PROBE_SLOTS - 2);
+    }
+
+    #[test]
+    fn a_run_across_the_end_of_the_table_counts_its_slots_on_both_sides() {
+        use super::super::PROBE_SLOTS;
+        const BOUND: usize = 1 << 20;
+        // A run a slot short of the count from `half` slots before the end of
+        // 4,096 slots, and a piece more of its first slot, whose probe runs
+        // past the end; then an empty last slot between a run up to it and a
+        // run from the first slot, which make the count with it.
+        let half = PROBE_SLOTS / 2;
+        let found = homed(
+            4_096,
+            &[
+                (4_096 - half, PROBE_SLOTS),
+                (4_096 - half + 1, half - 2),
+                (0, half + 1),
+                (4_095, 1),
+            ],
+        );
+        let (run, past) = found[0].split_at(PROBE_SLOTS - 1);
+        let mut behind = ShortPieceTable::new();
+        for (i, piece) in run.iter().enumerate() {
+            assert!(behind.insert(key(piece), &[i as u32], BOUND));
+        }
+        assert_eq!(behind.slots(), 4_096);
+        assert!(!behind.insert(key(&past[0]), &[7], BOUND));
+        assert_eq!(ids_of(&behind, &past[0]), None);
+        let mut ahead = ShortPieceTable::new();
+        for (i, piece) in found[1].iter().chain(&found[2]).enumerate() {
+            assert!(ahead.insert(key(piece), &[i as u32], BOUND));
+        }
+        assert_eq!(ahead.slots(), 4_096);
+        assert!(!ahead.insert(key(&found[3][0]), &[7], BOUND));
+        assert_eq!(ids_of(&ahead, &found[3][0]), None);
+        assert_eq!(behind.len() + ahead.len(), 2 * PROBE_SLOTS - 2);
+    }
+
+    #[test]
+    fn an_insert_that_grows_the_table_first_refuses_a_piece_past_the_count() {
+        use super::super::PROBE_SLOTS;
+        const BOUND: usize = 1 << 20;
+        // At the fill bound of 4,096 slots: a run a slot short of the count
+        // from the first slot, of pieces that share it in 8,192 slots too,
+        // and past it runs of two with an empty slot between them (one run
+        // of five). The insert of a piece more of that slot grows the table.
+        let sharing = homed(8_192, &[(0, PROBE_SLOTS)]).remove(0);
+        let (run, past) = sharing.split_at(PROBE_SLOTS - 1);
+        let mut homes: Vec<(usize, usize)> = (0..1_024)
+            .flat_map(|i| [(1_024 + 3 * i, 1), (1_025 + 3 * i, 1)])
+            .collect();
+        homes.push((1_026, 1));
+        let alone = homed(4_096, &homes);
+        let mut table = ShortPieceTable::new();
+        for (i, piece) in run.iter().chain(alone.iter().flatten()).enumerate() {
+            assert!(table.insert(key(piece), &[i as u32], BOUND));
+        }
+        assert_eq!((table.slots(), table.len()), (4_096, table.fill_bound()));
+        let vacancy = table
+            .lookup(key(&past[0]), &mut Vec::new())
+            .expect("a miss");
+        assert!(!table.insert_at(vacancy, &[7], BOUND));
+        assert_eq!(table.slots(), 8_192);
+        assert_eq!(ids_of(&table, &past[0]), None);
+        for (i, piece) in run.iter().chain(alone.iter().flatten()).enumerate() {
+            assert_eq!(ids_of(&table, piece), Some(vec![i as u32]));
+        }
     }
 
     #[test]
@@ -873,6 +1085,74 @@ mod tests {
         let ids = Some(vec![1, 2, 3, 4, 5]);
         let one = (MIN_SLOTS, MIN_SLOTS, MIN_SLOTS, ids.clone());
         assert_eq!(fitted, [one.clone(), one, (128, 128, 128, ids)]);
+    }
+
+    /// A vocabulary's short pieces answer with their ids from the table, a
+    /// short text that is no piece answers none without the map, and a
+    /// longer text is the map's to answer.
+    #[test]
+    fn a_short_vocabulary_answers_its_pieces_and_sends_longer_texts_to_the_map() {
+        let pieces: Vec<String> = (0..20_000)
+            .map(|i| String::from_utf8(word(i)).expect("a word"))
+            .collect();
+        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        for (id, piece) in (0u32..).zip(&pieces) {
+            assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
+        }
+        assert_eq!(
+            vocab.id("zzzzzzzzzzzzzz", |_| panic!("the map asked")),
+            None
+        );
+        let long = "a piece of 16 bytes";
+        assert_eq!(vocab.id(long, |text| (text == long).then_some(7)), Some(7));
+    }
+
+    /// A vocabulary whose table refused a short piece answers a short text
+    /// the table lacks from the map, not as no piece.
+    #[test]
+    fn a_short_vocabulary_that_refused_a_piece_asks_the_map_for_the_texts_it_lacks() {
+        let mut table = ShortPieceTable::for_entries(1);
+        assert!(table.insert(key(b"held"), &[3], 1));
+        let vocab = ShortVocab {
+            table,
+            took_every: false,
+        };
+        assert_eq!(vocab.id("held", |_| panic!("the map asked")), Some(3));
+        assert_eq!(
+            vocab.id("refused", |text| (text == "refused").then_some(9)),
+            Some(9)
+        );
+        assert_eq!(vocab.id("no piece", |_| None), None);
+    }
+
+    /// A seed whose short pieces share one first slot past the run a probe
+    /// may read takes the pieces up to that run and refuses the rest; the
+    /// vocabulary answers the pieces it took from the table and the ones it
+    /// refused from the map.
+    #[test]
+    fn a_seed_past_the_probe_run_answers_the_pieces_it_refused_from_the_map() {
+        use super::super::PROBE_SLOTS;
+        let n = PROBE_SLOTS + 10;
+        let slots = ShortPieceTable::slots_for(n);
+        let pieces: Vec<String> = (0u64..)
+            .map(|i| format!("p{i}"))
+            .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
+            .take(n)
+            .collect();
+        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        assert!(!vocab.took_every);
+        assert_eq!(vocab.table.len(), PROBE_SLOTS - 1);
+        let (taken, refused) = pieces.split_at(PROBE_SLOTS - 1);
+        for (id, piece) in (0u32..).zip(taken) {
+            assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
+        }
+        for (id, piece) in (PROBE_SLOTS as u32 - 1..).zip(refused) {
+            assert_eq!(
+                vocab.id(piece, |text| (text == piece.as_str()).then_some(id)),
+                Some(id)
+            );
+        }
+        assert_eq!(vocab.id("no piece", |_| None), None);
     }
 
     #[test]

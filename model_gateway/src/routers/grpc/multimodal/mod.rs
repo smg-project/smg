@@ -70,6 +70,7 @@ mod inflight;
 mod item_limits;
 mod pixel_cache;
 mod plan;
+mod prefill_prefix;
 mod process;
 mod refs;
 mod resolve;
@@ -106,23 +107,23 @@ pub(crate) use plan::{
     anchor_rendered_markers, prepare_placeholder_tokens, resolve_media_part_order,
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
+pub(crate) use prefill_prefix::prefill_image_prefix;
 pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
-    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
-    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
-    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
-    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
+    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
+    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
+    worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
+    GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
-pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
+pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
-pub(crate) use transparency::engine_transparency_policy;
 pub(crate) use transport::{
-    init_mm_transport_defaults, mm_image_wire_cap_over, mm_rdma_exporter,
-    mm_shared_image_wire_dtype_over,
+    init_mm_transport_defaults, mm_image_wire_facts_over, mm_rdma_exporter,
 };
 
 /// The response for an error of assembling or planning a request's
@@ -261,8 +262,10 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
 /// chain names the hub's address. The response is left retryable: nothing of
 /// the model is kept from the failed attempt, so the next request resolves
 /// the checkpoint again (unlike a media host's transient fault, which the
-/// same host would repeat). The cause (the file, the hub's answer) is for the
-/// log at the call site. `None` for any other failure.
+/// same host would repeat); a passing fault of the hub may clear by then, but
+/// a file the hub announces above the fetch ceiling is refused the same way on
+/// every try. The cause (the file, the hub's answer) is for the log at the
+/// call site. `None` for any other failure.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
     HubFetchError::is(error).then(|| {
         error::bad_gateway(

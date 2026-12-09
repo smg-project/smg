@@ -1155,3 +1155,203 @@ fn a_write_that_meets_another_prefixs_block_keeps_its_own_on_the_lists() {
     predictor.record(&[10, 20], worker(1), 3);
     predictor.check();
 }
+
+/// A write under a time leaves its stamp at each block it makes and at
+/// the block it ends at: a request that shares a leading part of it reads
+/// a block stamped within the time, and past the time no longer. A block
+/// no stamp was written for reads as stamped at no time, and a record no
+/// write stamps holds no stamp.
+#[test]
+fn a_stamped_write_stamps_each_block_it_makes() {
+    let mut predictor = PrefixPredictor::new(64);
+    let sent: Vec<u64> = (1..=4).collect();
+    let folded = keys(SEED, &sent);
+    predictor.record(&folded, worker(1), 1);
+    assert!(predictor.stamps.is_empty(), "no stamp, no column");
+    assert!(!predictor.deepest(&folded).stamped_within(1_000, 1 << 30));
+    let other = keys(SEED, &[9, 8, 7]);
+    predictor.record_stamped(&other, 0, worker(1), 2, 1_000, false);
+    for depth in 1..=3 {
+        let part = predictor.deepest(&other[..depth]);
+        assert_eq!(part.blocks() as usize, depth);
+        assert!(part.stamped_within(1_000, 0), "depth {depth}");
+        assert!(part.stamped_within(1_200, 200), "depth {depth}");
+        assert!(!part.stamped_within(1_201, 200), "depth {depth}");
+    }
+    // The first request's blocks were made with no stamp.
+    let unstamped = predictor.deepest(&folded);
+    assert!(!unstamped.stamped_within(1_000, 200));
+    assert!(!unstamped.stamped_within(900_000, 200));
+    // Nobody was sent this one.
+    let never = predictor.deepest(&keys(SEED, &[90]));
+    assert!(!never.stamped_within(1_000, u32::MAX));
+}
+
+/// A worker newly sent blocks that another worker holds moves their
+/// stamp: a request that shares those blocks alone reads them stamped now,
+/// for both workers. The stamp is the block's, not a worker's.
+#[test]
+fn a_worker_added_to_a_block_moves_its_stamp() {
+    let mut predictor = PrefixPredictor::new(64);
+    let head: Vec<u64> = (1..=4).collect();
+    let first = keys(SEED, &request(&head, &[5, 6]));
+    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    // Long after, the second worker is sent the head and another tail.
+    let second = keys(SEED, &request(&head, &[7, 8]));
+    predictor.record_stamped(&second, 0, worker(2), 2, 500_000, false);
+    // A sibling that shares the head alone reads both, by one stamp.
+    let sibling = keys(SEED, &request(&head, &[9]));
+    let found = predictor.deepest(&sibling);
+    assert_eq!(found.blocks(), 4);
+    assert!(found.stamped_within(500_100, 200));
+    let mut holders: Vec<u64> = found.holders().map(|worker| worker.0).collect();
+    holders.sort_unstable();
+    assert_eq!(holders, [1, 2]);
+    // The first worker's own tail keeps the stamp it was made at.
+    assert!(!predictor.deepest(&first).stamped_within(500_100, 200));
+}
+
+/// A write for a worker that holds a leading part of the request stamps
+/// the block it starts behind, the deepest the worker held: a sibling that
+/// shares that part reads it stamped now. A shallower block keeps its
+/// older stamp: the write stores one stamp for what the worker held. A
+/// request the worker holds whole moves its last block's stamp.
+#[test]
+fn a_write_stamps_the_block_it_starts_behind() {
+    let mut predictor = PrefixPredictor::new(64);
+    let head: Vec<u64> = (1..=4).collect();
+    let folded = keys(SEED, &head);
+    predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, false);
+    // Long after, the worker is sent a longer request of the same head: by
+    // a depth its caller read, and by the write's own search.
+    let longer = keys(SEED, &request(&head, &[5, 6]));
+    for known in [4, 0] {
+        let mut predictor = PrefixPredictor::new(64);
+        predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, false);
+        predictor.record_stamped(&longer, known, worker(1), 2, 500_000, false);
+        let part = |depth: usize| {
+            let found = predictor.deepest(&longer[..depth]);
+            found.stamped_within(500_100, 200)
+        };
+        assert!(part(4), "known {known}: the block the write started behind");
+        assert!(part(5) && part(6), "known {known}: the blocks it made");
+        assert!(
+            !part(3) && !part(1),
+            "known {known}: the shallower keep theirs"
+        );
+    }
+    // Sent again whole, later still: the last block's stamp alone moves.
+    predictor.record_stamped(&longer, 0, worker(1), 2, 500_000, false);
+    predictor.record_stamped(&longer, 6, worker(1), 3, 900_000, false);
+    let later = |depth: usize| {
+        let found = predictor.deepest(&longer[..depth]);
+        found.stamped_within(900_100, 200)
+    };
+    assert!(later(6));
+    assert!(!later(5) && !later(4));
+    predictor.check();
+}
+
+/// A write with no stamp between two stamped ones can make pieces of
+/// blocks the column does not hold: the next stamp makes the column to the
+/// blocks first. What the column gains reads as stamped at no time, and
+/// the stamps it held stay with their blocks.
+#[test]
+fn the_stamps_column_follows_the_blocks_pieces() {
+    let mut predictor = PrefixPredictor::new(1 << 20);
+    let first = keys(SEED, &[1, 2]);
+    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    // More blocks than a whole piece, with no stamp.
+    let long: Vec<u64> = (100..5_100).collect();
+    let unstamped = keys(SEED, &long);
+    predictor.record(&unstamped, worker(1), 2);
+    assert!(!predictor.deepest(&unstamped).stamped_within(1_100, 200));
+    let last = keys(SEED, &[7, 7, 7]);
+    predictor.record_stamped(&last, 0, worker(2), 3, 2_000, false);
+    assert!(predictor.deepest(&last).stamped_within(2_100, 200));
+    assert!(predictor.deepest(&first).stamped_within(1_100, 200));
+    assert!(!predictor.deepest(&unstamped).stamped_within(2_100, 200));
+    assert!(!predictor
+        .deepest(&unstamped[..70])
+        .stamped_within(2_100, 200));
+    predictor.check();
+}
+
+/// A stamp is 31 bits of milliseconds: it reads across the wrap of its
+/// clock, whatever the caller's clock holds above them, and a block
+/// stamped a whole range ago reads as stamped now.
+#[test]
+fn a_stamp_reads_across_the_wrap_of_its_clock() {
+    const RANGE: u32 = 1 << 31;
+    let mut predictor = PrefixPredictor::new(64);
+    let folded = keys(SEED, &[1, 2]);
+    predictor.record_stamped(&folded, 0, worker(1), 1, RANGE - 50, false);
+    let found = predictor.deepest(&folded);
+    assert!(
+        found.stamped_within(RANGE + 100, 200),
+        "150 milliseconds on"
+    );
+    assert!(!found.stamped_within(RANGE + 151, 200));
+    assert!(found.stamped_within(RANGE - 50, 0));
+    assert!(found.stamped_within(u32::MAX - 49, 0), "a whole range on");
+}
+
+/// A write its caller kept past its instant moves no later stamp back: a
+/// block another write stamped since keeps that stamp, and a block none
+/// stamped since takes the kept one. A kept write that is the later of
+/// the two moves the stamp on.
+#[test]
+fn a_kept_write_moves_no_later_stamp_back() {
+    let mut predictor = PrefixPredictor::new(64);
+    let head: Vec<u64> = (1..=4).collect();
+    let folded = keys(SEED, &head);
+    // A write at 1,100 stands. A write kept since 1,000 gives each block
+    // of it another worker: the later stamp stays.
+    predictor.record_stamped(&folded, 0, worker(1), 1, 1_100, false);
+    predictor.record_stamped(&folded, 0, worker(2), 2, 1_000, true);
+    let found = predictor.deepest(&folded);
+    assert_eq!(found.holders().count(), 2);
+    assert!(found.stamped_within(1_300, 200), "by the later stamp");
+    assert!(!found.stamped_within(1_301, 200));
+    // A kept write that goes on past the head starts behind its last
+    // block, which keeps the later stamp, and makes two blocks of its
+    // own: they take its stamp.
+    let longer = keys(SEED, &request(&head, &[5, 6]));
+    predictor.record_stamped(&longer, 0, worker(2), 3, 1_050, true);
+    assert!(predictor.deepest(&folded).stamped_within(1_300, 200));
+    let tail = predictor.deepest(&longer);
+    assert!(tail.stamped_within(1_250, 200) && !tail.stamped_within(1_251, 200));
+    // A kept write later than the stamp that stands moves it on.
+    predictor.record_stamped(&folded, 0, worker(3), 4, 1_200, true);
+    assert!(predictor.deepest(&folded).stamped_within(1_400, 200));
+    // A stamp more than half the clock's range behind reads as one ahead.
+    // A kept write leaves it. A write made at its own instant takes its
+    // place: a block stamped long ago is stamped again by its next send.
+    let far = 1_200 + (1 << 30) + 5;
+    predictor.record_stamped(&folded, 4, worker(1), 5, far, true);
+    assert!(!predictor.deepest(&folded).stamped_within(far, 200));
+    predictor.record_stamped(&folded, 4, worker(1), 6, far, false);
+    assert!(predictor.deepest(&folded).stamped_within(far, 200));
+    predictor.check();
+}
+
+/// The place of a block that left keeps no stamp: a write with no stamp
+/// that makes the next block there leaves it stamped at no time. Under a
+/// bound of one placement each write takes the block before it out.
+#[test]
+fn a_block_made_in_a_place_that_left_keeps_no_stamp() {
+    let mut predictor = PrefixPredictor::new(1);
+    let first = keys(SEED, &[1]);
+    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    assert!(predictor.deepest(&first).stamped_within(1_100, 200));
+    let second = keys(SEED, &[2]);
+    predictor.record(&second, worker(1), 2);
+    assert_eq!(predictor.deepest(&first).blocks(), 0, "the first left");
+    let found = predictor.deepest(&second);
+    assert_eq!(found.blocks(), 1);
+    assert!(!found.stamped_within(1_100, 200), "no write stamped it");
+    // A stamped write there stamps it, as any block.
+    predictor.record_stamped(&first, 0, worker(1), 3, 5_000, false);
+    assert!(predictor.deepest(&first).stamped_within(5_100, 200));
+    predictor.check();
+}

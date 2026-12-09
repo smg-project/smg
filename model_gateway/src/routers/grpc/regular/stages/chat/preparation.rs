@@ -1,9 +1,11 @@
 //! Chat preparation stage: Filter tools, process messages, tokenize, build constraints
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{ToolChoice, ToolChoiceValue},
+    common::{Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
 use tracing::{error, warn};
@@ -57,15 +59,8 @@ impl ChatPreparationStage {
     async fn prepare_chat(
         &self,
         ctx: &mut RequestContext,
-        request: &ChatCompletionRequest,
+        request: &Arc<ChatCompletionRequest>,
     ) -> Result<(), Response> {
-        // Which parser reads this response: the request's X-SMG-Parser header
-        // when it carries one, else the gateway's --parser flag (see
-        // `regular::symphony`). Decided once here; the constraint below and
-        // request building read the same choice.
-        let parser = symphony::choice(ctx.components.parser, ctx.input.headers.as_ref())
-            .map_err(|why| error::bad_request("invalid_parser_header", why))?;
-        ctx.state.parser = Some(parser);
         let (token_ids, processed_messages, tool_constraints) =
             prepare_chat_like(ctx, request, self.wire_pools).await?;
         ctx.state.preparation = Some(PreparationOutput::Chat {
@@ -87,11 +82,11 @@ impl ChatPreparationStage {
 /// `ctx.state.preparation`.
 pub(crate) async fn prepare_chat_like(
     ctx: &mut RequestContext,
-    request: &ChatCompletionRequest,
+    request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
     // Validate against the rendered tool set, which allowed_tools may narrow.
-    let body_ref = utils::request_as_rendered(request);
+    let mut body_ref = utils::request_as_rendered(request);
     // How this request's road lists its media. The prepared-input road built
     // its list ahead of this stage, in request order, and binds the prompt's
     // placeholders in that order: until that list follows the rendered
@@ -123,6 +118,17 @@ pub(crate) async fn prepare_chat_like(
             },
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
+        token_ids::validate_stop_token_ids(
+            request.stop_token_ids.as_deref(),
+            tokenizer.as_ref(),
+            || {
+                token_ids::reported_embedding_rows(
+                    &ctx.components.worker_registry,
+                    &ctx.input.model_id,
+                )
+            },
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         // The plan of the request's media. A road that lists them as the
         // prompt holds them refuses, here, a media part in a message the
@@ -166,15 +172,65 @@ pub(crate) async fn prepare_chat_like(
         let provider = ProviderProfile::for_model(&request.model);
         ctx.state.provider = Some(provider);
 
-        // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) =
-            match utils::process_chat_messages_with_placeholders(
-                &body_ref,
-                &*tokenizer,
+        // Step 1: Process messages and apply chat template (a render long
+        // enough to hold this thread for milliseconds runs on the blocking
+        // pool, see `utils::render_chat_blocking`)
+        let (mut processed_messages, prompt_encoding, forced_calls) =
+            match utils::render_chat_blocking(
+                request,
+                &mut body_ref,
+                &tokenizer,
                 media.placeholders(),
                 media_order,
                 provider,
-            ) {
+                // Asked once at most, and only for a history that holds a
+                // thought beside calls or a turn of several calls: the table
+                // that reads the model is decided for it as
+                // `reading::prepare` decides it below.
+                &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
+                // Asked only for a request that declares a tool with no
+                // description: the same table, by the same rule.
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // Asked only for a reasoning effort outside `low`, `medium`
+                // and `high`: the same table, by the same rule.
+                &|| reading::clamps_effort(&ctx.components, &ctx.input.model_id, &request.model),
+                // The same three for a render that takes the blocking pool,
+                // which borrows nothing of this task: made from the bound on
+                // alone, over handles of their own.
+                || {
+                    let components = Arc::clone(&ctx.components);
+                    let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
+                    let call_turns = {
+                        let (components, model_id, asked) = (
+                            Arc::clone(&components),
+                            model_id.clone(),
+                            Arc::clone(&asked),
+                        );
+                        move || reading::call_turns(&components, &model_id, &asked.model)
+                    };
+                    let needs_tool_descriptions = {
+                        let (components, model_id, asked) = (
+                            Arc::clone(&components),
+                            model_id.clone(),
+                            Arc::clone(&asked),
+                        );
+                        move || {
+                            reading::needs_tool_descriptions(&components, &model_id, &asked.model)
+                        }
+                    };
+                    let clamps_effort =
+                        move || reading::clamps_effort(&components, &model_id, &asked.model);
+                    (call_turns, needs_tool_descriptions, clamps_effort)
+                },
+            )
+            .await
+            {
                 Ok(msgs) => msgs,
                 Err(e) => {
                     // Only a refusal typed as the request's own is the
@@ -210,7 +266,7 @@ pub(crate) async fn prepare_chat_like(
         } = prepare_rendered_prompt(
             ctx,
             &tokenizer,
-            &processed_messages.text,
+            &mut processed_messages.text,
             prompt_encoding,
             media.media,
             wire_pools,
@@ -218,20 +274,10 @@ pub(crate) async fn prepare_chat_like(
         )
         .await?;
 
-        // Step 4: Build tool constraints if needed
-        // The tool parser registry handles both structural tag (for native format
-        // parsers like Mistral, KimiK2) and generic JSON schema fallback. When
-        // the prompt ends inside the model's thinking block, a parser with a
-        // reasoning prefix gets its tag wrapped so a forced call follows the
-        // reasoning instead of preempting it. The constraint covers every tool
-        // the choice lets the model call, dynamic tools declared on messages
-        // included (see `ChatCompletionRequest::callable_tools`).
+        // Constrain the tools this choice admits, including dynamic tools from
+        // the history. Preparation chooses both their grammar and the format
+        // that will read it on the response.
         let constraint_tools = request.callable_tools_for(provider);
-        // All of it, and whether the decoder keeps the special tokens the
-        // reader needs, is decided as for a Messages request
-        // (`reading::prepare`). Only the chat stage chooses a parser:
-        // transcription, which shares this preparation, keeps the legacy
-        // parsers.
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -243,6 +289,11 @@ pub(crate) async fn prepare_chat_like(
             ctx,
             symphony::Asks::Chat(request),
             &constraint_tools,
+            kept_for_callable(
+                forced_calls.as_deref(),
+                body_ref.tools.as_deref(),
+                &constraint_tools,
+            ),
             &processed_messages.text,
             utils::chat_reasoning_starts_in_rendered_prefill_for(
                 request,
@@ -317,6 +368,20 @@ fn skips_special_tokens(
     } else {
         request.skip_special_tokens
     }
+}
+
+/// What the prepared set of the tools the template rendered keeps for its
+/// forced calls (`kept`, `utils::prepared_tools`), for a constraint over
+/// `callable`: handed where the constraint reads the very list the template
+/// rendered (the same slice of the request, by address and length), and
+/// nothing where the choice narrows the tools or a message declares more: the
+/// tag is then of another list and is built for its request alone.
+fn kept_for_callable<'a>(
+    kept: Option<&'a utils::ForcedCalls>,
+    rendered: Option<&[Tool]>,
+    callable: &[Tool],
+) -> Option<&'a utils::ForcedCalls> {
+    kept.filter(|_| rendered.is_some_and(|rendered| std::ptr::eq(rendered, callable)))
 }
 
 #[cfg(test)]

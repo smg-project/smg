@@ -35,7 +35,7 @@ def _worker_sampling_defaults(gateway) -> dict:
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.model("Qwen/Qwen2.5-7B-Instruct", mock="Qwen/Qwen2.5-14B-Instruct")
-@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen", "--history-backend", "memory"])
+@pytest.mark.gateway(extra_args=["--tool-call-parser", "qwen3", "--history-backend", "memory"])
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestSamplingDefaultsGrpc:
     """Verify real generation-config sampling defaults flow through the gateway."""

@@ -26,6 +26,76 @@ fn a_whole_passs_lease_states_the_requests_three_sizes() {
     assert_eq!((lease.prompt_size(), size), (200, 200));
 }
 
+/// A whole pass answers its decision beside the later decode its request
+/// states ([`Decided::Whole`]): yes for a request that states one and no
+/// for one that states none. Under a document that takes a word on a
+/// lease and under one that takes none: the pass writes the two into its
+/// caller's room together on both roads.
+#[test]
+fn a_whole_pass_answers_the_later_decode_its_request_states() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // The stock sessions rule takes a word on a keyed request's lease,
+    // and `round_robin` takes none.
+    for (name, leased) in [("manual", true), ("round_robin", false)] {
+        let engine = preset(name);
+        for later in [true, false] {
+            // A keyed request at its second attempt is decided whole
+            // under either document, whatever else it states.
+            let mut stated = request();
+            stated.facts.session_key = Identity::hashed(9);
+            stated.facts.attempt = 1;
+            stated.constraints.decode_later = later;
+            let asks = Asks::of(stated, Some(&members));
+            let answer = answered(&engine, &asks).whole();
+            let (decided, said) = answer.expect("a whole decision");
+            assert!(decided.decision.pick().is_some(), "{name}: a pick");
+            assert_eq!(decided.lease.is_some(), leased, "{name}: its lease");
+            assert_eq!(said, later, "{name}: the later decode as stated");
+        }
+    }
+}
+
+/// A request with an entry in the token tree its host lends is decided
+/// inside that tree's walk, which writes the decision into the room the
+/// whole pass lends. The pass states the later decode beside it there and
+/// issues it there, as it issues a decision its road answered as a value:
+/// the answer says the later decode its request states, and it holds a
+/// lease under a document that takes a word on one. A request of that
+/// document that names no entry is answered by the value's road, and the
+/// two roads answer alike.
+#[test]
+fn a_whole_pass_over_a_lent_tree_answers_the_later_decode_and_a_lease() {
+    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..64).collect();
+    // What the pass answers a request of those tokens: whether its
+    // decision holds a lease, and the later decode it says.
+    let asked = |entry: bool, later: bool| {
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut stated = request();
+        stated.constraints.decode_later = later;
+        hashes.write_to(&mut stated.facts);
+        let asks = Asks {
+            key: entry.then_some(tokens.as_slice()),
+            ..Asks::of(stated, Some(&members))
+        };
+        let answer = answered(&engine, &asks).whole();
+        let (decided, said) = answer.expect("a whole decision");
+        assert_eq!(asks.keyed.get(), 1, "the entry is asked for once");
+        assert!(decided.decision.pick().is_some(), "a pick");
+        (decided.lease.is_some(), said)
+    };
+    for later in [true, false] {
+        // The value's road: the host names no entry, so no walk decides.
+        let by_value = asked(false, later);
+        assert_eq!(by_value, (true, later), "the value's road");
+        // The room's road: the tree's walk decides, in the room lent.
+        assert_eq!(asked(true, later), by_value, "the room's road");
+    }
+}
+
 /// Under `bucket` no stage orders a single request's rows, so the
 /// request's place is one pick's. The preset takes the issue of a lease,
 /// so the pick is noted: its lease states the request's size and names
@@ -395,6 +465,7 @@ fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -434,6 +505,7 @@ fn the_stages_hear_a_singles_words_from_what_its_guard_lends() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
@@ -481,6 +553,7 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     let whole = || {
         let answer = answered(engine, &asks).whole();
@@ -496,12 +569,14 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         let worker = Arc::clone(&list[taken.map_or(0, |taken| taken.position as usize)]);
         let placement = crate::tracking::Placement::taken(
             engine.loaded(),
-            decided,
+            &decided,
             later,
             now,
             index,
             worker,
             None,
+            |_| Default::default(),
+            |_| (),
         );
         (placement, taken)
     };
@@ -677,12 +752,14 @@ fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
         let now = Instant::now();
         let placement = crate::tracking::Placement::taken(
             engine.loaded(),
-            decided,
+            &decided,
             later,
             now,
             0,
             worker,
             None,
+            |_| Default::default(),
+            |_| (),
         );
         let mut placement = placement.expect("a placement");
         assert_eq!(words(), [("issued", first.id, 0)]);
@@ -729,8 +806,17 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
     let first = first.expect("a target");
     let worker = Arc::clone(&list[first.position as usize]);
     let now = Instant::now();
-    let placement =
-        crate::tracking::Placement::taken(engine.loaded(), decided, later, now, 0, worker, None);
+    let placement = crate::tracking::Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        None,
+        |_| Default::default(),
+        |_| (),
+    );
     let mut placement = placement.expect("a placement");
     let ended = |side: Side| Outcome {
         side,
@@ -741,6 +827,7 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     let words = || std::mem::take(&mut *heard.lock());
     assert_eq!(words(), [("issued", first.id, 0)]);
@@ -795,6 +882,7 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
 
     let pick = placed(engine, &Asks::of(request(), Some(&members)));
@@ -827,12 +915,14 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     let now = Instant::now();
     let placement = crate::tracking::Placement::taken(
         engine.loaded(),
-        decided,
+        &decided,
         later,
         now,
         0,
         Arc::clone(worker),
         None,
+        |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     assert!(!placement.owes_events());
@@ -914,12 +1004,14 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
     let decided_at = decided_at.expect("an earlier instant");
     let placement = crate::tracking::Placement::taken(
         engine.loaded(),
-        decided,
+        &decided,
         later,
         decided_at,
         0,
         worker,
         None,
+        |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     placement.sent(Side::Single);
@@ -945,8 +1037,17 @@ fn a_placement_ends_under_an_outcome_that_names_no_worker() {
     let first = *picked.targets.first().expect("a target");
     let worker = Arc::clone(&list[first.position as usize]);
     let now = Instant::now();
-    let placement =
-        crate::tracking::Placement::taken(engine.loaded(), decided, later, now, 0, worker, None);
+    let placement = crate::tracking::Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        None,
+        |_| Default::default(),
+        |_| (),
+    );
     let mut placement = placement.expect("a placement");
     let measured = Outcome {
         tokens_out: 34,

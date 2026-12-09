@@ -42,6 +42,12 @@ const HF_TOKEN_ENV: &str = "HF_TOKEN";
 /// the bound.
 const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Ceiling on one Hub object fetch of this crate (`config.json` or a
+/// processor config), held against the size the metadata request announces
+/// before the file's own request: a file announced above it is a failed
+/// fetch, neither downloaded nor cached. Each such file is JSON, far below it.
+const MAX_HUB_FILE_BYTES: usize = 64 << 20;
+
 /// Resolve a model source to a local directory containing `config.json`.
 ///
 /// If the source is already a local directory with `config.json`, returns it as-is.
@@ -181,22 +187,46 @@ impl HubRepo {
     /// of another length than the metadata request announced is a failed
     /// fetch, nothing written: a close-delimited answer cut short reads as a
     /// complete body, and cached under the file's etag it would be served as
-    /// the file from then on.
+    /// the file from then on. A file the metadata request announces above
+    /// [`MAX_HUB_FILE_BYTES`] is a failed fetch before the body's GET, and the
+    /// body is read no further than one byte past the announced size: a
+    /// longer body fails there, with no more of it held.
     async fn fetch(&self, filename: &str) -> Result<PathBuf, ApiError> {
         if let Some(path) = self.cache.get(filename) {
             return Ok(path);
         }
         let url = self.repo.url(filename);
         let metadata = self.api.metadata(&url).await?;
-        let body = self
+        if metadata.size() > MAX_HUB_FILE_BYTES {
+            return Err(io::Error::other(format!(
+                "{filename}: the Hub announced {} bytes, above the {MAX_HUB_FILE_BYTES} \
+                 bytes of the ceiling",
+                metadata.size()
+            ))
+            .into());
+        }
+        let mut response = self
             .api
             .client()
             .get(&url)
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .error_for_status()?;
+        let limit = metadata.size() + 1;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            body.extend_from_slice(&chunk[..chunk.len().min(limit - body.len())]);
+            if body.len() == limit {
+                break;
+            }
+        }
+        if body.len() > metadata.size() {
+            return Err(io::Error::other(format!(
+                "{filename}: the Hub sent more than the {} bytes it announced",
+                metadata.size()
+            ))
+            .into());
+        }
         if body.len() != metadata.size() {
             return Err(io::Error::other(format!(
                 "{filename}: the Hub sent {} of {} bytes",
@@ -277,12 +307,15 @@ fn relative_path(target: &Path, from: &Path) -> PathBuf {
 }
 
 /// A file of a checkpoint the Hub failed to serve: no answer, a 5xx, a 429, a
-/// transport failure; never its 404, the answer that the checkpoint does not
-/// ship the file, nor a 401/403, a checkpoint this caller cannot read (see
-/// `is_refused`). The message names the model, the file and the cause (the Hub's
-/// answer or the transport failure, the file's URL included) for the log; a
-/// client is told only that the model's configuration could not be fetched,
-/// since the fault is on the Hub's side and the next resolution asks again.
+/// transport failure, a size announced above `MAX_HUB_FILE_BYTES` or a body of
+/// another length than announced; never its 404, the answer that the
+/// checkpoint does not ship the file, nor a 401/403, a checkpoint this caller
+/// cannot read (see `is_refused`). The message names the model, the file and
+/// the cause (the Hub's answer or the transport failure, the file's URL
+/// included) for the log; a client is told only that the model's
+/// configuration could not be fetched. Nothing of a failed fetch is kept, so
+/// the next resolution asks again: a passing fault may clear by then, while a
+/// file announced above the ceiling is refused the same way.
 #[derive(Debug)]
 pub struct HubFetchError {
     /// The checkpoint, as the source named it.
@@ -444,7 +477,9 @@ mod tests {
 
     #[cfg(unix)]
     use super::relative_path;
-    use super::{describe, is_absent, is_refused, resolve_within, HubFetchError};
+    use super::{
+        describe, is_absent, is_refused, resolve_within, HubFetchError, MAX_HUB_FILE_BYTES,
+    };
 
     /// The error `repo.get` returns when the Hub answers `status` to the
     /// file's request (hf-hub runs `error_for_status` on the answer).
@@ -586,7 +621,7 @@ mod tests {
     }
 
     /// The commit and etag the stub Hub names, and the length it announces
-    /// for the file (never sent whole).
+    /// for the file (never sent whole) where a case names no other.
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const ETAG: &str = "etag-of-the-withheld-file";
     const ANNOUNCED_LEN: usize = 42;
@@ -601,13 +636,16 @@ mod tests {
         /// announced bytes, then closed: what the client reads as a complete
         /// body.
         Cut,
+        /// A close-delimited answer twice the announced bytes long, then
+        /// nothing: the connection stays open until the client closes it.
+        Long,
     }
 
     /// A Hub on loopback that answers a file's metadata request (`Range:
-    /// bytes=0-0`) with the commit, etag and content range the client reads,
-    /// and the file's own request as `body` says; it records the file's
-    /// request arriving and, for a withheld body, the client closing the
-    /// connection.
+    /// bytes=0-0`) with the commit, etag and content range the client reads
+    /// (the file `announced` long), and the file's own request as `body`
+    /// says; it records the file's request arriving and, for a withheld body,
+    /// the client closing the connection.
     struct StubHub {
         endpoint: String,
         /// The file's request arrived.
@@ -617,7 +655,7 @@ mod tests {
     }
 
     impl StubHub {
-        fn start(body: Body) -> Self {
+        fn start(body: Body, announced: usize) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
             let requested = Arc::new(AtomicBool::new(false));
@@ -626,7 +664,7 @@ mod tests {
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let (requested, closed) = flags.clone();
-                    thread::spawn(move || answer(stream, body, &requested, &closed));
+                    thread::spawn(move || answer(stream, body, announced, &requested, &closed));
                 }
             });
             Self {
@@ -638,12 +676,18 @@ mod tests {
     }
 
     /// One connection's answer: the metadata, or the file's `body`.
-    fn answer(mut stream: TcpStream, body: Body, requested: &AtomicBool, closed: &AtomicBool) {
+    fn answer(
+        mut stream: TcpStream,
+        body: Body,
+        announced: usize,
+        requested: &AtomicBool,
+        closed: &AtomicBool,
+    ) {
         let head = request_head(&mut stream);
         if head.contains("bytes=0-0\r\n") {
             let answer = format!(
                 "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {COMMIT}\r\netag: \"{ETAG}\"\r\n\
-                 content-range: bytes 0-0/{ANNOUNCED_LEN}\r\ncontent-length: 1\r\n\
+                 content-range: bytes 0-0/{announced}\r\ncontent-length: 1\r\n\
                  connection: close\r\n\r\n{{"
             );
             let _ = stream.write_all(answer.as_bytes());
@@ -652,7 +696,7 @@ mod tests {
         requested.store(true, Ordering::SeqCst);
         match body {
             Body::Withheld => {
-                let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {ANNOUNCED_LEN}\r\n\r\n");
+                let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {announced}\r\n\r\n");
                 let _ = stream.write_all(answer.as_bytes());
                 let mut buf = [0u8; 256];
                 while matches!(stream.read(&mut buf), Ok(read) if read > 0) {}
@@ -660,7 +704,13 @@ mod tests {
             }
             Body::Cut => {
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
-                let _ = stream.write_all(&[b'{'; ANNOUNCED_LEN / 4]);
+                let _ = stream.write_all(&vec![b'{'; announced / 4]);
+            }
+            Body::Long => {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(&vec![b'{'; announced * 2]);
+                let mut buf = [0u8; 256];
+                while matches!(stream.read(&mut buf), Ok(read) if read > 0) {}
             }
         }
     }
@@ -742,7 +792,7 @@ mod tests {
     /// one such task per fetch that ran out of its bound.)
     #[tokio::test]
     async fn a_fetch_whose_body_the_hub_withholds_ends_at_its_bound_with_nothing_behind() {
-        let hub = StubHub::start(Body::Withheld);
+        let hub = StubHub::start(Body::Withheld, ANNOUNCED_LEN);
         let home = tempfile::tempdir().expect("a cache directory");
         let _env = HubEnv::set(home.path(), &hub.endpoint);
         let metrics = tokio::runtime::Handle::current().metrics();
@@ -792,7 +842,7 @@ mod tests {
     /// cache serving the cut file as `config.json` from then on.
     #[tokio::test]
     async fn a_body_cut_short_of_the_announced_size_is_not_cached() {
-        let hub = StubHub::start(Body::Cut);
+        let hub = StubHub::start(Body::Cut, ANNOUNCED_LEN);
         let home = tempfile::tempdir().expect("a cache directory");
         let _env = HubEnv::set(home.path(), &hub.endpoint);
 
@@ -807,6 +857,65 @@ mod tests {
             "the error names the file and the sizes: {message}"
         );
         let repo = home.path().join("hub/models--cell--cut");
+        assert!(
+            !repo.join("blobs").exists() && !repo.join("snapshots").exists(),
+            "nothing of the file is in the cache"
+        );
+    }
+
+    /// A Hub whose answer to the file's request runs past the size its
+    /// metadata announced, its connection then held open, is a failed fetch
+    /// once the body passes that size: the read goes no further, so the fetch
+    /// ends with the error naming the size rather than at its bound, and
+    /// nothing of the file is in the cache.
+    #[tokio::test]
+    async fn a_body_longer_than_announced_fails_past_the_announced_size() {
+        let hub = StubHub::start(Body::Long, ANNOUNCED_LEN);
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &hub.endpoint);
+
+        let failed = resolve_within("cell/long", Duration::from_secs(30))
+            .await
+            .expect_err("a longer body is not the file");
+        let message = format!("{failed:#}");
+        assert!(HubFetchError::is(&failed), "{message}");
+        assert!(
+            message.contains("config.json")
+                && message.contains("the Hub sent more than the 42 bytes it announced"),
+            "the error names the file and the announced size: {message}"
+        );
+        let repo = home.path().join("hub/models--cell--long");
+        assert!(
+            !repo.join("blobs").exists() && !repo.join("snapshots").exists(),
+            "nothing of the file is in the cache"
+        );
+    }
+
+    /// A file the metadata request announces above the ceiling is a failed
+    /// fetch before its own request: the Hub never has the file's request,
+    /// and nothing of the file is in the cache.
+    #[tokio::test]
+    async fn a_file_announced_above_the_ceiling_is_refused_before_its_request() {
+        let announced = MAX_HUB_FILE_BYTES + 1;
+        let hub = StubHub::start(Body::Withheld, announced);
+        let home = tempfile::tempdir().expect("a cache directory");
+        let _env = HubEnv::set(home.path(), &hub.endpoint);
+
+        let failed = resolve_within("cell/oversized", Duration::from_secs(2))
+            .await
+            .expect_err("a file above the ceiling is not fetched");
+        let message = format!("{failed:#}");
+        assert!(
+            !hub.requested.load(Ordering::SeqCst),
+            "the Hub never had the file's request: {message}"
+        );
+        assert!(HubFetchError::is(&failed), "{message}");
+        assert!(
+            message.contains("config.json")
+                && message.contains(&format!("the Hub announced {announced} bytes")),
+            "the error names the file and the announced size: {message}"
+        );
+        let repo = home.path().join("hub/models--cell--oversized");
         assert!(
             !repo.join("blobs").exists() && !repo.join("snapshots").exists(),
             "nothing of the file is in the cache"

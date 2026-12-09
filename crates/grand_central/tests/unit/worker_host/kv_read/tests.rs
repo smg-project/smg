@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use smg_worker::{
     identity::basic::Worker, kv_events::port::BatchOutcome, registry::WorkerRegistry,
     test_support::ready_worker,
@@ -23,12 +25,13 @@ const C: &str = "http://c:8000";
 /// The instant every request of a case is decided at, in microseconds.
 const NOW: u64 = 10_000_000;
 
-/// A store, the holder of its worker objects with the tables it was
-/// handed, and the indexes lent of both.
+/// A store, the holder of its worker objects with the tables and the
+/// trees it was handed, and the indexes lent of the three.
 struct Bed {
     store: MemoryStore,
     objects: Arc<Objects<Members>>,
     tables: Arc<KvTables>,
+    trees: Arc<SentTrees>,
     indexes: EventIndexes<Members>,
 }
 
@@ -36,12 +39,17 @@ impl Bed {
     fn new() -> Self {
         let tables = Arc::new(KvTables::default());
         let registry = Arc::new(WorkerRegistry::<Members>::new());
-        let objects = Arc::new(Objects::new(registry).with_kv_tables(Arc::clone(&tables)));
-        let indexes = EventIndexes::new(Arc::clone(&tables), &objects);
+        let trees = Arc::new(SentTrees::default());
+        let objects = Objects::new(registry)
+            .with_kv_tables(Arc::clone(&tables))
+            .with_sent_trees(Arc::clone(&trees));
+        let objects = Arc::new(objects);
+        let indexes = EventIndexes::new(Arc::clone(&tables), &objects, Arc::clone(&trees));
         Self {
             store: MemoryStore::new(),
             objects,
             tables,
+            trees,
             indexes,
         }
     }
@@ -67,7 +75,7 @@ impl Bed {
 
     /// The row `id` leaves, and the holder is told.
     fn leaves(&self, id: WorkerId) {
-        let row = self.store.row(id).expect("the row stands");
+        let row = self.objects.read_row(id).expect("the row stands");
         let removed = self.objects.remove(&self.store, id, row.revision);
         assert!(removed.is_some());
     }
@@ -88,7 +96,8 @@ impl Bed {
     /// a controller lends them to its engines.
     fn list(&self) -> List {
         let affinity = Affinity::default();
-        let indexes = EventIndexes::new(Arc::clone(&self.tables), &self.objects);
+        let (tables, trees) = (Arc::clone(&self.tables), Arc::clone(&self.trees));
+        let indexes = EventIndexes::new(tables, &self.objects, trees);
         affinity.set_indexes(Arc::new(indexes));
         let mut document = PolicySpec::preset("cache_aware").expect("the preset");
         document.generation = 1;
@@ -144,6 +153,7 @@ impl List {
                     emptied_by: "a case",
                     retry_after_secs: 0,
                     wait_allowed: false,
+                    amount: None,
                     side: None,
                     trace: Trace::default(),
                 })
@@ -319,4 +329,53 @@ fn the_block_size_is_the_tables_of_record() {
     bed.tables.set_block_size(MODEL, 16);
     assert_eq!(bed.indexes.block_size(MODEL), Some(16));
     assert_eq!(bed.indexes.block_size(OTHER), None);
+}
+
+/// A single request's phase is lent the model's tree of sent prefixes, the
+/// same tree at every ask, and another model another. A side's phase is
+/// lent none: a pair's side reads its column. No phase is lent a string
+/// tree: a controller holds no text of a prompt.
+#[test]
+fn a_single_requests_phase_is_lent_the_models_tree_and_a_side_none() {
+    let bed = Bed::new();
+    let lent = bed.indexes.token_tree(MODEL, Phase::Single);
+    let lent = lent.expect("a single request's tree");
+    assert_eq!(lent.page_size(), 2, "a block hash is a page");
+    let again = bed.indexes.token_tree(MODEL, Phase::Single);
+    assert!(Arc::ptr_eq(&lent, &again.expect("the same tree")));
+    assert!(Arc::ptr_eq(&lent, &bed.trees.token_tree(MODEL)));
+    let other = bed.indexes.token_tree(OTHER, Phase::Single);
+    assert!(!Arc::ptr_eq(&lent, &other.expect("another model's tree")));
+    for phase in [Phase::Prefill, Phase::Decode, Phase::Encode, Phase::Single] {
+        let side = phase != Phase::Single;
+        assert_eq!(bed.indexes.token_tree(MODEL, phase).is_none(), side);
+        assert!(bed.indexes.string_tree(MODEL, phase).is_none());
+    }
+}
+
+/// A row that leaves is told to the trees by its object's address, in the
+/// holder's turn, and the next pass takes it out of every model's tree.
+/// The row that stays keeps its entries.
+#[test]
+fn a_row_that_leaves_is_taken_out_of_the_trees_at_their_next_pass() {
+    let bed = Bed::new();
+    let (a, _b) = (bed.row(A, MODEL), bed.row(B, MODEL));
+    let trees = [MODEL, OTHER].map(|model| bed.trees.token_tree(model));
+    for tree in &trees {
+        tree.insert_tokens(&[1, 2, 3, 4], A);
+        tree.insert_tokens(&[1, 2, 5, 6], B);
+    }
+    let spec = AppliedSpec::unbound();
+    let now = Instant::now();
+    assert!(bed.trees.due(&spec, now).is_none(), "nobody left yet");
+    bed.leaves(a);
+    let sizes = |worker: &str| {
+        trees
+            .clone()
+            .map(|tree| tree.tenant_token_size(&worker.into()))
+    };
+    assert_eq!(sizes(A), [4, 4], "the turn walks no tree");
+    bed.trees.due(&spec, now).expect("a worker left").run();
+    assert_eq!((sizes(A), sizes(B)), ([0, 0], [4, 4]));
+    assert!(bed.trees.due(&spec, now).is_none(), "told once");
 }

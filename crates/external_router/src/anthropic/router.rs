@@ -46,16 +46,11 @@ impl AnthropicRouter {
         let router_ctx = RouterContext {
             mcp_orchestrator: ctx.mcp_orchestrator("Anthropic")?,
             mcp_format_registry: ctx.mcp_formats.clone(),
-            http_client: ctx.client.clone(),
             workers: ctx.workers.clone(),
             request_timeout: ctx.request_timeout,
         };
 
         Ok(Self { router_ctx })
-    }
-
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.router_ctx.http_client
     }
 }
 

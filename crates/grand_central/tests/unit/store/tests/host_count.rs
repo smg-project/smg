@@ -381,7 +381,6 @@ fn a_workers_new_life_books_the_count_its_host_keeps_for_the_new_row() {
     }
 
     let new = store.upsert(facts("http://a:1", 2)).id();
-    store.publish_now();
     assert_ne!(old, new);
     let kept_new = host.counts(new);
     assert_eq!(leases.issue(booking(gateway, 3, new, now)), Ok(()));
@@ -428,7 +427,6 @@ fn a_followed_leaving_leaves_the_leases_on_the_count_they_booked() {
         change.id()
     };
     let (removed, replaced) = (join(facts("http://a:1", 1)), join(facts("http://b:1", 1)));
-    follower.publish_now();
     let (kept_removed, kept_replaced) = (host.counts(removed), host.counts(replaced));
     let leases: &MemoryStore = &follower;
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -704,7 +702,7 @@ fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
     record.lease.booked = p;
     record.lease.session = KEY;
     decode.session = KEY;
-    let lease = store.issue_decided_pair(record, decode, |_| ());
+    let lease = store.issue_decided_pair(record, decode, (false, 0), |_| ());
     let lease = lease.expect(minted).id;
     assert_eq!(read(), [(2, 2), (2, 2), (1, 1)], "a pair's filing");
     assert!(leases.dispatched(gateway, lease, on(Side::Decode, 1), now));

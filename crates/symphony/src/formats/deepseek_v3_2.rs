@@ -26,9 +26,8 @@
 //! `<｜end▁of▁sentence｜>` after a tool result as one and start the output in the thought).
 //! DeepSeek-V3.2-Speciale ships the identical encoder; DeepSeek-V3.2-Exp, before it, ships a chat
 //! template in the V3.1 spelling, but the engine renders its architecture through this encoder
-//! and bellwether records it so, and its group reads here too. The gateway's older `deepseek32`
-//! parser reads this format, and the alias takes a deployment that names it to this table. The
-//! table stands on the turns the encoder renders, each read as the encoder's own parser reads it
+//! and bellwether records it so, and its group reads here too.
+//! The table stands on the turns the encoder renders, each read as the encoder's own parser reads it
 //! in the tests below, and on the probes; the recorded sets replay from the fixture pin as
 //! bellwether records them.
 //!

@@ -4,7 +4,12 @@
 //! lengths of the pieces a grammar repeats (a value in each list that holds it, a call in each
 //! place one is written) are added up, not copied.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{hash_map::Entry, HashMap},
+    rc::Rc,
+    sync::Arc,
+};
 
 use serde_json::{json, Map, Value};
 
@@ -38,7 +43,20 @@ impl Json<'_> {
             Self::Any(kind) => kind.any_schema(),
         }
     }
+
+    /// What tells the value apart from the others of its tool: the schema it is typed under and
+    /// its type, the constant, or the type of any value.
+    fn source(self) -> (*const (), Option<Kind>) {
+        match self {
+            Self::Schema(schema, kind) => (std::ptr::from_ref(schema).cast(), Some(kind)),
+            Self::Literal(value) => (std::ptr::from_ref(value).cast(), None),
+            Self::Any(kind) => (std::ptr::null(), Some(kind)),
+        }
+    }
 }
+
+/// A value of a call: its tool's schema, and [`Json::source`].
+type ValueKey = (*const Value, (*const (), Option<Kind>));
 
 /// What an output grammar is built into, node by node.
 pub(super) trait Build {
@@ -177,8 +195,31 @@ struct Definitions {
 }
 
 enum Group {
-    Named(Vec<(String, Part)>),
+    /// The definitions in the group's order, and their places in the order of their names, so a
+    /// reference finds its definition by a binary search rather than by reading the others.
+    Named(Vec<(String, Part)>, Box<[usize]>),
     Whole(Part),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The names this thread read to find the definitions references name: the count a unit
+    /// test reads, with the harness running each test on a thread of its own.
+    static NAMES_READ: Cell<usize> = const { Cell::new(0) };
+    /// The values whose schema a [`Length`] measured on this thread.
+    static VALUES_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The names this thread read so far to find a definition.
+#[cfg(test)]
+pub(super) fn names_read() -> usize {
+    NAMES_READ.with(Cell::get)
+}
+
+/// The values whose schema this thread measured so far.
+#[cfg(test)]
+pub(super) fn values_measured() -> usize {
+    VALUES_MEASURED.with(Cell::get)
 }
 
 impl Definitions {
@@ -188,12 +229,15 @@ impl Definitions {
             .enumerate()
             .filter_map(|(at, key)| {
                 let group = match root.as_object()?.get(*key)? {
-                    Value::Object(named) => Group::Named(
-                        named
+                    Value::Object(named) => {
+                        let named: Vec<(String, Part)> = named
                             .iter()
                             .map(|(name, schema)| (name.clone(), Part::of(schema.clone())))
-                            .collect(),
-                    ),
+                            .collect();
+                        let mut by_name: Box<[usize]> = (0..named.len()).collect();
+                        by_name.sort_unstable_by(|&a, &b| named[a].0.cmp(&named[b].0));
+                        Group::Named(named, by_name)
+                    }
                     whole => Group::Whole(Part::of(whole.clone())),
                 };
                 Some((at, group))
@@ -209,7 +253,7 @@ impl Definitions {
             .groups
             .iter()
             .map(|(_, group)| match group {
-                Group::Named(named) => vec![false; named.len()],
+                Group::Named(named, _) => vec![false; named.len()],
                 Group::Whole(_) => Vec::new(),
             })
             .collect();
@@ -220,11 +264,19 @@ impl Definitions {
                 break;
             }
             for ((group_at, group), seen) in self.groups.iter().zip(&mut seen) {
-                let Group::Named(named) = group else { continue };
+                let Group::Named(named, by_name) = group else {
+                    continue;
+                };
                 if group_at != at {
                     continue;
                 }
-                if let Some(index) = named.iter().position(|(known, _)| known == name) {
+                let found = by_name.binary_search_by(|&index| {
+                    #[cfg(test)]
+                    NAMES_READ.with(|read| read.set(read.get() + 1));
+                    named[index].0.cmp(name)
+                });
+                if let Ok(found) = found {
+                    let index = by_name[found];
                     if !seen[index] {
                         seen[index] = true;
                         any |= named[index].1.refs.any;
@@ -270,8 +322,8 @@ impl<'a> Document<'a> {
             .filter_map(|((at, group), reached)| {
                 let carried = match group {
                     Group::Whole(part) => Carried::Whole(part),
-                    Group::Named(_) if reached.is_empty() => return None,
-                    Group::Named(named) => {
+                    Group::Named(..) if reached.is_empty() => return None,
+                    Group::Named(named, _) => {
                         Carried::Named(reached.iter().map(|&index| &named[index]).collect())
                     }
                 };
@@ -380,10 +432,17 @@ impl Build for Tree {
 
 /// The length of the text each node is written as. The fixed pieces are worked out once, each
 /// the length of a node around placeholders less the placeholders'; a value's schema and each
-/// tool's definitions are measured once, and every copy of them is a sum.
+/// tool's definitions are measured once, and every copy of them is a sum. So is a value with the
+/// definitions it carries.
 pub(super) struct Length {
     pieces: Pieces,
     parts: Parts,
+    /// The length of each value's schema with the definitions it carries.
+    documents: RefCell<HashMap<ValueKey, usize>>,
+    /// The sum of `documents`.
+    measured: Cell<usize>,
+    /// The sum of `documents` past which no value is measured ([`Length::up_to`]).
+    stop: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -400,7 +459,17 @@ struct Pieces {
 }
 
 impl Length {
+    /// A measure of the whole length.
     pub(super) fn new() -> Self {
+        Self::up_to(usize::MAX)
+    }
+
+    /// A measure that reads the whole length where it is at most `stop`, and a length past
+    /// `stop`, not always the whole, where the whole is past it: once the values measured pass
+    /// `stop`, the values left are not measured and each is taken as `usize::MAX` long. Each value
+    /// measured stands in the grammar at least once, so the grammar is then past `stop` whatever
+    /// the rest would measure.
+    pub(super) fn up_to(stop: usize) -> Self {
         let empty = Grammar::ConstString(String::new());
         let empty_len = json_len(&empty);
         let wrapped = |grammar: Grammar| json_len(&grammar) - empty_len;
@@ -432,6 +501,9 @@ impl Length {
         Self {
             pieces,
             parts: Parts::default(),
+            documents: RefCell::default(),
+            measured: Cell::default(),
+            stop,
         }
     }
 
@@ -502,8 +574,20 @@ impl Build for Length {
     }
 
     fn value(&self, json: Json<'_>, root: Root<'_>, excludes: &[String]) -> usize {
-        let own = self.parts.own(json);
-        let definitions = self.parts.definitions(root);
-        self.json_schema(Document::of(&own, &definitions).len(), excludes)
+        let key = (std::ptr::from_ref(root.0), json.source());
+        let document = match self.documents.borrow_mut().entry(key) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(_) if self.measured.get() > self.stop => usize::MAX,
+            Entry::Vacant(place) => {
+                #[cfg(test)]
+                VALUES_MEASURED.with(|measured| measured.set(measured.get() + 1));
+                let own = self.parts.own(json);
+                let definitions = self.parts.definitions(root);
+                let len = Document::of(&own, &definitions).len();
+                self.measured.set(self.measured.get().saturating_add(len));
+                *place.insert(len)
+            }
+        };
+        self.json_schema(document, excludes)
     }
 }

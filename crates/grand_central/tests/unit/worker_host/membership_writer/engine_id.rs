@@ -69,8 +69,8 @@ fn engine_reports(store: &MemoryStore, objects: &Objects<Members>, id: &str) {
 }
 
 /// The id the row under [`URL`] holds, and the one in force on its object.
-fn ids(store: &MemoryStore, objects: &Objects<Members>) -> (Option<String>, Option<String>) {
-    let row = store.by_key(URL).expect("the row");
+fn ids(_store: &MemoryStore, objects: &Objects<Members>) -> (Option<String>, Option<String>) {
+    let row = objects.read_row_under(URL).expect("the row");
     let on_the_row = row.facts.labels.get(LABEL).cloned();
     (on_the_row, object(objects).kv_engine_id())
 }
@@ -106,7 +106,7 @@ fn a_registration_stated_again_silent_of_the_engine_id_writes_nothing() {
     engine_reports(&store, &objects, "engine-1");
     assert_eq!(ids(&store, &objects), both("engine-1"));
 
-    let row = store.by_key(URL).expect("the row");
+    let row = objects.read_row_under(URL).expect("the row");
     let standing = object(&objects);
     let mut events = objects.registry().subscribe_events();
     let epoch = store.epoch();
@@ -114,7 +114,11 @@ fn a_registration_stated_again_silent_of_the_engine_id_writes_nothing() {
         registers(&door, &gold),
         Ok(MembershipWriteOutcome::Unmoved(id))
     );
-    assert_eq!(store.by_key(URL), Some(row), "the row keeps its revision");
+    assert_eq!(
+        objects.read_row_under(URL),
+        Some(row),
+        "the row keeps its revision"
+    );
     assert_eq!(store.epoch(), epoch, "the store tells no event");
     assert!(
         Arc::ptr_eq(&object(&objects), &standing),
@@ -140,7 +144,7 @@ fn a_registration_in_place_silent_of_the_engine_id_keeps_the_rows() {
         registers(&door, &silver),
         Ok(MembershipWriteOutcome::InPlace(id))
     );
-    let row = store.by_key(URL).expect("the row");
+    let row = objects.read_row_under(URL).expect("the row");
     let tier = row.facts.labels.get("tier").map(String::as_str);
     assert_eq!(tier, Some("silver"));
     assert_eq!(ids(&store, &objects), both("engine-1"));
@@ -158,9 +162,38 @@ fn a_registration_in_place_silent_of_the_engine_id_keeps_the_rows() {
         registers(&door, &full),
         Ok(MembershipWriteOutcome::InPlace(id))
     );
-    let row = store.by_key(URL).expect("the row");
+    let row = objects.read_row_under(URL).expect("the row");
     assert_eq!(row.facts.labels, full.labels);
     assert_eq!(ids(&store, &objects), (None, None));
+}
+
+/// A registration in place that is silent of the engine's id leaves a row
+/// that states the id in force. So the object laid of it shares the
+/// standing object's state: a re-read still owed stays owed, and what a
+/// probe of the standing object reads behind the lay reaches it.
+#[test]
+fn a_registration_in_place_silent_of_the_engine_id_shares_its_objects_state() {
+    let (store, objects, door) = held();
+    let id = store_id(registers(&door, &labelled(&[("tier", "gold")])));
+    engine_reports(&store, &objects, "engine-1");
+    let stood = object(&objects);
+    stood.set_kv_engine_id_confirmed(false);
+
+    let silver = labelled(&[("tier", "silver")]);
+    assert_eq!(
+        registers(&door, &silver),
+        Ok(MembershipWriteOutcome::InPlace(id))
+    );
+    assert!(!object(&objects).kv_engine_id_confirmed(), "still owed");
+    let read = Some("engine-2".to_owned());
+    let epoch = store.epoch();
+    assert!(stood.refresh_kv_engine_id(read), "where it stood");
+    assert_eq!(store.epoch(), epoch, "a read writes no row");
+    assert_eq!(
+        ids(&store, &objects),
+        both("engine-2"),
+        "the row, the object"
+    );
 }
 
 /// A registration that states the label is of record: another value is
@@ -225,9 +258,9 @@ fn a_found_rows_pass_whose_read_gives_no_engine_id_keeps_the_rows() {
     assert_eq!(pass(Some("engine-1")), MembershipWriteOutcome::Unmoved(id));
 
     // A pass whose read gives none.
-    let row = store.by_key(URL).expect("the row");
+    let row = objects.read_row_under(URL).expect("the row");
     assert_eq!(pass(None), MembershipWriteOutcome::Unmoved(id));
-    assert_eq!(store.by_key(URL), Some(row));
+    assert_eq!(objects.read_row_under(URL), Some(row));
     assert_eq!(ids(&store, &objects), both("engine-1"));
 }
 
@@ -251,7 +284,7 @@ fn a_registration_that_starts_another_life_takes_its_own_labels_whole() {
         panic!("another life, not {wrote:?}");
     };
     assert_eq!(left, old);
-    let row = store.by_key(URL).expect("the next life's row");
+    let row = objects.read_row_under(URL).expect("the next life's row");
     assert_eq!(row.id, new);
     assert_eq!(row.facts.labels, next.labels);
     assert_eq!(ids(&store, &objects), (None, None));

@@ -33,6 +33,76 @@ fn a_profile_whose_ring_scorers_name_two_head_rules_states_none() {
     assert_eq!(depth_of([256, 128]), None);
 }
 
+/// The engine says once, where it is built, whether a single binding names
+/// a shadow profile that reads a ring. A shadow's run asks that word ahead
+/// of its binding's lookup. Under a document whose word is no, the lookup
+/// answers no place for every binding: the run skips nothing it would be
+/// told. Under one whose word is yes each binding answers for itself: the
+/// shadow that reads a ring beside a live profile that reads none, over
+/// rows that take a place.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_engine_says_whether_a_single_binding_names_a_shadow_on_a_ring() {
+    use crate::policies::consistent_hashing::ConsistentHash;
+
+    let ring = || Profile {
+        name: "ring".into(),
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None)),
+            weight: 1.0,
+        }],
+        ..least_requests_profile()
+    };
+    // Two profiles that read no ring, then two that read one.
+    let engine_of = |bindings: Vec<Binding>| {
+        let profiles = vec![
+            least_requests_profile(),
+            least_requests_profile(),
+            ring(),
+            ring(),
+        ];
+        Engine::new(profiles, bindings, 1, Needs::default())
+    };
+    let shadowed = |profile: u16, shadow: u16| Binding {
+        profile,
+        shadow: Some(shadow),
+        ..single_binding()
+    };
+    let pool = [candidate(0, 0), candidate(1, 0)];
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+
+    let none = engine_of(vec![single_binding()]);
+    assert!(!none.names_a_shadow_on_a_ring());
+    assert_eq!(none.shadow_ring_profile(0, &facts, &pool), None);
+    let plain = engine_of(vec![shadowed(0, 1)]);
+    assert!(!plain.names_a_shadow_on_a_ring());
+    assert_eq!(plain.shadow_ring_profile(0, &facts, &pool), None);
+
+    let own = engine_of(vec![shadowed(0, 2)]);
+    assert!(own.names_a_shadow_on_a_ring());
+    assert_eq!(own.shadow_ring_profile(0, &facts, &pool), Some(2));
+    assert_eq!(own.shadow_ring_profile(0, &facts, &[]), None);
+
+    // Beside a live profile that reads the ring the shadow reads its place.
+    let beside = engine_of(vec![shadowed(2, 3)]);
+    assert!(beside.names_a_shadow_on_a_ring());
+    assert_eq!(beside.shadow_ring_profile(0, &facts, &pool), None);
+
+    // One such binding turns the word for its document, and each binding
+    // still answers for itself.
+    let other = Binding {
+        model: "other".into(),
+        ..shadowed(0, 2)
+    };
+    let mixed = engine_of(vec![other, shadowed(0, 1)]);
+    assert!(mixed.names_a_shadow_on_a_ring());
+    assert_eq!(mixed.shadow_ring_profile(0, &facts, &pool), Some(2));
+    assert_eq!(mixed.shadow_ring_profile(1, &facts, &pool), None);
+}
+
 #[test]
 fn the_pick_orders_targets_best_first_and_names_the_survivors() {
     let engine = engine();

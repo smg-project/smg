@@ -32,7 +32,7 @@
 
 use std::{cell::Cell, time::Instant};
 
-use super::{InProcess, Loaded, PoolMembers};
+use super::{with_shadow::Beside, InProcess, Loaded, PoolMembers};
 use crate::engine::{
     decision::Decision,
     decision_engine::{AlonePick, DecideOutcome, Request, RequestMaker},
@@ -90,6 +90,11 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
 /// states ([`found_by`]). It is read where it was written, by reference.
 /// Under a document that keeps no sample the pass runs this one test of
 /// the step.
+///
+/// `beside` is what the decision left beside itself, as the pass holds it
+/// ([`Beside`]): the shadow's word is read of it behind the test, out of
+/// line. Read in the pass, it cost every decision that is issued a lease
+/// one instruction, counted with Callgrind.
 #[inline(always)]
 pub(super) fn whole(
     own: Loaded<'_, '_>,
@@ -97,10 +102,10 @@ pub(super) fn whole(
     request: &Request<'_>,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
-    shadow: Option<Shadowed>,
+    beside: Option<Beside>,
 ) {
     if own.document.samples {
-        made_and_counted(own, maker, request, at, written, shadow);
+        made_and_counted(own, maker, request, at, written, beside);
     }
 }
 
@@ -114,12 +119,13 @@ fn made_and_counted(
     request: &Request<'_>,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
-    shadow: Option<Shadowed>,
+    beside: Option<Beside>,
 ) {
     // The binding the decision ran under: the one the request resolves to.
     let facts = &request.facts;
     let id = found_by(maker, request.id);
     let binding = |engine: &Engine| engine.binding_position_of(facts, facts.phase);
+    let shadow = beside.and_then(Beside::shadow);
     counted(own, id, binding, at, written, shadow);
 }
 

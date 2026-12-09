@@ -40,7 +40,7 @@ fn reached(ring: &Lent, key: &str) -> Vec<u32> {
 /// missed no worker.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     named_by(engine, request, &call)
@@ -51,7 +51,7 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
 fn named_by(engine: &'static InProcess, request: &PlaceRequest<'_>, call: &Call) -> Vec<u32> {
     let made = Made::asked(engine.loaded(), request, call);
     let mut whole = None;
-    let decided = decide(engine.loaded(), &made, &mut whole);
+    let decided = decide(engine.loaded(), &made, made.plain(), &mut whole);
     assert!(matches!(decided, Ok((None, _))), "a whole decision");
     let (outcome, _) = whole.expect("the decision");
     let pick = outcome.decision.pick().expect("a pick");
@@ -198,7 +198,7 @@ fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
 
         let first = rows_read(|| assert_eq!(named(engine, &request, 0), five[..1], "{key}"));
         let behind = Call {
-            spent: 1,
+            spent: Cell::new(1),
             missed: vec![worker_id(at(0).as_ref())],
             ..Call::default()
         };
@@ -306,9 +306,11 @@ fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
 }
 
 /// The asks of a call none of whose decisions takes a target: three, and
-/// one more behind a first ask that was named one target alone and named
-/// one worker. Where the walk so named left its request to the whole
-/// decision, that decision named four, and the ask is one of the three.
+/// one more behind a first ask that was named one target alone and missed
+/// one worker. The word is taken back where that ask missed four: the walk
+/// so named left its request to the whole decision, which named four, and
+/// the ask is one of the three. An ask that was not so named is one of the
+/// three whatever it missed.
 #[test]
 fn a_first_ask_named_one_target_alone_is_none_of_the_calls_three() {
     fn miss<'a>(call: &mut Call, asks: &Cell<usize>) -> Result<Placement<'a>, Unplaced> {
@@ -326,7 +328,7 @@ fn a_first_ask_named_one_target_alone_is_none_of_the_calls_three() {
         asks.get()
     };
     assert_eq!(asks(false, 4), 3, "three asks of four");
-    assert_eq!(asks(false, 1), 3, "a whole decision that named one");
+    assert_eq!(asks(false, 1), 3, "not named alone, one worker missed");
     assert_eq!(asks(true, 1), 4, "one worker, and three asks behind it");
-    assert_eq!(asks(true, 4), 3, "the whole decision answered the walk");
+    assert_eq!(asks(true, 4), 3, "the whole decision named four");
 }

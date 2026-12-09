@@ -21,6 +21,7 @@ use super::{
 use crate::{
     admin::document::{etag, AdminDocument, Applied},
     config::types::RouterConfig,
+    tenant::is_header_tenant_key,
 };
 
 /// Outcome of [`RateLimitManager::reserve`] — bundles admission with the
@@ -255,7 +256,7 @@ fn header_keys_reachable(yaml: &RateLimitYaml, trusts_tenant_header: bool) -> Re
     match yaml.tenants.iter().find_map(|t| {
         t.tenant_key
             .as_deref()
-            .filter(|key| key.starts_with("header:"))
+            .filter(|key| is_header_tenant_key(key))
     }) {
         Some(tenant_key) => Err(format!(
             "tenant_rate_limit_config has tenant_key '{tenant_key}' but tenant_resolution.trust_tenant_header is not set -- this override can never match a real request"

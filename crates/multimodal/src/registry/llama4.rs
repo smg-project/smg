@@ -12,37 +12,43 @@ use crate::{
 pub(super) struct Llama4Spec;
 
 impl Llama4Spec {
-    fn patch_size(metadata: &ModelMetadata) -> u32 {
-        metadata
-            .config_u32(&["vision_config", "patch_size"])
-            .unwrap_or(14)
+    fn vision_u32(config: &Value, field: &str) -> Option<u32> {
+        config
+            .get("vision_config")
+            .and_then(|vision| vision.get(field))
+            .and_then(Value::as_u64)
+            .map(|value| value as u32)
     }
 
-    fn tile_size(metadata: &ModelMetadata) -> u32 {
-        metadata
-            .config_u32(&["vision_config", "image_size"])
+    fn patch_size(config: &Value) -> u32 {
+        Self::vision_u32(config, "patch_size").unwrap_or(14)
+    }
+
+    fn tile_size(config: &Value) -> u32 {
+        Self::vision_u32(config, "image_size")
             .filter(|v| *v > 0)
             .unwrap_or(336)
     }
 
-    fn pixel_shuffle_ratio(metadata: &ModelMetadata) -> f64 {
-        metadata
-            .config
+    fn pixel_shuffle_ratio(config: &Value) -> f64 {
+        config
             .get("vision_config")
             .and_then(|v| v.get("pixel_shuffle_ratio"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.5)
     }
 
-    fn tokens_per_tile(metadata: &ModelMetadata) -> usize {
-        let tile = Self::tile_size(metadata) as usize;
-        let patch = Self::patch_size(metadata) as usize;
+    /// The embedding positions one tile takes in the prompt: the one rule for
+    /// the expansion and for the feature count the processor reports.
+    fn tokens_per_tile(config: &Value) -> usize {
+        let tile = Self::tile_size(config) as usize;
+        let patch = Self::patch_size(config) as usize;
         if patch == 0 {
             return 0;
         }
         let patches = (tile / patch).pow(2);
         // Pixel shuffle reduces spatial dims by ratio, so token count by ratio^2
-        let ratio = Self::pixel_shuffle_ratio(metadata);
+        let ratio = Self::pixel_shuffle_ratio(config);
         let downsample = (1.0 / (ratio * ratio)).round().max(1.0) as usize;
         patches / downsample
     }
@@ -118,14 +124,15 @@ impl ModelProcessorSpec for Llama4Spec {
 
     fn vision_processor(
         &self,
-        _model_config: &Value,
+        model_config: &Value,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
             Modality::Image => {
                 let processor =
-                    Llama4VisionProcessor::from_preprocessor_config(preprocessor_config);
+                    Llama4VisionProcessor::from_preprocessor_config(preprocessor_config)
+                        .with_tokens_per_tile(Self::tokens_per_tile(model_config));
                 processor.validate().map_err(|error| {
                     ModelRegistryError::InvalidPreprocessorConfig {
                         spec: self.name(),
@@ -146,8 +153,8 @@ impl ModelProcessorSpec for Llama4Spec {
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let patch_token_id = self.placeholder_token_id(metadata)?;
         let placeholder = self.placeholder_token(metadata)?;
-        let tokens_per_tile = Self::tokens_per_tile(metadata);
-        let tile_size = Self::tile_size(metadata) as usize;
+        let tokens_per_tile = Self::tokens_per_tile(metadata.config);
+        let tile_size = Self::tile_size(metadata.config) as usize;
 
         // Structural token IDs matching HF _prompt_split_image format.
         let image_start_id = metadata.token_id("<|image_start|>")?;
@@ -305,5 +312,50 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("llama4 alias");
         assert_eq!(spec.name(), "llama4");
+    }
+
+    /// The feature count the processor reports for an image is the count of
+    /// embedding positions the expansion writes for it, at every pixel
+    /// shuffle ratio a model config sets: the encoder budget is held on the
+    /// first and the engine places the second.
+    #[test]
+    fn the_processors_feature_count_is_the_embedding_positions_of_the_expansion() {
+        let tokenizer = tokenizer();
+        for (ratio, per_tile) in [(None, 144), (Some(0.25), 36), (Some(1.0), 576)] {
+            let mut config = config();
+            if let Some(ratio) = ratio {
+                config["vision_config"]["pixel_shuffle_ratio"] = json!(ratio);
+            }
+            let metadata = ModelMetadata {
+                model_id: "custom-model",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let registry = ModelRegistry::new();
+            let spec = registry.lookup(&metadata).expect("llama4 spec");
+            let preprocessor_config =
+                crate::vision::PreProcessorConfig::from_value(json!({})).expect("config");
+            let processor = spec
+                .vision_processor(&config, &preprocessor_config, crate::types::Modality::Image)
+                .expect("the image processor");
+            // One tile; two by two tiles and the global one; one by three
+            // tiles and the global one.
+            for ((width, height), tiles) in [((300, 200), 1), ((672, 672), 5), ((1008, 336), 4)] {
+                let image = image::DynamicImage::new_rgb8(width, height);
+                let preprocessed = processor.preprocess(&[&image]).expect("preprocess");
+                let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
+                let positions = replacements[0]
+                    .tokens
+                    .iter()
+                    .filter(|&&token| token == 200092)
+                    .count();
+                assert_eq!(positions, tiles * per_tile, "{width}x{height} at {ratio:?}");
+                assert_eq!(preprocessed.feature_token_counts, [positions]);
+                assert_eq!(
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                    positions
+                );
+            }
+        }
     }
 }

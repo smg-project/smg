@@ -35,8 +35,8 @@ fn probe(handed: &Arc<Mutex<Vec<u32>>>) -> WeightedScorer {
     }
 }
 
-/// A rank that writes its levels and says nothing of them, as the affinity
-/// stages say nothing of the rows a host named.
+/// A rank that writes its levels and says nothing of them, as the warm-up
+/// slice says nothing of the rows a host named.
 #[derive(Debug)]
 struct Silent(Vec<f32>);
 
@@ -403,10 +403,11 @@ fn of_the_presets_cache_aware_alone_fronts_by_rank() {
     }
 }
 
-/// A lent tree's match names the request's rows, and both affinity stages
-/// say nothing of rows a host named: the first ask reads their words off
-/// their scores. One worker the match names is the one target. A caller
-/// that reads every target is named four, that worker first.
+/// A lent tree's match names the request's rows. The slice says nothing of
+/// rows a host named, and the first ask reads its word off its scores. The
+/// holders' stage says its one row. One worker the match names is the one
+/// target. A caller that reads every target is named four, that worker
+/// first.
 #[test]
 fn a_holder_a_trees_match_named_is_the_first_asks_one_target() {
     let engine = preset("cache_aware");
@@ -431,6 +432,77 @@ fn a_holder_a_trees_match_named_is_the_first_asks_one_target() {
         let four = positions(&reported(&engine, &facts, &pool));
         assert_eq!(first, vec![3], "seed {seed}");
         assert_eq!((four.len(), four[0]), (4, 3), "seed {seed}");
+    }
+}
+
+/// The holders' stage ahead of a probe, over the rows a host named. The
+/// stage says its count of the rows at its ceiling where that count is
+/// under a decision's targets, and nothing of four holders. Either way a
+/// first ask is named its holders: one is asked of no stage, and two or
+/// more are ordered by the stage behind. A caller that reads every target
+/// has that stage asked of every row, under the ranks' floor and from it
+/// up, as where the holders' stage said nothing of the rows. The probe
+/// scores a later position higher.
+#[test]
+fn a_caller_of_every_target_is_asked_of_every_row_behind_named_holders() {
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        policies::cache_aware::{Gates, PrefixAffinity},
+    };
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let rows = || handed.lock().expect("the probe's rows").clone();
+    let params = PrefixAffinityParams::default();
+    let holders = WeightedScorer {
+        scorer: Box::new(PrefixAffinity::new(
+            &params,
+            Gates::of(Some(&params), None, Some(16)),
+        )),
+        weight: 4.0,
+    };
+    let engine = staged(vec![holders, probe(&handed)], Box::new(Best));
+    assert_eq!(
+        (engine.orders[0].ranks, engine.orders[0].fronts),
+        (1, 0b1),
+        "the holders' stage is a rank that may put rows in front"
+    );
+    let every: Vec<u32> = (0..8).collect();
+    // The odd rows hold the request: the first `count` of them are named.
+    let named: Vec<AffinityHolder> = (0..4)
+        .map(|at| AffinityHolder {
+            row: 2 * at + 1,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        })
+        .collect();
+    for pool in [small_pool(8), ranked_pool(8)] {
+        for count in 1..=4 {
+            let facts = RequestFacts {
+                named: Some(AffinityRows {
+                    holders: &named[..count],
+                    ..AffinityRows::default()
+                }),
+                ..request(7)
+            };
+            let held: Vec<u32> = named[..count].iter().map(|holder| holder.row).collect();
+            let by_probe: Vec<u32> = held.iter().rev().copied().collect();
+            let front = if count == 1 { Vec::new() } else { held };
+            handed.lock().expect("the probe's rows").clear();
+            let first = positions(&first_asked(&engine, &facts, &pool));
+            assert_eq!(
+                (first, rows()),
+                (by_probe.clone(), front),
+                "{count} holders of {} rows",
+                pool.len()
+            );
+            let four = positions(&reported(&engine, &facts, &pool));
+            assert_eq!(rows(), every, "{count} holders of {} rows", pool.len());
+            assert_eq!(
+                (four.len(), &four[..count]),
+                (4, &by_probe[..]),
+                "{count} holders of {} rows",
+                pool.len()
+            );
+        }
     }
 }
 

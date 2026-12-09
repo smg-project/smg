@@ -183,6 +183,14 @@ mod tests {
         testing::{tool, weather_tools},
     };
 
+    /// The tags of the calls of a required turn on a table that says the text its template writes
+    /// between two calls: the calls repeat, that text allowed after each.
+    fn required_calls(payload: &serde_json::Value) -> &[serde_json::Value] {
+        payload["format"]["content"]["elements"][0]["elements"]
+            .as_array()
+            .expect("the calls' tags")
+    }
+
     #[test]
     fn ling_writes_each_call_with_the_templates_newlines() {
         // Ling's template: `<tool_call>` and the name, a newline, then per argument `<arg_key>`,
@@ -200,12 +208,15 @@ mod tests {
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
+        // The table says the newline its template writes between two calls: required calls repeat
+        // with that newline allowed after each, and no other text.
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
-                "tags": [
+                "type": "plus",
+                "content": {"type": "sequence", "elements": [{"type": "or", "elements": [
                     {
                         "type": "tag",
                         "begin": "<tool_call>get_weather\n",
@@ -249,8 +260,7 @@ mod tests {
                         ]}},
                         "end": "\n</tool_call>",
                     },
-                ],
-                "at_least_one": true,
+                ]}, newline, newline]},
             }})
         );
     }
@@ -265,7 +275,7 @@ mod tests {
             .grammar(&[tool("ping", value!({"type": "object"}))], true, false)
             .expect("a grammar")
             .payload();
-        let tag = &payload["format"]["tags"][0];
+        let tag = &required_calls(&payload)[0];
         let written = format!(
             "{}{}",
             tag["begin"].as_str().expect("begin"),
@@ -284,7 +294,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let tags = payload["format"]["tags"].as_array().expect("two tags");
+        let tags = required_calls(&payload);
         assert_eq!(tags[0]["begin"], "<tool_call>get_weather\n");
         assert_eq!(tags[0]["end"], "</tool_call>");
         let pairs = tags[0]["content"]["elements"]
@@ -317,7 +327,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let tags = payload["format"]["tags"].as_array().expect("two tags");
+        let tags = required_calls(&payload);
         assert_eq!(tags[0]["begin"], "<longcat_tool_call>get_weather\n");
         assert_eq!(tags[0]["end"], "</longcat_tool_call>");
         let pairs = tags[0]["content"]["elements"]
@@ -346,6 +356,10 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
+        // Its layout says the text between two calls, so a required turn takes the blocks alone,
+        // back to back: the tag has no trigger, and no words stand after a block.
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
         let block = &payload["format"]["tags"][0];
         assert_eq!(block["begin"], "<ifm|tool_calls>");
         assert_eq!(block["end"], "</ifm|tool_calls>");
@@ -373,8 +387,13 @@ mod tests {
         assert_eq!(ping[0]["value"], "<ifm|tool_call>ping\n");
         assert_eq!(ping[1]["type"], "star");
         assert_eq!(ping[2]["value"], "</ifm|tool_call>");
-        // With the thought open, the same block follows a prefix that excludes the call tags and,
-        // the call being owed, the thought's close, which stands behind it once or not at all.
+    }
+
+    #[test]
+    fn k2_horizon_with_the_reasoning_open_takes_the_prefix_and_its_blocks_alone() {
+        // With the thought open, the block of a required turn follows a prefix that excludes the
+        // call tags and, the call being owed, the thought's close, which stands behind it once or
+        // not at all.
         let with_prefix = formats::k2_horizon()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
@@ -406,6 +425,10 @@ mod tests {
                 "value": "</ifm|think>",
             }})
         );
+        // The layout says the text between two calls, so behind the close too the blocks stand
+        // back to back, with no trigger and no free text between them.
+        assert_eq!(parts[2]["type"], "tags_with_separator");
+        assert_eq!(parts[2]["separator"], "");
         assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
     }
 
@@ -450,8 +473,11 @@ mod tests {
                 "value": "</think:opensource>",
             }})
         );
+        // The layout says the text between two calls, so the blocks stand back to back with no
+        // trigger and no free text between them.
         let block = &payload["format"]["elements"][2];
-        assert_eq!(block["triggers"], value!(["<tool_calls:opensource>"]));
+        assert_eq!(block["type"], "tags_with_separator");
+        assert_eq!(block["separator"], "");
         assert_eq!(block["tags"][0]["begin"], "<tool_calls:opensource>");
         assert_eq!(block["at_least_one"], true);
     }
@@ -539,14 +565,16 @@ mod tests {
     #[test]
     fn hy4_writes_its_block_and_its_suffixed_tags_with_nothing_between() {
         // Hy4's template writes the block, each call and each pair back to back, every tag
-        // suffixed; the block is entered from content alone, so it has one way in.
+        // suffixed; the block is entered from content alone, so it has one way in. Its layout
+        // says the text between two calls, so a required turn takes the blocks alone, back to
+        // back: the tag has no trigger, and no words stand after a block.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
         let format = &payload["format"];
-        assert_eq!(format["type"], "triggered_tags");
-        assert_eq!(format["triggers"], value!(["<tool_calls:opensource>"]));
+        assert_eq!(format["type"], "tags_with_separator");
+        assert_eq!(format["separator"], "");
         let tags = format["tags"].as_array().expect("one way in");
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0]["begin"], "<tool_calls:opensource>");

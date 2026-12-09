@@ -25,9 +25,10 @@ use smg_external_router::{
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
-    common::worker_selection::WorkerSelector,
+    common::{placement::Placed, worker_selection::WorkerSelector},
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
     http::tenant_rate_limit::{self, TenantCharge},
+    inference_pool::{pool_unavailable, scope_of_extensions, scope_of_meta},
     RouterTrait,
 };
 use crate::{
@@ -44,6 +45,18 @@ pub struct GatewayWorker(Arc<dyn Worker>);
 impl GatewayWorker {
     pub fn handle(worker: Arc<dyn Worker>) -> Arc<dyn ExternalWorker> {
         Arc::new(Self(worker))
+    }
+
+    /// The handle of the worker Grand Central placed a realtime session on.
+    /// The session's load guard is made here, of the engine's answer
+    /// ([`Placed::guard`]): the engine hears the dispatch now, and the
+    /// handle keeps the guard to its own end ([`PlacedWorker`]).
+    pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
+        let guard = placed.guard(extract_routing_key(headers));
+        Arc::new(PlacedWorker {
+            worker: Self(Arc::clone(placed.worker())),
+            _guard: guard,
+        })
     }
 }
 
@@ -84,7 +97,7 @@ impl ExternalWorker for GatewayWorker {
         self.0.record_outcome(status_code);
     }
 
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.0.http_client()
     }
 
@@ -93,6 +106,65 @@ impl ExternalWorker for GatewayWorker {
             Arc::clone(&self.0),
             extract_routing_key(headers),
         ))
+    }
+}
+
+/// A gateway worker with the load guard of the realtime session Grand
+/// Central placed on it ([`GatewayWorker::placed`]). The handle is all a
+/// session keeps of its set-up, and it keeps it to its end: the relay of a
+/// REST call returns, a WebSocket's proxy ends, a WebRTC bridge ends. The
+/// guard falls there with the handle, and the engine hears that the session
+/// ended, as an end nobody reported. It hears no outcome: the handle reports
+/// the upstream status to the worker alone.
+///
+/// The hold a session asks of its worker ([`ExternalWorker::hold_load`]) is
+/// an empty one here: the handle's own guard counts the session once.
+struct PlacedWorker {
+    worker: GatewayWorker,
+    _guard: WorkerLoadGuard,
+}
+
+impl fmt::Debug for PlacedWorker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.worker, f)
+    }
+}
+
+impl ExternalWorker for PlacedWorker {
+    fn url(&self) -> &str {
+        self.worker.url()
+    }
+
+    fn redacted_url(&self) -> &str {
+        self.worker.redacted_url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.worker.api_key()
+    }
+
+    fn model_id(&self) -> &str {
+        self.worker.model_id()
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.worker.is_healthy()
+    }
+
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        self.worker.provider_for_model(model_id)
+    }
+
+    fn record_outcome(&self, status_code: u16) {
+        self.worker.record_outcome(status_code);
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.worker.http_client()
+    }
+
+    fn hold_load(&self, _: Option<&HeaderMap>) -> LoadHold {
+        Box::new(())
     }
 }
 
@@ -155,7 +227,6 @@ impl WorkerSource for GatewayWorkers {
 /// Everything an external router may use, drawn from the app context.
 pub fn external_context(ctx: &AppContext) -> ExternalContext {
     ExternalContext {
-        client: ctx.client.clone(),
         request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
         retry: ctx.router_config.effective_retry_config(),
         workers: GatewayWorkers::source(ctx.worker_registry.clone()),
@@ -224,6 +295,11 @@ impl ExternalRouterAdapter {
         F: FnOnce(T) -> Fut + Send,
         Fut: Future<Output = Response> + Send,
     {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         let is_stream = request.is_stream();
         // Resolve once, here, so the reservation is keyed by the canonical
         // model ID, as on the regular and the disaggregated routers: the
@@ -314,10 +390,20 @@ impl RouterTrait for ExternalRouterAdapter {
     }
 
     async fn health_generate(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.health_generate(req).await
     }
 
     async fn get_server_info(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.get_server_info(req).await
     }
 
@@ -393,37 +479,66 @@ impl RouterTrait for ExternalRouterAdapter {
         .await
     }
 
+    // A provider's realtime set-up reads no caller: no engine places it.
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.route_realtime_session(headers, body).await
     }
 
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.route_realtime_client_secret(headers, body).await
     }
 
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner
             .route_realtime_transcription_session(headers, body)
             .await
     }
 
     async fn route_realtime_ws(&self, req: Request<Body>, model_id: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.route_realtime_ws(req, model_id).await
     }
 
     async fn route_realtime_webrtc(&self, req: Request<Body>, model_id: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unavailable(format!(
+                "External provider routers do not serve InferencePool {scope}"
+            ));
+        }
         self.inner.route_realtime_webrtc(req, model_id).await
     }
 }
