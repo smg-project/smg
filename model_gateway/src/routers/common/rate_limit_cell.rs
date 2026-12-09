@@ -162,8 +162,9 @@ impl RateLimitCell {
     /// a no-op once the handle is resolved.
     pub(crate) async fn settle(&self, usage: UsageSettlement) {
         if let Some(RateLimitOutcome::Admitted(handle)) = self.peek() {
-            // The request holds its answer in full: no queue of the policy
-            // spec puts it back from here, so no second run settles again.
+            // A call that settled is never run again, and is charged once:
+            // no queue of the policy spec puts its request back from here.
+            // A tool loop goes on, and its next model call asks anew.
             placement::answered();
             handle.settle_success(usage).await;
         }

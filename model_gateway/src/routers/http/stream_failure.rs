@@ -293,7 +293,7 @@ pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
 
 /// The Responses API's own `error` event, which ends a stream of that API:
 /// no `[DONE]` follows, which the protocol does not have. It bears no
-/// `sequence_number`: the gateway counts no event of a stream it relays.
+/// `sequence_number`: the body that ends a stream counts no event of it.
 pub(crate) fn responses_error_event(code: &str, message: &str) -> Bytes {
     let event = json!({"type": "error", "code": code, "message": message, "param": null});
     Bytes::from(format!("event: error\ndata: {event}\n\n"))
@@ -346,6 +346,18 @@ pub(crate) fn note_sent(tail: &mut SentTail, bytes: &[u8]) {
     tail.bytes.copy_within(kept_from..tail.len, 0);
     tail.bytes[keep..keep + fresh.len()].copy_from_slice(fresh);
     tail.len = keep + fresh.len();
+}
+
+/// How many bytes of `next` go until the body stands on a frame boundary
+/// behind `tail`, the last bytes sent ahead of them: the rest of the event
+/// on its way. `None` where `next` ends inside that event.
+pub(crate) fn frame_end(tail: &SentTail, next: &[u8]) -> Option<usize> {
+    let mut tail = *tail;
+    let ends = |byte: &u8| {
+        note_sent(&mut tail, std::slice::from_ref(byte));
+        on_frame_boundary(tail.as_slice())
+    };
+    next.iter().position(ends).map(|at| at + 1)
 }
 
 #[cfg(test)]

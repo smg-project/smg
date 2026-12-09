@@ -92,11 +92,12 @@ use crate::{
             snapshot::{
                 EncodeColumns, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
             },
+            sse_rechunk::MAX_FRAME_BYTES,
         },
         error,
         http::stream_failure::{
-            error_event, note_sent, on_its_own_frame, responses_error_event, SentTail,
-            RESPONSES_ROUTE,
+            error_event, frame_end, note_sent, on_frame_boundary, on_its_own_frame,
+            responses_error_event, SentTail, RESPONSES_ROUTE,
         },
     },
 };
@@ -2546,6 +2547,7 @@ async fn headed(
         rest,
         wait,
         events,
+        overrun: 0,
         _reservation,
     };
     Ok(Response::from_parts(head, Body::new(body)))
@@ -2556,7 +2558,8 @@ async fn headed(
 /// always` a queue may still put the request out. The worker's stream then
 /// goes at the body's next poll, whatever frames stand ready, which ends
 /// the call to the worker, and the end of its placement hands the request's
-/// room on. The body ends there with [`PutOut`].
+/// room on. The body ends there with [`PutOut`]. An event stream ends
+/// between two events ([`Self::put_out`]).
 struct Evictable {
     /// The first frame, or the stream's end, read ahead of the head.
     first: Option<Option<Result<Frame<Bytes>, axum::Error>>>,
@@ -2565,6 +2568,9 @@ struct Evictable {
     wait: Option<Preemptible>,
     /// The last bytes sent of an event stream. `None` for any other stream.
     events: Option<SentTail>,
+    /// The bytes sent since a queue put the request out: the rest of the
+    /// event that was on its way.
+    overrun: usize,
     /// The tenant's reservation that the watch held ahead of the first
     /// frame ([`keep`]): it ends with the body.
     _reservation: Option<ReservationAttachment>,
@@ -2588,8 +2594,7 @@ impl HttpBody for Evictable {
                 // put out, the stream ends here, whatever stands ready.
                 let asked = this.wait.as_ref();
                 if asked.is_some_and(|wait| std::pin::pin!(wait.preempted()).poll(cx).is_ready()) {
-                    (this.wait, this.rest) = (None, Body::empty());
-                    return Poll::Ready(Some(Err(PutOut(this.events.take()).into())));
+                    return this.put_out(cx);
                 }
                 std::task::ready!(Pin::new(&mut this.rest).poll_frame(cx))
             }
@@ -2599,6 +2604,40 @@ impl HttpBody for Evictable {
             note_sent(tail, data);
         }
         // A failure of the worker's stream goes on as it came.
+        Poll::Ready(frame.map(|frame| frame.map_err(axum::Error::into_inner)))
+    }
+}
+
+impl Evictable {
+    /// A poll of the stream behind its put-out. It ends here with [`PutOut`],
+    /// whatever frames stand ready. An event stream that stands inside an
+    /// event sends the rest of that event first, and no byte behind its end:
+    /// an event cut short reads as a broken one ahead of the error event.
+    /// A rest of over one frame's bound ([`MAX_FRAME_BYTES`]) is cut.
+    #[cold]
+    fn put_out(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        use std::task::Poll;
+
+        let inside = |tail: &SentTail| !on_frame_boundary(tail.as_slice());
+        let bounded = self.overrun < MAX_FRAME_BYTES;
+        let Some(tail) = self.events.filter(|tail| bounded && inside(tail)) else {
+            (self.wait, self.rest) = (None, Body::empty());
+            return Poll::Ready(Some(Err(PutOut(self.events.take()).into())));
+        };
+        let frame = std::task::ready!(Pin::new(&mut self.rest).poll_frame(cx));
+        let whole = |data: Bytes| {
+            let end = frame_end(&tail, &data).unwrap_or(data.len());
+            data.slice(..end)
+        };
+        let frame = frame.map(|frame| frame.map(|frame| frame.map_data(whole)));
+        let sent = frame.as_ref().and_then(|frame| frame.as_ref().ok());
+        if let (Some(tail), Some(data)) = (&mut self.events, sent.and_then(Frame::data_ref)) {
+            note_sent(tail, data);
+            self.overrun += data.len();
+        }
         Poll::Ready(frame.map(|frame| frame.map_err(axum::Error::into_inner)))
     }
 }
@@ -2633,7 +2672,9 @@ pub(crate) fn committed() -> bool {
 /// second run must not repeat behind a whole answer: the settle or close
 /// of its tenant's reservation, the store of its response. Its watch's
 /// wait is let go: a request that nobody put out leaves the engine's list,
-/// and one that a queue put out first gives its ticket up.
+/// and one that a queue put out first gives its ticket up. A model call
+/// of a tool loop settles so too: a call that settled is never run again,
+/// so the loop goes on to its tool, and its next call asks its place anew.
 #[inline]
 pub(crate) fn answered() {
     watch(|watch| {

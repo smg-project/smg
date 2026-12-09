@@ -340,6 +340,8 @@ An SMG gateway alone does the same: [What the client sees](#what-the-client-sees
 Under a controller no request is put back.
 
 In an SMG gateway a request whose worker has answered in full keeps that answer: it is not put back.
+A model call that the tenant rate limiter has settled is not run again either: it is charged once.
+A tool loop goes on from such a call to its tool, and its next model call asks its place anew.
 A request that was put back and has not asked again when a spec with no `can_preempt` comes in force asks as a new arrival.
 
 Only a request whose host waits for that word can be put out.
@@ -602,7 +604,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
 | A request of a queue with `can_preempt` put this placed request out while its client had received nothing: ahead of a whole answer, or ahead of a stream's first chunk. | No refusal. The gateway stops the request at its worker, and it waits again at the front of its queue. A stream's head waits for its first chunk. |
-| The same, behind a stream's first chunk, where the request's queue says `preemptible: always`. | The stream ends with the error event of its API, under the code `policy_preempted`. A stream that is no event stream is cut. |
+| The same, behind a stream's first chunk, where the request's queue says `preemptible: always`. | An event on its way goes whole, then the stream ends with its API's error event under the code `policy_preempted`. A stream that is no event stream is cut. |
 | The same, for a request that cannot be put back: the gateway is under a controller, or the engine could file the request no ticket. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. Under a controller no stream is put out behind its head. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
@@ -637,6 +639,7 @@ Under `enforce` they work with a hold like this:
 
 The exception is a gRPC stream that is put back behind its head and ahead of its first chunk.
 It is charged its first run's input estimate beside its second run's usage.
+The limiter refuses that second run, with 429, where the tenant's budget does not hold both estimates.
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.

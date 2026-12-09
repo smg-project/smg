@@ -13,6 +13,8 @@
 //! holds until then. A request is put back once: nobody puts its second
 //! run out. Two cases are of a whole answer that stands ready beside the
 //! put-out: it goes, with its tenant's one charge, and nothing runs again.
+//! One is of a tool loop whose first model call settled beside the put-out:
+//! it goes on to its tool.
 //!
 //! Four cases are of what a put-back carries: the tenant's reservation of
 //! a request and of a stream whose head is held, the charge of a stream
@@ -23,7 +25,9 @@
 //! `before_first_byte` nobody puts it out. Under `always` it is put out,
 //! also where its frames stand ready: an event stream ends with the error
 //! event of its API on a frame of its own, and a stream of another type is
-//! cut. Two more are of that event, on a Messages and a Responses stream.
+//! cut. Two more are of that event, on a Messages and a Responses stream,
+//! and two of an event on its way at the put-out: its rest goes first, up
+//! to one frame's bound.
 //!
 //! Two cases are of the one placing call that a watch lists, the request's
 //! first that places, and two of work that a second run must not repeat
@@ -61,7 +65,10 @@ use super::*;
 use crate::{
     middleware::{edge_body::at_the_edge, TenantRequestMeta},
     rate_limit::{test_support::RecordingBackend, RateLimitManager, UsageSettlement},
-    routers::common::rate_limit_cell::{RateLimitCell, RateLimitOutcome},
+    routers::common::{
+        rate_limit_cell::{RateLimitCell, RateLimitOutcome},
+        sse_rechunk::MAX_FRAME_BYTES,
+    },
     tenant::TenantKey,
 };
 
@@ -824,6 +831,87 @@ async fn under_always_an_event_stream_put_out_behind_its_first_frame_ends_with_a
     drop(placed_at_its_turn(turning, &registry, &policies).await);
 }
 
+/// The victim of the cases of an event on its way: an event stream whose
+/// first event went, and `part` of its second, which holds no end of an
+/// event. The arrival then puts the request out. The answer's body at the
+/// edge, the worker's end, and the arrival.
+async fn an_event_stream_put_out_inside_an_event(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    part: &'static [u8],
+) -> (Frames, Body, Turning) {
+    let (worker, mut body) = a_stream_whose_first_frame_went(registry, policies, events_over).await;
+    let part = Bytes::from_static(part);
+    worker
+        .send(Ok(part.clone()))
+        .await
+        .expect("the body reads on");
+    let read = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(read.into_data().ok(), Some(part));
+    let turning = arrival(registry, policies);
+    (worker, body, turning)
+}
+
+/// Under `always` an event stream that a queue puts out inside an event
+/// sends the rest of that event first, and no byte behind its end: an
+/// event cut short reads as a broken one ahead of the error event. The
+/// event on its way lacks the second half of its blank line, and the
+/// worker's next frame holds that half and the start of the next event.
+/// The body sends that half alone, then the error event with nothing in
+/// front of it, and ends: its worker's end closes, and the arrival is
+/// placed at its turn.
+#[tokio::test(start_paused = true)]
+async fn under_always_an_event_stream_put_out_inside_an_event_ends_behind_that_event() {
+    let (registry, policies) = with_the_right_always();
+    let part = b"data: {\"two\": 2}\n";
+    let (worker, mut body, turning) =
+        an_event_stream_put_out_inside_an_event(&registry, &policies, part).await;
+    let more = Bytes::from_static(b"\ndata: {\"three\"");
+    worker.send(Ok(more)).await.expect("the body reads on");
+    let rest = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(rest.into_data().ok(), Some(Bytes::from_static(b"\n")));
+    let event = body
+        .frame()
+        .await
+        .expect("a frame")
+        .expect("the error event");
+    let event = event.into_data().expect("a data frame");
+    assert!(event.starts_with(b"data: {"), "an event of its own");
+    assert!(
+        body.frame().await.is_none(),
+        "the body ends behind the event"
+    );
+    assert!(worker.is_closed(), "the worker is stopped");
+    drop(placed_at_its_turn(turning, &registry, &policies).await);
+}
+
+/// The rest of an event that does not end within one frame's bound is cut.
+/// The worker's next frame is that bound long and holds no end of an
+/// event. The body sends it, then its error event behind a blank line, as
+/// a body that is cut inside an event ends.
+#[tokio::test(start_paused = true)]
+async fn under_always_an_event_that_does_not_end_is_cut_at_one_frames_bound() {
+    let (registry, policies) = with_the_right_always();
+    let (worker, mut body, turning) =
+        an_event_stream_put_out_inside_an_event(&registry, &policies, b"data: ").await;
+    let endless = Bytes::from(vec![b'a'; MAX_FRAME_BYTES]);
+    worker
+        .send(Ok(endless.clone()))
+        .await
+        .expect("the body reads on");
+    let rest = body.frame().await.expect("a frame").expect("no error");
+    assert_eq!(rest.into_data().ok(), Some(endless));
+    let event = body
+        .frame()
+        .await
+        .expect("a frame")
+        .expect("the error event");
+    let event = event.into_data().expect("a data frame");
+    assert!(event.starts_with(b"\n\ndata: {"), "behind a blank line");
+    assert!(worker.is_closed(), "the worker is stopped");
+    drop(placed_at_its_turn(turning, &registry, &policies).await);
+}
+
 /// Under `always` a stream of another type that a queue puts out behind
 /// its first frame is cut: its body ends with an error, so that a part of
 /// a document is never taken for the whole. The arrival is placed at its
@@ -1137,6 +1225,67 @@ async fn a_request_put_out_beside_its_settle_keeps_its_answer_and_its_one_charge
     let next = RateLimitCell::new();
     let next = next.reserve(&manager, &tenant(), MODEL, 4).await;
     assert!(next.is_ok(), "the one charge was settled at one token");
+}
+
+/// A model call that settled is never run again, and is charged once: a
+/// tool loop goes on from it to its tool, and its next model call asks its
+/// place anew. The loop's first model call reserves, places its request
+/// and waits for its worker. The arrival puts the request out, and the
+/// worker's answer comes before the watch runs again. The call settles its
+/// tenant's usage, which lets the request's wait go: the loop's commit
+/// point says go on, and its tool runs. The arrival is placed at its turn
+/// and ends. The loop's second model call then asks as a request of its
+/// own: no ticket stands for it, so it waits for no turn. The route ran
+/// once, the tool ran once, and the first call is charged its one token.
+#[tokio::test(start_paused = true)]
+async fn a_tool_loop_put_out_beside_its_first_calls_settle_goes_on_to_its_tool() {
+    let (registry, policies) = with_the_right();
+    let (manager, asker) = (limiter(5), tenant());
+    let (runs, turns, tools) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let (answers, second) = (Notify::new(), Notify::new());
+    let route = |()| async {
+        runs.fetch_add(1, Ordering::AcqRel);
+        let cell = RateLimitCell::new();
+        let asked = cell.reserve(&manager, &asker, MODEL, 4).await;
+        assert!(asked.is_ok(), "the first call reserves once");
+        let placed = placed_in(&registry, &policies, UNDER, &turns).await;
+        answers.notified().await;
+        let usage = UsageSettlement {
+            actual_input_tokens: 1,
+            ..UsageSettlement::default()
+        };
+        cell.settle(usage).await;
+        drop(placed);
+        assert!(committed(), "a call that settled is never run again");
+        tools.fetch_add(1, Ordering::AcqRel);
+        second.notified().await;
+        drop(placed_in(&registry, &policies, UNDER, &turns).await);
+        head(StatusCode::OK)
+    };
+    let mut victim = pin!(watched(&policies, (), route));
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the worker has not answered yet");
+    let turning = arrival(&registry, &policies);
+    answers.notify_one();
+    let (parked, _) = poll_noting(victim.as_mut());
+    assert!(parked.is_pending(), "the loop goes on to its second call");
+    assert_eq!(tools.load(Ordering::Acquire), 1, "its tool ran");
+    drop(placed_at_its_turn(turning, &registry, &policies).await);
+    second.notify_one();
+    let answer = victim.await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(runs.load(Ordering::Acquire), 1, "the route ran once");
+    assert_eq!(tools.load(Ordering::Acquire), 1, "the tool ran once");
+    let waited = turns.load(Ordering::Acquire);
+    assert_eq!(waited, 0, "no ticket stood for the second call");
+    // The tenant's next request, under a charge id of its own.
+    let next = RateLimitCell::new();
+    let next = next.reserve(&manager, &tenant(), MODEL, 4).await;
+    assert!(next.is_ok(), "the first call was settled at one token");
 }
 
 /// The reservation of a stream whose head the watch holds rests with the

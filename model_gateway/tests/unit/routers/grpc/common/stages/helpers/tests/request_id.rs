@@ -330,3 +330,33 @@ async fn a_second_run_is_suffixed_for_its_worker_and_names_its_client_its_own_ri
     assert_eq!(answers(&single_plan(&sent), &stamp), "client-rid");
     assert!(matches!(stamp, IdStamp::Exact));
 }
+
+/// A batch that names its own `rid` outside PD sends the sub-requests of
+/// its second run under ids of that run alone: the first run's aborts may
+/// still be on their way under the bare ones. The shared id, which the
+/// answer names, stays the client's, and a retry of that run mints the sub
+/// ids anew.
+#[tokio::test]
+async fn a_second_runs_batch_names_each_sub_request_by_an_id_of_its_own() {
+    in_a_second_run(async {
+        let named = chat_request_type(Some("client-rid"));
+        let (shared, stamp) = resolve_batch_id_stamp(&named, None, "cmpl_", false);
+        assert_eq!(shared, "client-rid");
+        assert!(stamp.unique_subs);
+        let subs: Vec<String> = (0..2).map(|i| batch_sub_id(&shared, i, true)).collect();
+        let bare = ["client-rid-p0-", "client-rid-p1-"];
+        let suffixed = |subs: &[String]| {
+            subs.iter()
+                .zip(bare)
+                .all(|(sub, bare)| sub.starts_with(bare))
+        };
+        assert!(suffixed(&subs), "{subs:?}");
+        let mut plan = batch_plan(&shared, &subs);
+        IdStamp::Batch(stamp).restamp(&mut plan).unwrap();
+        let (answered, fresh) = plan_ids(&plan);
+        assert_eq!(answered, "client-rid");
+        assert!(suffixed(&fresh), "{fresh:?}");
+        assert_ne!(fresh, subs, "a retry of that run mints its sub ids anew");
+    })
+    .await;
+}

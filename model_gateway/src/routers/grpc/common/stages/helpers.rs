@@ -164,10 +164,9 @@ fn request_stamp_uuid(tenant_meta: Option<&TenantRequestMeta>) -> uuid::Uuid {
 pub(crate) enum IdStamp {
     /// Bare client `rid` outside PD: stable across attempts.
     Exact,
-    /// A bare client `rid` outside PD, in the second run of a request that
-    /// a queue put back. Every attempt of that run sends `{rid}-{uuid}`: the
-    /// first run's abort may still be on its way under the bare `rid`. The
-    /// answer names the bare `rid` ([`Self::answer_id`]).
+    /// A bare client `rid` outside PD, in a put-back's second run: every
+    /// attempt sends `{rid}-{uuid}`, as the first run's abort may still be on
+    /// its way. The answer names the bare `rid` ([`Self::answer_id`]).
     Again { base_len: usize },
     /// `{base}-{uuid}` minted fresh per attempt (rid under PD,
     /// middleware-derived ids). The base is the first `base_len` bytes of
@@ -184,7 +183,7 @@ pub(crate) struct BatchIdStamp {
     pub stable_shared: Option<String>,
     pub prefix: &'static str,
     /// Sub ids carry a per-execution uuid (PD, or a shared id that is stable
-    /// across executions).
+    /// across executions, or the second run of a request that was put back).
     pub unique_subs: bool,
 }
 
@@ -284,7 +283,7 @@ pub(crate) fn resolve_batch_id_stamp(
         BatchIdStamp {
             stable_shared,
             prefix,
-            unique_subs,
+            unique_subs: unique_subs || placement::again(),
         },
     )
 }

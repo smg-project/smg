@@ -373,7 +373,9 @@ pub(super) async fn execute_tool_loop(
 
             // A second run would run the tools again. A request that a
             // queue's `can_preempt` put out ahead of them runs none: its
-            // handler's watch ends the loop here and puts it back.
+            // handler's watch ends the loop here and puts it back. Under
+            // the tenant's limiter the model call ahead has settled, and a
+            // call that settled is never run again: that loop goes on.
             if !placement::committed() {
                 return std::future::pending().await;
             }
