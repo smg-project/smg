@@ -1,5 +1,32 @@
 # The admission step: a design
 
+**Target design, not built: what it replaces on this page.**
+[The target design of the policy spec](design-target-spec.md) changes how a spec writes this step, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+None of it is built, so this page still states the step as main has it.
+[The full spec in one file](full-spec.md) shows the target spec whole.
+
+| Part of this page | What the target design does with it |
+|---|---|
+| [The class](#the-class) | A queue names one priority value, and it holds every number under it, down to the next queue. Here a queue names a range of bands. |
+| The same section, on who states the band | One table under `view` says how a request's priority is read, and a tenant may state a priority of its own. |
+| [The load limits](#the-load-limits) | A load limit is a limit for one worker and a list of metrics, written by role. The filter `has-capacity` reads a load limit too. |
+| [The values and the pool](#the-values-and-the-pool) | The words `pool`, `used`, `capacity_per_worker`, `headroom` and `reopen` go or are renamed. |
+| [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
+| [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
+| [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
+| The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
+| [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
+| [Under a controller](#under-a-controller) | `share`, for gateways that each hold alone, is `auto` by default: a gateway takes one part in as many as there are gateways. |
+| [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
+| The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
+| [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
+| The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
+| [Count-only](#count-only) | The key `mode` goes from a scheduler and from a rate limit: what is written is enforced. |
+| [What can go wrong](#what-can-go-wrong) | The second wait, for a prefill slot, goes with those flags. |
+| [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 29, 31, 34, 42, 43, 44 and 57. |
+
+[The spec's words](admission-spec.md) names the turned fields of an admission.
+
 **Status: the admission step is built, and so are four of the six parts proposed beyond it, whole or in part: [Build order](#build-order) says how far.**
 Built on main: an admission judges, counts and holds the requests of its bands, in a host's own process, in an SMG gateway and under a controller.
 

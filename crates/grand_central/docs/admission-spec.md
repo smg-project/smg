@@ -2,6 +2,27 @@
 
 Four sections of [the admission step's design](admission.md), on a page of their own: "this page" below names that design.
 
+**The target design replaces words of this page, and it is not built yet.**
+[The target design of the policy spec](design-target-spec.md) states an admission's next shape, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+[The full spec in one file](full-spec.md) shows that shape whole.
+It turns these words of [The spec](#the-spec), which stand below as main has them:
+
+| Here, as main has it | In the target design |
+|---|---|
+| `load_limits`, a list, and `load_limits[].pool` | A map by role: the limits of a role stand under the role's name. |
+| `load_limits[].used` | A list `metrics`, each a `name` and a `multiplier`. |
+| `load_limits[].capacity_per_worker` | `limit`. |
+| `load_limits[].headroom` and `load_limits[].reopen` | `headroom_percent` and `reopen_at_percent`. |
+| A scheduler that a load limit requires | Load limits may stand with no scheduler: the filter `has-capacity` then reads them alone. |
+| `scheduler.queues`: 1 to 4, each a range of bands | 1 to 8, each of one priority value. |
+| `scheduler.mode` | Removed: a scheduler that is written holds requests. |
+| `share`, `1` by default | `auto` by default: a host takes one part in as many as there are hosts. A number still states the part. |
+| `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
+| A binding's `admission: { enabled: false }` | Refused: the key takes a name alone. |
+| The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands, their `mode` and their `profiles` key are main's. |
+
+The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
+
 ## The spec
 
 A spec lists its admissions at the top, by name, as it lists its profiles.

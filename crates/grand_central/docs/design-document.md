@@ -6,6 +6,20 @@ Section 3 of [the design](design.md), on a page of its own: section 3 and its pa
 
 Section 14 names the parts of it that are on main in part, each with what is missing.
 
+**The target design changes this shape, and it is not built yet.**
+[The target design of the policy spec](design-target-spec.md) is section 17 of the design, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+It turns four things that this section states as main has them:
+
+- A binding's fields: `phase` and `labels` leave the match, one key names the profile, and the blocks `overload`, `routing_key` and `sessions` leave the binding.
+
+- The filters `not-overloaded` and `has-room`: one filter, `has-capacity`, takes their place.
+
+- The two documents of section 3.2, which name those filters and write `profiles`.
+
+- The document that the routing settings build, in section 3.3: it writes the same fields.
+
+Every record, document and table below is main's.
+
 A policy document says how workers are chosen.
 It has a generation number.
 A new document replaces the old one whole, under a number above the old one's.

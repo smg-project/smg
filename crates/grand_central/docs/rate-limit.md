@@ -1,5 +1,17 @@
 # A rate limit in a policy spec: a design
 
+**Target design, not built: what it replaces on this page.**
+[The target design of the policy spec](design-target-spec.md#rate-limits) changes how a spec writes a limit, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+None of it is built, so this page still states a limit as main has it.
+
+| Part of this page | What the target design does with it |
+|---|---|
+| [The spec](#the-spec) | The word `by` goes: every limit is each tenant's own budget. A named tenant may have amounts of its own, under `tenants`. |
+| [Three kinds of tokens](#three-kinds-of-tokens) | The amounts of uncached and of cached input tokens go. The amounts of requests, of tokens and of output tokens stay. |
+| [The counter](#the-counter) | The requests of no tenant share one budget. Here such a request passes a limit by tenant uncounted. |
+| [The answer](#the-answer) | A block `refusal` states the answer's status and headers. The status is 429 where a spec writes none. |
+| [Count-only, and what an operator sees](#count-only-and-what-an-operator-sees) | The word `mode` goes: a limit that is written is enforced. |
+
 **Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process and a controller each keep a budget for each kind of token.
