@@ -102,6 +102,35 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     );
 }
 
+#[tokio::test]
+async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let out = root.path().join("out");
+    // A name that no cell carries, and no cell at all: either run would run
+    // nothing and pass.
+    let unknown = ["plans/onyl".to_string()];
+    let refused = run(vec![only.clone()], &unknown, stand_ins(out.clone())).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert_eq!(refused, "no cell is named `plans/onyl`");
+    let refused = run(Vec::new(), &[], stand_ins(out.clone())).await;
+    assert_eq!(format!("{:#}", refused.unwrap_err()), "no cell to run");
+    // Two cells of one name, by its letters or by another spelling of the
+    // same path: both would run in one folder.
+    for twin in ["plans/only", "plans//only", "plans/./only", "plans/only/"] {
+        let twin = Loaded {
+            name: twin.to_string(),
+            ..only.clone()
+        };
+        let said = format!("two cells are named `{}`", twin.name);
+        let refused = run(vec![only.clone(), twin], &[], stand_ins(out.clone())).await;
+        assert_eq!(format!("{:#}", refused.unwrap_err()), said);
+    }
+    // No run was made: its folder does not stand.
+    assert!(!out.exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
@@ -118,14 +147,14 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     fs::create_dir_all(&out).unwrap();
     symlink(cells.join("plans"), out.join("plans")).unwrap();
     apart(&out, &cells).unwrap();
-    let outcomes = run(vec![only], &[], stand_ins(out)).await.unwrap();
-    let findings = &outcomes[0].findings;
-    assert_eq!(findings.len(), 1, "{findings:?}");
+    let refused = run(vec![only], &[], stand_ins(out)).await;
+    let refused = format!("{:#}", refused.unwrap_err());
     assert!(
-        findings[0].contains("does not stand in the run folder"),
-        "{findings:?}"
+        refused.starts_with("the cell plans/only: its run folder ")
+            && refused.contains("does not stand in the run folder"),
+        "{refused}"
     );
-    // The cell did not run: its spec is whole, and no log stands beside it.
+    // No cell ran: its spec is whole, and no log stands beside it.
     assert_eq!(
         fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
         "apiVersion: smg.policy/v1\n"
@@ -139,15 +168,27 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     symlink(&real, &linked).unwrap();
     inside("plans/only", &linked).unwrap();
     inside("plans/only", &root.path().join("new")).unwrap();
-    // A link there that leads the cell's group to another folder of the run
-    // folder is refused as well: the cell would write over the files of the
-    // cell whose own folder that is.
-    symlink(real.join("others"), real.join("plans")).unwrap();
-    let refusal = format!("{:#}", inside("plans/only", &linked).unwrap_err());
-    assert!(
-        refusal.contains("does not stand in the run folder"),
-        "{refusal}"
-    );
+    // A link there on the cell's path is refused, whether it leads to
+    // another folder of the run folder or to none yet: the cell would write
+    // over the files of the cell whose own folder that is, or will be.
+    for to in ["others", "not-yet"] {
+        symlink(real.join(to), real.join("plans")).unwrap();
+        let refusal = format!("{:#}", inside("plans/only", &linked).unwrap_err());
+        assert!(
+            refusal.contains("does not stand in the run folder"),
+            "{to}: {refusal}"
+        );
+        fs::remove_file(real.join("plans")).unwrap();
+    }
+    // So is a name that is no path of plain names: joined to the run
+    // folder, it names a folder elsewhere.
+    for name in ["", "/tmp/elsewhere", "../beside", "plans/../.."] {
+        let refusal = format!("{:#}", inside(name, &linked).unwrap_err());
+        assert!(
+            refusal.contains("is not a path of plain names"),
+            "{name}: {refusal}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -207,11 +248,15 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
             "none" => linked(&spec, &shared),
             _ => {}
         }
-        apart(&out, &cells).unwrap();
+        // The run is handed its folder by another name than the links spell,
+        // a link to it: the folder is known by what it is.
         let cells = match links {
             "spelled" => out.join("../cells"),
             _ => cells,
         };
+        let out = root.path().join("run");
+        symlink(root.path().join("out"), &out).unwrap();
+        apart(&out, &cells).unwrap();
         let dirs = cell::find(&cells).unwrap();
         let load = |dir: &PathBuf| cell::load(&cells, dir).unwrap();
         let loaded: Vec<Loaded> = dirs.iter().map(load).collect();

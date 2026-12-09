@@ -115,11 +115,8 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
     if cells.is_empty() {
         bail!("no cell under {}", root.display());
     }
-    for name in names {
-        if !cells.iter().any(|cell| &cell.name == name) {
-            bail!("no cell is named `{name}` under {}", root.display());
-        }
-    }
+    let under = || format!("the cells folder {}", root.display());
+    suite::known(&cells, names).with_context(under)?;
     Ok(cells)
 }
 

@@ -54,12 +54,16 @@ Its run folder holds each program's log, the spec the gateway ran, and `seen.jso
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 A cell's run folder is the folder of its name in the run folder itself.
-A cell with a link on that path does not run: its files would land somewhere else.
-No cell runs where a cell's file, or a link on the way to it, stands in the run folder.
+No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
+That holds whether the link leads to a folder or to none yet.
+Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.
 Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
 A run removes its earlier files in the run folder, so it would remove that file, or that link.
 Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
-A run that is refused so ends with exit code 2.
+A folder is known there by what it is on the file system, not by the spelling of its path.
+Two cells whose names differ by case alone still share one run folder where its file system folds case.
+Name cells apart by more than case.
+A run that is refused so ends with exit code 2, and so does a run with a name that no cell carries.
 
 ## A failed cell
 

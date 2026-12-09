@@ -14,7 +14,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
     bed::{self, Bed, Programs},
-    cell::{Loaded, CELL_FILE},
+    cell::{self, Loaded, CELL_FILE},
     expect, http,
     script::{self, Seen},
 };
@@ -80,8 +80,11 @@ pub fn exit_code(outcomes: &[Outcome]) -> u8 {
 /// itself, which empties it.
 pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     let (whole_out, whole_cells) = (whole(out)?, whole(cells)?);
+    let meet = same(&whole_out, &whole_cells)
+        || within(&whole_out, &whole_cells)
+        || within(&whole_cells, &whole_out);
     ensure!(
-        !whole_out.starts_with(&whole_cells) && !whole_cells.starts_with(&whole_out),
+        !meet,
         "the run folder {} and the cells folder {} are not apart: a run writes its logs and a \
          copy of each spec into the run folder",
         out.display(),
@@ -90,18 +93,53 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` lies in the folder `folder`: one of the folders above
+/// `path` is `folder`. The two are held together by what they are on the
+/// file system, not by their spelling: a file system that folds case knows
+/// one folder by several.
+fn within(path: &Path, folder: &Path) -> bool {
+    path.ancestors().skip(1).any(|above| same(above, folder))
+}
+
+/// Whether two paths name one file or folder that stands.
+#[cfg(unix)]
+fn same(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let known = |path: &Path| fs::metadata(path).map(|is| (is.dev(), is.ino()));
+    known(one).is_ok_and(|one| known(other).is_ok_and(|other| one == other))
+}
+
+/// Whether two paths name one file or folder that stands.
+#[cfg(not(unix))]
+fn same(one: &Path, other: &Path) -> bool {
+    let known = |path: &Path| path.canonicalize();
+    known(one).is_ok_and(|one| known(other).is_ok_and(|other| one == other))
+}
+
 /// Refuses a cell's run folder that is not the folder of the cell's name
-/// in the run folder itself. A link that stands on the cell's path there
-/// would lead the run to remove and write its files somewhere else: among
-/// the cells, the cell's own spec; in the run folder, another cell's files.
+/// in the run folder itself: a name that is no path of plain names, or a
+/// link on the cell's path there, whether it leads to a folder or to none
+/// yet. Such a link would lead the run to remove and write its files
+/// somewhere else: among the cells, the cell's own spec; in the run folder,
+/// another cell's files, once that cell has made its folder.
 fn inside(name: &str, out: &Path) -> Result<()> {
-    let dir = out.join(name);
     ensure!(
-        whole(&dir)? == whole(out)?.join(name),
-        "its run folder {} does not stand in the run folder {} itself: a link stands on its path",
-        dir.display(),
-        out.display()
+        cell::plain(Path::new(name)),
+        "the cell's name `{name}` is not a path of plain names"
     );
+    let mut dir = out.to_path_buf();
+    for part in Path::new(name).components() {
+        dir.push(part);
+        let link = dir.symlink_metadata().is_ok_and(|is| is.is_symlink());
+        ensure!(
+            !link,
+            "its run folder {} does not stand in the run folder {} itself: {} is a link",
+            out.join(name).display(),
+            out.display(),
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -112,15 +150,14 @@ fn inside(name: &str, out: &Path) -> Result<()> {
 /// that leads to it. Every cell is read here before any cell runs: one
 /// cell's run would remove what another cell's file leads to as well.
 fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
-    let out = whole(out)?;
     for cell in cells {
         for file in [cell.dir.join(CELL_FILE), cell.spec()] {
             let reading = || format!("reading {}", file.display());
             let way = path::absolute(&file).with_context(reading)?;
             let mut at = PathBuf::new();
-            let linked = walked(&mut at, &way, &out, &mut 0)?;
+            let linked = walked(&mut at, &way, out, &mut 0)?;
             ensure!(
-                !linked && !at.starts_with(&out),
+                !linked && !within(&at, out),
                 "the file {} of the cell {} leads into the run folder {}: a link stands on its way",
                 file.display(),
                 cell.name,
@@ -134,7 +171,7 @@ fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
 /// Walks the way `way` on from the folder `at`, a part at a time, and
 /// leaves `at` where the way ends. A link on the way is read and walked in
 /// its place, so `at` holds no link. Whether one of those links stands in
-/// the folder `out`, which is whole: the walk ends at the first that does.
+/// the folder `out`: the walk ends at the first that does.
 fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result<bool> {
     for part in way.components() {
         match part {
@@ -148,7 +185,7 @@ fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result
         if let Ok(to) = fs::read_link(at.as_path()) {
             *links += 1;
             ensure!(*links <= LINKS, "over {LINKS} links stand on one way");
-            if at.starts_with(out) {
+            if within(at, out) {
                 return Ok(true);
             }
             at.pop();
@@ -189,18 +226,41 @@ pub fn named(cell: &Loaded, names: &[String]) -> bool {
     names.is_empty() || names.contains(&cell.name)
 }
 
+/// Refuses a name that none of the cells carries: a run by such a name
+/// alone would run no cell and pass.
+pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
+    for name in names {
+        let carried = cells.iter().any(|cell| &cell.name == name);
+        ensure!(carried, "no cell is named `{name}`");
+    }
+    Ok(())
+}
+
 /// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
 /// stand in the cells' order. `cells` are all the cells of their folder:
 /// every one is read for a link into the run folder, not the named ones
 /// alone, since a named cell's run would remove what a cell beside it
-/// leads to there. Where one leads there, no cell runs and the run fails.
+/// leads to there. The run fails, and no cell runs, where one leads there,
+/// where a name names no cell, where no cell is left to run, or where the
+/// run folder of a named cell is not its own: its name is no path of plain
+/// names, two of them carry one name, or a link stands on its path.
 pub async fn run(
     mut cells: Vec<Loaded>,
     names: &[String],
     settings: Settings,
 ) -> Result<Vec<Outcome>> {
+    known(&cells, names)?;
     outside(&cells, &settings.out)?;
     cells.retain(|cell| named(cell, names));
+    ensure!(!cells.is_empty(), "no cell to run");
+    for (number, cell) in cells.iter().enumerate() {
+        let of = || format!("the cell {}", cell.name);
+        // Two names of one path are one name: a path is its parts.
+        let (name, before) = (Path::new(&cell.name), &cells[..number]);
+        let alone = before.iter().all(|other| Path::new(&other.name) != name);
+        ensure!(alone, "two cells are named `{}`", cell.name);
+        inside(&cell.name, &settings.out).with_context(of)?;
+    }
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.max(1)));
@@ -254,7 +314,6 @@ async fn findings(
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    inside(&cell.name, &settings.out)?;
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::make_way(&dir.join(SEEN_FILE))?;

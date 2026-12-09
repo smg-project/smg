@@ -452,12 +452,18 @@ fn name_of(root: &Path, dir: &Path) -> Result<String> {
         under.to_path_buf()
     };
     ensure!(
-        name.components()
-            .all(|part| matches!(part, Component::Normal(_))),
+        plain(&name),
         "the cell's name `{}` is not a path of plain names",
         name.display()
     );
     Ok(name.to_string_lossy().into_owned())
+}
+
+/// Whether `name` is a path of plain names, and not empty: joined to a
+/// folder, it names a folder under that folder.
+pub(crate) fn plain(name: &Path) -> bool {
+    let mut parts = name.components().peekable();
+    parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
 /// Reads a cell file's text and checks it.
