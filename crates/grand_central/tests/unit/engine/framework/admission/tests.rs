@@ -558,10 +558,10 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    let at_the_mark = "fits(others, rule.reopen * ceiling)";
-    assert_eq!(stands(at_the_mark), 1, "one reopen compare");
-    let in_the_room = "super::fits(held + with, ceiling)";
-    assert_eq!(stands(in_the_room), 2, "under a share and at the whole one");
+    let reopen = "super::fits(used + tried, mark)";
+    assert_eq!(stands(reopen), 1, "one reopen compare");
+    let fit = "super::fits(above + with, top)";
+    assert_eq!(stands(fit), 1, "one fit of a room");
     assert_eq!(
         stands("- (1.0 - share) * sent"),
         1,
@@ -599,6 +599,153 @@ fn a_look_judges_beside_every_booked_part_and_writes_no_sum() {
     }
     assert!(room.load_limits.book(of(400), FIRST), "no look wrote");
     assert!(!room.load_limits.candidate(of(1), FIRST), "it is full");
+}
+
+/// A part that fits a room to the digit is judged by sums that do not
+/// cancel. Under a limit of 0.1, a report of 40,960 requests in the queue
+/// at a weight of -0.1 stands against a booked part of 40,960 tokens at
+/// 0.1: the use is 0, and a part of one token is the whole ceiling. No
+/// side of the test subtracts: what the workers hold under 0 stands with
+/// the ceiling, and 4096.1 reads alike on both sides. As one sum against
+/// the ceiling, -4096 + (4096 + 0.1) reads a step over 0.1. Behind that
+/// part the load limit is at its ceiling.
+#[test]
+fn a_part_that_fits_to_the_digit_is_judged_by_sums_that_do_not_cancel() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, -0.1), (CostTerm::SentTokens, 0.1)];
+    let room = room(vec![load_limit(&terms, 0.1, Some(&tally))], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 40_960)], start), start);
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    // A part over the whole ceiling books on a pool under its mark.
+    assert!(room.load_limits.book(of(40_960), FIRST), "a quiet pool");
+    assert_eq!(room.first().0, 0.0, "the two sizes cancel");
+    assert!(room.load_limits.candidate(of(1), FIRST), "an exact fit");
+    assert!(room.load_limits.book(of(1), FIRST), "and its booking");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "at its ceiling");
+}
+
+/// The same judgment where no size is a double to the digit. Under a
+/// limit of 0.3, 40,962 requests in the queue at -0.1 stand against 40,963
+/// booked tokens at 0.1: the use is 0.1, and a part of two tokens fills
+/// the ceiling. As one sum, the use first, the three read a step over 0.3.
+/// On two sides they fit, and the load limit is at its ceiling behind
+/// them.
+#[test]
+fn a_part_that_fits_is_held_where_no_size_is_exact() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, -0.1), (CostTerm::SentTokens, 0.1)];
+    let room = room(vec![load_limit(&terms, 0.3, Some(&tally))], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 40_962)], start), start);
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    assert!(room.load_limits.book(of(40_963), FIRST), "a quiet pool");
+    let told = room.first().0;
+    assert!(!super::fits(told + 0.2, 0.3), "one sum reads a step over");
+    assert!(room.load_limits.candidate(of(2), FIRST), "the part fits");
+    assert!(room.load_limits.book(of(2), FIRST), "and its booking");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "at its ceiling");
+}
+
+/// A use at its ceiling is read on two sides where its parts cancel. Under
+/// a limit of 0.1, 40,961 requests in the queue at -0.1 stand against
+/// 40,962 booked tokens at 0.1: the use is 0.1, at the ceiling. As one sum
+/// the two read 0.0999999999994543, a step under it. On two sides the
+/// booked tokens stand against the ceiling with the queue's part. So the
+/// judge closes the gate at the next part, and a restate's pass crosses
+/// the load limit.
+#[test]
+fn a_use_at_its_ceiling_is_read_on_two_sides_where_its_parts_cancel() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    let pool = || {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, -0.1), (CostTerm::SentTokens, 0.1)];
+        let room = room(vec![load_limit(&terms, 0.1, Some(&tally))], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 40_961)], start), start);
+        assert!(room.load_limits.book(of(40_962), FIRST), "a quiet pool");
+        assert!(room.first().0 < 0.1, "one sum reads a step under");
+        assert!(room.load_limits.open(), "no judge and no pass ran");
+        (room, start)
+    };
+    let (judged, _) = pool();
+    assert!(
+        !judged.load_limits.candidate(of(1), FIRST),
+        "at its ceiling"
+    );
+    assert!(!judged.load_limits.open(), "the judge closes the gate");
+
+    let (restated, start) = pool();
+    let at = start + Duration::from_secs(1);
+    let loads = restated.loads(&[(0, 40_961)], at);
+    restated.admitted.reported(&loads, &restated.clock, at);
+    assert!(!restated.load_limits.open(), "the pass crosses it");
+}
+
+/// A part over the whole ceiling is judged with its own size on the mark's
+/// side. Under a limit of 0.2 that reopens at half of it, one booked token
+/// at 0.1 stands at the mark. A part of 40,960 tokens stands among the
+/// tried ones at its booking: 4096.1 on either side. Taken out of that sum
+/// again, the others read 0.1000000000003638, a step over their mark. At a
+/// mark of 0.49 of the ceiling, 0.098, the one token is over it.
+#[test]
+fn a_part_over_the_whole_ceiling_is_judged_with_its_size_on_the_marks_side() {
+    for (reopen, holds) in [(0.5, true), (0.49, false)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally))
+        };
+        let room = room(vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let of = |tokens| Part {
+            tokens,
+            uncached: 0,
+        };
+        assert!(room.load_limits.book(of(1), FIRST), "{reopen}: one token");
+        let booked = room.load_limits.book(of(40_960), FIRST);
+        assert_eq!(booked, holds, "{reopen}: the others at 0.1");
+    }
+}
+
+/// A crossed level stays closed over equal reports where its reopen mark
+/// is its ceiling. Three requests in the queue at 0.1 each read
+/// 0.30000000000000004 under a limit of 0.3, which clears at its whole
+/// ceiling: that use is at the ceiling and at the mark at once. The way
+/// back takes two tests, at or under the mark and under the ceiling, so
+/// each equal report leaves the level closed. With the first test alone
+/// the level cleared at the second report and closed again at the third.
+#[test]
+fn a_crossed_level_stays_closed_over_equal_reports_at_a_mark_of_its_ceiling() {
+    let rule = LoadLimitRule {
+        reopen: 1.0,
+        ..load_limit(&[(QUEUED, 0.1)], 0.3, None)
+    };
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let mut second = 0;
+    let mut open_at = |queued: i32| {
+        second += 1;
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        room.load_limits.open()
+    };
+    assert!(!open_at(3), "crossed at its ceiling");
+    assert!(!open_at(3), "and at its next report");
+    assert!(!open_at(3), "and at the one behind it");
+    assert!(open_at(2), "back under its ceiling");
 }
 
 #[test]

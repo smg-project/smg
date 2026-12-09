@@ -858,6 +858,8 @@ Decision 57 gave the block these three parts.
   A rate limit's bucket takes the same slack.
   So a queue of 60 percent closes at a held 0.186 of a load limit of 0.31.
   A request that counts as 0.315 fits under 45 percent of 0.7.
+  No side of such a test subtracts: what lowers a use stands with the bound.
+  So a use that a load term of a negative weight took under 0 stands with the ceiling, and two sizes that cancel leave no rounding against the ceiling alone.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.
@@ -867,6 +869,8 @@ Decision 57 gave the block these three parts.
 
 - **A crossing is kept by level.**
   A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen` of its own ceiling.
+  The way back takes two tests: the use is at or under that mark, and under the ceiling.
+  So a level whose mark is its whole ceiling stays closed over equal reports of a use at that ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
 - **A part between two ceilings takes no room over its band's ceiling, unless starved.**
@@ -911,10 +915,12 @@ Decision 57 gave the block these three parts.
   The priority scheduler cancels a lower class's request that has sent no byte, and this is its twin.
 
 - **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that has sent no byte of its answer.
-  Its part is at least what the arrival lacks on each load limit: the use and the arrival's part, less its band's ceiling.
+  Its end leaves the arrival its room on each load limit: the use with the arrival's part fits under its band's ceiling and the part that the end frees, and the use stands under that sum.
+  No amount is held against what the end frees: a sum that reads a step off its decimal would pass the one request that serves.
+  A request whose end would leave the load limit at its ceiling is not put out: the booking closes there.
 
 - **With `share` under 1** the arrival can also lack room in its gateway's part: its gateway's other requests, less that part.
-  A victim's part is then at least the larger of the two lacks.
+  A victim's part is then at least that lack too.
 
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.

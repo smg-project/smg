@@ -922,16 +922,17 @@ impl LoadLimits {
             if terms.sent_requests == 0.0 && terms.sent_tokens == 0.0 && rule.uncached == 0.0 {
                 continue;
             }
-            let (used, whole) = self.used(rule, sums);
+            let (held, added, whole) = self.parts(rule, sums);
             let ceiling = self.hold.entries.ceiling_of(level, whole);
             if ceiling <= 0.0 {
                 continue;
             }
-            // A use at the ceiling leaves no room, as the judge reads it
-            // ([`super::reaches`]): the difference may read a step over
-            // none there.
-            let room = ceiling - used;
-            let room = if super::reaches(used, ceiling) {
+            // The test goes first, on its two sides: a use at its ceiling
+            // leaves no room, whatever the difference reads. The room is
+            // an amount, which a pass orders its parts by.
+            let room = ceiling - (held + added);
+            let (above, below) = super::by_sign(held);
+            let room = if super::reaches(above + added, ceiling + below) {
                 room.min(0.0)
             } else {
                 room
@@ -1081,61 +1082,69 @@ impl LoadLimits {
             // limit's own that the band's queue states. A part that states
             // no level reads the load limit's own, and multiplies nothing.
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
+            // No test here subtracts. What the workers hold stands with
+            // the use at or above 0, and its size with each bound where a
+            // load term of a negative weight took it under 0
+            // ([`super::by_sign`]). Each side then keeps its own size: two
+            // that cancel would leave their rounding in a sum against the
+            // ceiling alone.
+            let (above, below) = super::by_sign(held);
+            let top = ceiling + below;
             // The load limit's use, as the judge reads it: no tried part.
-            let used = held + added;
+            let used = above + added;
             // A full load limit ends its own pass out of line and cold
             // ([`Self::closes_full`]): no word of the load limit is read
             // behind that call, so the loop keeps none across it. In line,
             // the test of an encoders' load limit laid the loop anew, and
             // each load limit of a judged request paid 3 instructions for
             // it, counted with Callgrind.
-            if super::reaches(used, ceiling) {
+            if super::reaches(used, top) {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
             // A part is over the whole ceiling by the load limit's own. One
             // over its band's ceiling alone holds nowhere: what lies over
             // that ceiling stays free for the bands above.
-            let over_whole = !super::fits(asked, whole);
-            holds &= if over_whole {
-                // The parts that the other requests try.
-                let others = if among {
-                    used + tried - asked
-                } else {
-                    used + tried
-                };
-                super::fits(others, rule.reopen * ceiling)
-            } else {
+            holds &= if super::fits(asked, whole) {
                 // What the host added since the reports, tried, booked
                 // or sent, with the part judged.
                 let others = added + tried;
                 let with = if among { others } else { others + asked };
+                // The room holds the part, beside what the workers hold.
+                let roomy = super::fits(above + with, top);
                 if shared {
                     // Two tests. The host's parts beside the one judged
                     // stand inside its share ([`Self::own_bound`]), and
                     // the room holds the part beside them. So a part
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
-                    // part at the most. The room is the ceiling less
-                    // what the workers hold: the second test sets the
-                    // use with the part against the ceiling itself, as
-                    // every test of a bound does ([`super::fits`]).
+                    // part at the most. The share's bound can be zero
+                    // or under it, where no test of a bound serves: it
+                    // is compared as it stands, over the ceiling less
+                    // what the workers hold.
                     let mine = if among { others - asked } else { others };
                     let room = ceiling - held;
-                    super::fits(mine, self.own_bound(room, sent))
-                        && super::fits(held + with, ceiling)
+                    mine <= self.own_bound(room, sent) && roomy
                 } else {
                     // The whole share: the first test follows from the
-                    // second, which stands alone here. No part is judged
-                    // here under a share below 1: such a hold keeps a
-                    // booking ([`Hold::keeps`]), and its parts take the
-                    // arm above.
+                    // second, which stands here alone. No part is
+                    // judged here under a share below 1: such a hold
+                    // keeps a booking ([`Hold::keeps`]), and its parts
+                    // take the arm above.
                     debug_assert!(
                         self.hold.share >= 1.0,
                         "a hold with a share under 1 keeps a booking"
                     );
-                    super::fits(held + with, ceiling)
+                    roomy
                 }
+            } else {
+                // The use stands at or under the reopen mark, with the
+                // parts that requests try. The part judged stands among
+                // the tried ones where its booking put it there: its size
+                // then goes to the mark's side.
+                let mark = rule.reopen * ceiling + below;
+                let mark = if among { mark + asked } else { mark };
+                super::fits(used + tried, mark)
             };
         }
         holds

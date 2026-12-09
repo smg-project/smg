@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 
 use super::{
     booked::{Booked, Left, Under},
-    fits, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
+    by_sign, fits, under, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
 };
 
 /// How many locks a list stands under: a listing takes the one of its
@@ -654,6 +654,61 @@ impl List {
     }
 }
 
+/// What an arrival lacks on one load limit ([`LoadLimits::lacks`]): the
+/// tests of the booking's rule that it may fail there, each kept as its
+/// two sides and read through a test of a bound. Behind a request's end
+/// the load limit must stand under its ceiling ([`under`]), since the
+/// booking closes at it, and the part must fit ([`fits`]): under the
+/// ceiling of its band, or at the reopen mark for a part over the whole
+/// ceiling. No side subtracts. A part that an end frees stands with the
+/// bound, and so does what the workers hold where a load term of a
+/// negative weight took it under 0: a difference would meet a sum that
+/// reads a step off its decimal, and two sizes that cancel. The share's
+/// test is an amount: its bound can be zero or under it, where no test of
+/// a bound serves.
+#[derive(Clone, Copy, Debug)]
+struct Lack {
+    /// What the host's other parts stand over the share's bound
+    /// ([`LoadLimits::own_bound`]): nothing lacks by it at zero or less.
+    over_share: f64,
+    /// The load limit's use: what this host added, with what the workers
+    /// hold where that is above 0.
+    used: f64,
+    /// The ceiling of the part's band, with what the workers hold under 0.
+    ceiling: f64,
+    /// The sum that must fit: the use with the part, or the use alone
+    /// for a part over the whole ceiling.
+    total: f64,
+    /// What that sum must fit under: the ceiling as above, or the reopen
+    /// mark with what the workers hold under 0.
+    bound: f64,
+}
+
+impl Lack {
+    /// A load limit that sizes no request lacks nothing.
+    const NONE: Self = Self {
+        over_share: f64::NEG_INFINITY,
+        used: 0.0,
+        ceiling: f64::INFINITY,
+        total: 0.0,
+        bound: f64::INFINITY,
+    };
+
+    /// Whether the arrival lacks room on the load limit: its tests fail
+    /// with nothing freed.
+    fn stands(self) -> bool {
+        !self.ends_with(0.0)
+    }
+
+    /// Whether the end of a request that adds `freed` to the load limit
+    /// leaves the arrival its room.
+    fn ends_with(self, freed: f64) -> bool {
+        freed >= self.over_share
+            && under(self.used, self.ceiling + freed)
+            && fits(self.total, self.bound + freed)
+    }
+}
+
 impl LoadLimits {
     /// The list of the requests an arrival may put out: `None` under
     /// entries that state no right.
@@ -668,18 +723,20 @@ impl LoadLimits {
     }
 
     /// What an arrival of `part` on the pools `pools` lacks on each load
-    /// limit, under the ceiling of a band of `level`: the load limit's use
-    /// and the part, less that ceiling, read as the booking's own rule
-    /// reads them ([`Self::book`]). A host that keeps to a share lacks by
-    /// the booking's two tests, and by the larger: what its other parts
-    /// stand over the share's bound ([`Self::own_bound`]), and what
-    /// the room lacks for the part beside them. A request that large lets
-    /// both tests pass behind its end. At the whole share the second is
-    /// the larger. A part over a load limit's whole ceiling lacks what
-    /// stands over the reopen mark. A load limit that sizes no request
-    /// lacks nothing, whatever its use: it only gates.
-    fn lacks(&self, part: impl Booked, pools: u8) -> [f64; RULES] {
-        let mut lacks = [f64::NEG_INFINITY; RULES];
+    /// limit, under the ceiling of the part's band ([`Lack`]): the load
+    /// limit's use with the part against that ceiling, read as the
+    /// booking's own rule reads them ([`Self::book`]). A host that keeps
+    /// to a share lacks by the booking's two tests: what its other parts
+    /// stand over the share's bound ([`Self::own_bound`]), and what the
+    /// room lacks for the part beside them. A request put out serves
+    /// where both tests pass behind its end. At the whole share the first
+    /// follows from the second. A part over a load limit's whole ceiling
+    /// lacks what stands over the reopen mark. Either part lacks too where
+    /// the load limit would stand at its ceiling behind that end: the
+    /// booking closes there. A load limit that sizes no request lacks
+    /// nothing, whatever its use: it only gates.
+    fn lacks(&self, part: impl Booked, pools: u8) -> [Lack; RULES] {
+        let mut lacks = [Lack::NONE; RULES];
         let shared = self.hold.share < 1.0;
         let limits = self.rules.iter().zip(&self.sums);
         for (lack, (rule, sums)) in lacks.iter_mut().zip(limits) {
@@ -695,21 +752,29 @@ impl LoadLimits {
                 (held, whole, 0.0)
             };
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
-            // The booking's own tests go first, each with the slack of a
-            // bound ([`fits`]), and a lack is worked where one fails: a
-            // use that the booking takes for at its bound lacks nothing.
-            if !fits(asked, whole) {
-                let mark = rule.reopen * ceiling;
-                if !fits(held + added, mark) {
-                    *lack = held + added - mark;
+            // What the workers hold, by its sign: at or above 0 it stands
+            // with the use, and under 0 its size with each bound.
+            let (above, below) = by_sign(held);
+            let used = above + added;
+            let top = ceiling + below;
+            *lack = if fits(asked, whole) {
+                let room = ceiling - held;
+                Lack {
+                    over_share: added - self.own_bound(room, sent),
+                    used,
+                    ceiling: top,
+                    total: used + asked,
+                    bound: top,
                 }
-                continue;
-            }
-            let room = ceiling - held;
-            let bound = self.own_bound(room, sent);
-            if !(fits(added, bound) && fits(held + added + asked, ceiling)) {
-                *lack = (added - bound).max(added + asked - room);
-            }
+            } else {
+                Lack {
+                    over_share: f64::NEG_INFINITY,
+                    used,
+                    ceiling: top,
+                    total: used,
+                    bound: rule.reopen * ceiling + below,
+                }
+            };
         }
         lacks
     }
@@ -771,7 +836,7 @@ impl LoadLimits {
             self.lacks(Under { part, level }, pools)
         };
         let mut limits = self.rules.iter().zip(lacks);
-        if limits.any(|(rule, lack)| lack > 0.0 && !ends_free(rule)) {
+        if limits.any(|(rule, lack)| lack.stands() && !ends_free(rule)) {
             return None;
         }
         let sized = self.sized();
@@ -783,7 +848,7 @@ impl LoadLimits {
                 } else {
                     asks(rule, listed, on)
                 };
-                lack <= 0.0 || frees >= lack
+                lack.ends_with(frees)
             })
         };
         let out = list.put_out(floor, band, serves)?;

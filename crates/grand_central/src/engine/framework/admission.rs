@@ -505,6 +505,11 @@ pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
 /// three. A worker bounded at 2.97 so stands at its bound with three
 /// requests weighted 0.99, where their sum reads a step under 2.97. A
 /// bound is above 0; at 0 the three are the plain compares.
+///
+/// A test of a bound never subtracts: what lowers the use goes to the
+/// bound's side, so that each side is a sum and the slack is taken of the
+/// size that was added. So a part that a request's end frees stands with
+/// the bound, and so does what the workers hold under 0 ([`by_sign`]).
 const UNDER_SLACK: f64 = 2.0 - SLACK;
 
 /// Whether `total` is at or under `bound`: a request's fit, and a use
@@ -521,12 +526,22 @@ pub(crate) fn reaches(used: f64, bound: f64) -> bool {
 
 /// Whether `used` is under `bound` and not at it: a worker that stands
 /// under its limit again.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a worker's own way back under its limit reads it")
-)]
 pub(crate) fn under(used: f64, bound: f64) -> bool {
     used < bound * UNDER_SLACK
+}
+
+/// What a load limit's workers hold, as the two sides of a test of a
+/// bound take it: at or above 0 it stands with the use, and under 0 its
+/// size stands with the bound. A load term of a negative weight takes it
+/// under 0. One sum of it and of what this host added would cancel two
+/// sizes there, and keep their rounding against the bound alone.
+#[inline(always)]
+pub(crate) fn by_sign(held: f64) -> (f64, f64) {
+    if held < 0.0 {
+        (0.0, -held)
+    } else {
+        (held, 0.0)
+    }
 }
 
 /// One load limit as its document writes it.
@@ -1115,17 +1130,26 @@ impl LoadLimits {
         }
     }
 
-    /// A load limit's use, and its ceiling beside it. The use is what this host
-    /// added to the load limit ([`Self::added`]), and what its workers held at
-    /// their restates. The host's part is read first. A restate takes a
-    /// member's sends out of the pool's sum behind the part that states
-    /// them ([`Sums::less`]), so a read that finds them gone finds that
-    /// part too: a request reads a send once or twice, and never in
-    /// neither. What the workers held and the ceiling are read as one
-    /// restate left the two ([`LoadLimitSums::whole`]).
-    fn used(&self, rule: &LoadLimitRule, sums: &LoadLimitSums) -> (f64, f64) {
+    /// The two parts of a load limit's use, and its ceiling beside them:
+    /// what its workers held at their restates, and what this host added
+    /// to the load limit ([`Self::added`]). The host's part is read
+    /// first. A restate takes a member's sends out of the pool's sum
+    /// behind the part that states them ([`Sums::less`]), so a read that
+    /// finds them gone finds that part too: a request reads a send once
+    /// or twice, and never in neither. What the workers held and the
+    /// ceiling are read as one restate left the two
+    /// ([`LoadLimitSums::whole`]). A test of a bound takes the workers'
+    /// part by its sign ([`by_sign`]).
+    fn parts(&self, rule: &LoadLimitRule, sums: &LoadLimitSums) -> (f64, f64, f64) {
         let added = self.added(rule) + self.added_left(rule);
         let (held, ceiling) = sums.whole();
+        (held, added, ceiling)
+    }
+
+    /// A load limit's use as a reader is told it, and its ceiling beside
+    /// it: the sum of its two parts ([`Self::parts`]).
+    fn used(&self, rule: &LoadLimitRule, sums: &LoadLimitSums) -> (f64, f64) {
+        let (held, added, ceiling) = self.parts(rule, sums);
         (held + added, ceiling)
     }
 
@@ -1253,7 +1277,11 @@ impl LoadLimits {
 
     /// Sets the latch by the load limits as they stand: a load limit is
     /// crossed while it counts no worker, from the moment its use reaches
-    /// its ceiling, and until its use is at or under its reopen mark. A
+    /// its ceiling, and until its use is at or under its reopen mark and
+    /// under its ceiling: at a mark of the whole ceiling a use at the
+    /// ceiling stays crossed. Each compare is a test of a bound
+    /// ([`reaches`], [`fits`], [`under`]), with what the workers hold
+    /// under 0 on the bound's side ([`by_sign`]). A
     /// load limit of the encoders is not crossed by the first of those
     /// while its pool holds no list with a worker
     /// ([`Self::encoders_absent`]). Its flag clears there, so it opens at
@@ -1281,7 +1309,9 @@ impl LoadLimits {
             // word is the flag it read, it stores nothing, and a mark laid
             // behind this read stands.
             let was = sums.crossed.load(Relaxed);
-            let (used, ceiling) = self.used(rule, sums);
+            let (held, added, ceiling) = self.parts(rule, sums);
+            let (above, below) = by_sign(held);
+            let used = above + added;
             let mut is = 0;
             if sums.workers.load(Relaxed) == 0 {
                 // A load limit that counts no worker is crossed. A load
@@ -1297,10 +1327,15 @@ impl LoadLimits {
                 let mut over = false;
                 for level in 0..entries.levels() {
                     let ceiling = entries.ceiling_of(level, ceiling);
+                    let top = ceiling + below;
                     over |= if was & crossed_for(level) == 0 {
-                        reaches(used, ceiling)
+                        reaches(used, top)
                     } else {
-                        !fits(used, rule.reopen * ceiling)
+                        // The way back takes two tests: at or under the
+                        // mark, and under the ceiling.
+                        let mark = rule.reopen * ceiling + below;
+                        let back = fits(used, mark) && under(used, top);
+                        !back
                     };
                     is |= if over { crossed_for(level) } else { 0 };
                 }
