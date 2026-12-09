@@ -21,7 +21,7 @@ It turns these words of [The spec](#the-spec), which stand below as main has the
 | A binding's `admission: { enabled: false }` | Refused: the key takes a name alone. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands, their `mode` and their `profiles` key are main's. |
 
-The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
+The target design also adds words that this page does not have: a block `refusal`, a queue's `preemptible`, and a table `view.priority`.
 
 ## The spec
 

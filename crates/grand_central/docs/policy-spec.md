@@ -489,11 +489,11 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 
 Each entry of `scheduler.queues` is a queue for a range of bands, with a `size` and a `timeout_ms` of its own: its cap and its longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of every load limit free of the bands under the queue.
-Such a band is held at its own ceiling, while a request of the queue's bands is still placed.
+A queue's `limit_percent` is the percent of every load limit under which a request of its bands passes.
+What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
 A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
-No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
+Such a ticket is tried against each load limit's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
@@ -561,7 +561,7 @@ admissions:                          # at most 16
             max:
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
+          limit_percent: 100         # the percent of each load limit's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over another queue's band
@@ -614,7 +614,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `priority` | The queue's bands, from `min` to `max`. Write one bound or both. | Every band |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `limit_percent` | The percent of every load limit under which those bands' requests pass, but for a starved ticket: above 0, at most 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
@@ -669,11 +669,13 @@ A queue states what the scheduler keeps for a range of bands:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every queue above the band.
+- A band's ceiling on a load limit is its queue's `limit_percent` of the load limit's ceiling.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
-
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every load limit.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
+
+- No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
+  A queue that leaves the word out states 100, so it is refused under a queue that states less.
+  The highest queue may state less than 100, and so may a scheduler's one queue.
 
 - A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
   Under `enforce` it waits for a larger pool, its queue's threshold or its ticket's end, and under `count-only` it counts as `would-hold`.
@@ -694,7 +696,7 @@ A queue states what the scheduler keeps for a range of bands:
   Where none fits, the order goes on without them.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket is tried against each load limit's whole ceiling: no `reserved_share` holds it back.
+- A starved ticket is tried against each load limit's whole ceiling: its queue's `limit_percent` does not hold it back.
   So a request larger than its band's ceiling gets its turn once it is starved, where the whole ceiling takes it.
 
 - A queue that states no threshold does not age.

@@ -1,6 +1,6 @@
-//! The order inside a band, in the file of tickets: under an entry of
-//! `bands` that says `first-fit`, the earliest ticket of the order's first
-//! band that fits takes its turn where the first one does not. Nobody
+//! The order inside a band, in the file of tickets: under a queue's entry
+//! that says `first-fit`, the earliest ticket of the order's first band
+//! that fits takes its turn where the first one does not. Nobody
 //! passes a starved ticket, and bands stay strict among themselves.
 //!
 //! Where an entry says an order other than `fifo`, each filing takes one
@@ -21,7 +21,7 @@ const LARGE: Part = Part {
 };
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second, reserves nothing and is `fifo`.
+/// a second, reads the room whole and is `fifo`.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
@@ -29,7 +29,7 @@ fn entry(bands: (i32, i32)) -> BandTerms {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     }
 }
 
@@ -564,19 +564,19 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
 }
 
 /// A look judges a part under its band's own ceiling, as the booking
-/// does. An entry over the band reserves half of the room, so the band
-/// reads two of the room's four places, and two requests hold them. A
-/// small ticket's filing takes its look: two places stand free, and none
-/// under its band's ceiling, so no pass runs. A place of the band frees,
-/// and the order's pass takes that ticket past the large one.
+/// does. The band's entry states half of the room, so the band reads two
+/// of the room's four places, and two requests hold them. A small ticket's
+/// filing takes its look: two places stand free, and none under its band's
+/// ceiling, so no pass runs. A place of the band frees, and the order's
+/// pass takes that ticket past the large one.
 #[test]
 fn a_look_judges_a_part_under_its_bands_ceiling() {
-    let reserving = BandTerms {
-        reserved_share: 0.5,
-        ..entry((-10, -1))
+    let half = BandTerms {
+        limit_percent: 50.0,
+        ..first_fit((-100, -100))
     };
     let pool = Pool {
-        entries: BandEntries::of([first_fit((-100, -100)), reserving]),
+        entries: BandEntries::of([half]),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,

@@ -908,7 +908,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | A queue's priority | A range of priorities, and no gap between two queues. | One value. The queue holds every number under it, down to the next queue. |
 | The most queues | 4. | 8. |
 | Inside a queue | The higher priority first, then the queue's order. | The priority number plays no part: the queue's order decides. |
-| Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |

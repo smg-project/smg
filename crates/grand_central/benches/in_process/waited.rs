@@ -4,7 +4,7 @@
 //!
 //! The switch takes a single request's cell at the one call (`--entry
 //! place`), under an admission that holds the requests' band under
-//! `enforce`, beside no `--bands`, `--order` or `--reserve`:
+//! `enforce`, beside no `--bands`, `--order` or `--own-ceiling`:
 //!
 //! - `1`: the queue of the requests' own band says the word. A request with
 //!   room is judged under the word, and its host takes no wait: it is
@@ -52,8 +52,8 @@ pub(super) fn fits(run: &Run) {
         "--put-out: an admission under `enforce` that holds the requests' band"
     );
     assert!(
-        !run.bands && run.order.is_none() && run.reserve == 0,
-        "--put-out: beside no --bands, --order or --reserve"
+        !run.bands && run.order.is_none() && run.own_ceiling == 0,
+        "--put-out: beside no --bands, --order or --own-ceiling"
     );
     assert!(
         run.entry == "place",

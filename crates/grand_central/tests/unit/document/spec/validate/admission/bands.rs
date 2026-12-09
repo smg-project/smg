@@ -369,27 +369,26 @@ fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     assert_eq!(refused.field_path(), "admissions.held.scheduler");
 }
 
-/// A queue takes no word but its seven.
+/// A queue takes no word but its seven. `reserved_share` is none of them:
+/// it is refused as any unknown word is.
 #[test]
 fn a_queue_takes_no_unknown_word() {
-    let unknown = queue_with(json!({ "max": -1 }), json!({ "reserved_per_slot": 1 }));
-    let written = json!({
-        "apiVersion": "smg.policy/v1",
-        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
-        "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
-    });
-    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
-    assert!(
-        refused.to_string().contains("reserved_per_slot"),
-        "{refused}"
-    );
+    for word in ["reserved_per_slot", "reserved_share"] {
+        let unknown = queue_with(json!({ "max": -1 }), json!({ word: 0.25 }));
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
+        });
+        let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
+        assert!(refused.to_string().contains(word), "{refused}");
+    }
 }
 
 /// A queue may say that its bands put a placed request of a lower band
-/// out. The word is taken where another queue's band lies under the queue,
-/// as a reserve is: with none there, nobody could be put out. It asks no
-/// other word of the queue, and the document writes it back only where it
-/// is said.
+/// out. The word is taken where another queue's band lies under the queue:
+/// with none there, nobody could be put out. It asks no other word of the
+/// queue, and the document writes it back only where it is said.
 #[test]
 fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
     let right = |said: bool| json!({ "can_preempt": said });
@@ -421,82 +420,74 @@ fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
     assert_eq!(written(&document)[0].get("can_preempt"), None);
 }
 
-/// A queue's reserve runs from 0 to under 1. The document writes a
-/// reserve back as it was written, and writes none where it is 0.
+/// A queue's own ceiling (`limit_percent`) runs from above 0 to 100. The
+/// document writes a percent back, and writes none where it is 100. A
+/// scheduler's one queue may state one too.
 #[test]
-fn a_queues_reserve_is_held_to_its_range() {
-    let reserving = |share: Value| {
+fn a_queues_limit_percent_is_held_to_its_range() {
+    let stating = |percent: Value| {
         queues(json!([
-            queue_with(
-                json!({ "min": 100, "max": 100 }),
-                json!({ "reserved_share": share })
-            ),
-            queue(json!({ "max": 99 }))
+            queue(json!({ "min": 100, "max": 100 })),
+            queue_with(json!({ "max": 99 }), json!({ "limit_percent": percent }))
         ]))
     };
-    assert!(reserving(json!(0)).validate().is_ok());
-    assert!(reserving(json!(0.25)).validate().is_ok());
-    assert!(reserving(json!(0.999)).validate().is_ok());
-    let path = "admissions.held.scheduler.queues[0].reserved_share";
-    assert_eq!(refused_field(&reserving(json!(-0.1))), bad(path, "-0.1"));
-    assert_eq!(refused_field(&reserving(json!(1))), bad(path, "1"));
-    assert_eq!(refused_field(&reserving(json!(1.5))), bad(path, "1.5"));
+    for taken in [json!(0.5), json!(25), json!(99.9), json!(100)] {
+        assert!(stating(taken.clone()).validate().is_ok(), "{taken}");
+    }
+    let path = "admissions.held.scheduler.queues[1].limit_percent";
+    assert_eq!(refused_field(&stating(json!(0))), bad(path, "0"));
+    assert_eq!(refused_field(&stating(json!(-1))), bad(path, "-1"));
+    assert_eq!(refused_field(&stating(json!(100.5))), bad(path, "100.5"));
     assert_eq!(
-        written(&reserving(json!(0.25)))[0]["reserved_share"],
-        json!(0.25)
+        written(&stating(json!(25)))[1]["limit_percent"],
+        json!(25.0)
     );
-    assert_eq!(written(&reserving(json!(0)))[0].get("reserved_share"), None);
+    assert_eq!(written(&stating(json!(100)))[1].get("limit_percent"), None);
+    let alone = queue_with(json!({ "max": 100 }), json!({ "limit_percent": 50 }));
+    assert!(queues(json!([alone])).validate().is_ok());
 }
 
-/// The reserves of a scheduler's queues sum under 1: the bands under them
-/// all keep a part of every load limit.
+/// No queue states a higher ceiling than the queue above it: what a queue
+/// leaves over its own ceiling stays free for the bands above. A queue that
+/// states more is refused at its word, and so is one that leaves the word
+/// out under a queue that states less than the whole. The percent of the
+/// queue above is taken, and the highest queue may state less than the
+/// whole. The queues are read by their bands, whatever the list's order.
 #[test]
-fn reserves_that_sum_to_a_whole_load_limit_are_refused_at_the_list() {
-    let reserving = |shares: [f64; 2]| {
+fn a_queue_that_states_more_than_the_queue_above_it_is_refused() {
+    // The percents of the highest queue, the middle one and the lowest: the
+    // list names the middle one first.
+    let stating = |percents: [Option<f64>; 3]| {
+        let of = |range: Value, percent: Option<f64>| match percent {
+            Some(percent) => queue_with(range, json!({ "limit_percent": percent })),
+            None => queue(range),
+        };
         queues(json!([
-            queue_with(
-                json!({ "min": 100, "max": 100 }),
-                json!({ "reserved_share": shares[0] })
-            ),
-            queue(json!({ "min": 1, "max": 99 })),
-            queue_with(
-                json!({ "min": 0, "max": 0 }),
-                json!({ "reserved_share": shares[1] })
-            ),
-            queue(json!({ "max": -1 }))
+            of(json!({ "min": 0, "max": 0 }), percents[1]),
+            of(json!({ "min": 1, "max": 100 }), percents[0]),
+            of(json!({ "max": -1 }), percents[2]),
         ]))
     };
-    assert!(reserving([0.25, 0.1]).validate().is_ok());
-    assert!(reserving([0.5, 0.25]).validate().is_ok());
-    let path = "admissions.held.scheduler.queues";
-    assert_eq!(refused_field(&reserving([0.5, 0.5])), bad(path, "1"));
-    assert_eq!(refused_field(&reserving([0.75, 0.5])), bad(path, "1.25"));
-}
-
-/// A reserve keeps room from the held bands under its queue. Where no
-/// held band lies under the queue, a reserve above 0 is refused: the queue
-/// holds the scheduler's lowest band, written or left open. Such a queue
-/// is taken with no reserve, and a reserve is taken one band above that
-/// end.
-#[test]
-fn a_reserve_with_no_held_band_under_its_queue_is_refused() {
-    let reserve = json!({ "reserved_share": 0.25 });
-    let above = queue(json!({ "min": 1, "max": 100 }));
-    let path = "admissions.held.scheduler.queues[0].reserved_share";
-    let least = queues(json!([
-        queue_with(json!({ "min": -50, "max": 0 }), reserve.clone()),
-        above.clone()
-    ]));
-    assert_eq!(refused_field(&least), bad(path, "0.25"));
-    let over = queues(json!([
-        queue_with(json!({ "min": -49, "max": 0 }), reserve.clone()),
-        queue(json!({ "min": -50, "max": -50 })),
-        above.clone()
-    ]));
-    assert!(over.validate().is_ok());
-    let no_reserve = queues(json!([queue(json!({ "min": -50, "max": 0 })), above]));
-    assert!(no_reserve.validate().is_ok());
-    // The least band left open: the queue holds the scheduler's lowest.
-    let open = queues(json!([queue_with(json!({ "max": 100 }), reserve)]));
-    assert_eq!(refused_field(&open), bad(path, "0.25"));
+    assert!(stating([None, Some(70.0), Some(50.0)]).validate().is_ok());
+    assert!(stating([None, Some(70.0), Some(70.0)]).validate().is_ok());
+    assert!(stating([Some(80.0), Some(80.0), Some(1.0)])
+        .validate()
+        .is_ok());
+    assert!(stating([None, None, Some(50.0)]).validate().is_ok());
+    // The middle queue states more than the highest.
+    let path = "admissions.held.scheduler.queues[0].limit_percent";
+    let over = stating([Some(70.0), Some(80.0), Some(50.0)]);
+    assert_eq!(refused_field(&over), bad(path, "80"));
+    // Left out, the word is the whole: more than the queue above states.
+    let unsaid = stating([Some(70.0), None, Some(50.0)]);
+    assert_eq!(refused_field(&unsaid), bad(path, "100"));
+    // The lowest queue states more than the middle one.
+    let path = "admissions.held.scheduler.queues[2].limit_percent";
+    let lowest = stating([None, Some(50.0), Some(60.0)]);
+    assert_eq!(refused_field(&lowest), bad(path, "60"));
+    let words = refusal(&lowest).to_string();
+    assert!(
+        words.contains("at most the `limit_percent` of the queue above it"),
+        "{words}"
+    );
 }

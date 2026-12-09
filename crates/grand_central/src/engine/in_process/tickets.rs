@@ -8,9 +8,10 @@
 //! that part in the same step ([`Room::book`]), so the room a load report
 //! opens is handed out once. One ticket goes ahead of that order: the first
 //! of an entry that waited the age the entry states, a starved
-//! one ([`File::starved`]). And where the order's first ticket does not
-//! fit, an entry whose order is `first-fit` lets the earliest ticket of its
-//! band that fits go ([`File::chosen`]). An entry whose order is
+//! one ([`File::starved`]), which books under each load limit's whole
+//! ceiling ([`Room::book_whole`]). And where the order's first ticket does
+//! not fit, an entry whose order is `first-fit` lets the earliest ticket of
+//! its band that fits go ([`File::chosen`]). An entry whose order is
 //! `tenant-fair` gives the turns of its band to tenants in a ring, ahead
 //! of the band's earliest ticket ([`TenantFair`]). One whose order is
 //! `smallest-first` gives them to the band's smallest ticket that fits
@@ -126,10 +127,14 @@ pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
     /// Books `part` on the load limits of `pools` where it fits every load
     /// limit, none of them crossed: whether it stands booked. `band` is the
-    /// band of the part's request: it reads each load limit's ceiling less
-    /// the reserves of the entries over it. A starved ticket books as the
-    /// highest band, under no reserve.
+    /// band of the part's request: it reads the percent of each load
+    /// limit's ceiling that its queue states (`limit_percent`).
     fn book(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// [`Self::book`] under each load limit's whole ceiling: the booking
+    /// of a starved ticket, which its queue's own ceiling does not hold
+    /// back. Every room answers it itself, as it answers a look
+    /// ([`Self::candidate`]).
+    fn book_whole(&self, part: Part, pools: u8) -> bool;
     /// Whether `part` would stand booked on the load limits of `pools`
     /// now, with no sum written: the look that a turn takes at a ticket
     /// which may pass an earlier one. `band` is the band of the part's
@@ -202,6 +207,10 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).book(part, pools, band)
     }
 
+    fn book_whole(&self, part: Part, pools: u8) -> bool {
+        (**self).book_whole(part, pools)
+    }
+
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).candidate(part, pools, band)
     }
@@ -269,13 +278,17 @@ impl Room for LoadLimits {
         counted::<Books>(self, part, pools, band)
     }
 
+    fn book_whole(&self, part: Part, pools: u8) -> bool {
+        whole::<Books>(self, part, pools)
+    }
+
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         counted::<Looks>(self, part, pools, band)
     }
 
     fn measure(&self, band: i32) -> Measure {
         // The band's own ceiling, as a look judges a part under it: the
-        // level is zero where no entry reserves.
+        // level is zero where no queue states a ceiling of its own.
         Self::measure(self, self.hold().entries.level_of(band))
     }
 
@@ -358,6 +371,14 @@ impl Handed<'_> {
     fn judged<J: Judges>(&self, part: Part, pools: u8, band: i32) -> bool {
         self.left.get() && counted::<J>(self.room, part, pools, band)
     }
+
+    /// Answers `booked`, and where it says so the one booking is taken.
+    fn taken(&self, booked: bool) -> bool {
+        if booked {
+            self.left.set(false);
+        }
+        booked
+    }
 }
 
 impl Room for Handed<'_> {
@@ -366,11 +387,11 @@ impl Room for Handed<'_> {
     }
 
     fn book(&self, part: Part, pools: u8, band: i32) -> bool {
-        let booked = self.judged::<BooksHanded>(part, pools, band);
-        if booked {
-            self.left.set(false);
-        }
-        booked
+        self.taken(self.judged::<BooksHanded>(part, pools, band))
+    }
+
+    fn book_whole(&self, part: Part, pools: u8) -> bool {
+        self.taken(self.left.get() && whole::<BooksHanded>(self.room, part, pools))
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -479,10 +500,10 @@ impl Judges for Looks {
 /// of `band`. The room's booking and its look share this one dispatch, so
 /// a look judges a part as the booking behind it counts it.
 fn counted<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8, band: i32) -> bool {
-    // A band that an entry's reserve lies over is counted under its own
-    // ceiling. An admission that reserves nothing pays this one test.
+    // A band whose queue states a ceiling of its own is counted under it.
+    // An admission whose queues state none pays this one test.
     let entries = &load_limits.hold().entries;
-    if entries.reserves() {
+    if entries.lowers() {
         let level = entries.level_of(band);
         return if load_limits.sized() {
             let part = Left(part);
@@ -491,6 +512,13 @@ fn counted<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8, band: i32
             J::judge(load_limits, Under { part, level }, pools)
         };
     }
+    whole::<J>(load_limits, part, pools)
+}
+
+/// Has `J` judge a ticket's `part` as `load_limits` count it, under each
+/// load limit's whole ceiling: the judgment of [`counted`] where no queue
+/// states a ceiling of its own, and of a starved ticket under any queue.
+fn whole<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8) -> bool {
     // The load limits say which kind of part a ticket's is. One that
     // load limits of another term issued, kept across a pushed
     // document, states no tokens left to prefill: such load limits
@@ -1426,10 +1454,10 @@ impl File {
                 // tickets ([`Starved`]): the clock's own subtraction is a
                 // call.
                 let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
-                // Booked as the highest band: no entry lies over it, so a
-                // starved ticket reads each load limit's whole ceiling and
-                // takes the room that a reserve keeps from its own band.
-                if !starved || !room.book(ticket.part, ticket.pools, i32::MAX) {
+                // Booked under each load limit's whole ceiling: a starved
+                // ticket takes the room that its queue's own ceiling
+                // (`limit_percent`) keeps from its band.
+                if !starved || !room.book_whole(ticket.part, ticket.pools) {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
@@ -2791,9 +2819,10 @@ impl Tickets {
     /// that gives one booking with no word of the latch ([`Handed`]): the
     /// first ticket that the rule gives a turn takes it where its part
     /// fits under its band's ceiling, though a load limit stands crossed.
-    /// A starved ticket goes first there, bands stay strict, and under
-    /// `first-fit` the earliest ticket that fits goes. No second ticket
-    /// takes a turn by it: the crossing stays until its mark.
+    /// A starved ticket goes first there, under the whole ceiling, bands
+    /// stay strict, and under `first-fit` the earliest ticket that fits
+    /// goes. No second ticket takes a turn by it: the crossing stays until
+    /// its mark.
     ///
     /// Nothing is handed on where the document in force lends other load
     /// limits for the two names: those sums are not the ones the request

@@ -15,14 +15,14 @@ const AGE: Duration = Duration::from_millis(500);
 const FITS: u32 = 8;
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second, reserves nothing and states `queue_order`.
+/// a second, reads the room whole and states `queue_order`.
 fn entry(bands: (i32, i32), queue_order: QueueOrder) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
         queue_order,
     }
 }

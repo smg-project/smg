@@ -1,15 +1,15 @@
 //! A band's own words in the file of tickets: the longest wait and the cap
-//! that an entry of an admission's `bands` states for its bands, beside the
-//! admission's own two, the room that an entry's reserve keeps from the
-//! bands under it, and what a later document's entries do to the tickets
-//! on file.
+//! that a queue's entry states for its bands, beside the admission's own
+//! two, the part of the room that an entry states for its bands
+//! (`limit_percent`), and what a later document's entries do to the
+//! tickets on file.
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
 /// One entry: the bands from `bands.0` to `bands.1`, a cap of `cap`
-/// tickets and a longest wait of `wait_ms` milliseconds. It reserves
-/// nothing and does not age.
+/// tickets and a longest wait of `wait_ms` milliseconds. It reads the room
+/// whole and does not age.
 fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
     BandTerms {
         bands,
@@ -17,7 +17,7 @@ fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
         starvation_threshold_ms: 0,
         queue_size: cap,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     }
 }
 
@@ -306,67 +306,71 @@ fn an_entrys_cap_counts_its_bands_over_every_model() {
     held(tickets.admit(&elsewhere(-100, 4), room, &spec, now));
 }
 
-/// A band's level is the count of entries that reserve a share and lie
-/// wholly over it, by band and not by the list's order. A level's ceiling
-/// is the load limit's ceiling less the reserves of those entries, and the
-/// highest level reads the load limit's own. An entry that reserves
-/// nothing makes no level.
+/// A band's level is the count of entries at or over it that state a lower
+/// ceiling than every entry over them, by band and not by the list's
+/// order. A level's ceiling is that percent of the load limit's, and the
+/// highest level reads the load limit's own. An entry that states the
+/// ceiling of the entry over it makes no level, and a band between two
+/// entries stands with the entry over it.
 #[test]
-fn a_bands_level_counts_the_reserves_over_it_and_its_ceiling_leaves_them() {
-    let reserving = |bands: (i32, i32), share: f64| BandTerms {
-        reserved_share: share,
+fn a_bands_level_counts_the_lower_ceilings_at_or_over_it() {
+    let stating = |bands: (i32, i32), percent: f64| BandTerms {
+        limit_percent: percent,
         ..entry(bands, 3, 10_000)
     };
     let entries = BandEntries::of([
-        reserving((0, 0), 0.125),
-        reserving((100, 100), 0.25),
-        reserving((10, 20), 0.0),
+        stating((0, 0), 62.5),
+        stating((100, 100), 100.0),
+        stating((10, 20), 75.0),
+        stating((1, 9), 75.0),
     ]);
-    assert!(entries.reserves());
-    // Over the top entry and inside it, nothing lies above.
-    assert_eq!(entries.level_of(200), 0);
-    assert_eq!(entries.level_of(100), 0);
-    // Under the top entry, down to the next one that reserves: one entry.
-    // The entry between the two reserves nothing.
-    for band in [50, 15, 5, 0] {
+    assert!(entries.lowers());
+    // Over the top entry, inside it and down to the next entry: the whole.
+    for band in [200, 100, 50, 21] {
+        assert_eq!(entries.level_of(band), 0, "band {band}");
+    }
+    // From the entry that states three quarters down to the next lower
+    // ceiling: one. The entry under it states the same and makes no level.
+    for band in [20, 15, 10, 9, 5, 1] {
         assert_eq!(entries.level_of(band), 1, "band {band}");
     }
-    // Under both: two entries.
+    // At the entry that states less again, and under it: two.
+    assert_eq!(entries.level_of(0), 2);
     assert_eq!(entries.level_of(-1), 2);
     assert_eq!(entries.level_of(i32::MIN), 2);
     assert_eq!(entries.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
     assert_eq!(entries.ceiling_of(1, 80.0).to_bits(), 60.0_f64.to_bits());
     assert_eq!(entries.ceiling_of(2, 80.0).to_bits(), 50.0_f64.to_bits());
 
-    // Entries that reserve nothing, and no entry: every band reads the
-    // load limit's own ceiling.
+    // Entries that state the whole ceiling, and no entry: every band reads
+    // the load limit's own ceiling.
     let plain = BandEntries::of([entry((0, 0), 3, 10_000)]);
-    assert!(!plain.reserves());
+    assert!(!plain.lowers());
     assert_eq!(plain.level_of(-5), 0);
     assert_eq!(plain.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
-    assert!(!BandEntries::NONE.reserves());
+    assert!(!BandEntries::NONE.lowers());
     assert_eq!(BandEntries::NONE.level_of(0), 0);
 }
 
-/// A reserve at a ticket's issue and turn. A band under the reserving
-/// entry takes a ticket at its band's ceiling while places of the room
-/// stand free, and a band of the entry books one of them at once, past
-/// the ticket that waits. The held ticket's turn comes where a place
+/// A queue's own ceiling at a ticket's issue and turn. A band of the entry
+/// that states half takes a ticket at that ceiling while places of the
+/// room stand free, and a band over the entry books one of them at once,
+/// past the ticket that waits. The held ticket's turn comes where a place
 /// under its band's ceiling frees.
 #[test]
-fn a_lower_band_waits_at_its_bands_ceiling_while_the_reserve_takes_a_higher_band() {
-    let reserving = BandTerms {
-        reserved_share: 0.5,
-        ..entry((-10, -1), 3, 10_000)
+fn a_lower_band_waits_at_its_own_ceiling_while_a_higher_band_takes_the_room_over_it() {
+    let half = BandTerms {
+        limit_percent: 50.0,
+        ..entry((-100, -11), 3, 10_000)
     };
     let pool = Pool {
-        entries: BandEntries::of([reserving]),
+        entries: BandEntries::of([half]),
         ..Pool::with_room(4)
     };
     let spec = Spec::default().with(ADMISSION, MODEL, pool);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let books = |admitted: Admitted| matches!(admitted, Admitted::Arrived { booked: Some(_) });
-    // The bands under the entry fill half the room, and no more.
+    // The entry's bands fill half the room, and no more.
     assert!(books(tickets.admit(
         &asked(-100, 1),
         spec.pool(),
@@ -380,7 +384,7 @@ fn a_lower_band_waits_at_its_bands_ceiling_while_the_reserve_takes_a_higher_band
         now
     )));
     let waiting = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
-    // The entry's own band books into the reserve.
+    // A band over the entry books into the room over the entry's ceiling.
     assert!(books(tickets.admit(&asked(-5, 4), spec.pool(), &spec, now)));
     assert!(books(tickets.admit(&asked(-5, 5), spec.pool(), &spec, now)));
     assert_eq!(spec.pool().booked.get(), 4);

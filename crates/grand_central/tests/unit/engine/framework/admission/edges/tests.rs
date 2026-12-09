@@ -46,13 +46,13 @@ fn admitted_over(pool: usize) -> (Admitted, Arc<LoadLimits>) {
     admitted_holding(pool, COUNT_ONLY)
 }
 
-/// [`admitted`], whose admission lists one entry of `bands` that reserves
-/// half of the load limit: the bands from -10 to -1. The bands under them
-/// read a ceiling of 2 where the load limit's is 4.
-fn admitted_reserving() -> (Admitted, Arc<LoadLimits>) {
+/// [`admitted`], whose admission lists one entry that states a ceiling of
+/// its own: the bands from -100 to -11 read half of the load limit, a
+/// ceiling of 2 where the load limit's is 4.
+fn admitted_lowered() -> (Admitted, Arc<LoadLimits>) {
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.5,
+        bands: (-100, -11),
+        limit_percent: 50.0,
         ..BandTerms::default()
     };
     let hold = Hold {
@@ -160,37 +160,37 @@ fn a_load_limit_is_told_where_it_crosses_and_where_it_clears() {
     );
 }
 
-/// Under an entry that reserves a share a load limit is told once for each
-/// level of bands: where its use reaches the ceiling of the bands under the
-/// reserve, and again where it reaches its whole ceiling. Each clearing is
-/// told at its own ceiling's reopen mark, the whole ceiling's first. Each
-/// line states the ceiling it speaks of, and a line of the bands under the
-/// reserve states the least band of the entry over them.
+/// Under an entry that states a ceiling of its own a load limit is told
+/// once for each level of bands: where its use reaches the ceiling of that
+/// entry's bands, and again where it reaches its whole ceiling. Each
+/// clearing is told at its own ceiling's reopen mark, the whole ceiling's
+/// first. Each line states the ceiling it speaks of, and a line of the
+/// bands under an entry's own ceiling states the highest of those bands.
 #[test]
-fn a_load_limit_under_a_reserve_is_told_by_each_levels_own_ceiling() {
-    let (_, load_limits) = admitted_reserving();
+fn a_load_limit_under_a_queues_own_ceiling_is_told_by_each_levels_own_ceiling() {
+    let (_, load_limits) = admitted_lowered();
     let (mut said, mut worker) = ([Said::default()], None);
     let mut turns = |held: f64| {
         restated(&load_limits, &mut worker, Some((held, 4.0)));
         told(&load_limits, &mut said)
     };
     assert_eq!(turns(1.0), []);
-    assert_eq!(turns(2.0), [(0, Edge::CrossedUnder(2.0, 2.0, -10))]);
+    assert_eq!(turns(2.0), [(0, Edge::CrossedUnder(2.0, 2.0, -11))]);
     assert_eq!(turns(3.0), []);
     assert_eq!(turns(4.0), [(0, Edge::Crossed(4.0, 4.0))]);
     assert_eq!(turns(3.0), []);
     // Each ceiling reopens at its half.
     assert_eq!(turns(2.0), [(0, Edge::Cleared(2.0, 4.0))]);
-    assert_eq!(turns(1.0), [(0, Edge::ClearedUnder(1.0, 2.0, -10))]);
+    assert_eq!(turns(1.0), [(0, Edge::ClearedUnder(1.0, 2.0, -11))]);
 }
 
-/// A request of a band under a reserve that finds the load limit at its
-/// band's ceiling marks it crossed for that band, and tells nothing. The
-/// load limit stays open to the bands over the reserve, and the next
+/// A request of a band under an entry's own ceiling that finds the load
+/// limit at that ceiling marks it crossed for its band, and tells nothing.
+/// The load limit stays open to the bands over that entry, and the next
 /// restate tells the crossing with the band's ceiling.
 #[test]
-fn a_request_under_a_reserve_marks_the_crossing_of_its_own_band() {
-    let (_, load_limits) = admitted_reserving();
+fn a_request_under_a_queues_own_ceiling_marks_the_crossing_of_its_own_band() {
+    let (_, load_limits) = admitted_lowered();
     let (mut said, mut worker) = ([Said::default()], None);
     restated(&load_limits, &mut worker, Some((1.0, 4.0)));
     assert_eq!(told(&load_limits, &mut said), []);
@@ -213,13 +213,13 @@ fn a_request_under_a_reserve_marks_the_crossing_of_its_own_band() {
         0b10,
         "the request marked its band's level"
     );
-    assert!(load_limits.open_at(0), "open to the bands over the reserve");
+    assert!(load_limits.open_at(0), "open to the bands over that entry");
     assert!(!load_limits.open_at(1));
     assert_eq!(said, [Said::default()]);
     load_limits.latched();
     assert_eq!(
         told(&load_limits, &mut said),
-        [(0, Edge::CrossedUnder(2.0, 2.0, -10))]
+        [(0, Edge::CrossedUnder(2.0, 2.0, -11))]
     );
 }
 
@@ -464,6 +464,37 @@ fn each_turn_is_written_at_its_level_with_its_use_and_its_limit() {
     for (line, (level, words, numbers)) in text.lines().zip(wants) {
         let names = ["admission=batch", "model=model-a", "load_limit=0"];
         for word in [level, words, numbers].into_iter().chain(names) {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+    }
+}
+
+/// A turn at a queue's own ceiling is written in its own words, with that
+/// ceiling and, as `band`, the highest band of the queue that states it.
+#[test]
+fn a_turn_at_a_queues_own_ceiling_is_written_with_the_ceiling_and_the_queues_band() {
+    let (_, lines) = admitted_lowered();
+    let (mut said, mut worker) = ([Said::default()], None);
+    let text = logged(|| {
+        for held in [2.0, 1.0] {
+            restated(&lines, &mut worker, Some((held, 4.0)));
+            lines.say(&mut said, "batch", MODEL);
+        }
+    });
+    let wants = [
+        (
+            "an admission's load limit crossed for the bands under a queue's limit_percent",
+            "used=2.0 ceiling=2.0 band=-11",
+        ),
+        (
+            "an admission's load limit cleared for the bands under a queue's limit_percent",
+            "used=1.0 ceiling=2.0 band=-11",
+        ),
+    ];
+    assert_eq!(text.lines().count(), wants.len(), "{text}");
+    for (line, (words, numbers)) in text.lines().zip(wants) {
+        let names = ["INFO", "admission=batch", "model=model-a", "load_limit=0"];
+        for word in [words, numbers].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
     }

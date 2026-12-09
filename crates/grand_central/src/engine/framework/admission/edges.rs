@@ -14,11 +14,12 @@
 //! ([`LoadLimits::counts_nothing`]). A host that asks a controller is such
 //! a host, and no line is written of that load limit there.
 //!
-//! Under queues that reserve a share, a load limit crosses and
-//! clears for the bands under a reserve by their own ceiling. Each such turn
-//! has a line of its own, in its own words: it states that ceiling, and the
-//! least band of the entry whose reserve the bands stand under. The line of
-//! a load limit's whole ceiling stays as it reads with no reserve.
+//! Under a queue that states a ceiling of its own (`limit_percent`), a load
+//! limit crosses and clears at that ceiling, for the bands that read it.
+//! Each such turn has a line of its own, in its own words: it states that
+//! ceiling, and the highest band of the queue that states it. The line of
+//! a load limit's whole ceiling stays as it reads where no queue states
+//! one.
 //!
 //! The warning of a load limit that counts no worker is its crossing's word.
 //! No crossing is said beside it. That crossing ends with the load limit's
@@ -74,10 +75,11 @@ pub(super) enum Edge {
     Crossed(f64, f64),
     /// The load limit cleared, at this use and this ceiling.
     Cleared(f64, f64),
-    /// The load limit crossed for the bands under a reserve: at this use
-    /// and their ceiling, under the entry whose least band is the third.
+    /// The load limit crossed at a queue's own ceiling (`limit_percent`),
+    /// for the bands that read it: at this use and that ceiling. The third
+    /// is the highest band of the queue that states it.
     CrossedUnder(f64, f64, i32),
-    /// The load limit cleared for the bands under a reserve, as
+    /// The load limit cleared at a queue's own ceiling, as
     /// [`Self::CrossedUnder`] states it.
     ClearedUnder(f64, f64, i32),
 }
@@ -92,15 +94,15 @@ impl LoadLimits {
     /// nothing ([`Self::encoders_absent`]): that turn is told in its own
     /// word, and is no crossing.
     ///
-    /// Under entries that reserve a share a load limit crosses and clears
-    /// for each level of bands by the level's own ceiling
-    /// ([`BandEntries::ceiling_of`]): each such turn is told, the highest
-    /// level's first, with that ceiling. A level under a reserve is told in
-    /// its own word, with the least band of the entry over it
-    /// ([`BandEntries::floor_over`]).
+    /// Under entries of which one states a ceiling of its own a load limit
+    /// crosses and clears for each level of bands by the level's own
+    /// ceiling ([`BandEntries::ceiling_of`]): each such turn is told, the
+    /// highest level's first, with that ceiling. A level under the highest
+    /// is told in its own word, with its highest band
+    /// ([`BandEntries::top_of`]).
     ///
     /// [`BandEntries::ceiling_of`]: super::BandEntries::ceiling_of
-    /// [`BandEntries::floor_over`]: super::BandEntries::floor_over
+    /// [`BandEntries::top_of`]: super::BandEntries::top_of
     pub(super) fn edges(&self, said: &mut [Said], mut each: impl FnMut(usize, Edge)) {
         let entries = &self.hold.entries;
         let load_limits = self.rules.iter().zip(&self.sums).zip(said).enumerate();
@@ -139,11 +141,11 @@ impl LoadLimits {
                     continue;
                 }
                 let ceiling = entries.ceiling_of(level, ceiling);
-                let edge = match (entries.floor_over(level), crossed & bit == 0) {
+                let edge = match (entries.top_of(level), crossed & bit == 0) {
                     (None, true) => Edge::Cleared(used, ceiling),
                     (None, false) => Edge::Crossed(used, ceiling),
-                    (Some(under), true) => Edge::ClearedUnder(used, ceiling, under),
-                    (Some(under), false) => Edge::CrossedUnder(used, ceiling, under),
+                    (Some(band), true) => Edge::ClearedUnder(used, ceiling, band),
+                    (Some(band), false) => Edge::CrossedUnder(used, ceiling, band),
                 };
                 each(load_limit, edge);
             }
@@ -156,8 +158,8 @@ impl LoadLimits {
     /// limit closes nothing, and a line of information for every other
     /// turn. Each names the admission, the model and the load limit, and a
     /// crossing and a clearing state the use and the ceiling. A turn for the
-    /// bands under a reserve has its own words, and states the least band of
-    /// the entry over them as `under`.
+    /// bands under a queue's own ceiling has its own words, and states the
+    /// highest of those bands as `band`.
     pub(super) fn say(&self, said: &mut [Said], admission: &str, model: &str) {
         self.edges(said, |load_limit, edge| match edge {
             Edge::Stale => warn!(
@@ -194,23 +196,23 @@ impl LoadLimits {
                 ceiling,
                 "an admission's load limit cleared"
             ),
-            Edge::CrossedUnder(used, ceiling, under) => info!(
+            Edge::CrossedUnder(used, ceiling, band) => info!(
                 %admission,
                 %model,
                 load_limit,
                 used,
                 ceiling,
-                under,
-                "an admission's load limit crossed for the bands under a reserve"
+                band,
+                "an admission's load limit crossed for the bands under a queue's limit_percent"
             ),
-            Edge::ClearedUnder(used, ceiling, under) => info!(
+            Edge::ClearedUnder(used, ceiling, band) => info!(
                 %admission,
                 %model,
                 load_limit,
                 used,
                 ceiling,
-                under,
-                "an admission's load limit cleared for the bands under a reserve"
+                band,
+                "an admission's load limit cleared for the bands under a queue's limit_percent"
             ),
         });
     }

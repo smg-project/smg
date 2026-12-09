@@ -22,7 +22,7 @@ fn entry(bands: (i32, i32), queue_size: u16, queue_timeout_ms: u32) -> BandTerms
         starvation_threshold_ms: 0,
         queue_size,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     }
 }
 
@@ -62,7 +62,7 @@ fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
 
 /// A queue that says one word more than the hold's own two is an entry of
 /// the hold, with its own words: a size under the cap, a threshold, an
-/// order that is not `fifo`.
+/// order that is not `fifo`, a ceiling of its own under the whole.
 #[test]
 fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     let retry = json!({ "min": 1, "max": 5 });
@@ -95,6 +95,17 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
         of(json!(8), fits),
         hold(1000, 8, BandEntries::of([first_fit]))
     );
+
+    let lower = json!({ "size": 8, "timeout_ms": 1000, "limit_percent": 80 });
+    let four_fifths = BandTerms {
+        limit_percent: 80.0,
+        ..entry(every, 8, 1000)
+    };
+    let built = hold(1000, 8, BandEntries::of([four_fifths]));
+    assert_eq!(of(json!(8), lower), built);
+    // Written at the whole, the word says no more than the hold's own two.
+    let whole = json!({ "size": 8, "timeout_ms": 1000, "limit_percent": 100 });
+    assert_eq!(of(json!(8), whole), hold(1000, 8, BandEntries::NONE));
 }
 
 /// A spec of the old layout with one entry and a stretch that no entry
@@ -112,7 +123,6 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
                 "priority": { "min": -10, "max": -1 },
                 "size": 192,
                 "timeout_ms": 30_000,
-                "reserved_share": 0.2,
                 "starvation_threshold_ms": 20_000,
                 "order": "first-fit",
             },
@@ -127,7 +137,7 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
         starvation_threshold_ms: 20_000,
         queue_size: 192,
         queue_order: QueueOrder::FirstFit,
-        reserved_share: 0.2,
+        limit_percent: 100.0,
     };
     assert_eq!(built, hold(120_000, 256, BandEntries::of([stated])));
 }
