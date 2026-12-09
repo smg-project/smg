@@ -3721,7 +3721,7 @@ async fn pair_stage_under(
 /// says which, and `port` the first port of the workers.
 async fn each_sides_shadow_is_decided_beside_each_pair(mode: WorkerSelectionMode, port: u16) {
     const AGREED: u64 = 5;
-    let (served, app, stage) = pair_stage_under(mode, None, port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, None, port)).await;
 
     let (mut asked, mut answered) = (0_u64, 0_u64);
     let mut page = String::new();
@@ -3785,7 +3785,7 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_encode
 /// of two sessions that it leaves follow: no session's pairs are split.
 async fn a_canary_takes_its_own_pairs_whole(mode: WorkerSelectionMode, by: Draw, port: u16) {
     const ANSWERED: u64 = 4;
-    let (served, app, stage) = pair_stage_under(mode, Some(by), port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, Some(by), port)).await;
 
     asked_until_answered(&stage, &app, ANSWERED, || by.own()).await;
     let page = served.page().await;
