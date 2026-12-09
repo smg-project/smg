@@ -242,9 +242,9 @@ async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
 /// For a send to the gateway the sum counts on each request reaching one
 /// worker, once. A request that the gateway tried again at a second worker
 /// would be counted twice, and the wait could end with another request of
-/// the step still on its way: so the cell file's check refuses an open
-/// send to a gateway that retries. A request to a pair would be counted
-/// twice as well, and no cell has a pair yet.
+/// the step still on its way: so the bed starts every gateway with its
+/// retries off. A request to a pair would be counted twice as well, and no
+/// cell has a pair yet.
 async fn until_counted(
     bed: &mut Bed,
     client: &Client,

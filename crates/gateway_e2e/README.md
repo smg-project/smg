@@ -111,6 +111,8 @@ A cell file that holds a word the format does not have, or a name that nothing d
 
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
+It turns the gateway's retries off with `--disable-retries`, whatever attempt limit `gateway.args` names: each request then reaches one worker, once, and a worker's count tells requests, not tries.
+A cell does not pass that flag itself: the gateway refuses a command line that holds it twice.
 
 ### The steps of `script`
 
@@ -138,7 +140,7 @@ A worker counts a generation request when it arrives, and no other request: an o
 So does one whose requests the gateway holds back, since such a request reaches no worker: the step fails after ten seconds.
 For a send to the gateway, the wait counts on each request reaching one worker, once.
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
-So a cell that leaves requests to the gateway open turns the gateway's retries off, with `--disable-retries` among `gateway.args`: without it the cell is refused.
+So the harness starts every gateway with its retries off.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
 A cell reads the refusals it expects with a send that is not open.
 

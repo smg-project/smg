@@ -238,6 +238,12 @@ impl Bed {
                 bed.until_ready(client, &url, |_| true).await?;
             }
         }
+        // The gateway runs with its retries off: each request then reaches
+        // one worker, once, so a worker's count tells requests and not
+        // tries, and the wait for an open send's requests is exact. The
+        // flag stands among the harness's own words, ahead of the cell's:
+        // none of those can take it for a value, and it holds whatever
+        // attempt limit they name.
         let mut command = Command::new(&programs.gateway);
         command
             .arg("launch")
@@ -248,6 +254,7 @@ impl Bed {
             .arg(dir.join(SPEC_FILE))
             .args([
                 "--debug-headers",
+                "--disable-retries",
                 "--load-monitor-interval-ms",
                 LOAD_READ_MS,
             ])
