@@ -20,10 +20,14 @@ every row several times (--counts), and a side's spread is the range of its coun
 
 Without --main the checkout is counted alone. With --main both checkouts are built with the
 bench job's flags and counted in turned order, and a row fails, exit 1, when every count here
-is above every count of main and the medians differ by more than either side's spread. Exit 2
-is a usage or build error, or a row that no count could read, which leaves the change
-unjudged. The table and its RESULT lines go to stdout; the build logs, the count logs and
-results.json go under --out.
+is above every count of main and the medians differ by more than either side's spread. A row
+whose two executables are the same bytes, or load the same image (the gate's `image_of`), reads
+`identical` and does not fail: no change of code reached it. The rows' bench files build their
+workloads, so main's checkout must hold them as this one does; where one differs, the run names
+it and builds nothing. Exit 2 is a usage or build error, such a bench file, another run that
+holds the --out folder, or a row that no count could read, which leaves the change unjudged.
+The table and its RESULT lines go to stdout; the build logs, the count logs and results.json
+go under --out.
 
 Each checkout builds into a profile of its own, `count-` and a digest of its path, that inherits
 the bench profile: cargo knows a crate of a workspace by its place inside it, so in one target
@@ -34,6 +38,7 @@ first's code.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -44,7 +49,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
-from bench_gate import COUNT_TIMEOUT_S, Gates, count_once, select_bench_executable
+from bench_gate import (
+    COUNT_TIMEOUT_S,
+    Gates,
+    count_once,
+    image_of,
+    select_bench_executable,
+    sha256_of,
+)
 
 REPO = Path(__file__).resolve().parents[4]
 
@@ -54,6 +66,9 @@ ROWS = [
     ("incremental_decode", "incremental_decode/synthetic/full_decode_once"),
     ("incremental_decode", "incremental_decode/synthetic/sequence_append_token"),
 ]
+# The bench files of the rows' targets, which build the rows' vocabularies and texts: a row
+# counted on two checkouts that differ here counts two workloads under one id.
+SOURCES = sorted({f"crates/tokenizer/benches/{target}.rs" for target, _ in ROWS})
 # The bench job's flags (.github/workflows/benchmark-tokenizer.yml), so a count reads the code
 # the gate times.
 RUSTFLAGS = "-C llvm-args=-enable-machine-outliner=never -C llvm-args=-align-all-functions=6"
@@ -96,6 +111,16 @@ def build(checkout: Path, out: Path, offline: bool) -> dict[str, Path]:
     return executables
 
 
+def same_code(executables: dict[str, dict[str, Path]], target: str) -> bool:
+    """Whether the two sides' executables of a target are the same bytes or load the same image
+    (`image_of`): then no change of code reached its rows."""
+    main, here = executables["main"][target], executables["here"][target]
+    if sha256_of(main) == sha256_of(here):
+        return True
+    image = image_of(main)
+    return image is not None and image == image_of(here)
+
+
 def count_rows(
     executables: dict[str, dict[str, Path]], out: Path, counts: int, core: int | None
 ) -> dict[str, dict]:
@@ -121,7 +146,7 @@ def count_rows(
                         core,
                         COUNT_TIMEOUT_S,
                     )["batches"]
-                except RuntimeError as err:
+                except (RuntimeError, OSError) as err:
                     read[row]["error"] = f"{side}: {err}"
                     print(f"[{side}] {row}: count {turn} not read, {err}", flush=True)
                     break
@@ -155,6 +180,11 @@ def fmt(value: float) -> str:
     return f"{value:,.0f}" if value == int(value) else f"{value:,.1f}"
 
 
+def exact(value: float) -> str:
+    """A number of a RESULT line: whole, or with every digit it takes to read back the same."""
+    return f"{value:.0f}" if value == int(value) else repr(value)
+
+
 def report(read: dict[str, dict]) -> tuple[int, int]:
     """The table, then its RESULT lines; the rows above main and the rows not counted."""
     against = any("main" in entry["counts"] for entry in read.values())
@@ -181,16 +211,19 @@ def report(read: dict[str, dict]) -> tuple[int, int]:
             said = f"RESULT metric=instructions unit=instructions_a_call row={row} call={call} "
             if not against:
                 table.append(line + f"{fmt(median['here']):>12} {fmt(spread):>8}")
-                results.append(said + f"value={median['here']:g} spread={spread:g}")
+                results.append(said + f"value={exact(median['here'])} spread={exact(spread)}")
                 continue
             change = median["here"] - median["main"]
             percent = 100.0 * change / median["main"]
             # Above main only where no count of main reaches the lowest count here and the
             # medians stand further apart than either side's spread: one process that drew a
             # dearer call cannot fail a row, and two builds of one source once stood apart by
-            # half an instruction on the streamed row, inside its spread of 41.
+            # half an instruction on the streamed row, inside its spread of 41. Two executables
+            # of one image run the same code, and their counts differ by the process alone.
             verdict = "ok"
-            if min(values["here"]) > max(values["main"]) and change > spread:
+            if entry.get("identical"):
+                verdict = "identical"
+            elif min(values["here"]) > max(values["main"]) and change > spread:
                 verdict = "above_main"
                 above.add(row)
             table.append(
@@ -198,8 +231,8 @@ def report(read: dict[str, dict]) -> tuple[int, int]:
                 f"{percent:>+8.3f} % {fmt(spread):>8}  {verdict}"
             )
             results.append(
-                said + f"main={median['main']:g} here={median['here']:g} "
-                f"percent={percent:+.3f} spread={spread:g} verdict={verdict}"
+                said + f"main={exact(median['main'])} here={exact(median['here'])} "
+                f"percent={percent:+.3f} spread={exact(spread)} verdict={verdict}"
             )
     print("\n".join(table))
     print("\n".join(results))
@@ -228,6 +261,19 @@ def main(argv: list[str]) -> int:
             print("run: --main names this checkout; give a checkout of main", file=sys.stderr)
             return 2
         checkouts = {"main": args.main.resolve(), "here": REPO}
+        differ = [
+            source
+            for source in SOURCES
+            if not (args.main / source).is_file()
+            or (args.main / source).read_bytes() != (REPO / source).read_bytes()
+        ]
+        if differ:
+            print(
+                f"run: main's checkout holds other bench files ({', '.join(differ)}), and a "
+                "row would count two workloads under one id",
+                file=sys.stderr,
+            )
+            return 2
     if shutil.which("valgrind") is None:
         print("run: valgrind is not on this host; its callgrind counts the rows", file=sys.stderr)
         return 2
@@ -239,11 +285,23 @@ def main(argv: list[str]) -> int:
     os.environ.pop("SMG_BENCH_TOKENIZER_DIR", None)
     os.environ.pop("SMG_BENCH_TOKENIZER_JSON", None)
     try:
+        # The run holds its folder until it exits: it copies the executables there and counts
+        # them from there, and a second run in the folder would copy its own over them.
+        out.mkdir(parents=True, exist_ok=True)
+        held = os.open(out / "lock", os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"run: another run holds {out}; give --out a folder of its own", file=sys.stderr)
+            return 2
         executables = {
             side: build(checkout, out / SIDES[side], args.offline)
             for side, checkout in checkouts.items()
         }
         read = count_rows(executables, out, args.counts, args.core)
+        if "main" in executables:
+            for target, row in ROWS:
+                read[row]["identical"] = same_code(executables, target)
         (out / "results.json").write_text(json.dumps(read, indent=1) + "\n")
         above, missed = report(read)
     except (RuntimeError, ValueError, OSError) as err:
