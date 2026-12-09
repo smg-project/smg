@@ -487,7 +487,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
 | `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
-| No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. |
+| No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
 | No key | `tenants.<id>.priority` | New: a tenant's own priority, for a request whose header states none. |
 | `tenants.<id>.max_priority`, unset: no cap | `tenants.<id>.max_priority`, unset: that of `"*"`, then the table's `default` | A request may lower its priority freely. It is raised only as far as its tenant's `max_priority`. |

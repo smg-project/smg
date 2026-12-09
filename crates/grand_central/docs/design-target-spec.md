@@ -292,8 +292,8 @@ The rules:
   Load limits may be written in an admission with no scheduler, and then `has-capacity` alone reads them.
 
 **Why each role names a metric that moves at a send, with numbers.**
-The decode role writes one limit of 8 on `load.queued` alone, and a worker reports once a second.
-It reports 7, and 30 requests wait.
+The prefill role names `sent.tokens`, and the decode role writes one limit of 8 on `load.queued` alone: today's rule takes that admission.
+A decode worker reports once a second: it reports 7, and 30 requests wait.
 Its load reads 7 until the next report, so all 30 go to it, one behind the other.
 With `sent.requests` in that limit the first one makes it 8, and 29 wait.
 
@@ -552,8 +552,10 @@ Under `false` the scheduler does not read them for its requests either, so a req
 **What makes the request wait in step 2.**
 In the example it is the gateway's own line: a gateway that runs no spec file keeps that line while it keeps its flags.
 Under a spec file it is the scheduler, where a queue takes the request's priority.
-Under caps alone the scheduler reads the two limits built in too, so it holds the request beside an overloaded worker that is under its cap.
 Where nothing makes it wait, as under a spec with no scheduler, it goes to a worker that is not overloaded, over that worker's cap.
+
+Under caps alone the scheduler reads the two limits built in too, for a request whose filter reads them.
+It then holds that request beside an overloaded worker that is under its cap.
 
 A cap that must refuse is written as the filter's own `limits`, as in the example at the top of this section.
 Under a limit of its own a worker is overloaded, and never full.
@@ -784,7 +786,8 @@ The lower queue says how far that reaches, by `preemptible`:
 | `always` | At any time. |
 
 In the example, a request of the upper queue that would wait may evict a request of the lower queue whose client has received nothing.
-A queue writes `can_preempt: true` only where a queue under it can be evicted.
+A queue that writes no `preemptible` says `never`, so `can_preempt` alone evicts nobody.
+A spec that writes `can_preempt: true` with no queue under it that can be evicted is refused.
 A request whose priority has no queue is never evicted: it has no queue to go back to.
 
 What becomes of an evicted request:
@@ -1099,6 +1102,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
+| The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
 | A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
