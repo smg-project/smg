@@ -473,8 +473,8 @@ The host states that count to the engine, and again as it moves.
 Each limit's part follows at the engine's next upkeep, and a counter keeps what it spent.
 
 In a host that states its count, the part is nothing until a first count is stated.
-Under `enforce`, a rate limit then refuses with a retry hint of one second, and a load limit passes one request at a time where the room holds it.
-Under `count-only` nobody is refused or held: the series count `would-refuse` and `would-hold` instead.
+A rate limit then has room for no request, and its refusal carries a retry hint of one second.
+A load limit passes one request at a time where the room holds it.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
