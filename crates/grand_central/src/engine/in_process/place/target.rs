@@ -463,8 +463,8 @@ pub(super) type Named = (Option<u32>, Option<u32>);
 
 /// The number `request` names its worker by, read once from the spec's
 /// target header when a binding takes it. `None` where it names none:
-/// it carries no number ([`carried`]), or the number does not hold it
-/// under its binding's profile ([`holds_under`]).
+/// the number would not hold it under its binding's profile
+/// ([`holds_under`]), or it carries no number ([`carried`]).
 ///
 /// # Errors
 ///
@@ -475,9 +475,10 @@ pub(super) fn number(
     request: &PlaceRequest<'_>,
 ) -> Result<Option<Named>, DecisionRefused> {
     let spec = &engine.document.spec;
-    let read = carried(engine, request)?;
-    let held = read.filter(|&(_, at, _)| holds_under(spec, at, request));
-    Ok(held.map(|(number, _, taken)| (number, taken)))
+    let Some((at, taken)) = bound(engine, request)? else {
+        return Ok(None);
+    };
+    Ok(named_under(spec, at, request).map(|number| (number, taken)))
 }
 
 /// [`number`] as the frame of a request that asks a controller states it
@@ -496,78 +497,78 @@ pub(super) fn stated(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
 ) -> Result<Option<Named>, DecisionRefused> {
-    let read = carried(engine, request)?;
-    Ok(read.map(|(number, _, taken)| (number, taken)))
+    let spec = &engine.document.spec;
+    let Some((at, taken)) = bound(engine, request)? else {
+        return Ok(None);
+    };
+    Ok(carried(spec, at, request).map(|number| (number, taken)))
 }
 
-/// What a request carries under the spec's target header ([`carried`]):
-/// the number, `None` where the header's text is no number, the place of
-/// the request's binding, and that place again where the request's own
-/// facts found it ([`Named`]).
-type Carried = (Option<u32>, u32, Option<u32>);
-
-/// What `request` carries under the spec's target header
-/// ([`KeySources::target`](crate::document::KeySources::target)), read
-/// once when a binding takes it. `None` where the binding reads no
-/// target source, and where the request carries no text under the
-/// header.
+/// The place of the binding that takes `request`, and that place again
+/// where the request's own facts found it ([`Named`]). `None` where no
+/// binding takes the request: it reads no source.
 ///
 /// The model's own lookup answers for the binding first, and a lookup that
 /// finds one runs nothing else. Where it finds none, under a document a
 /// binding of which matches by a fact of the request, no one binding
 /// answers for the model. The request's facts find its binding
-/// ([`taken`]). A request that finds none reads no source.
+/// ([`taken`]).
 ///
 /// # Errors
 ///
 /// A fault of the lookup by the request ([`taken`]), counted as a
 /// decision's is.
-fn carried(
+fn bound(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
-) -> Result<Option<Carried>, DecisionRefused> {
-    let spec = &engine.document.spec;
-    let bindings = spec.engine();
-    let (at, taken) = match bindings.binding_position(request.model, request.phase()) {
-        Some(at) => (at, None),
-        None if bindings.matches_requests() => match taken(engine, request)? {
-            Some(at) => (at, Some(at)),
-            None => return Ok(None),
-        },
-        None => return Ok(None),
+) -> Result<Option<(u32, Option<u32>)>, DecisionRefused> {
+    let bindings = engine.document.spec.engine();
+    let found = match bindings.binding_position(request.model, request.phase()) {
+        Some(at) => Some((at, None)),
+        None if bindings.matches_requests() => taken(engine, request)?.map(|at| (at, Some(at))),
+        None => None,
     };
-    let sources = spec.key_sources_at(at);
-    let number = sources.and_then(|sources| sources.target_by(&super::ByKeptName::of(request)));
-    Ok(number.map(|number| (number, at, taken)))
+    Ok(found)
+}
+
+/// What `request` carries under the spec's target header
+/// ([`KeySources::target`](crate::document::KeySources::target)), read
+/// once under the binding at `at`: the number, `None` where the header's
+/// text is no number. `None` where the binding reads no target source,
+/// and where the request carries no text under the header.
+fn carried(spec: &AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
+    let sources = spec.key_sources_at(at)?;
+    sources.target_by(&super::ByKeptName::of(request))
 }
 
 /// Whether a number that `request` carries holds it under the binding at
-/// `at`. The spec states its target source once, and every binding reads
-/// it. The number holds a single request where the profile that decides
-/// it is the hash ring keyed by no prefix
+/// `at`. The spec states its target source once, for every binding. The
+/// number holds a single request where the profile that decides it is
+/// the hash ring keyed by no prefix
 /// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)),
 /// as it holds a side of a pair: a pair's call asks its two sides behind
 /// this word ([`held_sides`]). Under any other profile the header is
 /// carried for nothing: the request names no worker, takes its estimate
-/// and is placed by its profile's pick. Asked for a request that carries
-/// the header alone.
+/// and is placed by its profile's pick. The engine's own call asks this
+/// ahead of the header's read, so such a request reads no header.
 fn holds_under(spec: &AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> bool {
     let phase = request.phase();
     phase != Phase::Single || spec.engine().names_worker_alone_at(at, phase)
 }
 
 /// The number `request` names its worker by under the binding at `at`:
-/// what it carries under the spec's target source, where that number
-/// holds it ([`holds_under`]). The estimate's test asks by the place it
-/// found (`Made::carries_number`).
+/// what it carries under the spec's target source ([`carried`]), where a
+/// number holds it ([`holds_under`]). The estimate's test asks by the
+/// place it found (`Made::carries_number`).
 pub(in crate::engine::in_process) fn named_under(
     spec: &AppliedSpec,
     at: u32,
     request: &PlaceRequest<'_>,
 ) -> Option<Option<u32>> {
-    let sources = spec.key_sources_at(at)?;
-    let named = sources.target_by(&super::ByKeptName::of(request))?;
-    holds_under(spec, at, request).then_some(named)
+    if !holds_under(spec, at, request) {
+        return None;
+    }
+    carried(spec, at, request)
 }
 
 /// The place of the binding that takes `request` under the engine's

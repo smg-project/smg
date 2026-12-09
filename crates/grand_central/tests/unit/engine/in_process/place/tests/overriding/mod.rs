@@ -8,6 +8,7 @@ use crate::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
     },
+    policies::consistent_hashing,
     tracking::lease::LeaseId,
 };
 
@@ -433,7 +434,7 @@ fn a_shadow_beside_a_named_profile_counts_for_the_binding() {
 #[test]
 fn the_profile_a_request_names_decides_whether_its_number_holds_it() {
     let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
-    let ring = crate::policies::consistent_hashing::profile();
+    let ring = consistent_hashing::profile();
     document.profiles.insert("ring".to_owned(), ring);
     target::names_target(&mut document);
     let engine = hosted(naming(&document));

@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     document::{spec::Bounds, ISSUED_SESSION},
     engine::IssuedSession,
+    policies::consistent_hashing,
     tracking::Placed,
 };
 
@@ -344,7 +345,7 @@ fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let mut document = spec(r#""sessions": { "inflight_cap": 65535, "issue_session_id": true }"#);
     let key = serde_json::from_str(BESIDE_A_TARGET).expect("the routing key parses");
     document.view.routing_key = Some(key);
-    let ring = crate::policies::consistent_hashing::profile();
+    let ring = consistent_hashing::profile();
     document.profiles.insert("turns".to_owned(), ring);
     let stated = Stated {
         engine: issuing(&document),

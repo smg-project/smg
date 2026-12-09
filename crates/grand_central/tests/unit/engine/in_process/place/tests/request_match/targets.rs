@@ -93,13 +93,14 @@ fn matching(matcher: &str, [first, rest]: [&str; 2]) -> (&'static InProcess, Arc
     (hosted(engine), index)
 }
 
-/// Two models read one target header and keep the same routing key. The
-/// ring's requests go to the workers they name. The other model takes
-/// turns with the same headers.
+/// Two models read one target header. The ring's requests go to the
+/// workers they name, and each placement names its request's routing key.
+/// The other model takes turns with the same headers: one pick decides
+/// its place, so no request is made and its placement names no key.
 #[test]
 fn the_models_binding_decides_whether_the_number_holds_its_request() {
     let (engine, _) = matching(r#""model":"ring-model""#, ["ring", "round_robin"]);
-    let placed = |model: &str, profile: &str| {
+    let placed = |model: &str, profile: &str, key: Option<&str>| {
         let list: Arc<[Arc<dyn Worker>]> = (0..4).map(|at| ready_worker(&url(at), model)).collect();
         let members = PublishedList::new(Arc::clone(&list));
         ["2", "0", "3", "2"].map(|number| {
@@ -109,13 +110,13 @@ fn the_models_binding_decides_whether_the_number_holds_its_request() {
                 ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
             };
             let placed = engine.place(&request).expect("a placement");
-            assert_eq!((placed.profile, placed.routing_key), (profile, Some("t-1")));
+            assert_eq!((placed.profile, placed.routing_key), (profile, key));
             let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placed.worker);
             list.iter().position(taken).expect("a worker of the list")
         })
     };
-    assert_eq!(placed("ring-model", "ring"), [2, 0, 3, 2]);
-    let turns = placed(MODEL, "round_robin");
+    assert_eq!(placed("ring-model", "ring", Some("t-1")), [2, 0, 3, 2]);
+    let turns = placed(MODEL, "round_robin", None);
     assert!(overriding::rotates(&turns), "{turns:?}");
 }
 

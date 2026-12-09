@@ -158,7 +158,7 @@ Every word here is one the crate's own pages use.
 | `rule_placed` | For a request that the sessions rule placed by itself: `told`, the default, reports it to the profile's stages like any request, and `untold` leaves out its issue and dispatch. | |
 | `manual` | The picker that picks the worker the binding's sessions rule assigns or pins. | The preset `manual`, which places a new routing key at random and then keeps it there. |
 | client entry | A routing key source marked `client`: its value places a request that has no session key on a plain ring, and does nothing else. | |
-| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. It holds a request only where the request's profile scores by `consistent-hash` with no `prefix_tokens`. The pages also say target source. | |
+| target entry | A routing key source whose header names a worker by a number, counted from 0 among the workers that can serve the request. The pages also say target source. | |
 | `issue_session_id` | The sessions rule's setting that gives a request with no key one of its own: 32 hex digits, passed on to the client. | |
 
 ## Trying a change safely
