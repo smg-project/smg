@@ -1049,18 +1049,18 @@ The call takes no principal.
   The controller derives none.
   Under a spec that matches on a fact of the request, a [sessions rule](policy-spec.md#sessions) pins a request by that key, under the binding that takes the request.
 
-- So a client owes one thing: the key it states is read by the sources of the binding that takes the request.
+- So a client owes one thing: the key it states is read by `view.routing_key`, or by the sessions rule of the binding that takes the request.
   `InProcess::place_asked` does that.
 
-- A client that reads the sources by the model states the key a model's bindings name alike.
-  Where they name two keys it states none for a model whose first binding matches on such a fact.
+- A client that reads the sources by the model states the key a model's bindings read alike.
+  Where they read two keys it states none for a model whose first binding matches on such a fact.
   The controller pins no request of that model, and says no word of it.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `keying_by_binding` takes a push of one key named by `sessions` rules alone.
-  It refuses a push of two keys by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
+  Every host takes its `view.routing_key`, whatever its catalog says.
 
-- That host refuses a push with a `routing_key` beside a match on such a fact too, by the key's path, with one key or two.
+- A host whose catalog does not say `keying_by_binding` takes a push of one key.
+  It refuses a push of two keys, which `sessions` rules alone name, by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host still asks the controller.
   Its frames state the key its kept spec reads, or none where that spec names no key source.

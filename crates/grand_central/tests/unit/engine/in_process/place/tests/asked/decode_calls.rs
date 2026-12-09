@@ -65,8 +65,7 @@ async fn a_pair_states_its_later_decode_and_books_it_at_its_send() {
 /// picks a pair's decode behind its prefill. Where `by_size`, the document
 /// states the pair by two bindings, in the engine of a host that keys a
 /// request by its own binding: a prompt of eight token ids or more pairs
-/// under the first, which names the ring's target source, and every other
-/// request under the second, whose key names no target source.
+/// under the first and every other request under the second.
 fn rings_later(by_size: bool) -> InProcess {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
@@ -75,9 +74,7 @@ fn rings_later(by_size: bool) -> InProcess {
     if !by_size {
         return engine_of(&document);
     }
-    let mut rest = document.bindings[0].clone();
-    let key = rest.routing_key.as_mut().expect("the ring's key");
-    key.sources.retain(|source| !source.target);
+    let rest = document.bindings[0].clone();
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,
@@ -88,17 +85,13 @@ fn rings_later(by_size: bool) -> InProcess {
     InProcess::new(applied.expect("the document validates"))
 }
 
-/// A pair that names its decode by its own binding states no later decode.
-/// Under a document that matches by a fact of the request, a long prompt's
-/// binding names a target source that both sides of its pair read: its
-/// frame states the number and no later decode, so its controller issues
-/// the pair whole, and no decode call leaves for it. A short prompt's
-/// binding names no target source: its frame states no number, and its
-/// later decode as any pair's does. Under a document that matches by the
-/// model alone a frame states the number and the later decode both, as
-/// before.
+/// Under a document that matches by prompt size, a pair that names its
+/// decode states the number and no later decode. Its controller issues
+/// the pair whole. A pair without the header states its later decode.
+/// Under a document that matches by model alone the frame states both
+/// the number and the later decode.
 #[tokio::test(start_paused = true)]
-async fn a_pair_that_names_its_decode_by_its_own_binding_states_no_later_decode() {
+async fn a_pair_that_names_its_decode_beside_a_request_match_states_no_later_decode() {
     let headers = [(target::TARGET, "1")];
     // A window of two: each of the first host's two asks is given no
     // answer, and holds its credit while it waits.
@@ -107,14 +100,17 @@ async fn a_pair_that_names_its_decode_by_its_own_binding_states_no_later_decode(
     let pair = PairHost::of(rings_later(true), 2, 0, &peer).paired_with_all();
     let asking = |id: &'static str, tokens: &'static [u32]| PlaceRequest {
         request_id: Some(id),
-        headers: &headers,
         prompt: Prompt {
             tokens: Some(tokens),
             ..Prompt::NONE
         },
         ..again(&pair)
     };
-    let sent = pair.host.frame(&mut peer, &asking(ID, &[7; 8]));
+    let named = PlaceRequest {
+        headers: &headers,
+        ..asking(ID, &[7; 8])
+    };
+    let sent = pair.host.frame(&mut peer, &named);
     assert_eq!((sent.named_worker, sent.decode_later), (Some(1), false));
     // Under an id of its own: the first ask's stays taken while it waits.
     let sent = pair.host.frame(&mut peer, &asking("\u{2}", &[7; 7]));

@@ -171,7 +171,7 @@ fn each_side_of_a_pair_of_two_ring_words_is_stated_its_own_places() {
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![header, rid],
             strip_lineage: true,
         });

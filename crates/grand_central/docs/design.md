@@ -43,7 +43,7 @@ Paths without a crate name are under `crates/grand_central/src/`.
 | lease | The engine's note that a decision's request is on its way. It ends when the request ends. |
 | prefill, decode, encode | The roles of workers that serve one request in stages. |
 | single request, pair, encode request | The three shapes of a request. One worker serves a single request. A prefill worker and a decode worker serve a pair. An encode request is a pair that also carries items for encode workers. |
-| routing key | A value read from a request, where its binding says. Policies use it to keep the requests of one key on one worker. Section 17 plans it under `view`. |
+| routing key | A value read from a request by the spec's `view.routing_key`, or by a binding's sessions rule where the view writes none. Policies use it to keep the requests of one key on one worker. |
 
 [The glossary](glossary.md) holds the other words of the crate's pages, and the design's own under [In the design](glossary.md#in-the-design).
 

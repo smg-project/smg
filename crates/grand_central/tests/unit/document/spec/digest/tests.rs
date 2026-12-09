@@ -85,10 +85,9 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
 /// first name, `engines`. Its canonical form is the JSON the document
 /// itself writes, but for that key: held for a view that writes the list
 /// alone and for one that writes every field the schema names for a view.
-/// So its digest is the one it had while `engines` was the key: the text
-/// below is that digest, as the build before the key's change printed it.
-/// A document that still writes the first name is the same document, and
-/// has the same digest.
+/// The digest below is the one the build printed for the list alone
+/// while `engines` was the key. Either name reads as the same document
+/// and gives the same digest.
 #[test]
 fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let document = |view: &str| {
@@ -97,7 +96,7 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
         ))
     };
     let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
-    let every_field = r#"{"headers":["x-team"],"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"]}"#;
+    let every_field = r#"{"headers":["x-team"],"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
     let fields = |of: &serde_json::Value| -> BTreeSet<String> {
         let fields = of.as_object().expect("a map of fields");
         fields.keys().cloned().collect()

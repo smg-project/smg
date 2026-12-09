@@ -81,7 +81,7 @@ pub(super) struct FirstAsk {
     /// word, as under any document that asks a place first. The
     /// document's view shows no header, so the facts that find a binding
     /// are a request's own, with no list of headers made. And no binding
-    /// names a source of a routing value
+    /// reads a source of a routing value
     /// ([`AppliedSpec::names_key_source`]): the placement of a request
     /// made names the request's key, and a pick's names none.
     pub(super) picked_by_request: bool,
@@ -193,7 +193,7 @@ impl FirstAsk {
         // what the document asks of a plain request, as under a document
         // that asks a place first with no match. What finds a binding is
         // stated with no request made where the view shows no header.
-        // And no binding names a source of a routing value: a request
+        // And no binding reads a source of a routing value: a request
         // made states its key, which its placement names, and a pick
         // names none.
         let picked_by_request = !leases_or_samples
@@ -215,7 +215,7 @@ impl FirstAsk {
         } else if owes_sends_unadmitted && engine.singles_alone_or_made() {
             // The pick of such a place asks no key, so its placement names
             // none, ahead of the request's maker as inside a decision's
-            // pass: a binding may name a source of a routing value here.
+            // pass: a binding may read a source of a routing value here.
             SingleFirst::Owing
         } else {
             SingleFirst::Decision

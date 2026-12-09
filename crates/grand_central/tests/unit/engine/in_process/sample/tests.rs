@@ -431,7 +431,7 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
 fn a_records_json_holds_no_fact_of_its_request() {
     let mut document = sampling("least_load", 1);
     document.view.headers = vec!["x-session".into()];
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-session".into()),
             ..KeySourceSpec::default()

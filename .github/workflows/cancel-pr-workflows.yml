@@ -24,8 +24,14 @@ jobs:
             group: pr-validation-{0}
           - workflow: PR Labeler
             group: labeler-{0}
-          - workflow: Claude PR Review
+          - workflow: Claude Code Review
             group: claude-review-{0}
+          - workflow: Codex Code Review
+            group: codex-review-{0}
+          - workflow: PR Grand Central Image
+            group: pr-grand-central-image-{0}
+          - workflow: E2E Discovery
+            group: e2e-discovery-pr-{0}
           - workflow: Benchmark - Tokenizer
             group: benchmark-tokenizer-refs/pull/{0}/merge
           - workflow: Benchmark - Gateway perf (advisory)

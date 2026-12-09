@@ -291,7 +291,7 @@ fn no_other_place_of_a_ring_asks_the_maker() {
         let profile = document.profiles.get_mut("consistent_hashing");
         profile.expect("the preset's profile").clone()
     };
-    // A rule beside a `routing_key` block takes its key from the block's
+    // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     let mut rule = manual.rule(0).cloned().expect("its rule");

@@ -374,7 +374,7 @@ fn a_rule_asked_on_in_order_spends_the_requests_budget() {
 /// A request whose rule is asked on of its list is placed with no request
 /// made, as one whose pick the rule takes is: its placement names no
 /// routing value. Under `passthrough` with a routing key by the request's
-/// own id on its binding, a request with no rule and one whose rule
+/// own id in its view, a request with no rule and one whose rule
 /// refuses the first of four workers are each placed with no value named,
 /// the second of them on the second worker. The same preset keeping a
 /// sample decides the refused pick again, and that decision's placement
@@ -388,7 +388,7 @@ fn a_rule_asked_on_in_order_names_no_routing_value() {
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });

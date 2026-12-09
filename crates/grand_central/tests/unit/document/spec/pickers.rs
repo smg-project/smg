@@ -128,13 +128,13 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 /// A sessions rule that says `issue_session_id` validates in the build of a
 /// host that issues session ids, as its catalog says
 /// (`StageRegistry::issuing_session_ids`). There a header of the
-/// binding's key takes an id's 32 bytes, or the rule is refused by name.
+/// key takes an id's 32 bytes, or the rule is refused by name.
 /// The target's header takes none, where it is a source of the key too.
 /// A build without the engine over worker lists has no value that
 /// issues an id, and no catalog that says so.
 ///
 /// A host that issues none refuses the word at its path, in the words it
-/// was refused in before, whatever the binding's key reads. The stock
+/// was refused in before, whatever sources the key reads. The stock
 /// catalog is such a host's.
 #[test]
 fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
@@ -142,12 +142,7 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
         r#""profile":"p""#,
         r#"{"sticky_header":"x-session-id","issue_session_id":true}"#,
     );
-    let block = |sources: &str| {
-        spec_with_rule(
-            &format!(r#""profile":"p","routing_key":{{"sources":[{sources}]}}"#),
-            r#"{"issue_session_id":true}"#,
-        )
-    };
+    let block = |sources: &str| spec_with_session_sources(r#"{"issue_session_id":true}"#, sources);
     let behind = block(r#"{"header":"x-conversation"},{"rid":true}"#);
     let headless = [
         r#"{"rid":true}"#,
@@ -205,7 +200,7 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
 /// `issue_session_id`, in the build of a host that issues ids. A client
 /// that never sends its id back leaves one pin a request, and no sweep
 /// takes such a pin out of the table. The rule is refused by the word's
-/// name, whatever its sweep says and whatever the binding's key reads. A
+/// name, whatever its sweep says and whatever sources the key reads. A
 /// rule one second short of for ever takes the word, and a rule for ever
 /// that leaves the word out validates.
 ///
@@ -228,9 +223,9 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     );
     // A key whose one header takes no id's 32 bytes: the word is refused
     // there for two reasons, and the rule's own is the one it is told.
-    let keyed = spec_with_rule(
-        r#""profile":"p","routing_key":{"sources":[{"header":"x-conversation","max_bytes":31}]}"#,
+    let keyed = spec_with_session_sources(
         r#"{"ttl_s":4294967295,"issue_session_id":true}"#,
+        r#"{"header":"x-conversation","max_bytes":31}"#,
     );
     let rules = [for_ever, unswept, keyed];
     #[cfg(feature = "in-process")]

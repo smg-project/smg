@@ -461,7 +461,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 
 | On main | In the target spec | What changed |
 |---|---|---|
-| `bindings[].routing_key` | `view.routing_key` | Moved: the spec states one routing key, for every binding. |
 | A sticky rule's `sticky_header` and `headers` | Removed | The spec's `view.routing_key` is the one way to name a rule's key. |
 | No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |

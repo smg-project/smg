@@ -23,18 +23,19 @@ So do the stages of a profile whose name and text did not change, with what they
 No stage is kept unless both documents were validated over one stage table: the stock one, or one table of the host's own that took no stage between the two validations.
 
 A profile's stages are built from its own block, the document's `view`, its `signals` and the `plugins` entry of each plugin the profile names.
-So a new document that changes `view` or `signals` builds every profile anew, with one exception.
-The exception is a view that differs in its header list alone (`AppliedSpec::keep_from`).
-A view that differs in any other field builds every profile anew.
+A change to `signals` rebuilds every profile.
+For the view, `AppliedSpec::keep_from` compares the fields that `ViewSpec::same_for_stages` checks.
+A change to `view.headers`, `view.routing_key` or both keeps the stages if the other fields agree.
+A change to any other view field rebuilds every profile.
 
 A changed `plugins` entry builds anew the profiles that name its plugin, and no other.
 A plugin hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order.
 Where an apply builds that stage anew, the new stage of the plugin's name takes over its hearing: the plugin hears a lease issued before the apply to its end.
 A kept profile that names the plugin elsewhere forwards none.
 
-The exception is safe because no stage is built from the header list.
+Stages read the headers and key the host supplies for each request.
 A validation's own stages read four values of the view: the block size, the boundaries, the bound of block hashes and the age limit of load reports (`check_profile`, `document/spec/validate/profile.rs`).
-A stage of the host's own is built by a factory that is handed no header list.
+A host's stage factory receives neither the header list nor the routing key.
 Of the view it is handed the age limit of load reports alone (`StageBuild::load_report_reader`, `stages/registry.rs`).
 The keep's own premise holds here too: a factory builds from what it is handed.
 
@@ -316,7 +317,7 @@ pub struct RequestFacts<'a> {
     pub hash_kind: HashKind,       // the blocks are token blocks or text blocks
     pub block_size: u32,           // tokens (or bytes) in one block; 0 reads the view's
     pub namespace_seed: u64,       // the cache partition, as one seed
-    pub session_key: Identity<'a>, // the routing key, derived as the binding says
+    pub session_key: Identity<'a>, // the routing key, derived from the sources the binding reads
     pub client_key: u64,           // fingerprint of the client's key, 0 if none
     pub attempt: u8,               // 0 for the first try
     pub tried: &'a [WorkerId],     // workers earlier attempts already used
@@ -669,7 +670,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request so placed by a pick names no routing value in its placement, as a plain request's names none (step 2).
    Where a worker fails the demand and another meets it, under the built-in `round-robin` the pick is made among the workers that meet it: those that are eligible take turns by a rotation of their own, and the request takes no turn of the whole list.
    It is the worker the full path names, held to the same workers.
-   Under a spec a binding of which names a routing-value source, such a request takes the full path, and its placement names the value.
+   Under a spec that names a routing-value source, such a request takes the full path, and its placement names the value.
    Under any other picker a request whose demand a worker fails takes the full path among the workers that meet it.
    So does one whose place asks more of a request than its profile's pick: the charge of an admission, a binding's labels, a key of a sessions rule.
    So do a retry, a request that states a rule too, one whose demand no worker meets, and a list's first request, whose decision makes the list's records.
@@ -732,9 +733,11 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under both the worker is handed with no second read of it.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that nothing of the request is gathered for it.
-   It does so where one pick decides every single place of the document, no binding names a target source (a key source whose header names a worker by a number), no stage, count of sends or session table takes a lease's events and no sample is kept.
+   One pick must decide every single place, and the view must name no target source whose header names a worker by number.
+   No stage, count of sends or session table takes a lease's events, and no sample is kept.
    A place whose admission states a limit of tokens is answered no pick there: its request is built, and takes its whole decision.
-   Where the session table alone takes a lease's events, no sample is kept and one pick decides every single place for a request that states no key, the call asks first whether its request states one, by the sources its binding names.
+   The session table may be the only reader of lease events, with no sample kept.
+   If one pick decides every single place for a keyless request, the call first checks the sources its binding reads for a key.
    A request that states none is picked there.
    One that states a key follows its key's settled pin there, where the rule's assignment decides its place's request with no key and the rule holds no cap (the short path, above).
    Any other one that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
@@ -748,7 +751,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    A document a binding of which asks a fact of the request in its `match` is asked that pick too, where one pick decides every single place but for its match.
    A match by the estimated uncached tokens is the exception: each request of such a document is built (section 3.1).
-   The document's `view` lists no header, and no binding names a source of a routing value: the placement of a request that is built names the request's key, and a pick's names none.
+   The document's `view` lists no header, and no binding reads a key source.
+   A placement for a built request names its key, and a pick names none.
    The call asks the list's word first, as under any document that asks a pick: a model one binding takes whole is picked by it.
    Behind a word that names no pick, the call states what a match reads of a plain request with no request built (step 3), and the binding those facts find names the profile that picks.
    Each request is placed by its picker's own rule, as its decision placed it: the rotation's turn of the list's own word, the first worker of the list that passes, or a uniform draw among those that pass.
@@ -770,7 +774,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    - the profile draws first for every request, leaves no placement to a sessions rule's assignment, holds no scope of a decision, declares no need beyond load reports and has no filter beyond the health tests;
 
-   - its binding plans single requests, asks no fact of the request in its `match`, and names no sessions rule, no shadow, no canary and no source of a routing key;
+   - its binding plans single requests and asks no request fact in its `match`.
+     It names no sessions rule, shadow or canary, and the view names no routing key.
 
    - no single decision of the document reads cache affinity (step 6).
 
@@ -784,7 +789,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    The list's value keeps the place's answer beside the profile one pick decides (5.2).
    A host's own maker states its request's seed where it builds the request, so its request is built.
 
-   Where every single place of the document is such a place under a picker that draws two rows for every request, a count of sends is all that takes a lease's event, no sample is kept and no binding names a target source or a source of a routing value, the call asks nothing of its own maker for a plain request that states no rule of its route, as where it asks a pick (step 2).
+   Suppose every single place meets these conditions and its picker draws two rows for every request.
+   Only the count of sends takes a lease's events, no sample is kept, and no binding reads a key source.
+   The view also names no target source.
+   For a plain request that states no rule of its route, the call asks nothing of its maker, as in step 2.
    Under a seed drawn as a built request's is, the bare decision names the place: the first worker it names takes the request, no request is built, and the placement owes its send.
    Over a list of two workers or more, every one of which publishes its routing state available, with no ranks of a data-parallel engine, that is the draw alone: the two rows the seed draws are written, scored and put in the picker's order, and nothing else of a decision is made.
    It is asked under the size a decision asks its own draw from (step 7) too: with every row kept the draw's pick of a seed is the pass's at any size.

@@ -1308,14 +1308,18 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked`] for a request that may name its worker. `named` is
-    /// what the target source of the request's binding answered for it
+    /// what the spec's target source answered for the request
     /// ([`KeySources::target`](crate::document::KeySources::target)), which
     /// its host reads once, where it derives the request's keys: the
     /// number, `Some(None)` for a text that is no number, and `None` for a
     /// request that names no worker, which is asked as [`Self::asked`]
     /// asks it.
     ///
-    /// The frame states the number (`DecideRequest.named_worker`). The
+    /// The frame states the number (`DecideRequest.named_worker`). It
+    /// holds a pair on each side whose profile is the plain hash ring, and
+    /// a frame of one list where the profile that decides it is: under any
+    /// other profile the controller decides the frame as one that states
+    /// no number. The
     /// controller counts it over its own list, from 0 and in that list's
     /// order, among the workers this gateway can be sent to: by its reach
     /// and wires, its standing vetoes, and each worker's own test of being
@@ -1414,8 +1418,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked_encode`] for an encode request that may name its
-    /// worker. `named` is what the target source of the request's binding
-    /// answered for it, as [`Self::asked_naming`] takes it. A request that
+    /// worker. `named` is what the spec's target source answered for the
+    /// request, as [`Self::asked_naming`] takes it. A request that
     /// names none is asked as [`Self::asked_encode`] asks it.
     ///
     /// The frame states the one number for its pair

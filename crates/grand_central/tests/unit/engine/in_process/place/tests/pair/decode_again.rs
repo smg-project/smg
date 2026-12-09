@@ -334,7 +334,7 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });
@@ -429,7 +429,7 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![hidden, rid],
         strip_lineage: false,
     });

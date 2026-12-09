@@ -1231,7 +1231,7 @@ enum KeyAnswer {
 /// lease, and the worker is handed on the pick's one read of it.
 ///
 /// The key is asked as a making asks it: by the sources the request's
-/// binding names, over the request's headers and its id
+/// binding reads, over the request's headers and its id
 /// ([`KeySources::session`]). The binding is the one the list keeps for
 /// its model: a making finds it by the model at each request, and the
 /// list found it once. A request of another model than the list's finds

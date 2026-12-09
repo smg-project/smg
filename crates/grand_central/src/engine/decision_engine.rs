@@ -57,8 +57,8 @@ use crate::{
 /// Under a document that matches by a fact of the request, a maker asks
 /// [`AppliedSpec::key_sources_of`] with the request's facts. For a model
 /// whose first binding asks such a fact, [`AppliedSpec::key_sources_for`]
-/// answers there only the sources that the bindings its requests can
-/// take name alike. A host whose maker asks by the request says it on
+/// answers there only the sources that all its possible bindings read
+/// alike. A host whose maker asks by the request says it on
 /// its catalog
 /// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
 ///
