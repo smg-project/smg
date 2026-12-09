@@ -110,7 +110,6 @@ fn a_refused_pair_reads_the_amount_that_had_no_room() {
         prefill: published[0].lent(),
         decode: published[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

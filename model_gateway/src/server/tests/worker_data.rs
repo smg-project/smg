@@ -449,7 +449,7 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
 /// dispatch sheds a request whose chosen worker is overloaded: it answers
 /// 503 by the overload shed's code, sends the request to no worker and
 /// picks no second one, though one stands clear. A profile with no
-/// `not-overloaded` stage lets the engine choose such a worker. Under the
+/// `has-capacity` stage lets the engine choose such a worker. Under the
 /// same document with the shed word off both requests are sent.
 #[tokio::test]
 async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
@@ -458,7 +458,7 @@ async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
         for profile in document.profiles.values_mut() {
             profile
                 .filter
-                .retain(|stage| stage.name() != "not-overloaded");
+                .retain(|stage| stage.name() != "has-capacity");
         }
         let app = build_app_context(&under(document, Some(32), Some(0.9)), Extensions::new())
             .await

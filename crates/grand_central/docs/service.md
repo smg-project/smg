@@ -637,14 +637,14 @@ The `client` feature turns on `follower` and `controller` together.
 - Its gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
 
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue.
-  A pick is placed where a target holds and its prefill has a slot.
+  The admission checks the chosen prefill's slot after placement.
 
 - A pair that must wait for a prefill's slot is the gateway's own.
-  The service's pick is given up as a failed commit, and the gateway's own engine decides the pair at the queue's head.
+  The gateway releases a placed but unsent pick as abandoned.
+  Its own engine decides the pair at the queue's head.
   That pair tells the service nothing.
 
-- A pair that arrives while another waits finds the admission's capacity hidden, so no pick holds for it.
-  While a queue stands, every pair the service picks for costs it one decision and one release.
+- An older queued request keeps a new arrival from taking a prefill slot.
 
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone.
   Behind the prefill's answer the HTTP pair router asks the service for that decode again, with the same wait, and sends the decode the answer names.

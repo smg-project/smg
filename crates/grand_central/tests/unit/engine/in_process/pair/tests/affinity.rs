@@ -28,7 +28,7 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     let stated = |decision: &Decision| decision.pick().expect("a pick").overlap();
 
     let host = under("cache_aware", "cache_aware");
-    let first = host.decide(&OPEN, 3, None);
+    let first = host.decide(3, None);
     let miss = stated(&first);
     assert_ne!(miss.of, 0, "a miss is stated of the request's blocks");
     let nothing_held = Overlap {
@@ -37,11 +37,11 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     };
     assert_eq!(miss, nothing_held);
     let held = first_target(&first);
-    let again = host.decide(&OPEN, 4, Some(held.id));
+    let again = host.decide(4, Some(held.id));
     assert_eq!(stated(&again), Overlap::NONE, "the decode asked again");
 
     let decode_alone = under("round_robin", "cache_aware");
-    let first = decode_alone.decide(&OPEN, 3, None);
+    let first = decode_alone.decide(3, None);
     assert_eq!(
         stated(&first),
         Overlap::NONE,
@@ -1150,7 +1150,7 @@ fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
     assert_eq!(column_lengths(), [4, 4], "both sides read");
     let drawing = PolicySpec::pair_presets("power_of_two", "power_of_two");
     let drawing = host_of(drawing.expect("the pair presets"), 8, 8);
-    assert!(drawing.decide(&OPEN, 5, None).pick().is_some());
+    assert!(drawing.decide(5, None).pick().is_some());
     assert_eq!(column_lengths(), [0, 0], "a pair its draws decide");
 }
 

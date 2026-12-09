@@ -7,15 +7,15 @@ view:
   max_report_age_ms: 15000
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
   decode:
-    filter: [healthy, not-overloaded, has-room, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
   single:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 plans:

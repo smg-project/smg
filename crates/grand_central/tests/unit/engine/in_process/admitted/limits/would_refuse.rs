@@ -147,7 +147,6 @@ fn a_counted_pair_tells_its_host_the_amount() {
         prefill: published[0].lent(),
         decode: published[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

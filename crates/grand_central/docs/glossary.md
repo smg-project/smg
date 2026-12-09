@@ -123,7 +123,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | signal | A named value of a worker's report that a spec declares under `signals`, for its stages to read. | On the embedding page, every input of a decision. |
-| `has-room` | The soft filter that keeps workers with room: alone, by the host's yes or no for each decode worker; with a rule, by the values it names against a capacity. | |
+| `has-room` | The soft filter that compares the values its rule names against a worker's capacity. | |
 | requests in flight | The gateway's count of the requests it has out at a worker and that have not ended; a spec reads it as `candidate.in_flight`. | |
 | rank | One of the parts of a data-parallel worker; the tally of sends counts each rank by itself, and a signal's `across_ranks` makes one value of a worker's ranks. | |
 

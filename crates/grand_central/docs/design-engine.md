@@ -242,8 +242,6 @@ pub struct Candidate {
     pub session_hit: bool,   // the request's routing key is pinned to this worker
     pub session_in_flight: u16,      // requests of this routing key in flight here
     pub active_sessions: u16,        // routing keys with a request in flight here
-    pub has_capacity: bool,  // the host admits one more prefill here
-    pub has_room: bool,      // the host admits one more decode here
 }
 ```
 
@@ -271,7 +269,7 @@ So does a ring's profile on an encode side: the encode pass holds a key to the e
 A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
-The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
+The first decision behind a change of any published state asks each worker of its lists once.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -416,9 +414,6 @@ A pair's host states its standing vetoes the same way, the places each list's ve
 Each side reads its own, under an encode request too, and a pair's or an encode request's own mask is refused under the name `places`.
 An encode request's host states the encoders' vetoes beside their list as well (`EncodeLists::encoders_stalled`, `encoders_held`), and the encode side reads them.
 
-A pair's host answers its admission a worker at a time (`PairAdmission::has_capacity`, `PairAdmission::has_room`), or a side at once where it keeps no gate on it (`PairAdmission::open_sides`).
-A decision that reads its lists whole asks no place of a side its host says is open, and each row of that side reads as its place would answer.
-
 ### 5.5 The decision **[built]**
 
 ```rust
@@ -473,7 +468,7 @@ pub struct Trace {
 No built-in stage issues one.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair selection names in the same refusal, for which a host answers.
-It is the prefill side where the prefill's picker declined, and where the prefills stand at their admission limit.
+It is the prefill side where the prefill's picker declined.
 It is the decode side where the prefill was picked and the decode's own run refused.
 A decode decided again names the decode side where its own run refused, and the prefill side where the held prefill left its list.
 At a controller it names the prefill side too where the held prefill's row was written again since the pair's first decision, or the lease keeps no revision of it.
@@ -484,7 +479,7 @@ Where the prefill side places nobody else, the side is the first of these that h
 
 2. a decode list that holds no worker, and lists that both hold a worker where no prefill pairs with any decode (the index's refusal, `PairingRefusal` in `model_gateway/src/routers/common/pair_index.rs`): the decode side;
 
-3. a prefill that pairs with a decode stands as it is, its admission limit aside: the decode side;
+3. the decode side if a prefill with a partner stands without a lift.
 
 4. anything else: the prefill side.
 
@@ -831,16 +826,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    The two workers such a draw hands out are the two the whole pass hands out for that seed, in that order; a worker whose state moved since the list said so ends the draw at once where the draw asks about it, and the whole pass decides as if nothing had been drawn.
    A prefill and decode pair whose two sides both pick of two is decided on a draw of each side: the two records each side's draw names are written.
    A pair whose two sides pick under `random` or `passthrough` is drawn so too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs reads a count a worker object holds): the prefill side's one record and the decode side's four at most are written, with no read of a worker object.
-   A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
-   Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
-   A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
-   A drawn place the host refuses ends the draws: the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
-   That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
-   The trace of that decision keeps the request's seed, from which the whole decision replays.
-   A drawn pair of either kind asks both lists again behind its draws, whose host's answers take their own time: a worker that turned not available meanwhile leaves the pair to the whole pass.
-   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class and the host's admission refuses no place its draws name; and where the document names no shadow and reads neither signal cells nor affinity.
+   The drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
+   A drawn pair of either kind asks both lists again behind its draws: a worker that turned not available meanwhile leaves the pair to the whole pass.
+   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick of two keeps that floor beside a profile of another kind, where a single request's draws from 16), and no ranks of a data-parallel engine, and every worker of both lists publishes its routing state available; where the request states nothing beside its two lists (no session key, no worker tried or excluded, no place, no held decode, no veto of its host); where each side holds one partner class; and where the document names no shadow and reads neither signal cells nor affinity.
    Every other pair has every record of both lists written.
-   Behind a draw its host's admission refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
    A request whose session key holds no pin is decided on a draw too, where its sessions rule leaves a new key to a profile whose picker takes turns and whose filters are one test of a worker's record.
    The worker the list's counter points at has its record written first, with no turn taken.
    Where the filters keep that worker, the workers the draw then takes have theirs written, and so has a worker that another request claimed for the key meanwhile.

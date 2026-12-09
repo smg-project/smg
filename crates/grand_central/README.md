@@ -28,7 +28,7 @@ Add `--policy-spec FILE` to run a spec of your own instead.
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 ```
@@ -49,7 +49,7 @@ A profile runs three steps over the workers that serve the request's model:
 A decision that finds no worker is a *shed*: a refusal that names its reason and, usually, the stage or check that stopped the decision.
 A *stage* is one filter, scorer or picker.
 
-By default, a request that one worker answers alone is not refused at once: its filters run again, and `not-overloaded` drops nobody.
+By default, a request that one worker answers alone is not refused at once: its filters run again, and `has-capacity` drops nobody.
 If that still leaves no worker, the filters run once more and let in workers that only look unresponsive.
 [How a decision works](docs/how-a-decision-works.md) follows one request through each step.
 

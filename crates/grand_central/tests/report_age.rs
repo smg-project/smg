@@ -376,8 +376,6 @@ fn both_sides_of_a_pair_use_the_report_age_limit() {
         for row in &mut rows {
             row.id.0 += base;
             row.pair_class = 1;
-            row.has_capacity = true;
-            row.has_room = true;
         }
         rows
     };

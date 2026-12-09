@@ -143,7 +143,7 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
 
     let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
         "profiles":{
-          "guarded":{"filter":["healthy","not-overloaded"],
+          "guarded":{"filter":["healthy","has-capacity"],
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},

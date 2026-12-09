@@ -56,17 +56,6 @@ fn alone(engine: &InProcess) -> AloneProfile {
     }
 }
 
-/// Round robin's preset with `filter` added to its profile's filters.
-fn round_robin_with(filter: &str) -> InProcess {
-    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-    let profile = document
-        .profiles
-        .get_mut("round_robin")
-        .expect("the preset's profile");
-    profile.filter.push(filter.into());
-    engine_of(&document)
-}
-
 /// What a host says of its workers when it hands their list is in the
 /// list's records, each worker's at its place: the worker it named
 /// takes images and no other does. The host is asked once a worker, in
@@ -204,13 +193,9 @@ fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
     ));
 }
 
-/// A side of a pair holds one test beyond a worker's health: the prefill
-/// side its window's slot, the decode side its room. A gateway's pass
-/// holds each at its own side's place and at no other. So each side's
-/// profile is picked alone at its own place, and the same filter stands
-/// in the way at every other place.
+/// Round robin can be picked alone in every phase its binding covers.
 #[test]
-fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
+fn round_robin_can_be_picked_alone_in_each_phase_its_binding_covers() {
     let mut document =
         PolicySpec::pair_presets("round_robin", "round_robin").expect("built-in presets");
     document.generation = 1;
@@ -229,26 +214,11 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
     assert_eq!(engine.spec().place_for(MODEL, Phase::Single), Place::NoSide);
     assert_eq!(engine.spec().place_for(MODEL, Phase::Encode), Place::NoSide);
 
-    for (filter, own) in [
-        ("has-capacity", Phase::Prefill),
-        ("has-room", Phase::Decode),
-    ] {
-        let engine = round_robin_with(filter);
-        for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
-            let document = engine.spec();
-            let place = document.place_for(MODEL, phase);
-            if phase == own {
-                assert!(matches!(place, Place::Alone(_)), "{filter} at {phase:?}");
-            } else {
-                let stage = InTheWay::Filter(filter);
-                let profile = "round_robin";
-                let named = Place::NotAlone {
-                    profile,
-                    in_the_way: stage,
-                };
-                assert_eq!(place, named, "{phase:?}");
-            }
-        }
+    let engine = preset("round_robin");
+    let document = engine.spec();
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let place = document.place_for(MODEL, phase);
+        assert!(matches!(place, Place::Alone(_)), "{phase:?}");
     }
 }
 
@@ -303,7 +273,7 @@ fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
 /// pick, so it is not picked alone, and the answer names the test.
 #[test]
 fn a_profile_without_a_health_test_is_not_picked_alone() {
-    for (at, left_out) in [(0, "healthy"), (1, "not-overloaded")] {
+    for (at, left_out) in [(0, "healthy"), (1, "has-capacity")] {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         let profile = document
             .profiles

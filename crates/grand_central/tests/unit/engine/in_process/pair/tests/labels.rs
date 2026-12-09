@@ -97,7 +97,7 @@ fn asked(
         seed,
         ..facts()
     };
-    host.decide_stated(&OPEN, (stated, None), constraints, places, UNMASKED)
+    host.decide_stated((stated, None), constraints, places, UNMASKED)
 }
 
 /// What a decision that sheds is shed for, under which stage, and the
@@ -148,7 +148,7 @@ fn a_labelled_pair_is_decided_among_the_workers_of_each_side_that_carry_its_labe
     let all = BTreeSet::from([0, 1, 2, 3]);
     assert_eq!(taken(&host, PLAIN, free, [None, None]), [all.clone(), all]);
     let first = prefill_alone(worker_id(host.prefills[0].as_ref()));
-    let again = |seed| host.picked(&host.decide_held(&OPEN, seed, Some(&first)));
+    let again = |seed| host.picked(&host.decide_held(seed, Some(&first)));
     let decodes: BTreeSet<usize> = (0..32).map(|seed| again(seed).1).collect();
     assert_eq!(decodes, BTreeSet::from([1, 3]));
 }
@@ -191,7 +191,7 @@ fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels(
                 ..facts()
             };
             let free = Constraints::default();
-            let decision = host.decide_stated(&OPEN, (stated, None), free, [None; 2], UNMASKED);
+            let decision = host.decide_stated((stated, None), free, [None; 2], UNMASKED);
             let ran = decision.pick().expect("a pick").trace.profile;
             assert_eq!(ran, profile, "{tokens} token ids");
             let (prefill, decode) = host.picked(&decision);
@@ -202,7 +202,7 @@ fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels(
         assert_eq!(sides, held, "{tokens} token ids");
     }
     let first = prefill_alone(worker_id(host.prefills[1].as_ref()));
-    let again = |seed| host.picked(&host.decide_held(&OPEN, seed, Some(&first)));
+    let again = |seed| host.picked(&host.decide_held(seed, Some(&first)));
     let decodes: BTreeSet<usize> = (0..32).map(|seed| again(seed).1).collect();
     assert_eq!(decodes, BTreeSet::from([0, 2]));
 }
@@ -372,7 +372,7 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
         let reaches = lent.iter().map(|&at| Some(at as usize)).chain([None]);
         for (number, reached) in (0..).zip(reaches) {
             let first = asked(&host, (MODEL, 0), numbered(number), places);
-            let again = host.decide_among(&OPEN, 0, Some(&held), numbered(number), places);
+            let again = host.decide_among(0, Some(&held), numbered(number), places);
             match reached {
                 Some(decode @ (1 | 2)) => {
                     assert_eq!(host.picked(&first), (1, decode), "{number} of {lent:?}");
@@ -440,8 +440,8 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
             },
             ..facts()
         };
-        let first = host.decide_stated(&OPEN, (stated, None), numbered, places, UNMASKED);
-        let again = host.decide_stated(&OPEN, (stated, Some(&held)), numbered, places, UNMASKED);
+        let first = host.decide_stated((stated, None), numbered, places, UNMASKED);
+        let again = host.decide_stated((stated, Some(&held)), numbered, places, UNMASKED);
         match number {
             1 | 2 => {
                 let decode = number as usize;
@@ -521,7 +521,7 @@ fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
             assert_eq!(shed_on(&first), declined, "{fleet}, {model}");
             let stated = RequestFacts { model, ..facts() };
             let sides = (stated, Some(&held));
-            let again = host.decide_stated(&OPEN, sides, numbered, whole, UNMASKED);
+            let again = host.decide_stated(sides, numbered, whole, UNMASKED);
             assert_eq!(shed_on(&again), declined, "{fleet}, {model}, again");
         }
     }
@@ -608,7 +608,7 @@ fn a_labelled_pair_whose_labelled_decodes_are_all_over_their_thresholds_is_shed_
         assert!(decode.set_overloaded(true));
     }
     let decision = asked(&host, (MODEL, 0), Constraints::default(), [None, None]);
-    let saturated = (ShedReason::Saturated, "not-overloaded");
+    let saturated = (ShedReason::Saturated, "has-capacity");
     assert_eq!(shed_on(&decision), (saturated, Some(PairSide::Decode)));
 }
 

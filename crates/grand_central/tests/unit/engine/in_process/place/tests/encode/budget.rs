@@ -35,7 +35,7 @@ impl Picker for Noting {
 
 /// [`keeping`] with [`Noting`] as the pick of its prefill side, and the
 /// budget each decision's prefill pick was given, in order.
-fn noting() -> (&'static InProcess, Budgets) {
+pub(in super::super) fn noting() -> (&'static InProcess, Budgets) {
     let budgets = Budgets::default();
     let noted = Arc::clone(&budgets);
     let mut stages = StageRegistry::builtin();
@@ -64,7 +64,7 @@ const SPENT: Unplaced = Unplaced::Shed {
 /// of it. Less by the millisecond the first pick took at least, and not a
 /// tenth of the budget gone: what is left, and no other number. Answers
 /// the picks of one decision.
-fn one_decisions(given: &[u32]) -> usize {
+pub(in super::super) fn one_decisions(given: &[u32]) -> usize {
     assert_eq!(given.len() % 2, 0, "two decisions: {given:?}");
     let (first, second) = given.split_at(given.len() / 2);
     assert!(
@@ -238,45 +238,4 @@ fn an_encode_requests_first_ask_keeps_its_instant_for_a_request_that_states_a_bu
         !given.is_empty() && given.iter().all(|told| *told == 10_000_000),
         "the first decision is given all of it: {given:?}"
     );
-}
-
-/// An encode request's call does not wait where none of its budget is
-/// left, as a pair's does not. Its one prefill stands at its host's
-/// admission limit: the first decision says the wait, and the rule is
-/// asked of the pair's two workers, two milliseconds each, before the call
-/// waits. Under a budget the rule does not spend, the decision among its
-/// workers says the wait again. Under a budget of one millisecond the
-/// request is shed under `budget`, on no side.
-#[test]
-fn a_spent_budget_answers_behind_an_encode_requests_wait_once_its_rule_was_asked() {
-    let engine = hearing(fewest(DecodePick::default())).0;
-    let three = Three::of([1, 1, 1], |_, _| false);
-    let keys = [Identity::plain("item")];
-    let items = EncodeItems {
-        keys: &keys,
-        ..EncodeItems::default()
-    };
-    let full = Capacity(|_| false);
-    let mut lists = three.lists((&[PLAIN], &[1]));
-    lists.pair.admission = &full;
-    let asked = Cell::new(0);
-    let slow = |_: &dyn Worker| {
-        asked.set(asked.get() + 1);
-        thread::sleep(Duration::from_millis(2));
-        true
-    };
-    for (budget_micros, answer) in [(10_000_000, Unplaced::PrefillsFull), (1_000, SPENT)] {
-        let request = PlaceRequest {
-            budget_micros,
-            admits: Some(&slow),
-            ..asking(lists, items)
-        };
-        assert_eq!(
-            engine.place(&request).err(),
-            Some(answer),
-            "{budget_micros}"
-        );
-        assert_eq!(asked.take(), 2, "{budget_micros}: the rule's calls");
-    }
-    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

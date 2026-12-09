@@ -762,7 +762,7 @@ fn a_models_reads_hold_what_each_pair_bindings_canary_reads() {
 /// and `tail` in that order of their names, under `bindings`.
 #[cfg(feature = "in-process")]
 fn drawing(bindings: &str) -> Engine {
-    let two = r#"{"filter":["healthy","not-overloaded","not-tried"],
+    let two = r#"{"filter":["healthy","has-capacity","not-tried"],
                   "score":["least-load"],"pick":"power-of-two"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1",

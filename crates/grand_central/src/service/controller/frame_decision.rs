@@ -127,7 +127,7 @@ use crate::{
         StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, LeaseKind, Side},
-    worker_host::{reach::ListReach, Members, Objects, OpenAdmission, RowLent},
+    worker_host::{reach::ListReach, Members, Objects, RowLent},
 };
 
 /// A deciding thread's buffers for its frames, kept from frame to frame: a
@@ -1120,8 +1120,7 @@ fn hands_reports(spec: &AppliedSpec) -> bool {
 /// asking gateway's to take as that side's own reach, wires and vetoes
 /// state it ([`GatewayPlaces::taken`], once a side). Both sides read the
 /// reports of `loads`, where a single request's decision is given it
-/// ([`hands_reports`]). The pair's admission is open: a controller keeps no
-/// gate of its own.
+/// ([`hands_reports`]).
 ///
 /// The answers come in one order. A model the registry holds no worker of,
 /// and a side with no worker at all, are decided over no worker: one side
@@ -1361,7 +1360,6 @@ fn decide_sides(
                             prefill,
                             decode,
                             classes: objects.pair_classes(generation, spec.pairing()),
-                            admission: &OpenAdmission,
                             prefill_places: prefills.places,
                             decode_places: decodes.places,
                             prefill_stalled: prefills.stalled,
@@ -2639,7 +2637,6 @@ pub(crate) fn decide_decode(
                         prefill: objects.lent(generation, Role::Prefill),
                         decode,
                         classes: objects.pair_classes(generation, spec.pairing()),
-                        admission: &OpenAdmission,
                         prefill_places: None,
                         decode_places: decodes.places,
                         prefill_stalled: &[],

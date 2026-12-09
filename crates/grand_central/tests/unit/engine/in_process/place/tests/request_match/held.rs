@@ -18,7 +18,7 @@ fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "part":{"filter":["healthy","not-tried"],"pick":"round-robin"},
-          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "warm":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{
           "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
           "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},

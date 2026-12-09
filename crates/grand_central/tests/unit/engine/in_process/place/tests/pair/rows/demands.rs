@@ -70,7 +70,7 @@ fn demanding_nth(
         prefill_held: &prefill_held,
         decode_stalled: &decode_stalled,
         decode_held: &decode_held,
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     };
     let mut taken = Vec::new();
     for (at, worker) in prefills.iter().enumerate() {
@@ -435,7 +435,7 @@ fn a_fault_of_the_walk_at_the_hold_answers_the_call_and_is_counted_once() {
         };
         let pair = PairLists {
             prefill,
-            ..lists.under(&classes, &Open)
+            ..lists.under(&classes)
         };
         let request = PlaceRequest {
             admits: Some(&admits),
@@ -497,7 +497,7 @@ fn a_labelled_pair_that_states_a_hard_demand_is_answered_as_on_the_plain_road() 
         let request = PlaceRequest {
             admits: Some(&admits),
             demands: wire,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placed = engine.place(&request);
         let placed = placed.map(|placement| lists.places(&placement));
@@ -587,7 +587,7 @@ fn a_request_held_to_places_of_a_list_keeps_the_rules_name() {
         let admits = |worker: &dyn Worker| worker_id(worker) == lists.decode_id(0);
         let pair = PairLists {
             prefill_places: held.then_some(first),
-            ..lists.under(&classes, &Open)
+            ..lists.under(&classes)
         };
         let request = PlaceRequest {
             admits: Some(&admits),
@@ -608,7 +608,7 @@ fn a_request_held_to_places_of_a_list_keeps_the_rules_name() {
         let admits = |worker: &dyn Worker| worker_id(worker) == lists.prefill_id(0);
         let pair = PairLists {
             decode_places: held.then_some(first),
-            ..lists.under(&classes, &Open)
+            ..lists.under(&classes)
         };
         let request = PlaceRequest {
             admits: Some(&admits),
@@ -646,7 +646,7 @@ fn a_request_held_to_a_part_of_a_list_is_asked_no_decision_more() {
         let admits = |worker: &dyn Worker| worker_id(worker) == lists.prefill_id(1);
         let pair = PairLists {
             prefill_places: held.then_some(every),
-            ..lists.under(&classes, &Open)
+            ..lists.under(&classes)
         };
         let request = PlaceRequest {
             admits: Some(&admits),

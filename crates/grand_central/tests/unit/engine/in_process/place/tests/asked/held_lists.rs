@@ -89,13 +89,13 @@ async fn a_held_pair_is_asked_by_the_one_number_its_controller_reads_every_list_
         &[on, off, on, off, on, off],
     );
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let framed = |peer: &mut Peer, request: &PlaceRequest<'_>| demanded(host.frame(peer, request));
     assert_eq!(framed(&mut peer, &pair_held("a", lists, 5)), TOLD);
     assert_eq!(framed(&mut peer, &pair_held("b", lists, 9)), TOLD_OTHER);
     assert_eq!(framed(&mut peer, &pair_held("c", lists, 0)), 0);
     let (prefills, decodes) = (unstated(&pair.prefills), unstated(&pair.decodes));
-    let bare = PairLists::of(prefills.lent(), decodes.lent(), &pair.classes, &Open);
+    let bare = PairLists::of(prefills.lent(), decodes.lent(), &pair.classes);
     assert_eq!(framed(&mut peer, &pair_held("d", bare, 5)), 5);
 
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
@@ -117,7 +117,7 @@ async fn a_held_pair_is_asked_by_the_one_number_its_controller_reads_every_list_
     // number, and the frame states the one the held rows of both lists bear.
     let (on, off) = ((TOLD, 7, 5), (TOLD_OTHER, 8, 9));
     let pair = held_pair(preset("round_robin"), &peer, 2, &[on, off, on, off]);
-    let request = pair_held("g", pair.lists(&Open), 5);
+    let request = pair_held("g", pair.lists(), 5);
     assert_eq!(demanded(pair.host.frame(&mut peer, &request)), 7);
 }
 
@@ -146,7 +146,7 @@ async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
     ];
     for (case, rows) in cases {
         let pair = held_pair(paired(), &peer, 2, &rows);
-        let request = pair_held(ID, pair.lists(&Open), 5);
+        let request = pair_held(ID, pair.lists(), 5);
         let asked = pair.host.ask(&request).await;
         assert!(asked.unavailable().is_none(), "{case}: no cause");
         assert!(poll(pin!(peer.requests.next())).is_pending(), "{case}");
@@ -163,7 +163,7 @@ async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
     let on = (TOLD, 0, 5);
     let pair = held_pair(preset("round_robin"), &peer, 2, &[on, off, on, off]);
     let decodes = unstated(&pair.decodes);
-    let mixed = PairLists::of(pair.prefills.lent(), decodes.lent(), &pair.classes, &Open);
+    let mixed = PairLists::of(pair.prefills.lent(), decodes.lent(), &pair.classes);
     let asked = pair.host.ask(&pair_held(ID, mixed, 5)).await;
     assert!(asked.unavailable().is_none(), "one side states nothing");
     assert!(poll(pin!(peer.requests.next())).is_pending());
@@ -177,7 +177,7 @@ async fn a_held_pair_its_controller_reads_by_no_one_number_is_not_asked() {
         1,
         &[on, on, (TOLD_OTHER, 0, 5), off],
     );
-    let three = EncodeLists::of(pair.lists(&Open), pair.encoders.lent(), &[HANDS; 2], &[1]);
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1]);
     let keys = [Identity::NONE];
     let items = EncodeItems {
         keys: &keys,
@@ -213,7 +213,7 @@ async fn a_pairs_target_off_the_requests_hold_on_either_side_is_passed_over() {
     let (on, off) = ((TOLD, 0, 5), (TOLD_OTHER, 0, 9));
     let pair = held_pair(paired(), &peer, 3, &[off, on, on, on, off, on]);
     let host = &pair.host;
-    let request = pair_held(ID, pair.lists(&Open), 5);
+    let request = pair_held(ID, pair.lists(), 5);
 
     let told = pairs_of(&[pair.rows(0), pair.rows(1)]);
     let (_, asked) = host.asked(&mut peer, &request, told).await;
@@ -258,7 +258,7 @@ async fn an_encode_requests_encoder_off_its_hold_holds_for_nothing() {
     let (on, off) = ((TOLD, 0, 5), (TOLD_OTHER, 0, 9));
     let pair = held_pair(preset("round_robin"), &peer, 1, &[on, on, on, off]);
     let host = &pair.host;
-    let three = EncodeLists::of(pair.lists(&Open), pair.encoders.lent(), &[HANDS; 2], &[1]);
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1]);
     let keys = [Identity::NONE];
     let items = EncodeItems {
         keys: &keys,
@@ -303,12 +303,12 @@ async fn a_held_pairs_decode_call_states_its_number_and_holds_its_answer_to_it()
     let host = &pair.host;
     let request = PlaceRequest {
         decode_again: true,
-        ..pair_held(ID, pair.lists(&Open), 5)
+        ..pair_held(ID, pair.lists(), 5)
     };
     // The request as its decode call states it again: over a prefill list
     // that states nothing of its workers, and the decode list as before.
     let prefills = unstated(&pair.prefills);
-    let lists = PairLists::of(prefills.lent(), pair.decodes.lent(), &pair.classes, &Open);
+    let lists = PairLists::of(prefills.lent(), pair.decodes.lent(), &pair.classes);
     let again = PlaceRequest {
         decode_again: true,
         ..pair_held(ID, lists, 5)

@@ -9,43 +9,43 @@ fn shadow_absent_keeps_every_preset_digest() {
     let expected = [
         (
             "random",
-            "sha256:12f28a338634ac96fb8d5883f9e354341329ffb8cf23417c4b6ace700d03d3ec",
+            "sha256:12fe65c9feec6dca3a3bb9a66a46d42d7eb14c43ff65bc3a7a21c9af9db31821",
         ),
         (
             "round_robin",
-            "sha256:62e5652e4940b185ed50b247c68b27c4a3f7ac43683f66b97404d449669720fc",
+            "sha256:9aafc8ddd166af105bcc3bb1190fa4bac8929866cb22d7bbfc1b321b613cfae9",
         ),
         (
             "passthrough",
-            "sha256:3defa376775031aa71f5d87b1dd2c7dbdaf7eaf42f7f0f0616ac345cdddd6f1d",
+            "sha256:0326118fa9de128a80eb641769cef96c5858f2d3b6c1999a5d196b580c206e4d",
         ),
         (
             "power_of_two",
-            "sha256:4c4b153064585f5e23a4b62e1fd4cf2d6b07c0dea6340c24834260d2e4281f66",
+            "sha256:cd13f20fd9c9b33974dc10c8b15f39c9c7c817dff0cd52c43ba4326ad5d85e2e",
         ),
         (
             "least_load",
-            "sha256:80d7fcef3d2df7ee25aa79c1ccfa784cad0dbc91785194d48e108e660e8cda88",
+            "sha256:4367161fd3c9bb0c619834cabf0adfb75b342ed2ff5e7fab2cfa2654805a5444",
         ),
         (
             "consistent_hashing",
-            "sha256:c9bb5fdc96f68381ac99700d79a793499cdf915ab2ce590ffb82942b398e6745",
+            "sha256:8b1042a0143302344c912697006314f4a9bbd4fbd5effb7f39f9d3592a94f951",
         ),
         (
             "prefix_hash",
-            "sha256:f5bc21e35bb782d5ee2a559ece6b18c0905cebcd20c354b294ecf1c1e1c5d871",
+            "sha256:eaea3f1271e460a893cdb2bf1dfbc8111c0e63924de9626453a029d25adf989a",
         ),
         (
             "manual",
-            "sha256:d12dd3db8aa8ece3fbb62bd354c3db14d97d92e57079dc191ac3546ccd04593e",
+            "sha256:100793a53128b8b1a623d473a95a262a234da28fd3a3a162964ced04ae233e54",
         ),
         (
             "cache_aware",
-            "sha256:864958791685f8894b437e698f0bcee6ad48a81b56d248b230c93dd75b9b0513",
+            "sha256:03b71e356edb99fae768c6e57faa578b4548ab4eb10adb8530ec988217427e67",
         ),
         (
             "bucket",
-            "sha256:168a1e9a62410e6bba35226e96c40715392d7fe5e73b88cf242e2c48a0686f3c",
+            "sha256:032a95d7af67363e97a7570b08548449782bc61fe506d129f265e2d5a7f72429",
         ),
     ];
     assert_eq!(expected.map(|(name, _)| name), PRESETS);

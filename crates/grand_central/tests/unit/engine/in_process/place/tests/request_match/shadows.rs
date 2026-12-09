@@ -25,7 +25,7 @@ fn a_shadow_beside_a_request_match_decides_behind_the_requests_its_canary_leaves
           "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "next":{"filter":["healthy","not-tried"],"pick":"random"},
           "other":{"filter":["healthy","not-tried"],"pick":"random"},
-          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "short":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
            "shadow":"other","canary":{"profile":"next","percent":50}},
@@ -273,7 +273,7 @@ fn a_shadow_that_shows_its_rows_decides_behind_a_request_beside_a_match() {
         "profiles":{
           "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "seen":{"filter":["healthy","shown"],"pick":"random"},
-          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "short":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long","shadow":"seen"},
           {"match":{"model":"*"},"profile":"short"}]}"#;

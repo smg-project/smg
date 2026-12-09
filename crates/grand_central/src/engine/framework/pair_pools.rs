@@ -356,12 +356,9 @@ pub enum PairTableError {
 
 /// The partners each prefill class is paired with first: for each prefill
 /// class, a part of the decode classes its list in the pair table names
-/// ([`PairTable`]). While one of them is open, the pair is made among the
-/// prefills that have one open and their first partners, and a request
-/// waits where such a prefill is held back by its admission limit alone.
-/// Every other pair is made only while no prefill has a first partner
-/// open ([`Engine::decide_pair`]). The default is none: every partner
-/// stands alike.
+/// ([`PairTable`]). The prefill profile first sees the prefills with an
+/// open first partner. If none is picked, it can run over all open partners
+/// ([`Engine::decide_pair`]). By default every partner stands alike.
 ///
 /// The lists name classes of the pair table and not all of them, so they
 /// are no table of their own. A host asks once, where it builds the two,

@@ -20,7 +20,7 @@ async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
         attempt: 1,
         tried: &tried,
         decode_again: true,
-        ..PairHost::request(ID, pair.lists(&Open))
+        ..PairHost::request(ID, pair.lists())
     };
     let told = pairs_of(&[(prefill, decode), pair.rows(0)]);
     let (facts, asked) = pair.host.asked(&mut peer, &stated(), told).await;
@@ -65,24 +65,15 @@ async fn a_controllers_pair_is_placed_on_the_hosts_two_objects() {
     assert!(silent(&mut peer));
 }
 
-/// A pair's target holds where the host's own word lets it through: what
-/// the host states beside its lists crosses in no frame, and is read of
-/// the answer's targets. A decode that is not ready, a prefill at its
-/// limit, a decode with no room and a place the host's veto masks are
-/// passed over. The admission is asked of a target's two places, and the
-/// route's rule of both workers of a target the host lets through.
+/// The first target's decode is not ready. The route's rule sees that
+/// target's prefill and both workers of the next target.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_target_holds_where_the_hosts_own_word_lets_it_through() {
     let mut peer = Peer::new(1);
     peer.read_hello().await;
     let pair = PairHost::new(4, &peer);
-    let gate = Gate {
-        full: 1,
-        no_room: 9,
-        asked: RefCell::default(),
-    };
     let told = pairs_of(&[pair.rows(0), pair.rows(1), pair.rows(2), pair.rows(3)]);
-    let first = PairHost::request(ID, pair.lists(&gate));
+    let first = PairHost::request(ID, pair.lists());
     let (_, asked) = pair.host.asked(&mut peer, &first, told).await;
 
     trip(pair.workers(0).1);
@@ -97,32 +88,24 @@ async fn a_pairs_target_holds_where_the_hosts_own_word_lets_it_through() {
             ID,
             PairLists {
                 prefill_stalled: &[2],
-                ..pair.lists(&gate)
+                ..pair.lists()
             },
         )
     };
     let mut placement = asked.place(&again).expect("a placement");
-    let (worker, beside) = pair.workers(3);
+    let (worker, beside) = pair.workers(1);
     assert!(Arc::ptr_eq(&placement.worker, worker));
     assert!(placement
         .decode
         .as_ref()
         .is_some_and(|placed| Arc::ptr_eq(placed, beside)));
-    let gates = [
-        ("capacity", 0),
-        ("room", 0),
-        ("capacity", 1),
-        ("capacity", 3),
-        ("room", 3),
-    ];
-    assert_eq!(*gate.asked.borrow(), gates);
     let urls = [pair.workers(0).0, worker, beside].map(|worker| worker.url().to_owned());
     assert_eq!(*ruled.borrow(), urls);
     placement.sent(Side::Prefill);
     let Frame::Dispatched(sent) = report(&mut peer).await else {
         panic!("a dispatch");
     };
-    assert_eq!((sent.lease_id, sent.target_index), (LEASE, 3));
+    assert_eq!((sent.lease_id, sent.target_index), (LEASE, 1));
 }
 
 /// A pair none of whose targets holds is given up whole, in one release,
@@ -136,7 +119,7 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     let pair = PairHost::new(3, &peer);
     let across = (pair.rows(0).0, pair.rows(1).1);
     let told = pairs_of(&[across, pair.rows(1), pair.rows(2)]);
-    let first = PairHost::request(ID, pair.lists(&Open));
+    let first = PairHost::request(ID, pair.lists());
     let (_, asked) = pair.host.asked(&mut peer, &first, told).await;
 
     let refused = pair.workers(2).1.url().to_owned();
@@ -147,7 +130,7 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
             ID,
             PairLists {
                 decode_places: Some(&[0, 2]),
-                ..pair.lists(&Open)
+                ..pair.lists()
             },
         )
     };
@@ -166,23 +149,14 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     );
 }
 
-/// Each word a pair's host states beside its lists refuses a target by
-/// itself: the places its prefill side may take, those of its decode side,
-/// a veto on the prefill's place, one on the decode's, a prefill at its
-/// limit and a decode with no room. Behind each the pair's lease is
-/// released whole, in one release, and the host's engine decides.
+/// Each side's places and vetoes can refuse a target. Its lease is
+/// released whole, and the host's engine decides.
 #[tokio::test(start_paused = true)]
 async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
-    let mut peer = Peer::new(6);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let pair = PairHost::new(2, &peer);
-    let gate = |full, no_room| Gate {
-        full,
-        no_room,
-        asked: RefCell::default(),
-    };
-    let (open, full, no_room) = (gate(9, 9), gate(1, 9), gate(9, 1));
-    let lists = pair.lists(&open);
+    let lists = pair.lists();
     let words = [
         PairLists {
             prefill_places: Some(&[0]),
@@ -200,10 +174,8 @@ async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
             decode_stalled: &[1],
             ..lists
         },
-        pair.lists(&full),
-        pair.lists(&no_room),
     ];
-    let ids = ["\u{1}", "\u{2}", "\u{3}", "\u{4}", "\u{5}", "\u{6}"];
+    let ids = ["\u{1}", "\u{2}", "\u{3}", "\u{4}"];
     for (id, lists) in ids.into_iter().zip(words) {
         let stated = PairHost::request(id, lists);
         let told = pairs_of(&[pair.rows(1)]);
@@ -240,7 +212,7 @@ async fn an_answer_of_another_kind_than_its_request_is_given_up() {
         released_whole(Reason::CommitFailed)
     );
 
-    let stated = PairHost::request("\u{2}", pair.lists(&Open));
+    let stated = PairHost::request("\u{2}", pair.lists());
     let told = pick_of(&[pair.rows(0).0]);
     let (_, asked) = host.asked(&mut peer, &stated, told).await;
     let own = host.engine.place(&stated).map(|placed| placed.profile);

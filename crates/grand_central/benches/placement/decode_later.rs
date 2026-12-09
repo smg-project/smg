@@ -35,8 +35,8 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// One side of the fleet: `n` ready rows of `role` in pair class 1, every
-/// admission bit set, each with the synthetic load of its place.
+/// One side of the fleet: `n` ready rows of `role` in pair class 1, each
+/// with the synthetic load of its place.
 fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(n);
     build_view(&fleet(n), &mut out);
@@ -46,8 +46,6 @@ fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
         row.role = role;
         row.health.healthy = true;
         row.pair_class = 1;
-        row.has_capacity = true;
-        row.has_room = true;
         row.vision = true;
     }
     out

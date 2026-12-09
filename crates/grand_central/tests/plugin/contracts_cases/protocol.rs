@@ -17,7 +17,7 @@ use smg_grand_central::{
 };
 
 use crate::{
-    affinity_record, candidate_record, compile_protocol, constraints_record, contracts_dir,
+    candidate_record, candidate_wire_only, compile_protocol, constraints_record, contracts_dir,
     enum_mirrors, file, health_record, kebab_case, lease_record, load_row_record, media_record,
     message, outcome_record, pair_record, pool_record, queue_record, request_record, shed_reasons,
     shed_record, strings, target_record, trace_record, zone_record, CONTROLLER_PROTO, PACKAGE,
@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// How a message of the protocol relates to the record it mirrors.
-struct ProtoMirror {
+struct ProtoMirror<'a> {
     message: &'static str,
     /// The record's fields, in the crate's order.
     record: &'static [&'static str],
@@ -37,10 +37,9 @@ struct ProtoMirror {
     /// that a limit's refusal names, the side of a pair a refusal names.
     host_only: &'static [&'static str],
     /// Wire fields outside the record, in the wire's order: an event's key
-    /// before it, controller facts, a wire-only input, the observability
-    /// record's fields after it, and the fields of a record the crate keeps
-    /// beside this one (a candidate's affinity facts).
-    wire_only: &'static [&'static str],
+    /// before it, controller facts, a wire-only input, observability fields,
+    /// and the candidate's affinity facts and two wire booleans.
+    wire_only: &'a [&'static str],
     /// Every wire field in number order with its scalar kind.
     wire: &'static [(&'static str, Type)],
     /// The `repeated` fields among them.
@@ -50,7 +49,7 @@ struct ProtoMirror {
     optional: &'static [&'static str],
 }
 
-fn proto_mirrors() -> Vec<ProtoMirror> {
+fn proto_mirrors<'a>(candidate_fields: &'a [&'static str]) -> Vec<ProtoMirror<'a>> {
     vec![
         ProtoMirror {
             message: "LoadRow",
@@ -90,7 +89,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
             message: "Candidate",
             record: candidate_record(),
             host_only: &["position", "load_sampled_at_micros", "engine"],
-            wire_only: affinity_record(),
+            wire_only: candidate_fields,
             wire: &[
                 ("id", Type::Fixed64),
                 ("role", Type::Enum),
@@ -457,7 +456,7 @@ fn the_protocol_compiles_and_mirrors_the_engine_record() {
         "the controller protocol imports the plugin vocabulary alone"
     );
 
-    for mirror in proto_mirrors() {
+    for mirror in proto_mirrors(&candidate_wire_only()) {
         let message_name = mirror.message;
         // The wire table is the crate's record, less the host's fields.
         let table: Vec<&str> = mirror

@@ -153,7 +153,7 @@ async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
     peer.read_hello().await;
     let pair = PairHost::of(encoding_later(), 2, 2, &peer);
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE];
     let items = EncodeItems {
@@ -305,7 +305,7 @@ async fn an_encode_requests_decode_call_states_no_item() {
     peer.read_hello().await;
     let pair = PairHost::of(encoding_later(), 2, 2, &peer).paired_with_all();
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE];
     let items = EncodeItems {
@@ -379,7 +379,7 @@ async fn an_answers_workers_are_found_in_lists_too_long_to_walk() {
     let mut facts = [EncoderFacts { class: 2, ..HANDS }; LONG];
     facts[17] = HANDS;
     let host = &pair.host;
-    let three = EncodeLists::of(pair.lists(&Open), pair.encoders.lent(), &facts, &[1; LONG]);
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &facts, &[1; LONG]);
     let keys = [Identity::NONE];
     let request = PlaceRequest {
         request_id: Some(ID),
@@ -793,7 +793,7 @@ async fn an_answers_first_door_opens_for_a_decode_owed_a_call_alone() {
     let mut peer = Peer::speaking(2, 2);
     peer.read_hello().await;
     let pair = PairHost::of(paired(), 2, 0, &peer);
-    let request = PairHost::request(ID, pair.lists(&Open));
+    let request = PairHost::request(ID, pair.lists());
     let busy = Answer::Busy(proto::Busy::default());
     let (_, asked) = pair.host.asked(&mut peer, &request, busy).await;
     let placement = asked.place(&request).expect("the host's own placement");

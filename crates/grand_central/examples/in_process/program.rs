@@ -55,7 +55,6 @@
 //!
 //! - It keeps no circuit breaker's count and chooses no rank inside a worker.
 //!   Both are a route's own, behind the engine's answer.
-//! - It keeps no limit of its own on a pair's workers ([`NoLimit`]).
 //! - An encode request carries items and no more. Beyond its wire the program
 //!   states no fact of a worker, so it serves no image, no other demand and no
 //!   item handed as a reference.
@@ -72,9 +71,9 @@ use smg_grand_central::{
     document::{AppliedSpec, ModeSettings, PolicySettings, RoutingSettings},
     engine::{
         CacheIndex, CacheIndexes, Demands, EncodeClasses, EncodeItems, EncodeLists, EncodeMember,
-        EncoderFacts, FixedFacts, HeaderRead, Identity, InProcess, LentList, ModelLists,
-        PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Prompt, PromptEntry,
-        PublishedList, TokenKey, Unplaced, WorkerData, WorkerId, WorkerLists, WorkerRule,
+        EncoderFacts, FixedFacts, HeaderRead, Identity, InProcess, LentList, ModelLists, PairLists,
+        PartnerClasses, Phase, PlaceRequest, Prompt, PromptEntry, PublishedList, TokenKey,
+        Unplaced, WorkerData, WorkerId, WorkerLists, WorkerRule,
     },
     policies::consistent_hashing::LentRing,
     store::{EncodeHandoff, EncodeOffer},
@@ -400,17 +399,11 @@ impl Lists {
         self.cut().single.lent()
     }
 
-    /// A pair's two lists lent, each with its cell, and their pair classes:
-    /// every place of each list, under no veto of the program's own and no
-    /// limit ([`NoLimit`]).
+    /// A pair's two lists lent with their cells and pair classes. The
+    /// program lends every place of each list with no veto of its own.
     fn pair(&self) -> PairLists<'_> {
         let cut = self.cut();
-        PairLists::of(
-            cut.prefill.lent(),
-            cut.decode.lent(),
-            &cut.classes,
-            &NoLimit,
-        )
+        PairLists::of(cut.prefill.lent(), cut.decode.lent(), &cut.classes)
     }
 
     /// An encode request's three lists lent: the pair's two as a pair lends
@@ -425,28 +418,6 @@ impl Lists {
             &cut.encoder_facts,
             &cut.prefill_classes,
         )
-    }
-}
-
-/// The program's reads of its own admission for a pair. It keeps no limit
-/// on a prefill and no rooms on a decode, so every prefill has capacity and
-/// every decode a room. A gateway answers from its prefill queue and its
-/// decode rooms here. With no gate on either side the program says both
-/// sides open at once, and a decision asks it of no place.
-#[derive(Debug)]
-struct NoLimit;
-
-impl PairAdmission for NoLimit {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-
-    fn open_sides(&self) -> (bool, bool) {
-        (true, true)
     }
 }
 

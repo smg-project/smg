@@ -768,12 +768,10 @@ impl FilterStage {
 /// its capacity less the headroom,
 /// `used <= (1 - headroom) * capacity_per_worker`.
 /// The filter stays soft: where no worker has room, every worker stands.
-/// Written bare, `has-room` reads the bit its host sets. A null under the
-/// name, the slip of a bare name written with a colon, is refused with
-/// both forms named, whichever reader takes the document.
+/// A null in place of the rule is refused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[serde(expecting = "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`")]
+#[serde(expecting = "a rule with `used` and `capacity_per_worker`")]
 #[non_exhaustive]
 pub struct HasRoomParams {
     /// What a worker holds: field names and their coefficients, summed. At
@@ -1171,12 +1169,8 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Listed<A> {
     }
 }
 
-/// What a document wrote under `has-room`: the rule. A null there is the
-/// slip of a bare name written with a colon, and it is refused here with
-/// both forms named, ahead of the rule's own read: a reader that takes a
-/// null for an empty map would name the part the rule lacks. The refusal
-/// is made inside the value's read, so each reader places it at the
-/// rule's path.
+/// The rule written under `has-room`. Refuse a null at the rule's path
+/// before a reader can take it for an empty map.
 struct RoomRule(HasRoomParams);
 
 impl<'de> Deserialize<'de> for RoomRule {
@@ -1187,9 +1181,7 @@ impl<'de> Deserialize<'de> for RoomRule {
             type Value = RoomRule;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(
-                    "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
-                )
+                f.write_str("a rule with `used` and `capacity_per_worker`")
             }
 
             // A null, in the words of a reader that hands the rule one.

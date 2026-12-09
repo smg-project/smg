@@ -952,7 +952,7 @@ impl Engine {
     /// is `encoders`. Where the overload veto is the stage that left none
     /// open, the binding's word for a pool the veto empties answers (the
     /// document's `overload.shed_when_all_vetoed`). Under a binding that
-    /// sheds the encoders are saturated: the shed names `not-overloaded`
+    /// sheds the encoders are saturated: the shed names `has-capacity`
     /// and its reason is saturation. Under one that steers the items go to
     /// those encoders: they are read once more with the veto lifted, and
     /// the encode profile places each key among them with the veto lifted

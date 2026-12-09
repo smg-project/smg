@@ -2,7 +2,7 @@
 
 #[path = "encode/admission/admitted.rs"]
 mod admitted;
-mod budget;
+pub(super) mod budget;
 mod by_estimate;
 mod by_request;
 mod canary;
@@ -38,21 +38,6 @@ use crate::{
     store::EncodeHandoff,
     tracking::lease::TransportClass,
 };
-
-/// The caller's admission as one test of a prefill's place: every decode
-/// has room.
-#[derive(Debug)]
-struct Capacity(fn(usize) -> bool);
-
-impl PairAdmission for Capacity {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        (self.0)(prefill)
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
 
 /// A picker of the encode side that places an item by its value: the item
 /// `last` on the last worker the filters left, an item whose value is a
@@ -987,20 +972,10 @@ fn three_lists_with_no_item_are_placed_as_their_pair() {
     assert_eq!(*heard.lock(), [issued(prefill)]);
 }
 
-/// Prefills that all stand but for their caller's admission limit, each
-/// beside an open partner, answer the word on which the caller waits for
-/// room, as a pair's do, and nothing is issued. A decision that panics is
-/// refused and costs its request alone: the next request over the same
-/// lists is placed. So is one placed while this thread's list of encoders
-/// is lent, as a stage places a request from inside a decision: it takes a
-/// list of its own.
-///
-/// The classic router answers the same way where a prefill at its limit
-/// has a partner that can be sent to
-/// (`model_gateway/src/routers/common/placement.rs:1470-1480` on main
-/// 3d0315f3d).
+/// A decision that panics is refused. The next request can place all
+/// three workers even while the thread's list of encoders is lent.
 #[test]
-fn an_encode_request_waits_for_a_prefills_room_and_a_panic_costs_it_alone() {
+fn an_encode_requests_panic_costs_it_alone() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let three = Three::of([1, 1, 1], |_, _| false);
     let keys = [Identity::plain("item")];
@@ -1009,19 +984,11 @@ fn an_encode_request_waits_for_a_prefills_room_and_a_panic_costs_it_alone() {
         ..EncodeItems::default()
     };
     let open = three.lists((&[PLAIN], &[1]));
-    let under = |admission: &dyn PairAdmission| {
-        let pair = PairLists {
-            admission,
-            ..open.pair
-        };
-        let lists = EncodeLists { pair, ..open };
-        engine.place(&asking(lists, items)).err()
-    };
-    assert_eq!(under(&Capacity(|_| false)), Some(Unplaced::PrefillsFull));
-    assert!(heard.lock().is_empty(), "a shed issues no lease");
-    let failing = Capacity(|_| panic!("the caller's admission failed"));
+    let mut invalid = open;
+    invalid.pair.prefill.facts = Some(&[]);
     let refused = Unplaced::Refused(DecisionRefused::Faulted);
-    assert_eq!(under(&failing), Some(refused));
+    assert_eq!(engine.place(&asking(invalid, items)).err(), Some(refused));
+    assert!(heard.lock().is_empty(), "the fault issued no lease");
     assert_eq!(engine.faults(), 1);
 
     let request = asking(open, items);

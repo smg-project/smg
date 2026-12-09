@@ -139,9 +139,8 @@ fn a_number_is_counted_behind_one_prefill_and_no_other() {
 }
 
 /// The decode a number reaches is the decode side's one row in every pass.
-/// One with no free room is taken, and one the request tried is handed
-/// again: a soft filter steps aside where it would leave nobody. One over
-/// its thresholds is put to the binding's rule for a pool that is all
+/// One the request tried is handed again when the soft filter steps aside.
+/// One over its thresholds is put to the binding's rule for a pool that is all
 /// vetoed, which sees that one row: where the rule steers it is taken with
 /// the veto lifted, and where the rule sheds the pair is shed under
 /// `target-worker`. The other decode, which stands, is never the answer.
@@ -151,11 +150,6 @@ fn the_decode_a_number_reaches_is_the_sides_one_row_in_every_pass() {
     let prefills = [classed(0, 1)];
     let first = naming(&[0, 1], 0);
     let steering = pair_engine(false);
-
-    let mut decodes = [classed(0, 1), classed(1, 1)];
-    decodes[0].has_room = false;
-    let full = decide_pair(&steering, &prefills, &decodes, &first);
-    assert_eq!(pair_of(&full), (0, 0), "the decode with no free room");
 
     let decodes = [classed(0, 1), classed(1, 1)];
     let tried = [decodes[0].id];

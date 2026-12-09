@@ -37,7 +37,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -129,7 +129,7 @@ profiles:
   default:
     filter:
       - healthy
-      - not-overloaded
+      - has-capacity
       - has-room:
           used: { load.queued: 1, sent.requests: 1 }
           capacity_per_worker: 3
@@ -228,7 +228,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -292,7 +292,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -364,7 +364,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -514,11 +514,11 @@ view:
   max_report_age_ms: 15000
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -693,7 +693,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands that a queue takes are checked: every other request is sent and counted. |
 | A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
-| One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
+| One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add a `has-room` rule as in [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |

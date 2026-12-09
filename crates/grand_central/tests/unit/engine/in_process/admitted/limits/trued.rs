@@ -217,7 +217,6 @@ fn a_pair_is_trued_up_at_its_decodes_end() {
         prefill: published[0].lent(),
         decode: published[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -583,7 +582,7 @@ fn a_charged_place_beside_another_is_made_and_trued_up_under_a_limit_of_tokens()
 #[test]
 fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_tokens() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"turns":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
           "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},

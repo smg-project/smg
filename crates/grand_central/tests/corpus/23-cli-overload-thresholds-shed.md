@@ -16,7 +16,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }

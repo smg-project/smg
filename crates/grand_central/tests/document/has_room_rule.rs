@@ -106,7 +106,6 @@ fn a_row_at_or_under_the_bound_is_kept_and_a_row_over_it_is_dropped() {
     let policy = policy(RESIDENT);
     let rows = [row(0, 999), row(1, 1_000), row(2, 1_001)];
     assert_eq!(kept(&policy, 0, &request(0), &rows), [0, 1]);
-    // The filter answers the name of the host's bit.
     assert_eq!(policy.profiles()[0].filters[0].name(), "has-room");
 }
 
@@ -667,14 +666,11 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
     }
 }
 
-/// An empty map is no rule: only the bare name is the host's bit. A null
-/// under the name is the slip of a bare name written with a colon, and its
-/// author is told both forms at the rule's path. YAML's own typed read
-/// would take that null for an empty map: the entry catches it first. A
-/// rule that leaves its capacity out is read: the validator refuses it.
+/// Both readers refuse a null at the rule's path. A rule that leaves its
+/// capacity out is read and refused by the validator.
 #[test]
 fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
-    let slip = "expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`";
+    let slip = "expected a rule with `used` and `capacity_per_worker`";
     let yaml = format!(
         "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room:\n    pick: random\n"
     );
@@ -682,7 +678,9 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
         .expect_err("an empty rule")
         .to_string();
     assert!(
-        slipped.starts_with("profiles.p.filter[0].has-room: ") && slipped.contains(slip),
+        slipped.starts_with("profiles.p.filter[0].has-room: ")
+            && slipped.contains(slip)
+            && !slipped.contains("bare name"),
         "{slipped}"
     );
     for (rule, message) in [
@@ -707,7 +705,10 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
         ))
         .expect_err("a refused rule")
         .to_string();
-        assert!(error.contains(message), "{rule}: {error}");
+        assert!(
+            error.contains(message) && !error.contains("bare name"),
+            "{rule}: {error}"
+        );
     }
 }
 
@@ -801,11 +802,17 @@ fn a_document_with_the_rule_round_trips_and_its_digest_ignores_the_key_order() {
         reordered.digest().expect("a digest"),
         spec.digest().expect("a digest")
     );
-    // The bare name stays the string it was.
-    let bare = document(r#""healthy","has-room""#);
-    assert!(serde_json::to_string(&bare)
-        .expect("serializes")
-        .contains(r#""filter":["healthy","has-room"]"#));
+    for name in ["has-room", "not-overloaded"] {
+        let bare = document(&format!(r#""healthy","{name}""#));
+        assert_eq!(
+            serde_json::to_value(&bare).expect("serializes")["profiles"]["p"]["filter"],
+            serde_json::json!(["healthy", name])
+        );
+        assert!(matches!(
+            bare.validate(),
+            Err(SpecError::UnknownFilter { profile, name: unknown }) if profile == "p" && unknown == name
+        ));
+    }
     spec.validate().expect("the rule validates");
 }
 

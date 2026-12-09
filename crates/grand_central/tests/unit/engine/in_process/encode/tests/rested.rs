@@ -4,8 +4,6 @@
 //! available. Each decides through the engine's own entry, over the host's
 //! three lists.
 
-use std::cell::RefCell;
-
 use super::*;
 
 /// The presets whose picker reads no count. A document of one of them
@@ -13,14 +11,7 @@ use super::*;
 /// reads its workers.
 const PRESETS: [&str; 3] = ["round_robin", "random", "passthrough"];
 
-thread_local! {
-    /// The workers a case's admission turns not ready while it answers.
-    static TURNED: RefCell<Vec<Arc<dyn Worker>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A host under `preset` on each of its three sides, every worker ready
-/// and every gate open: `sizes` prefills, decodes and encoders, the
-/// prefills' first.
+/// A host under `preset` with `sizes` ready prefills, decodes and encoders.
 fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
     let spec = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     let spec = AppliedSpec::validate(&spec).expect("a valid document");
@@ -35,46 +26,6 @@ fn rests(spec: &AppliedSpec) -> bool {
         ..RequestFacts::default()
     };
     spec.engine().rows_stand_under(&request, || true)
-}
-
-/// A host's admission is asked between the test of the three lists'
-/// published states and the write of the encoders' rows. An encoder that
-/// turns not ready while the admission answers takes no item: its row is
-/// read behind the admission, as a decision that is not at rest reads it
-/// and as the gateway's own selection does. Every worker published
-/// available where the decision began, so its pair's rows were written
-/// ready.
-#[test]
-fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
-    let placed_on = PRESETS.map(|preset| {
-        let mut host = rested(preset, [1, 1, 3]);
-        let spec = host.engine.spec();
-        assert!(rests(&spec), "{preset}: its rows rest");
-        let said = (&[of(1), of(1), of(1)][..], &[1][..]);
-        let keys = [Identity::plain("item-a")];
-        let mut placed = EncodePlaced::new();
-        // A first decision leaves each list's answer: the three stand.
-        let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
-        assert_eq!((prefill, encoders.len()), (Some(0), 1), "{preset}");
-        // The admission turns every encoder but the last not ready.
-        let turned = [0, 1].map(|place| Arc::clone(host.worker(2, place)));
-        TURNED.set(turned.to_vec());
-        let turns = |_| {
-            TURNED.with_borrow(|turned| {
-                for worker in turned {
-                    worker.set_status(WorkerStatus::NotReady);
-                }
-            });
-            true
-        };
-        host.gates = Gates(turns, |_| true);
-        let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
-        assert_eq!(prefill, Some(0), "{preset}");
-        TURNED.take();
-        encoders
-    });
-    // The one encoder left ready, under each preset.
-    assert_eq!(placed_on, [[2], [2], [2]]);
 }
 
 /// An encode request at rest is held to what its three lists publish. A

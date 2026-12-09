@@ -651,7 +651,7 @@ See [the Rust view types](../src/engine/view.rs) and [the wire records](../contr
 | Pins, requests in flight for one key, and active-key counts | The host's session facts, or the engine's session rule. |
 | Cache depth, age, growth and size | An affinity column or sent-prefix predictions the host supplies, or the standalone service's own ingestion. |
 | Role, ranks, wires, stable worker key, zone, engine family and labels | Membership. |
-| Capacity, room, pair and encode compatibility, worker vision | Admission bits and worker facts the host supplies. |
+| Pair and encode compatibility, worker vision | Worker facts the host supplies. |
 | Pool generation, size and membership, reachability and host constraints | The pool view and `Constraints`. |
 | Named values the spec declares under `signals` | Worker load reports, pushed or polled. |
 
@@ -765,6 +765,8 @@ The lists below take the rows in that order.
 **Capacity and classes.**
 
 - `MemoryStore` holds no candidate row: it knows no admission window and derives no class.
+
+- The gRPC plugin fields `has_capacity` and `has_room` are true for every worker, as are their WebAssembly counterparts.
 
 - A host derives pair classes itself, by `PairClasses::derive`, and encode classes by `EncodeClasses::derive`.
 

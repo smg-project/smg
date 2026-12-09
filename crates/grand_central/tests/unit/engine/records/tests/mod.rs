@@ -165,8 +165,7 @@ fn a_record_states_its_workers_registration_by_its_place_in_the_list() {
     assert_eq!((rows[0].dp_rank, rows[0].dp_size), (0, 1));
     assert_eq!(rows[1].role, Role::Prefill);
     assert_eq!((rows[1].dp_rank, rows[1].dp_size), (1, 2));
-    // Left for a caller that holds them: open, and no class.
-    assert!(rows.iter().all(|row| row.has_capacity && row.has_room));
+    // The caller sets the pair class.
     assert!(rows.iter().all(|row| row.pair_class == 0));
     // The fixed half is the record with every live field at rest.
     assert_eq!(pool.fixed().len(), 2);

@@ -1644,19 +1644,7 @@ impl InProcess {
     /// held to the workers the rule takes on each of its two lists, as a
     /// single request's are to those of its one: three decisions a call.
     /// Which workers pair is the caller's word, in the classes its lists
-    /// carry: no pair is tested here again. Where the prefill side's
-    /// filters leave its run nobody and a prefill with an open partner
-    /// stands but for the caller's limit, the answer is
-    /// [`Unplaced::PrefillsFull`], on which the caller waits for room and
-    /// places the request again: another call, for which its caller
-    /// states the request's budget anew. So it is where the pair's
-    /// default takes a prefill at that limit, under a profile that lists
-    /// it as a hard filter. Behind a first decision that answers so, a
-    /// pair that names no worker has its rule asked before the call
-    /// waits, and its
-    /// later decisions are held to the rule's workers too. A call none
-    /// of whose budget is left behind the rule's calls does not wait:
-    /// its request is shed under `budget`.
+    /// carry.
     ///
     /// A request with an encode request's three lists is decided over the
     /// three ([`InProcess::decide_encode_at`]), with the items it
@@ -1728,10 +1716,7 @@ impl InProcess {
     /// [`PairLists::decode_places`](crate::engine::PairLists::decode_places)).
     /// Where it is not, the decision is
     /// held to the prefill's place and the decode is its own profile's
-    /// pick. A named prefill at the caller's admission limit is waited
-    /// for where that decision says so ([`Unplaced::PrefillsFull`]), a
-    /// named decode with no free room is taken, and a retry is handed
-    /// the pair again. A number that
+    /// pick. A retry is handed the pair again. A number that
     /// reaches no worker on a side, and a pair the held decision cannot
     /// place, shed the request under `target-worker`. Where no decode can
     /// be sent to and the binding steers decodes that are all over their
@@ -1822,7 +1807,7 @@ impl InProcess {
     /// until its host has done both.
     ///
     /// The overload test is the engine's. The decision leaves out a worker
-    /// over its overload thresholds (the `not-overloaded` filter), and the
+    /// over its overload thresholds (the `has-capacity` filter), and the
     /// binding's own rule answers a list whose every worker is over them.
     /// This call asks it of no worker a decision picked again, so a caller
     /// that asks this call for every request keeps no overload test of its

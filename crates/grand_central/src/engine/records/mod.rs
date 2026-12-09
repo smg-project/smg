@@ -418,21 +418,15 @@ impl<'a> Live<'a> {
         self.rest
     }
 
-    /// Whether a list the decision writes behind a call of its host is
-    /// written by these reads as they stand, where `word` is the
-    /// process's word as [`Self::rested_where`] read it: yes where they
-    /// are not at rest, which loads nothing, and where the word reads
-    /// the same still. A host's call takes its own time: a worker that
-    /// publishes a veto inside it is read behind it
-    /// ([`Self::read_whole`]), as a decision not at rest reads it.
+    /// Whether these reads can be used for the next list. Rows at rest
+    /// need the same published word as when the lists were checked.
     #[must_use]
     pub(crate) fn stands_still(&self, word: u64) -> bool {
         !self.rest || published_word() == word
     }
 
     /// These reads with every record read from its worker object: for a
-    /// list written behind a call of its host inside which a published
-    /// state moved ([`Self::stands_still`]).
+    /// list written after a published state moved ([`Self::stands_still`]).
     #[must_use]
     pub(crate) fn read_whole(self) -> Self {
         Self {
@@ -1062,26 +1056,6 @@ pub struct PoolRecords {
     /// equals no kept value: every such pick runs its pass.
     #[cfg(feature = "in-process")]
     lost: AtomicU64,
-    /// The instant on the decision clock, in microseconds, before which
-    /// no pair over this list as its prefills is asked by its draws
-    /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
-    /// stands before it.
-    ///
-    /// One writer: a pair's draw whose question of its host's admission
-    /// answers no ([`Self::decide_pair_drawn`]). It stores its request's
-    /// instant and the window's length, a sum that saturates. One reader:
-    /// the word a pair's decision asks ahead of the road to its draws,
-    /// behind that word's other tests ([`Self::pair_drawn_now`]). So a
-    /// host that refuses a place pays the draw's wasted road once a
-    /// window, and a decision that is told no, or that draws, writes
-    /// nothing here.
-    ///
-    /// The instant is the host's own, as the request carries it
-    /// ([`RequestFacts::now_micros`](crate::engine::view::RequestFacts::now_micros)).
-    /// Two limits follow, each of speed alone. Under a host that hands
-    /// one instant to every decision a window never ends. A decision
-    /// stamped long before it is decided may write a window already past.
-    no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
     /// with the rows a decision wrote whole ([`Self::say_whole`]).
@@ -1176,11 +1150,6 @@ impl PoolRecords {
                     engine_kind: listed.map_or(0, |listed| listed.engine_kind),
                     labels: listed.map_or(0, |listed| listed.labels),
                     vision: facts.vision,
-                    // No admission window is the record's to know: both
-                    // bits read open, and a caller that holds a window
-                    // writes its own.
-                    has_capacity: true,
-                    has_room: true,
                     // The low 32 bits of the registration key's
                     // fingerprint.
                     key: address.0 as u32,
@@ -1264,7 +1233,6 @@ impl PoolRecords {
             asking: Mutex::new(()),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
-            no_draw_before: AtomicU64::new(0),
         }
     }
 
@@ -1373,10 +1341,7 @@ impl PoolRecords {
 
     /// Keeps that the pass of a pick ahead of a whole decision kept
     /// nobody of the list under `word`, a value of the process's word of
-    /// published states, with a full count ([`Self::lost_under`]). It is
-    /// the list's third kept answer of its workers' states, beside
-    /// whether every one stands available ([`Self::stands`]) and the
-    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    /// published states, with a full count ([`Self::lost_under`]).
     ///
     /// What it keeps is a matter of speed alone: a whole decision stands
     /// behind every pick that reads it, reads every worker and places by
@@ -1770,8 +1735,8 @@ impl PoolRecords {
     /// carries one ([`PoolFacts::reported`]). The report's age is this
     /// decision's.
     ///
-    /// Left for the caller to write where it holds them: the pair class
-    /// (zero), the two admission bits (open) and the session key's pin.
+    /// The caller writes the pair class and the session key's pin where it
+    /// holds them. The pair class starts at zero.
     ///
     /// No lock is waited for here beyond what a read of a worker object takes.
     /// Nothing is allocated once `rows` has grown to the list. The one
@@ -1805,13 +1770,11 @@ impl PoolRecords {
     /// over its row.
     ///
     /// A row is the row [`Self::write`] hands, but for what the caller
-    /// wrote on it behind the write before: its pair class and its two
-    /// admission bits stand as they were stamped. The caller stamps every
-    /// row behind this write, as a pair's decision and an encode request's
-    /// do. The one other thing it writes on a row that may stand is a
-    /// host's veto ([`vetoes::written`]), on rows read whole alone: their
-    /// health, which the next write read whole writes again whole, and
-    /// behind which a write at rest copies every row.
+    /// wrote on it behind the write before. Its pair class stands as it
+    /// was stamped. Pair and encode decisions stamp every row behind this
+    /// write. The caller may also write a host's veto ([`vetoes::written`])
+    /// on rows read whole. The next whole write reads their health again,
+    /// and a write at rest copies every row.
     ///
     /// Rows stand for a write of their own kind alone: one at rest behind
     /// one that read its workers, and the other way round, is a whole one.

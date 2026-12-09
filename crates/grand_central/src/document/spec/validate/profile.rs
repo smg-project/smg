@@ -658,11 +658,9 @@ enum Filtered<'a> {
     Built(Box<dyn Filter>),
 }
 
-/// What the entry at `index` of a profile's list stands for. The catalog
-/// is asked for the name first: a name it does not hold is refused as
-/// unknown whatever is written under it. `at` is the profile's path: the
-/// entry's own is written where a refusal names it, so an entry that
-/// validates builds none.
+/// What the entry at `index` of a profile's list stands for. Typed entries
+/// carry their own stage. Other names resolve through the catalog or a
+/// named plugin. The entry's path is built only for a refusal.
 fn filtered<'a>(
     entry: &'a FilterSpec,
     profile: &str,
@@ -706,18 +704,15 @@ fn filtered<'a>(
             Err(misnamed(path(), StageKind::Filter, name, answers))
         }
         // Only a document built in code: the parser reads the built-in's
-        // key into its parameter struct. The catalog holds the name for
-        // its bare form, and that arm's refusal would name the bare form.
+        // key into its parameter struct.
         (_, FilterSpec::Added { .. }) if name == HasRoomRule::NAME => Err(SpecError::BadField {
             path: format!("{}.filter[{index}]", at.0),
             value: name.to_string(),
             reason: "a filter added in code: a built-in's parameters are typed",
         }),
-        // A built-in's parameters are the validator's to check, under a
-        // name the catalog holds.
-        (Some(Found::Built(_) | Found::With(_)), FilterSpec::Params(stage)) => {
-            Ok(Filtered::Typed(stage))
-        }
+        // A typed rule goes to its validator. The catalog holds the rule's
+        // name for it, so no host's stage stands under that name.
+        (_, FilterSpec::Params(stage)) => Ok(Filtered::Typed(stage)),
         (Some(Found::Built(filter)), FilterSpec::Name(_)) => {
             no_cells_without_a_context(
                 filter.needs(),

@@ -38,8 +38,6 @@ fn ready(position: u32) -> Candidate {
             healthy: true,
             ..Health::default()
         },
-        has_capacity: true,
-        has_room: true,
         ..Candidate::default()
     }
 }

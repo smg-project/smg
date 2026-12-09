@@ -12,18 +12,17 @@ A *soft* filter is skipped when it would remove the last workers.
 | Name | Kind | What it keeps |
 |---|---|---|
 | `healthy` | Hard | Ready workers that are not draining, with no open circuit breaker, no liveness veto and no veto from the gateway that asks. |
-| `not-overloaded` | Hard | Workers that are not overloaded, and every worker while the overload veto is lifted. |
-| `has-capacity` | Hard | Prefill workers under the gateway's limit of prefill requests in flight, with no older request queued; with no limit set, every worker. |
-| `has-room` | Soft | Decode workers that can run one more request now or have a place reserved for it; with a rule from the spec, workers whose load fits the rule's capacity. |
+| `has-capacity` | Hard | Workers that are not overloaded, and every worker while the overload veto is lifted. |
 | `not-tried` | Soft | Workers that no earlier attempt of the request tried, and that the [host](glossary.md#first-words) did not just fail to reach. |
 <!-- filters: end -->
+
+A spec may write one filter more, `has-room`, with a rule: it is soft, and it keeps the workers whose load fits the rule's capacity.
 
 By default, a decision lifts the overload veto when its filters left no worker and it runs them again.
 It also lifts the veto for a key that a plain hash ring keeps on its worker.
 [Overload](policy-spec.md#overload) and [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) have the rules.
 
-`has-capacity` and the bare `has-room` each read a yes or no that the gateway sets for the worker.
-[A worked example](prefill-decode-and-encode.md#a-worked-example) explains both, and [the stages page](stages.md#filters) has each filter's rules.
+[The stages page](stages.md#filters) has each filter's rules.
 
 ## Scorers
 

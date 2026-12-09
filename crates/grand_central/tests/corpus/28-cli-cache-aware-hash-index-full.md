@@ -24,7 +24,7 @@ index:
   "*": { kind: hash, ttl_s: 300 }
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8, secs: 0, thin_ratio: 0 }
       - prefix-affinity:

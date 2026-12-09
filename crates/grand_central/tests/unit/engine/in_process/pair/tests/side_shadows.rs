@@ -639,14 +639,14 @@ fn an_entry_that_lends_no_room_asks_no_sides_shadow() {
     let (decision, said) = unleased.expect("a decision");
     assert!(decision.pick().is_some());
     assert_eq!(said, None);
-    assert!(host.decide(&OPEN, 11, None).pick().is_some());
+    assert!(host.decide(11, None).pick().is_some());
     assert_eq!(seen.asks(), [0, 0]);
 
     let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
     let mut guard = guard.expect("a decision");
     assert_eq!(seen.asks(), [1, 1]);
     let held = worker_id(host.prefills[0].as_ref());
-    assert!(host.decide(&OPEN, 11, Some(held)).pick().is_some());
+    assert!(host.decide(11, Some(held)).pick().is_some());
     assert_eq!(seen.asks(), [1, 1]);
     guard.dispatched(now);
     let again = *guard.decide_decode_under(&asks, now).expect("a decision");
@@ -782,7 +782,7 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
         for name in ["prefill", "prefill-next"] {
             let profile = document.profiles.get_mut(name);
             let profile = profile.expect("a prefill profile");
-            profile.filter = ["healthy", "not-overloaded"]
+            profile.filter = ["healthy", "has-capacity"]
                 .into_iter()
                 .map(Into::into)
                 .collect();

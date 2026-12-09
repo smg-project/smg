@@ -79,7 +79,7 @@ pub(super) enum Named {
     /// that may decide a side of its pair takes turns, whose rule was asked
     /// of each list ahead of its first ask and takes a worker of each
     /// (`pair::Ahead`). Every decision of such a call judges the rule's
-    /// workers alone. So an ask's shed or wait answers the call: the
+    /// workers alone. An ask's shed answers the call. The
     /// routine behind an ask returns a shed as it is, and asks the rule
     /// of no list again (`pair::again`).
     ByRule,

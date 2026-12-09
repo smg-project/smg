@@ -21,7 +21,7 @@ use crate::{
         InProcess, PairLists, Phase, Request, RequestFacts, Role, ShedReason, WorkerId,
     },
     store::{EncodeHandoff, EncodeOffer, Registrant, WorkerFacts},
-    worker_host::{facts, OpenAdmission},
+    worker_host::facts,
 };
 
 const ENCODE_1: &str = "http://encode-1:8000";
@@ -366,7 +366,6 @@ fn item_decided(
             prefill: lent(Role::Prefill),
             decode: lent(Role::Decode),
             classes: replica.objects.pair_classes(&generation, spec.pairing()),
-            admission: &OpenAdmission,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

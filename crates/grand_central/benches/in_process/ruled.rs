@@ -8,13 +8,6 @@
 //! such a request's place is drawn among the workers its rule takes: the
 //! rule is asked of the workers drawn, and of the list only where the
 //! draws name no place.
-//! In a pair's cell under `--refused limit` every call waits for a
-//! prefill's room: the rule is asked of both lists before the call waits.
-//! Where a picker that may decide a side of the pair takes turns it is asked
-//! ahead of the first decision, whose wait stands. Under any other it is
-//! asked behind that decision, and one decision more says the wait. What
-//! that costs a waiting call is this entry's count less the `place`
-//! entry's there.
 //!
 //! `--entry place_held`: the one call asked with a rule that takes the
 //! last worker of each list and no other. A request's first decision names

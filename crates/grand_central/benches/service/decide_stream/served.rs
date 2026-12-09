@@ -47,7 +47,7 @@ const ROOM: u32 = u32::MAX;
 const PAIR_PLAN: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "profiles": {
-    "side": { "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-load"], "pick": "best" }
+    "side": { "filter": ["healthy", "has-capacity", "not-tried"], "score": ["least-load"], "pick": "best" }
   },
   "bindings": [
     { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "side", "decode": "side" } }

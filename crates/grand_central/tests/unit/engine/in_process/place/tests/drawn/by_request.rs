@@ -282,7 +282,7 @@ fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() 
     let emptied = matches!(
         shed,
         Err(Unplaced::Shed {
-            emptied_by: "not-overloaded",
+            emptied_by: "has-capacity",
             ..
         })
     );

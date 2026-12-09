@@ -160,7 +160,6 @@ fn a_pair_that_no_limit_of_tokens_charges_takes_the_road_of_any_document() {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -198,7 +197,7 @@ fn a_pair_that_no_limit_of_tokens_charges_takes_the_road_of_any_document() {
 fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
-        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"gold":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
           "counted":{
@@ -293,7 +292,7 @@ fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
 fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
-        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"gold":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
           "batch":{

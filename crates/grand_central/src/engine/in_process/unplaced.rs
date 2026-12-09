@@ -166,22 +166,6 @@ pub enum Unplaced {
     /// [`InProcess::turn`]: super::InProcess::turn
     /// [`PlaceRequest::ticket`]: super::request::PlaceRequest::ticket
     Held(Ticket),
-    /// The caller's admission limit alone left a pair's request no prefill
-    /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
-    /// a prefill with an open partner stands but for its limit, and no
-    /// such prefill is under its limit. A partner is open where the decode
-    /// side's hard filters keep it, and where the binding's all-vetoed
-    /// rule lifts the overload veto for a decode pool that is over its
-    /// thresholds whole. The pair's default answers this too, where the
-    /// one prefill it took by load is at its limit. The request is not
-    /// refused: its caller waits for a prefill's room and places it again.
-    /// A rule the request states is asked before the call answers this:
-    /// at the count of a request that names its worker, and else behind
-    /// the call's first decision.
-    /// Outside that default, a prefill at its limit with no open partner
-    /// makes no request wait: a request with no other prefill is answered
-    /// its shed. A document with no capacity filter never answers this.
-    PrefillsFull,
     /// The call's decisions named workers and none of their targets could
     /// be sent to when the call came to it: a target holds where its
     /// worker, and a pair's decode beside it, is ready, let through by its

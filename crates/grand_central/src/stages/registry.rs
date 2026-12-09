@@ -61,7 +61,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, HasRoomRule, Healthy, NotTried},
         pickers::{Best, CountFirst},
     },
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
@@ -552,9 +552,7 @@ impl StageRegistry {
         Self {
             filters: vec![
                 ("healthy", of(|| Box::new(Healthy))),
-                ("not-overloaded", of(|| Box::new(NotOverloaded))),
                 ("has-capacity", of(|| Box::new(HasCapacity))),
-                ("has-room", of(|| Box::new(HasRoom))),
                 ("not-tried", of(|| Box::new(NotTried))),
             ],
             // Every scorer takes its weight, and most take more: each is
@@ -1500,9 +1498,11 @@ impl StageRegistry {
         }
     }
 
-    /// The kind that holds `name`, if any does.
+    /// The kind that holds `name`, if any does. The filter that a spec
+    /// writes with a rule stands in no list here: the validator builds it
+    /// from the rule, and its name is held for it.
     fn held(&self, name: &str) -> Option<StageKind> {
-        if self.filters().any(|held| held == name) {
+        if name == HasRoomRule::NAME || self.filters().any(|held| held == name) {
             Some(StageKind::Filter)
         } else if self.scorers().any(|held| held == name) {
             Some(StageKind::Scorer)

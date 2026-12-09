@@ -1158,14 +1158,11 @@ pub struct Shed {
     pub amount: Option<LimitAmount>,
     /// The side of a pair this refusal is for: the role the gateway's own
     /// pair selection names in the same refusal, for which a host
-    /// answers. The prefill side where the prefill's own run declined,
-    /// and where the prefills stand at their admission limit. Where the
-    /// prefill side places nobody else, the side is read in that
-    /// selection's order: the prefill side for a prefill pool that holds
-    /// no worker; the decode side where no prefill of the pool pairs with
-    /// any decode, a decode pool that holds no worker among them; the
-    /// decode side where a prefill that pairs with a decode stands as it
-    /// is, its admission limit aside; and else the prefill side
+    /// answers. A decline by the prefill's own run names the prefill side.
+    /// Where no prefill is placed, an empty prefill pool names that side.
+    /// If no prefill pairs with any decode, the shed names the decode side.
+    /// Otherwise it names the decode side when a prefill that pairs stands
+    /// with no lift, and the prefill side when none does
     /// ([`Engine::decide_pair`](crate::engine::framework::Engine::decide_pair)).
     /// That order is read over the pools the decision is handed. One cut
     /// is made ahead of it: over lists that both hold a worker, a
@@ -1560,7 +1557,7 @@ pub(crate) const PREFILL_GONE: &str = "prefill-gone";
 /// The stage named when no encoder is open for the request though one that
 /// takes it is registered, or when none is registered at all: a retry may
 /// find one. Where the overload veto left none open under a binding that
-/// sheds, the veto's own stage, `not-overloaded`, is named in its stead.
+/// sheds, the veto's own stage, `has-capacity`, is named in its stead.
 pub(crate) const ENCODERS: &str = "encoders";
 
 /// The stage named when the request holds pixels, an image or a video, and

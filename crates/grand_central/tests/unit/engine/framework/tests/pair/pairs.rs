@@ -97,7 +97,7 @@ fn a_pairs_decision_says_the_list_it_sheds_over() {
         engine.shed_when_all_vetoed(0);
         engine
     };
-    let saturated = Some((ShedReason::Saturated, "not-overloaded"));
+    let saturated = Some((ShedReason::Saturated, "has-capacity"));
     let partnered = Some((ShedReason::NoEndpoints, PARTNERED));
     // The prefill is over its thresholds beside a decode that is down:
     // no pair is left to steer to, and the list judged is the prefills.
@@ -170,7 +170,7 @@ fn a_pairs_decision_sheds_as_saturated_by_the_gateways_own_count() {
         let decision = decide_pair_with(&engine, prefills, decodes, &mut scratch);
         (shed_of(&decision), scratch.shed_over())
     };
-    let saturated = |over| (Some((ShedReason::Saturated, "not-overloaded")), Some(over));
+    let saturated = |over| (Some((ShedReason::Saturated, "has-capacity")), Some(over));
     let doubt = (Some((ShedReason::NoEndpoints, "healthy")), None);
     let open = pair_row(0, 7, false, false);
     let over = pair_row(0, 7, true, false);
@@ -224,7 +224,7 @@ fn a_pairs_decision_counts_a_list_at_the_requests_places() {
         let decision = decide_pair_at(&engine, prefills, decodes, places, &mut scratch);
         (shed_of(&decision), scratch.shed_over())
     };
-    let saturated = Some((ShedReason::Saturated, "not-overloaded"));
+    let saturated = Some((ShedReason::Saturated, "has-capacity"));
     let (open, over) = (pair_row(0, 7, false, false), pair_row(0, 7, true, false));
     let second = pair_row(1, 7, false, false);
     let first: &[u32] = &[0];
@@ -300,7 +300,7 @@ fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     let said = |prefills: &[Candidate], decodes: &[Candidate], part: bool| {
         said_by(&sheds, prefills, decodes, part)
     };
-    let saturated = Some((ShedReason::Saturated, "not-overloaded"));
+    let saturated = Some((ShedReason::Saturated, "has-capacity"));
     let doubt = Some((ShedReason::NoEndpoints, "healthy"));
     let open = pair_row(0, 7, false, false);
     // The partner is down, and a decode apart is over its thresholds.
@@ -454,7 +454,7 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
     // that sheds.
     let unpartnered = Some("partnered");
     assert_eq!(said(&steering, &[over], &[down]), (unpartnered, prefill));
-    let vetoed = Some("not-overloaded");
+    let vetoed = Some("has-capacity");
     assert_eq!(said(&shedding, &[over], &[open]), (vetoed, prefill));
     // Both lists are down: the prefills are read first.
     assert_eq!(
@@ -607,7 +607,7 @@ fn a_pairs_refusal_where_nothing_pairs_is_made_for_the_decode_side() {
     }
     // So they are where the one prefill that pairs is over its
     // thresholds, under a binding that sheds.
-    let vetoed = Some("not-overloaded");
+    let vetoed = Some("has-capacity");
     let beside = [over, classless];
     assert_eq!(said(&shedding, &beside, &[open]), (vetoed, prefill));
 }
@@ -1090,14 +1090,12 @@ fn the_decode_picker_does_not_replay_the_prefill_pickers_draws() {
         p.position = i as u32;
         p.id = WorkerId(100 + i as u64);
         p.pair_class = i as u32 + 1;
-        p.has_capacity = true;
     }
     let mut decodes = [candidate(0, 0); 16];
     for (i, d) in decodes.iter_mut().enumerate() {
         d.position = i as u32;
         d.id = WorkerId(200 + i as u64);
         d.pair_class = i as u32 / 4 + 1;
-        d.has_room = true;
     }
     let mut picked = [0u32; 16];
     for seed in 0..4096u64 {
@@ -1390,6 +1388,9 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
+    fn write(fixed: &Candidate, row: &mut Candidate) {
+        *row = *fixed;
+    }
     let engine = PolicySpec::pair_presets("power_of_two", "power_of_two")
         .expect("the pair spec")
         .validate()
@@ -1397,11 +1398,9 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
     let (mut prefills, mut decodes) = (paired(8), paired(8));
     for (at, (prefill, decode)) in prefills.iter_mut().zip(&mut decodes).enumerate() {
         prefill.id = WorkerId(100 + at as u64);
-        prefill.has_capacity = true;
         // The decodes' counts differ, so a pick of two's order reads them.
         decode.id = WorkerId(200 + at as u64);
         decode.in_flight = at as u32 % 3;
-        decode.has_room = true;
     }
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     // The pair of `facts` by its draws, into `room`.
@@ -1409,22 +1408,12 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
-        // A writer says whether its host admits the row's place: each
-        // row here states its own bit.
-        let mut write_left = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_capacity
-        };
-        let mut write_right = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_room
-        };
         engine.decide_pair_drawn(
             drawn,
             facts,
             &pool,
-            (&prefills, &mut left, &mut write_left),
-            (&decodes, &mut right, &mut write_right),
+            (&prefills, &mut left, &mut write),
+            (&decodes, &mut right, &mut write),
             &cx,
             &mut Scratch::new(),
             room,

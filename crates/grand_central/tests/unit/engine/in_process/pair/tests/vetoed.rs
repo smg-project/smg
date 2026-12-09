@@ -40,7 +40,7 @@ fn each_sides_vetoes_mask_that_sides_list_alone() {
     let free = Constraints::default();
     let mut seen = ([false; 3], [false; 3]);
     for seed in 0..64 {
-        let decision = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], vetoes);
+        let decision = host.decide_vetoed((seed, None), free, [None; 2], vetoes);
         note(&mut seen, &decision);
     }
     assert_eq!(seen, ([true, false, true], [true, true, false]));
@@ -78,7 +78,7 @@ fn a_masked_place_is_in_no_pick_under_any_pair_preset() {
         let named_under = |vetoes: Vetoes<'_>| {
             let mut seen = ([false; 4], [false; 4]);
             for seed in 0..32 {
-                let decision = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], vetoes);
+                let decision = host.decide_vetoed((seed, None), free, [None; 2], vetoes);
                 note(&mut seen, &decision);
             }
             seen
@@ -113,7 +113,7 @@ fn a_sides_mask_is_read_among_that_sides_places() {
     let mut seen = ([false; 3], [false; 3]);
     for seed in 0..32 {
         let free = Constraints::default();
-        let decision = host.decide_vetoed(&OPEN, (seed, None), free, places, vetoes);
+        let decision = host.decide_vetoed((seed, None), free, places, vetoes);
         note(&mut seen, &decision);
     }
     assert_eq!(seen, ([true, false, false], [false, true, false]));
@@ -135,9 +135,9 @@ fn a_sides_mask_keeps_what_the_request_states() {
     let vetoes: Vetoes<'_> = [[&[], &[]], [&[2], &[]]];
     let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
     for seed in 0..16 {
-        let first = host.decide_vetoed(&OPEN, (seed, None), stated, [None; 2], vetoes);
+        let first = host.decide_vetoed((seed, None), stated, [None; 2], vetoes);
         assert_eq!(host.picked(&first).1, 1, "seed {seed}");
-        let again = host.decide_vetoed(&OPEN, (seed, Some(&held)), stated, [None; 2], vetoes);
+        let again = host.decide_vetoed((seed, Some(&held)), stated, [None; 2], vetoes);
         assert_eq!(host.picked(&again).1, 1, "seed {seed}, asked again");
     }
 }
@@ -160,7 +160,7 @@ fn a_side_masked_whole_is_paired_past_its_mask_and_never_onto_a_hold() {
     let named = |vetoes: Vetoes<'_>| {
         let mut seen = ([false; 2], [false; 2]);
         for seed in 0..16 {
-            let decision = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], vetoes);
+            let decision = host.decide_vetoed((seed, None), free, [None; 2], vetoes);
             note(&mut seen, &decision);
             assert_eq!(decision.trace().lifted, LiftedVeto::Liveness, "{vetoes:?}");
         }
@@ -180,7 +180,7 @@ fn a_side_masked_whole_is_paired_past_its_mask_and_never_onto_a_hold() {
         let of_side = if side == prefills { seen.0 } else { seen.1 };
         assert_eq!(of_side, [false, true], "side {side}");
         // A hold on every place: nothing pairs.
-        let decision = host.decide_vetoed(&OPEN, (1, None), free, [None; 2], on(all));
+        let decision = host.decide_vetoed((1, None), free, [None; 2], on(all));
         let shed = (ShedReason::NoEndpoints, "healthy");
         assert_eq!(shed_for(&decision), shed, "side {side}");
     }
@@ -192,14 +192,14 @@ fn a_side_masked_whole_is_paired_past_its_mask_and_never_onto_a_hold() {
 #[test]
 fn the_decode_asked_again_reads_the_decode_sides_mask_alone() {
     let host = Host::of(2, 3);
-    let (sent, _) = host.picked(&host.decide(&OPEN, 3, None));
+    let (sent, _) = host.picked(&host.decide(3, None));
     let held = prefill_alone(worker_id(host.prefills[sent].as_ref()));
     let on_sent = [sent as u32];
     let vetoes: Vetoes<'_> = [[&on_sent, &on_sent], [&[0, 2], &[]]];
     let mut seen = ([false; 2], [false; 3]);
     for seed in 0..16 {
         let free = Constraints::default();
-        let again = host.decide_vetoed(&OPEN, (seed, Some(&held)), free, [None; 2], vetoes);
+        let again = host.decide_vetoed((seed, Some(&held)), free, [None; 2], vetoes);
         note(&mut seen, &again);
         assert_eq!(again.trace().lifted, LiftedVeto::None, "seed {seed}");
     }
@@ -219,14 +219,14 @@ fn a_decode_held_back_between_the_two_calls_is_not_kept() {
     let host = Host::under(presets("round_robin"), 1, 3);
     let free = Constraints::default();
     for seed in 0..6 {
-        let held = first_target(&host.decide(&OPEN, seed, None));
+        let held = first_target(&host.decide(seed, None));
         let chosen = held.pair.expect("a decode").decode_position;
-        let kept = host.decide_vetoed(&OPEN, (seed, Some(&held)), free, [None; 2], NONE);
+        let kept = host.decide_vetoed((seed, Some(&held)), free, [None; 2], NONE);
         assert_eq!(host.picked(&kept).1, chosen as usize, "seed {seed}");
         let on_chosen = [chosen];
         for holds in [&[][..], &on_chosen[..]] {
             let vetoes: Vetoes<'_> = [[&[], &[]], [&on_chosen, holds]];
-            let again = host.decide_vetoed(&OPEN, (seed, Some(&held)), free, [None; 2], vetoes);
+            let again = host.decide_vetoed((seed, Some(&held)), free, [None; 2], vetoes);
             let mut seen = ([false; 1], [false; 3]);
             note(&mut seen, &again);
             assert!(!seen.1[chosen as usize], "seed {seed}: {again:?}");
@@ -248,13 +248,13 @@ fn a_hold_keeps_its_place_out_where_the_rule_lifts_the_decodes_mask() {
     let one_held: Vetoes<'_> = [[&[], &[]], [all, &[1]]];
     let mut seen = ([false; 1], [false; 3]);
     for seed in 0..32 {
-        let again = host.decide_vetoed(&OPEN, (seed, Some(&held)), free, [None; 2], one_held);
+        let again = host.decide_vetoed((seed, Some(&held)), free, [None; 2], one_held);
         note(&mut seen, &again);
         assert_eq!(again.trace().lifted, LiftedVeto::Liveness, "seed {seed}");
     }
     assert_eq!(seen.1, [true, false, true]);
     let all_held: Vetoes<'_> = [[&[], &[]], [all, all]];
-    let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], all_held);
+    let again = host.decide_vetoed((1, Some(&held)), free, [None; 2], all_held);
     assert_eq!(shed_for(&again), (ShedReason::NoEndpoints, "healthy"));
 }
 
@@ -276,19 +276,19 @@ fn a_pairs_request_that_states_a_mask_of_its_own_is_declined_under_the_places_na
             held: holds,
             ..free
         };
-        let first = host.decide_vetoed(&OPEN, (1, None), own, [None; 2], NONE);
+        let first = host.decide_vetoed((1, None), own, [None; 2], NONE);
         assert_eq!(shed_for(&first), declined, "{stalled:?} {holds:?}");
-        let again = host.decide_vetoed(&OPEN, (1, Some(&held)), own, [None; 2], NONE);
+        let again = host.decide_vetoed((1, Some(&held)), own, [None; 2], NONE);
         assert_eq!(shed_for(&again), declined, "{stalled:?} {holds:?}");
         let hinted = Constraints {
             subset_hint: Some(0),
             ..own
         };
-        let first = host.decide_vetoed(&OPEN, (1, None), hinted, [None; 2], NONE);
+        let first = host.decide_vetoed((1, None), hinted, [None; 2], NONE);
         assert_eq!(shed_for(&first), (ShedReason::NoEndpoints, SUBSET_HINT));
     }
     // The same request with no mask of its own is decided.
-    let first = host.decide_vetoed(&OPEN, (1, None), free, [None; 2], NONE);
+    let first = host.decide_vetoed((1, None), free, [None; 2], NONE);
     assert!(first.pick().is_some(), "{first:?}");
 }
 
@@ -366,7 +366,7 @@ fn a_decode_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     let decodes: Vetoes<'_> = [[&[], &[]], [&[0, 2], &[2]]];
     let mut named_by = ([false; 2], [false; 3]);
     for seed in 0..8 {
-        let first = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], decodes);
+        let first = host.decide_vetoed((seed, None), free, [None; 2], decodes);
         note(&mut named_by, &first);
         assert_eq!(shown(), [(0, false), (2, true)], "seed {seed}");
     }
@@ -376,14 +376,14 @@ fn a_decode_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     let prefills: Vetoes<'_> = [[&[0], &[]], [&[], &[]]];
     let mut named_by = ([false; 2], [false; 3]);
     for seed in 0..8 {
-        let first = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], prefills);
+        let first = host.decide_vetoed((seed, None), free, [None; 2], prefills);
         note(&mut named_by, &first);
         assert_eq!(shown(), [], "seed {seed}");
     }
     assert!(!named_by.0[0] && named_by.0[1]);
     // The decode asked again is handed the decodes' mask the same way.
     let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
-    let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], decodes);
+    let again = host.decide_vetoed((1, Some(&held)), free, [None; 2], decodes);
     let mut named_by = ([false; 2], [false; 3]);
     note(&mut named_by, &again);
     assert_eq!(named_by, ([false, true], [false, true, false]));
@@ -403,7 +403,7 @@ fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
         let prefills: Vetoes<'_> = [[&[0], holds], [&[], &[]]];
         let mut named_by = ([false; 2], [false; 3]);
         for seed in 0..8 {
-            let first = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], prefills);
+            let first = host.decide_vetoed((seed, None), free, [None; 2], prefills);
             note(&mut named_by, &first);
             assert_eq!(shown(), bits, "seed {seed}");
         }
@@ -412,7 +412,7 @@ fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     let decodes: Vetoes<'_> = [[&[], &[]], [&[1], &[]]];
     let mut named_by = ([false; 2], [false; 3]);
     for seed in 0..8 {
-        let first = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], decodes);
+        let first = host.decide_vetoed((seed, None), free, [None; 2], decodes);
         note(&mut named_by, &first);
         assert_eq!(shown(), [], "seed {seed}");
     }
@@ -420,7 +420,7 @@ fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     // The decode asked again behind the first prefill, masked by then.
     let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
     let masked: Vetoes<'_> = [[&[0], &[0]], [&[], &[]]];
-    let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], masked);
+    let again = host.decide_vetoed((1, Some(&held)), free, [None; 2], masked);
     assert_eq!(host.picked(&again).0, 0);
     assert_eq!(shown(), []);
 }
@@ -495,10 +495,10 @@ fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
             headers: &carried,
             ..facts()
         };
-        let first = host.decide_stated(&OPEN, (taken, None), free, [None; 2], vetoes);
+        let first = host.decide_stated((taken, None), free, [None; 2], vetoes);
         note(&mut named_by, &first);
         assert_eq!(said(), (1, bits.to_vec()), "seed {seed}");
-        let left = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], vetoes);
+        let left = host.decide_vetoed((seed, None), free, [None; 2], vetoes);
         note(&mut named_by, &left);
         assert_eq!(said(), (0, vec![]), "seed {seed}: its own");
     }
@@ -510,18 +510,18 @@ fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
         headers: &carried,
         ..facts()
     };
-    let first = host.decide_stated(&OPEN, (taken, None), free, [None; 2], vetoes);
+    let first = host.decide_stated((taken, None), free, [None; 2], vetoes);
     assert_eq!(host.picked(&first), (1, 1));
     assert_eq!(said(), (1, bits.to_vec()));
     let held = first_target(&first);
-    let again = host.decide_stated(&OPEN, (taken, Some(&held)), free, [None; 2], vetoes);
+    let again = host.decide_stated((taken, Some(&held)), free, [None; 2], vetoes);
     assert_eq!(host.picked(&again), (1, 1));
     let decode = side == "decode";
     let shown = if decode { bits.to_vec() } else { vec![] };
     assert_eq!(said(), (u64::from(decode), shown));
-    let first = host.decide_vetoed(&OPEN, (1, None), free, [None; 2], vetoes);
+    let first = host.decide_vetoed((1, None), free, [None; 2], vetoes);
     let held = first_target(&first);
-    let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], vetoes);
+    let again = host.decide_vetoed((1, Some(&held)), free, [None; 2], vetoes);
     assert_eq!(host.picked(&again), (1, 1), "its own");
     assert_eq!(said(), (0, vec![]), "its own");
 }

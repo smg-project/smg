@@ -15,7 +15,7 @@ This profile gives each worker a cost from its queue, and counts a request just 
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - least-cost:
           terms: { load.queued: 1, sent.requests: 1 }
@@ -188,7 +188,7 @@ profiles:
   default:
     filter:
       - healthy
-      - not-overloaded
+      - has-capacity
       - has-room:
           used: { load.resident_tokens: 1, sent.tokens: 1, request.prompt_tokens: 1 }
           capacity_per_worker: 200000
@@ -205,7 +205,7 @@ The filter is soft: where no worker has room, every worker stays, and nothing is
 
 ## The overload check is separate
 
-`not-overloaded` removes a worker at 8 queued requests or 0.8 active KV usage, unless its registration or its host sets other thresholds.
+`has-capacity` removes a worker at 8 queued requests or 0.8 active KV usage, unless its registration or its host sets other thresholds.
 A worker's registration is the step that adds it to the pool, with its settings.
 The host is the program that runs Grand Central: an SMG gateway, or the standalone service.
 

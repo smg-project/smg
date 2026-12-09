@@ -144,8 +144,10 @@ fn candidate(c: &Candidate, held: AffinityFacts, in_flight: u32) -> proto::Candi
         session_hit: c.session_hit,
         session_in_flight: u32::from(c.session_in_flight),
         pair_class: c.pair_class,
-        has_capacity: c.has_capacity,
-        has_room: c.has_room,
+        // The interface keeps the two fields, and no host states them any
+        // more: every worker reads as having capacity and a room.
+        has_capacity: true,
+        has_room: true,
         admitted_age_ms: held.admitted_age_ms,
         indexed_growth: held.indexed_growth,
         zone: u32::from(c.zone),

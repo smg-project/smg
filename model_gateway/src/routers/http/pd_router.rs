@@ -1458,11 +1458,9 @@ impl PDRouter {
                             let call = self.decode_call(model_id, &pairs, inputs);
                             Self::ask_decode_again(asking, call, own_id, first)
                         };
-                        // This route claims no room at a decode's admission
-                        // gate, and says so.
                         placed = move |first: &Placed, ahead: WorkerLoadGuard, answer| {
                             let call = self.decode_call(model_id, &pairs, inputs);
-                            noted(asking.decode_placed(call, first, ahead, false, answer))
+                            noted(asking.decode_placed(call, first, ahead, answer))
                         };
                         AskAgain::Controller(&asked, &placed)
                     }
@@ -3163,8 +3161,7 @@ impl PDRouter {
     /// `pairs` reads the pair index again. It is handed as a call, so that
     /// a pair the classic policies picked, which has nothing to ask, reads
     /// nothing: the placement makes the call for an answer of Grand
-    /// Central alone. This route claims no room at a decode's admission
-    /// gate, and says so.
+    /// Central alone.
     fn decode_again(
         &self,
         model_id: &str,
@@ -3182,7 +3179,6 @@ impl PDRouter {
             inputs,
             first,
             ahead,
-            false,
         )
     }
 

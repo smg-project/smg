@@ -30,9 +30,9 @@ pub(crate) use smg_grand_central::tracking::{
 use smg_grand_central::{
     engine::{
         Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
-        LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, Preemptible, References, Refusal as EngineRefusal, RequestHold as EngineHold,
-        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        LimitAmount, MediaCounts, OverlapSource, PairLists, PairSide, Phase, PlaceRequest,
+        Preemptible, References, Refusal as EngineRefusal, RequestHold as EngineHold, ShedReason,
+        Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{KeyRead, Placement, PlacementSide},
@@ -195,7 +195,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// same worker deterministically (a routing key, a cached prefix) moves
     /// on instead of replaying on the worker that just failed. A pool with
     /// nothing else left is used whole, so a single worker is retried as
-    /// before. A pair placement judges each side on its own: the prefill
+    /// before. A classic pair judges each side on its own: the prefill
     /// side skips them while another open prefill is left, the decode side
     /// while the picked prefill has another open partner, each after its
     /// admission filter, so a tried worker with a place for the request is
@@ -3123,10 +3123,9 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 ///
 /// The first of the controller's targets both of whose workers hold is
 /// taken: the gateway's own objects of the two stand in the pair's lists,
-/// are ready, pass the route's own rule, pair by the index's classes, and
-/// have the prefill's capacity and the decode's room. Each side's dispatch
-/// and end then ride the placement to the controller over the link. Where
-/// the controller gave no answer in time, or no target holds, the
+/// are ready, pass the route's own rule and pair by the index's classes.
+/// The placement reports each side's dispatch and end to the controller.
+/// Where the controller gave no answer in time, or no target holds, the
 /// gateway's own engine decides over the same lists, inside the crate's
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
 /// here. A pair that waits on a ticket is not decided so: with no answer
@@ -3145,13 +3144,10 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// placement a controller's answer made: the decode the answer named
 /// stands, and its send books it.
 ///
-/// A controller's shed is the pair's answer, whatever the admission reads.
+/// A controller's shed is the pair's answer.
 /// Its queue holds the pair: the route waits on the ticket and asks again
-/// ([`turn`]). A pick holds only where the admission says its prefill
-/// has capacity. An admission hides its capacity from a pair that arrives
-/// while another waits: no target holds then, the answer's lease is given
-/// up as a commit that failed, and the pair is the gateway's own from
-/// there.
+/// ([`turn`]). When enabled, prefill admission checks the picked prefill
+/// under its lock.
 pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 
 impl AskedPair<'_> {
@@ -3240,8 +3236,6 @@ impl Asking {
             model_id,
             pairs,
             wire,
-            None,
-            None,
             inputs,
             stated,
             encode,
@@ -3397,75 +3391,6 @@ fn unpairable(
     ))
 }
 
-/// A pair's admission as Grand Central reads it of this gateway, a
-/// worker at a time and live: a prefill's capacity by the request's prefill
-/// admission, where its route set one, and a decode's room by its gate
-/// ([`pd_admission::has_free_room`]).
-struct PairGates<'a> {
-    prefills: &'a [Arc<dyn Worker>],
-    decodes: &'a [Arc<dyn Worker>],
-    capacity: Option<&'a PrefillSelectionContext<'a>>,
-}
-
-impl fmt::Debug for PairGates<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairGates")
-            .field("prefills", &self.prefills.len())
-            .field("decodes", &self.decodes.len())
-            .field("capacity", &self.capacity.is_some())
-            .finish()
-    }
-}
-
-impl PairAdmission for PairGates<'_> {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        let Some(capacity) = self.capacity else {
-            return true;
-        };
-        self.prefills
-            .get(prefill)
-            .is_some_and(|worker| capacity.has_capacity(worker))
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        self.decodes
-            .get(decode)
-            .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
-    }
-}
-
-/// A pair's admission ([`PairGates`]) for a decode asked again by a request
-/// that holds a claim at its decode's gate, which its route made before the
-/// prefill was sent ([`decode_again`]): the decode `claimed` counts has a
-/// room whatever its gate reads, since the room that fills the gate is the
-/// request's own. Every other worker is read as the gates read it.
-struct ClaimedGates<'a> {
-    gates: &'a PairGates<'a>,
-    claimed: &'a WorkerLoadGuard,
-}
-
-impl fmt::Debug for ClaimedGates<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClaimedGates")
-            .field("gates", self.gates)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PairAdmission for ClaimedGates<'_> {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        self.gates.has_capacity(prefill)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        self.gates
-            .decodes
-            .get(decode)
-            .is_some_and(|worker| self.claimed.counts(worker))
-            || self.gates.has_room(decode)
-    }
-}
-
 /// What an encode request with items adds to its pair's request for
 /// Grand Central ([`with_pair_request`]): the encoders' list of the
 /// generation its pair index is read from, what the encode side reads of
@@ -3509,14 +3434,10 @@ impl From<NoEncode> for EncodeAsk<'_> {
 
 /// Grand Central's request for a pair over the two pools of `pairs`,
 /// handed to `ask`: each pool's list with its cell and the index's pair
-/// classes ([`PdPairIndex::lent`]), and this gateway's two admission reads
-/// ([`PairGates`]), on the hash ring the registry answers for the model now
-/// ([`ModelRing::read`]). One function for a pair's two decisions: the
-/// first ([`pair_by_engine`]), and the decode asked again behind its
-/// prefill ([`decode_again`]), which reads no prefill's capacity and hands
-/// the guard of its first decode as `claimed` where the request holds a
-/// claim at that decode's gate: the engine then reads the gates with that
-/// claim ([`ClaimedGates`]).
+/// classes ([`PdPairIndex::lent`]), on the hash ring the registry answers
+/// for the model now ([`ModelRing::read`]). The first decision
+/// ([`pair_by_engine`]) and the decode asked again behind its prefill
+/// ([`decode_again`]) both use this request.
 ///
 /// What `inputs` and `stated` state of the request is handed as the engine
 /// reads it ([`place_request`]), the route's own rule among it, which the
@@ -3554,8 +3475,6 @@ fn with_pair_request<'e, R>(
     model_id: &str,
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
-    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-    claimed: Option<&WorkerLoadGuard>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
@@ -3563,25 +3482,12 @@ fn with_pair_request<'e, R>(
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
     let ([prefill, decode], classes) = pairs.lent();
-    let gates = PairGates {
-        prefills: prefill.workers,
-        decodes: decode.workers,
-        capacity: prefill_capacity,
-    };
-    let claimed = claimed.map(|claimed| ClaimedGates {
-        gates: &gates,
-        claimed,
-    });
-    let admission: &dyn PairAdmission = match &claimed {
-        Some(claimed) => claimed,
-        None => &gates,
-    };
     // No place of a list is stated. A pinned request is held to its
     // wire by its demand, a side at a time, and the engine asks the
     // route's rule of a list itself.
     // The gateway's standing vetoes are on its worker objects, which
     // the engine reads: none is stated beside a list.
-    let lists = PairLists::of(prefill, decode, classes, admission);
+    let lists = PairLists::of(prefill, decode, classes);
     // A failed attempt lists both its engines, whichever side failed.
     let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
     tried_ids(prefill.workers, inputs.tried, &mut tried);
@@ -3862,8 +3768,6 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         model_id,
         pairs,
         wire,
-        prefill_capacity,
-        None,
         inputs,
         stated,
         encode,
@@ -3932,12 +3836,6 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     );
     let (labels, (blocks, of), again, keys, pair) = match placed {
         Ok(placed) => placed,
-        Err(Unplaced::PrefillsFull) => {
-            return Err(fail(
-                WorkerRole::Prefill,
-                PlacementFailure::PrefillAtCapacity,
-            ));
-        }
         // A pair an admission holds is judged by nobody: its route
         // reads the hold, and no pool's state is asked or counted.
         Err(_) if inputs.hold.is_some_and(RequestHold::waits) => {
@@ -4019,6 +3917,14 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let Some(pair) = pair else {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     };
+    // The cap is the gateway's own option, and the engine has no word for
+    // it: an answer whose prefill stands there is given up ahead of the counts.
+    if prefill_capacity.is_some_and(|capacity| !capacity.has_capacity(pair.prefill.worker())) {
+        return Err(fail(
+            WorkerRole::Prefill,
+            PlacementFailure::PrefillAtCapacity,
+        ));
+    }
     for (role, worker, side, label, seen) in [
         (
             metrics_labels::WORKER_PREFILL,
@@ -4273,14 +4179,8 @@ fn pair_unplaced(
 /// stands now ([`PairsAgain`]): the route's own rule in `inputs` is asked of
 /// the decode the engine picks. What the request stated for the engine
 /// alone ([`Stated`]) is stated again as the decode's answer kept it, so a
-/// route states it once. `claimed` says whether the request holds a claim
-/// at `decode`'s admission gate, as it does on a route that claims a
-/// decode's room before it sends the prefill: the engine then reads that
-/// decode with a room whatever its gate reads, since the room that fills
-/// the gate is the request's own. A route that claims no room says `false`,
-/// and every gate is read as it stands. The function answers the guard to
-/// keep, and the decode the request goes to now where that is another
-/// worker than `decode`'s:
+/// route states it once. The function returns the guard to keep and the
+/// new decode if the request moves.
 ///
 /// - `(None, ahead)` wherever the first decision's decode stands: under the
 ///   classic policies, under a document that picked the decode with its
@@ -4309,7 +4209,7 @@ fn pair_unplaced(
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the pair placement's own arguments, the decode's answer, its guard and its claim"
+    reason = "the pair placement's own arguments, the decode's answer and its guard"
 )]
 pub(crate) fn decode_again(
     registry: &WorkerRegistry,
@@ -4320,9 +4220,8 @@ pub(crate) fn decode_again(
     inputs: PlacementInputs<'_>,
     decode: &Placed,
     ahead: WorkerLoadGuard,
-    claimed: bool,
 ) -> (Option<Placed>, WorkerLoadGuard) {
-    let answer = decode.decode_again(ahead, |side: &mut PlacementSide, stated, ahead| {
+    let answer = decode.decode_again(ahead, |side: &mut PlacementSide, stated, _| {
         let engine = policies.engine()?;
         let call = DecodeCall {
             registry,
@@ -4333,7 +4232,7 @@ pub(crate) fn decode_again(
             inputs,
         };
         let again = |request: &PlaceRequest<'_>| side.decode_again(request);
-        decode_taken(engine, call, stated, ahead, claimed, again)
+        decode_taken(engine, call, stated, again)
     });
     decode_moved(answer)
 }
@@ -4356,15 +4255,13 @@ pub(crate) struct DecodeCall<'a> {
 impl DecodeCall<'_> {
     /// The call's request stated again ([`with_pair_request`]) over the
     /// pair index as it stands now, and `ask` made on it: the one place
-    /// that spreads this value's fields into the pair's request. `claimed`
-    /// is the decode's guard where the route claimed that decode's room,
-    /// and `stated` what the decode's answer kept of the request. A decode
-    /// call reads no prefill capacity and states no encode side.
+    /// that spreads this value's fields into the pair's request. `stated`
+    /// is what the decode's answer kept of the request. A decode call
+    /// states no encode side.
     #[inline(always)]
     fn stated_again<R>(
         self,
         engine: &'static InProcess,
-        claimed: Option<&WorkerLoadGuard>,
         stated: Stated,
         ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     ) -> R {
@@ -4376,8 +4273,6 @@ impl DecodeCall<'_> {
             self.model_id,
             &pairs,
             self.wire,
-            None,
-            claimed,
             self.inputs,
             stated,
             None::<NoEncode>,
@@ -4399,13 +4294,10 @@ fn decode_taken(
     engine: &'static InProcess,
     call: DecodeCall<'_>,
     stated: Stated,
-    ahead: &WorkerLoadGuard,
-    claimed: bool,
     taking: impl FnOnce(&PlaceRequest<'_>) -> Result<Arc<dyn Worker>, Unplaced>,
 ) -> Option<Arc<dyn Worker>> {
-    let taken = call.stated_again(engine, claimed.then_some(ahead), stated, |request| {
-        // `ahead` counts the request on its first decode across this
-        // decision: the engine reads that decode without it.
+    let taken = call.stated_again(engine, stated, |request| {
+        // The guard already counts this request on its first decode.
         request.counted_on_decode = true;
         taking(request)
     });
@@ -4461,8 +4353,7 @@ impl Asking {
     /// that picked it with its prefill. The route sends the decode it
     /// has. The answer's side is lent for the frame's making alone: no
     /// lock of the pair crosses the wait, and the wait holds nothing of
-    /// the request. No gate is read and no claim is handed: the gateway's
-    /// admission crosses in no frame, and the second half reads it.
+    /// the request.
     ///
     /// A pair the gateway's own engine placed, as behind a first answer
     /// that came late, goes the same road. This half then asks nothing and
@@ -4475,7 +4366,7 @@ impl Asking {
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
         let ask = decode.decode_asked(|side, stated| {
-            call.stated_again(engine, None, stated, |request| {
+            call.stated_again(engine, stated, |request| {
                 side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
             })
         })?;
@@ -4484,13 +4375,11 @@ impl Asking {
 
     /// The second half: places the pair's decode by the controller's
     /// answer ([`PlacementSide::decode_placed`]), over the request stated
-    /// again as the pair index stands behind the wait. `ahead` and
-    /// `claimed` are [`decode_again`]'s, and so is the answer: the guard
-    /// to keep, and the decode the request goes to now where the answer
-    /// names another worker that holds. Wherever no decode is taken the
-    /// first decision's decode stands, and the route sends it. An answer
-    /// none of whose decodes holds is given up: the controller hears what
-    /// it issued released.
+    /// again as the pair index stands behind the wait. It takes the load
+    /// guard `ahead` and answers as [`decode_again`] does. If the call
+    /// takes no decode, the route sends the first decision's decode.
+    /// An answer none of whose decodes holds is given up: the controller
+    /// hears what it issued released.
     ///
     /// The route calls this once, behind the first half's wait and with
     /// nothing awaited between: from the first half on the decode stands
@@ -4500,13 +4389,12 @@ impl Asking {
         call: DecodeCall<'_>,
         decode: &Placed,
         ahead: WorkerLoadGuard,
-        claimed: bool,
         asked: AskedDecode<'_>,
     ) -> (Option<Placed>, WorkerLoadGuard) {
         let engine = self.engine;
-        let answer = decode.decode_placed(ahead, |side, stated, ahead| {
+        let answer = decode.decode_placed(ahead, |side, stated, _| {
             let placed = |request: &PlaceRequest<'_>| side.decode_placed(asked.0, request);
-            decode_taken(engine, call, stated, ahead, claimed, placed)
+            decode_taken(engine, call, stated, placed)
         });
         decode_moved(answer)
     }

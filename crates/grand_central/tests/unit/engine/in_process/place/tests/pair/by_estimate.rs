@@ -71,7 +71,7 @@ fn asked<'a>(
     tokens: &'a [u32],
     again: bool,
 ) -> PlaceRequest<'a> {
-    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)));
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes)));
     request.prompt.tokens = Some(tokens);
     request.decode_again = again;
     request

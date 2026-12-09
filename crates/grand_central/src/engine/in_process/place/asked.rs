@@ -382,8 +382,8 @@ impl InProcess {
     /// The route's own rule ([`PlaceRequest::admits`]), the request's ring
     /// and its prompt's entry in a lent tree cross in no frame. Neither
     /// does what a pair's host states beside its lists ([`PairLists`]):
-    /// the places a side may take, the host's standing vetoes, its pair
-    /// classes and its admission. Nor what an encode request's host states
+    /// the places a side may take, the host's standing vetoes and its pair
+    /// classes. Nor what an encode request's host states
     /// beside its encoders ([`EncodeLists`]): their places, the host's
     /// vetoes, and what its encode side reads of each.
     pub fn place_asked<'k, G: Generation>(
@@ -1590,9 +1590,8 @@ fn taken(places: Option<&[u32]>, place: usize) -> bool {
 /// `prefill` and the decode at place `decode` of `lists`: what a pair's
 /// host states beside its lists, which a decision of its own engine reads
 /// and no frame carries. Each place is one its side may take, where the
-/// host holds the side to a part of its list; no standing veto of the
-/// host masks either; the host's classes pair the two; and its admission
-/// has a prefill's capacity and a decode's room there, each asked once.
+/// host holds the side to a part of its list. No standing veto masks
+/// either place, and the host's classes pair the two.
 /// `behind` says the prefill was sent already, for a decode asked behind
 /// its answer: the decode's own tests are made, and the classes pair it
 /// with that prefill.
@@ -1608,8 +1607,6 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
         && taken(lists.decode_places, decode)
         && !among(lists.decode_stalled, decode)
         && lists.classes.pairs(prefill, decode)
-        && (behind || lists.admission.has_capacity(prefill))
-        && lists.admission.has_room(decode)
 }
 
 /// Whether the two tables a host states beside an encode request's lists
@@ -1783,9 +1780,8 @@ impl<G: Generation> Asked<'_, G> {
     /// ([`PlaceRequest::admits`]), which is asked of such a worker and of no
     /// other. A pair's target holds where both its workers do, each in its
     /// own list, and where what its host states beside the lists lets the
-    /// pair through: the places a side may take, the host's standing
-    /// vetoes, its pair classes, and its admission, asked of those two
-    /// places. The placement names the pair's decode
+    /// pair through. The places, standing vetoes and pair classes are
+    /// checked for the two workers. The placement names the pair's decode
     /// ([`Placement::decode`]), and [`Placement::decode_profile`] is
     /// `controller` too. An encode request's placement names each item's
     /// encoder as the answer puts it ([`Placement::encoders`]), the host's

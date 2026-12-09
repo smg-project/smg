@@ -6,26 +6,24 @@
 //! keeps its u64 sections 8-byte aligned, as the world's comment states.
 
 use crate::{
-    affinity_record, candidate_record, contracts_dir, enum_mirrors, health_record, kebab_case,
+    candidate_record, candidate_wire_only, contracts_dir, enum_mirrors, health_record, kebab_case,
     lease_record, load_row_record, media_record, outcome_record, pair_record, parse_world,
     pool_record, request_record, signal_cases, strings, target_record, zone_record, WIT_NAMESPACE,
     WIT_PACKAGE, WIT_VERSION, WORLD_WIT,
 };
 
 /// How a record of the world's `types` interface relates to the crate's.
-struct WitMirror {
+struct WitMirror<'a> {
     record: &'static str,
     crate_record: &'static [&'static str],
     host_only: &'static [&'static str],
     /// Fields the WIT record carries before the crate's (an event's lease).
     before: &'static [&'static str],
-    /// The fields of a record the crate keeps beside this one and the WIT
-    /// record carries inside it, in that record's order (a candidate's
-    /// affinity facts).
-    beside: &'static [&'static str],
+    /// Fields carried alongside the crate's record, in wire order.
+    beside: &'a [&'static str],
 }
 
-fn wit_mirrors() -> Vec<WitMirror> {
+fn wit_mirrors<'a>(candidate_fields: &'a [&'static str]) -> Vec<WitMirror<'a>> {
     vec![
         WitMirror {
             record: "load",
@@ -39,7 +37,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
             crate_record: candidate_record(),
             host_only: &["position", "load_sampled_at_micros", "engine"],
             before: &[],
-            beside: affinity_record(),
+            beside: candidate_fields,
         },
         WitMirror {
             record: "media",
@@ -137,7 +135,7 @@ fn the_wasm_world_resolves_and_mirrors_the_engine_record() {
         format!("{WIT_NAMESPACE}:{WIT_PACKAGE}@{WIT_VERSION}")
     );
 
-    for mirror in wit_mirrors() {
+    for mirror in wit_mirrors(&candidate_wire_only()) {
         let record_name = mirror.record;
         let expected: Vec<String> = mirror
             .before
@@ -154,15 +152,14 @@ fn the_wasm_world_resolves_and_mirrors_the_engine_record() {
         let found = world
             .record_fields(record_name)
             .unwrap_or_else(|| panic!("record {record_name} is missing from types"));
-        // The fields of a record the crate keeps beside this one are in the
-        // world's record in their own order; the rest is the crate's record.
+        // Check the order of the wire's own fields and the crate's fields.
         let beside: Vec<String> = mirror.beside.iter().map(|name| kebab_field(name)).collect();
         let (inside, found): (Vec<String>, Vec<String>) =
             found.into_iter().partition(|name| beside.contains(name));
         assert_eq!(found, expected, "record {record_name} is not the crate's");
         assert_eq!(
             inside, beside,
-            "record {record_name}: the record beside it is not in the world's in its order"
+            "record {record_name}: the wire's own fields differ"
         );
     }
     assert_eq!(

@@ -39,7 +39,7 @@ use crate::{
         },
         records::RECORDS_WRITTEN,
         view::{Candidate, Phase, RequestFacts, WireModes},
-        PairAdmission, PairLists, PartnerClasses, PlaceRequest,
+        PairLists, PartnerClasses, PlaceRequest,
     },
     policies::consistent_hashing::target_source,
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
@@ -201,21 +201,6 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
     drop((first, fifth, other, unheld));
 }
 
-/// The admission of a pair's caller in these cases: every worker is
-/// admitted.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A side's list of `count` ready workers of `worker_type`.
 fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
@@ -254,7 +239,6 @@ fn a_pair_is_judged_once_over_the_pool_of_each_side() {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -289,7 +273,6 @@ fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) ->
         prefill: published[0].lent(),
         decode: published[1].lent(),
         classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -1052,7 +1035,6 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
         prefill: published[0].lent(),
         decode: published[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

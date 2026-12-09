@@ -108,7 +108,7 @@ fn a_request_goes_past_an_idle_rank_of_the_busier_engine() {
 }
 
 /// A rank a filter drops still counts on its engine. One rank of an engine
-/// holds twenty requests and is overloaded, so `not-overloaded` drops it,
+/// holds twenty requests and is overloaded, so `has-capacity` drops it,
 /// and the engine's other rank is idle. The request goes to the worker alone
 /// that holds two, past the idle rank of the engine that holds twenty.
 #[test]

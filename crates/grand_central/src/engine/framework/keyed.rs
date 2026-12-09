@@ -29,7 +29,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
-    stages::{filters::NotOverloaded, pickers::target_of},
+    stages::{filters::HasCapacity, pickers::target_of},
 };
 
 /// The most places read beside a kept key's worker for the overload veto's
@@ -386,7 +386,7 @@ impl Engine {
             if !test.keeps(&row) {
                 return false;
             }
-            stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));
+            stands.set(stands.get() | HasCapacity.keep(facts, &row, cx));
             if behind {
                 return true;
             }

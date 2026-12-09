@@ -15,7 +15,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   random:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: random
 bindings:

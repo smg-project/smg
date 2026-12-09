@@ -309,7 +309,7 @@ fn the_needs_are_read_per_binding_and_per_phase() {
           "profiles": {
             "default": { "filter": ["healthy"], "pick": "round-robin" },
             "prefill": { "filter": ["healthy", "has-capacity"], "score": ["least-load"], "pick": "best" },
-            "decode": { "filter": ["healthy", "has-room"], "score": ["session-affinity"], "pick": "best" }
+            "decode": { "filter": ["healthy"], "score": ["session-affinity"], "pick": "best" }
           },
           "bindings": [
             { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
@@ -347,7 +347,7 @@ fn the_needs_are_read_per_binding_and_per_phase() {
           "profiles": {
             "default": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
             "prefill": { "filter": ["healthy", "has-capacity"], "score": ["session-affinity"], "pick": "best" },
-            "decode": { "filter": ["healthy", "has-room"], "pick": "round-robin" }
+            "decode": { "filter": ["healthy"], "pick": "round-robin" }
           },
           "bindings": [
             { "match": { "model": "*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
@@ -516,9 +516,9 @@ fn a_document_round_trips_and_names_its_mistakes() {
           "apiVersion": "smg.policy/v1",
           "generation": 3,
           "profiles": {
-            "default": { "filter": ["healthy", "not-overloaded"], "score": [{"least-load": {"weight": 0.3}}, "session-affinity"], "pick": "best" },
+            "default": { "filter": ["healthy", "has-capacity"], "score": [{"least-load": {"weight": 0.3}}, "session-affinity"], "pick": "best" },
             "prefill": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" },
-            "decode": { "filter": ["healthy", "has-room"], "score": ["least-requests"], "pick": "best" }
+            "decode": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
           },
           "bindings": [
             { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
@@ -553,23 +553,23 @@ fn a_document_round_trips_and_names_its_mistakes() {
             name: "best-of-all".into()
         })
     );
-    let mut unknown_filter = spec.clone();
-    unknown_filter
-        .profiles
-        .get_mut("default")
-        .expect("default")
-        .filter
-        .push("wire-compatible".into());
-    // The catalog names no filter of a gateway's wires: the deciders
-    // read them before any profile runs, and a profile that lists one
-    // is refused by its name.
-    assert_eq!(
-        unknown_filter.validate().err(),
-        Some(SpecError::UnknownFilter {
-            profile: "default".into(),
-            name: "wire-compatible".into()
-        })
-    );
+    // The deciders read a gateway's wires before any profile runs.
+    for name in ["wire-compatible", "not-overloaded", "has-room"] {
+        let mut unknown_filter = spec.clone();
+        unknown_filter
+            .profiles
+            .get_mut("default")
+            .expect("default")
+            .filter
+            .push(name.into());
+        assert_eq!(
+            unknown_filter.validate().err(),
+            Some(SpecError::UnknownFilter {
+                profile: "default".into(),
+                name: name.into()
+            })
+        );
+    }
     let mut unbound = spec.clone();
     unbound.bindings[1].profile = Some("missing".into());
     assert_eq!(
@@ -701,12 +701,12 @@ fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
 }
 
 #[test]
-fn the_pair_presets_put_the_admission_filters_in_front_of_each_side() {
+fn the_pair_presets_keep_the_stock_filters_on_each_side() {
     let spec = PolicySpec::pair_presets("least_load", "power_of_two").expect("pair");
-    assert!(spec.profiles["prefill"]
-        .filter
-        .contains(&"has-capacity".into()));
-    assert!(spec.profiles["decode"].filter.contains(&"has-room".into()));
+    let filters = ["healthy", "has-capacity", "not-tried"].map(FilterSpec::from);
+    for side in ["prefill", "decode"] {
+        assert_eq!(spec.profiles[side].filter, filters, "{side}");
+    }
     let engine = spec.validate().expect("validates");
     let binding = engine.binding("m", Phase::Prefill).expect("bound");
     assert_eq!(binding.plan, Plan::PdPair);
@@ -894,9 +894,12 @@ fn the_epd_plan_binds_its_three_sides() {
         .expect("the epd presets");
     assert_eq!(presets.bindings[0].plan, Some(PlanName::Epd));
     assert_eq!(presets.profiles["encode"].score.len(), 1);
-    assert!(presets.profiles["prefill"]
-        .filter
-        .contains(&"has-capacity".into()));
+    for side in ["prefill", "decode"] {
+        assert_eq!(
+            presets.profiles[side].filter,
+            presets.profiles["encode"].filter
+        );
+    }
     let engine = presets.validate().expect("validates");
     assert!(engine.needs().ring && engine.needs().loads);
     assert!(matches!(
@@ -1297,7 +1300,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
             "cache_aware": {
-              "filter": ["healthy", "not-overloaded", "not-tried"],
+              "filter": ["healthy", "has-capacity", "not-tried"],
               "score": [
                 { "prefix-affinity": { "weight": 0.7, "threshold": 0.3, "decay": 0.9, "source": "merged", "accounting_ttl_ms": 200, "spill": { "abs": 64, "rel": 1.5, "prefix_margin_tokens": 0, "uncached_credit": true } } },
                 { "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } },

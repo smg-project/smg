@@ -404,8 +404,8 @@ fn a_lists_kept_word_says_whether_a_hold_follows() {
     let text = r#"{
       "apiVersion": "smg.policy/v1",
       "profiles": {
-        "draws": { "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "random" },
-        "turns": { "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }
+        "draws": { "filter": ["healthy", "has-capacity", "not-tried"], "pick": "random" },
+        "turns": { "filter": ["healthy", "has-capacity", "not-tried"], "pick": "round-robin" }
       },
       "bindings": [
         { "match": { "model": "drawn" }, "profile": "draws" },

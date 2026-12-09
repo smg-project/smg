@@ -523,7 +523,6 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         wire: grpc_wire(RuntimeType::Vllm),
         tried: &[],
         ledger: &ledger,
-        claimed: false,
     };
     let (moved, guard) = stage.decode_again(&request, &decode, ahead);
     drop(guard);

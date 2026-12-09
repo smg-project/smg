@@ -168,9 +168,9 @@ pub(crate) use kv_read::EventIndexes;
 pub use kv_tables::KvTables;
 pub use lead::{Lead, SoleLead};
 pub use loads::load_monitor;
-pub use members::Members;
 #[cfg(feature = "in-process")]
-pub use members::{EncodeColumns, OpenAdmission};
+pub use members::EncodeColumns;
+pub use members::Members;
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
     asks_events_under, awaits_connect, drain, keep_engine_id, lay, lay_one, lay_ready, stating,

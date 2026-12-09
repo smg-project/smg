@@ -117,7 +117,7 @@ fn a_decode_decided_again_is_picked_on_the_records_of_its_own_call() {
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     for first in [0, 1] {
         // At the first call the other decode holds a request. Behind the
         // prefill's send the two change places.
@@ -148,7 +148,7 @@ fn a_decode_decided_again_passes_over_a_decode_that_cannot_be_sent_to() {
         let (engine, heard) = asked_again();
         let lists = Lists::of(1, 3);
         let classes = lists.every();
-        let request = later(lists.under(&classes, &Open));
+        let request = later(lists.under(&classes));
         let mut placement = engine.place(&request).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0));
         placement.sent(Side::Prefill);
@@ -195,7 +195,7 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     let (engine, heard) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let (prefill, lead, chosen) = (lists.prefill_id(0), lists.decode_id(0), lists.decode_id(1));
     // A placement on the second decode, whose decode call found nobody to
     // send to, and the words the stages heard of it from its first ask.
@@ -291,7 +291,7 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
             tokens: Some(tokens),
             ..Prompt::NONE
         },
-        ..later(lists.under(&classes, &Open))
+        ..later(lists.under(&classes))
     };
     let mut placement = engine.place(&sized(&[0; 8])).expect("a placement");
     placement.sent(Side::Prefill);
@@ -354,7 +354,7 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
     let classes = lists.every();
     let keyed = |id: &'static str| PlaceRequest {
         request_id: Some(id),
-        ..later(lists.under(&classes, &Open))
+        ..later(lists.under(&classes))
     };
     // The decode side's words among the ones heard from `from` on.
     let of_the_decode = |from: usize| -> Vec<(&'static str, Session)> {
@@ -448,7 +448,7 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
         other.increment_load();
         let asked = PlaceRequest {
             request_id: first,
-            ..later(lists.under(&classes, &Open))
+            ..later(lists.under(&classes))
         };
         let mut placement = engine.place(&asked).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0));
@@ -459,7 +459,7 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
         held.increment_load();
         let mut called = PlaceRequest {
             request_id: again,
-            ..later(lists.under(&classes, &Open))
+            ..later(lists.under(&classes))
         };
         if by_header {
             called.headers = &hid;
@@ -512,7 +512,7 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     };
     let request = PlaceRequest {
         admits: Some(&admits),
-        ..later(lists.under(&classes, &Open))
+        ..later(lists.under(&classes))
     };
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
     // A placement whose decode call met the rule's panic. What its caller
@@ -583,13 +583,16 @@ fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen()
     let (engine, heard) = asked_again();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
     let at_send = said(&heard);
 
-    let failing = Gates(|_| true, |_| panic!("the caller's admission failed"));
-    let again = later(lists.under(&classes, &failing));
+    let fresh = PublishedList::new(Arc::clone(&lists.decodes));
+    let mut pair = lists.under(&classes);
+    pair.decode = fresh.lent();
+    pair.decode.facts = Some(&[]);
+    let again = later(pair);
     let answer = untaken(&lists, &mut placement, &again);
     assert_eq!(answer, Unplaced::Refused(DecisionRefused::Faulted));
     assert_eq!(engine.faults(), 1);
@@ -617,7 +620,7 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
     let (engine, heard) = asked_again();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
@@ -629,7 +632,7 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
     // At the second call the caller's classes pair the prefill with no
     // decode: the call reads the lists of its own request.
     let alone = PartnerClasses::number(1, [&[0_u32; 0][..]]);
-    let again = later(lists.under(&alone, &Open));
+    let again = later(lists.under(&alone));
     let answer = untaken(&lists, &mut placement, &again);
     let by_name = matches!(
         answer,
@@ -728,7 +731,7 @@ fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
         let (engine, heard) = asked_again();
         let lists = Lists::of(1, 2);
         let first = PartnerClasses::number(2, [&[0_u32][..]]);
-        let request = later(lists.under(&first, &Open));
+        let request = later(lists.under(&first));
         let mut placement = engine.place(&request).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0));
         placement.sent(Side::Prefill);
@@ -744,7 +747,7 @@ fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
         let again = registered_again(&lists);
         assert_eq!(again.prefill_id(0), prefill, "one address, one id");
         let classes = PartnerClasses::number(2, [&[partner][..]]);
-        let call = later(again.under(&classes, &Open));
+        let call = later(again.under(&classes));
         let answer = untaken(&lists, &mut placement, &call);
         assert!(prefill_gone(answer), "partner {partner}: {answer:?}");
         assert_eq!(said(&heard), at_send, "a shed issues nothing");
@@ -767,7 +770,7 @@ fn a_decode_call_finds_its_prefills_object_at_another_place() {
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
     placement.sent(Side::Prefill);
@@ -777,7 +780,7 @@ fn a_decode_call_finds_its_prefills_object_at_another_place() {
     let ahead = prefill_at("grpc://prefill-ahead:9000");
     let grown = relisted(&lists, vec![ahead, Arc::clone(&lists.prefills[0])]);
     let both = grown.every();
-    let call = later(grown.under(&both, &Open));
+    let call = later(grown.under(&both));
     assert_eq!(placement.decode_again(&call), Ok(()));
     assert_eq!(lists.places(&placement), (0, 1));
 }
@@ -790,12 +793,12 @@ fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
 
     let other = relisted(&lists, vec![prefill_at("grpc://prefill-other:9000")]);
-    let call = later(other.under(&classes, &Open));
+    let call = later(other.under(&classes));
     let answer = untaken(&lists, &mut placement, &call);
     assert!(prefill_gone(answer), "{answer:?}");
 }
@@ -812,7 +815,7 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
     placement.sent(Side::Prefill);
@@ -822,14 +825,14 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
     let again = prefill_at(lists.prefills[0].url());
     let doubled = relisted(&lists, vec![again, Arc::clone(&other), Arc::clone(&other)]);
     let all = doubled.every();
-    let call = later(doubled.under(&all, &Open));
+    let call = later(doubled.under(&all));
     let answer = untaken(&lists, &mut placement, &call);
     assert!(prefill_gone(answer), "{answer:?}");
 
     let own = Arc::clone(&lists.prefills[0]);
     let moved = relisted(&lists, vec![Arc::clone(&other), other, own]);
     let all = moved.every();
-    let call = later(moved.under(&all, &Open));
+    let call = later(moved.under(&all));
     assert_eq!(placement.decode_again(&call), Ok(()));
     assert_eq!(lists.places(&placement), (0, 1));
 }
@@ -844,9 +847,9 @@ fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let again = registered_again(&lists);
-    let pair = again.under(&classes, &Open);
+    let pair = again.under(&classes);
     let call = later(pair);
 
     let mut placement = engine.place(&request).expect("a placement");
@@ -900,7 +903,7 @@ fn a_decode_call_out_of_turn_is_refused_by_name_and_says_nothing() {
     let (engine, heard) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let refused = |placement: &mut Placement<'_>, why: DecodeRefused| {
         let before = said(&heard);
         let waits = why == DecodeRefused::PrefillNotHeld;
@@ -951,7 +954,7 @@ fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     let (engine, heard) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let (prefill, lead, taken) = (lists.prefill_id(0), lists.decode_id(0), lists.decode_id(1));
     let at_send = [
         word("issued at 0", prefill),
@@ -1023,7 +1026,7 @@ fn a_decode_that_never_stood_chosen_takes_no_decode_call() {
         let (engine, heard) = paired_picking(false, pick);
         let lists = Lists::of(1, 2);
         let classes = lists.every();
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let first = PlaceRequest {
             decode_again: asks,
             ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -1078,7 +1081,7 @@ fn a_decode_decided_again_reads_what_its_request_tried() {
         let (engine, _) = asked_again();
         let lists = Lists::of(1, 2);
         let classes = lists.every();
-        let request = later(lists.under(&classes, &Open));
+        let request = later(lists.under(&classes));
         let mut placement = engine.place(&request).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0));
         placement.sent(Side::Prefill);
@@ -1086,7 +1089,7 @@ fn a_decode_decided_again_reads_what_its_request_tried() {
         let again = PlaceRequest {
             tried: if tries { &tried[..] } else { &[] },
             attempt: u8::from(tries),
-            ..later(lists.under(&classes, &Open))
+            ..later(lists.under(&classes))
         };
         assert_eq!(placement.decode_again(&again), Ok(()));
         assert_eq!(lists.places(&placement), (0, usize::from(tries)));
@@ -1101,7 +1104,7 @@ fn a_decode_decided_again_over_an_encode_requests_lists_reads_its_pairs_decodes(
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 2);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let mut placement = engine.place(&later(pair)).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
     placement.sent(Side::Prefill);
@@ -1134,7 +1137,7 @@ fn a_chosen_decode_sent_behind_its_prefills_end_stops_a_debug_build() {
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
     placement.ended(Side::Prefill, SERVED);
@@ -1156,7 +1159,7 @@ fn a_decode_send_said_again_behind_both_ends_of_a_pair_booked_whole_says_nothing
         let classes = lists.every();
         let request = PlaceRequest {
             decode_again: asks,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let mut placement = engine.place(&request).expect("a placement");
         placement.sent(Side::Prefill);
@@ -1181,7 +1184,7 @@ fn a_decode_list_that_states_worker_ids_is_told_at_its_decode_call_in_a_debug_bu
     let (engine, _) = asked_again();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let mut placement = engine.place(&request).expect("a placement");
     placement.sent(Side::Prefill);
     let stated = PublishedList::with_facts(Arc::clone(&lists.decodes), |_| FixedFacts {
@@ -1190,7 +1193,7 @@ fn a_decode_list_that_states_worker_ids_is_told_at_its_decode_call_in_a_debug_bu
     });
     let again = later(PairLists {
         decode: stated.lent(),
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     });
     let _ = placement.decode_again(&again);
 }
@@ -1211,7 +1214,7 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let engine = hosted(InProcess::new(spec));
     let lists = Lists::of(1, 3);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let tokens: Vec<u32> = (1_000..5_096).collect();
     let prompt = Prompt {
         tokens: Some(&tokens),
@@ -1253,7 +1256,7 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
         decodes,
     };
     let partners = rest.every();
-    let two = rest.under(&partners, &Open);
+    let two = rest.under(&partners);
     // The other decode is sent the prompt's leading three quarters.
     let other = |worker: &dyn Worker| worker.url() != sent.url();
     let leading = PlaceRequest {

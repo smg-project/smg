@@ -51,9 +51,8 @@
 //! ([`PlacementSide::decode_again`]), so whatever the request lends that
 //! decision is asked under it: its route's rule
 //! ([`PlaceRequest::admits`]), its headers ([`PlaceRequest::headers`]),
-//! its ring ([`PlaceRequest::ring`]), its lists' admission
-//! ([`PairLists::admission`](crate::engine::PairLists::admission)) and its
-//! lists' workers, by their own calls ([`Worker::routing_state`] among
+//! its ring ([`PlaceRequest::ring`]) and its lists' workers, by their
+//! own calls ([`Worker::routing_state`] among
 //! them). None of them may send or drop a side of the pair, or report
 //! through or drop a handle on a side's end: it would wait on a lock it is
 //! asked under and never return. A single request's side owns its

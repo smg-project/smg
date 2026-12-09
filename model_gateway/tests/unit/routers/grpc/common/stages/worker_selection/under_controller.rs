@@ -1658,7 +1658,6 @@ fn request_again<'a>(
         wire,
         tried: &[],
         ledger,
-        claimed: false,
     }
 }
 

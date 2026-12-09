@@ -396,6 +396,12 @@ fn a_held_name_is_refused_at_registration_in_every_kind() {
             .map(|_| ()),
         held("best-with-temperature", StageKind::Picker)
     );
+    // The filter that takes its rule stands in no list of the catalog,
+    // and holds its name all the same.
+    assert_eq!(
+        catalog.filter("has-room", || Box::new(OddIds)).map(|_| ()),
+        held("has-room", StageKind::Filter)
+    );
     // A name registered once, in its kind and across kinds.
     assert_eq!(
         catalog.scorer("high-id", || Box::new(HighId)).map(|_| ()),

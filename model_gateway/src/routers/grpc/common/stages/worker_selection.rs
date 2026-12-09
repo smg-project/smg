@@ -1455,7 +1455,6 @@ impl WorkerSelectionStage {
                 call.inputs,
                 first,
                 ahead,
-                request.claimed,
             )
         });
         (moved_decode(moved, brought), guard)
@@ -1538,7 +1537,7 @@ impl WorkerSelectionStage {
         asked: placement::AskedDecode<'_>,
     ) -> (Option<MovedDecode>, WorkerLoadGuard) {
         let ((moved, guard), brought) = self.decode_call(request, first, |call| {
-            asking.decode_placed(call, first, ahead, request.claimed, asked)
+            asking.decode_placed(call, first, ahead, asked)
         });
         (moved_decode(moved, brought), guard)
     }
@@ -1559,8 +1558,7 @@ impl WorkerSelectionStage {
     /// prefill's answer could fail a request the first decode would have
     /// served; and its admission gate takes the request now, by one try
     /// with no wait ([`pd_admission::try_admit_decode`]). The first decode
-    /// holds with no try: its client and its claim stand, and the engine
-    /// reads it with the room that claim holds ([`RequestAgain::claimed`]).
+    /// holds with no try: its client and its claim stand.
     /// A claim tried for a decode the engine then passes over is given back
     /// at the next try, and at the call's end.
     ///
@@ -2074,9 +2072,6 @@ pub(crate) struct RequestAgain<'a> {
     /// The engines the request's failed attempts were sent to.
     pub tried: &'a [String],
     pub ledger: &'a AttemptLedger,
-    /// Whether the dispatch holds a claim at the first decode's admission
-    /// gate, as its load guards say.
-    pub claimed: bool,
 }
 
 /// A decode a request moved to behind its prefill: its placement's answer,
@@ -8465,7 +8460,6 @@ mod tests {
                 wire,
                 tried: &[],
                 ledger,
-                claimed: false,
             }
         }
 
@@ -9194,7 +9188,6 @@ mod tests {
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
                 ledger: &ledger,
-                claimed: false,
             };
             let decode = workers.decode().expect("a pair's decode");
             let (stated, _) =

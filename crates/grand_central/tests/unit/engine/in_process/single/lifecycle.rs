@@ -305,20 +305,7 @@ fn a_decision_without_a_lease_is_the_leasing_entrys_whole_decision() {
 fn a_decision_without_a_lease_over_no_list_names_no_worker() {
     use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
 
-    use crate::engine::{EncodeLists, EncoderFacts, PairAdmission, PairLists, PartnerClasses};
-
-    #[derive(Debug)]
-    struct Open;
-
-    impl PairAdmission for Open {
-        fn has_capacity(&self, _: usize) -> bool {
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
-    }
+    use crate::engine::{EncodeLists, EncoderFacts, PairLists, PartnerClasses};
 
     let engine = preset("round_robin");
     let document =
@@ -339,7 +326,6 @@ fn a_decision_without_a_lease_over_no_list_names_no_worker() {
         prefill: prefill.lent(),
         decode: decode.lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

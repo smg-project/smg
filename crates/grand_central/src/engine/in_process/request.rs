@@ -392,18 +392,12 @@ pub struct PlaceRequest<'a> {
     /// is asked of its pair's two lists ahead of that decision, the clock
     /// is read ahead of those calls too. A call with none left when a
     /// decision is due makes none: its request is shed under `budget`,
-    /// on no side. So is one whose first decision said the wait for a
-    /// prefill's room ([`Unplaced::PrefillsFull`]), once its rule was
-    /// asked: it does not wait. Where the decision due is the one held
-    /// to the prefills of a rule that takes no decode, the call answers
-    /// the rule's own shed.
-    ///
-    /// [`Unplaced::PrefillsFull`]: super::unplaced::Unplaced::PrefillsFull
+    /// on no side. Where the decision due is the one held to the prefills
+    /// of a rule that takes no decode, the call answers the rule's own shed.
     pub budget_micros: u32,
     /// Whether the request's host asks it again at one [`Self::attempt`]
-    /// with no [`Self::ticket`], as behind a wait of its own for a
-    /// prefill's room: the engine then charges no limit, judges and
-    /// counts the request against no admission, and holds it nowhere.
+    /// with no [`Self::ticket`]. The engine then charges no limit, judges
+    /// and counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
@@ -594,8 +588,8 @@ pub struct PlaceRequest<'a> {
     /// every decision of the call: the request's turn of that list goes
     /// among them. A list of which it refuses no worker takes the turn a
     /// request with no rule takes. Where it takes a worker of each list,
-    /// a first decision that sheds the request or says its wait answers
-    /// the call: it judged the rule's workers alone, and the rule is
+    /// a first decision that sheds the request answers the call. It judged
+    /// the rule's workers alone, and the rule is
     /// asked no second time. Behind a first decision none of whose picks
     /// can be sent to, the rule is asked a second time, of the workers it
     /// took.
@@ -969,7 +963,7 @@ pub(super) type Taken = Option<Box<[u32]>>;
 /// which the rule refused no worker costs it nothing. The rule is asked
 /// of each pick's two workers all the same, and of the kept places again
 /// behind a first decision none of whose picks can be sent to. A first
-/// decision that sheds such a request or says its wait answers the call,
+/// decision that sheds such a request answers the call,
 /// as it does with no cell ([`PlaceRequest::admits`]). Where the kept
 /// places leave no prefill that pairs with a decode, or no decode, the
 /// request's first decision takes no turn of a list, as with no cell.

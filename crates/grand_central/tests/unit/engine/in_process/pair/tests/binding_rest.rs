@@ -60,13 +60,13 @@ fn a_pair_beside_a_binding_that_scores_is_decided_at_rest_as_alone() {
     let [alone, rests, scores] = &hosts;
     for seed in 0..64 {
         let said = [alone, rests].map(|host| {
-            let decision = host.decide(&OPEN, seed, None);
+            let decision = host.decide(seed, None);
             let pick = decision.pick().expect("a pair is picked");
             (format!("{:?}", pick.targets), counts_read())
         });
         assert_eq!(said[0], said[1], "seed {seed}");
         assert_eq!(said[1].1, [0, 0], "seed {seed}: no object is read");
-        let decision = scores.decide(&OPEN, seed, None);
+        let decision = scores.decide(seed, None);
         assert!(decision.pick().is_some(), "seed {seed}");
         assert_eq!(counts_read(), [1, 1], "seed {seed}: its stages score");
     }
@@ -91,7 +91,7 @@ fn a_pair_under_an_encode_side_that_scores_is_decided_at_rest() {
     let [whole, scored] = &hosts;
     for seed in 0..64 {
         let said = [whole, scored].map(|host| {
-            let decision = host.decide(&OPEN, seed, None);
+            let decision = host.decide(seed, None);
             let pick = decision.pick().expect("a pair is picked");
             (format!("{:?}", pick.targets), counts_read())
         });
@@ -128,7 +128,7 @@ pub(super) fn lent_ring() -> InOrder {
 pub(super) fn decision_of(host: &Host, stated: RequestFacts<'_>) -> Decision {
     let unmasked = [[&[][..]; 2]; 2];
     let open = Constraints::default();
-    host.decide_stated(&OPEN, (stated, None), open, [None, None], unmasked)
+    host.decide_stated((stated, None), open, [None, None], unmasked)
 }
 
 /// A pair under the hash ring with no load bound rests its rows: no

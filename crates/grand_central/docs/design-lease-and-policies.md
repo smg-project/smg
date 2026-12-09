@@ -298,8 +298,7 @@ Under the follow of a host's registry a record no table holds leaves with its pl
 ## 7. The ten built-in policies **[built]**
 
 Each classic policy name has a preset in the crate.
-Every preset starts with the filters `healthy`, `not-overloaded` and `not-tried`.
-In a pair, the prefill side adds `has-capacity` and the decode side adds `has-room`.
+Every preset uses the filters `healthy`, `has-capacity` and `not-tried`.
 
 | Policy | Scorers | Picker | What it remembers between decisions |
 |---|---|---|---|

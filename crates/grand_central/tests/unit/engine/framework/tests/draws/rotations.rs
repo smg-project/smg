@@ -148,21 +148,25 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     // keeps them all. A request with no session value is refused at its
     // draw there, which asks every filter of the row it lands on, and
     // falls to the survivors' rotation. A new session falls to it too.
-    let roomless = || Profile {
-        filters: vec![Box::new(Healthy), Box::new(HasRoom)],
+    let untried = || Profile {
+        filters: vec![Box::new(Healthy), Box::new(NotTried)],
         ..round_robin_profile()
     };
-    assert!(draws_first(&roomless()));
-    let engine = session_engine_of(roomless(), SESSIONS);
+    assert!(draws_first(&untried()));
+    let engine = session_engine_of(untried(), SESSIONS);
     let pool = pool_of(DRAW_FROM as u32, |_| false);
+    let excluded: Vec<_> = pool.iter().map(|row| row.id).collect();
+    let cx = Constraints {
+        excluded: &excluded,
+        ..Constraints::default()
+    };
     let mut scratch = Scratch::new();
     let mut turn = |key: Option<u64>| {
         let mut facts = request(0);
         if let Some(key) = key {
             facts.session_key = Identity::hashed(key);
         }
-        let (shared, cx) = (PoolFacts::default(), Constraints::default());
-        let decision = engine.decide(&facts, &shared, &pool, &cx, &mut scratch);
+        let decision = engine.decide(&facts, &PoolFacts::default(), &pool, &cx, &mut scratch);
         positions(&decision)[0] as usize
     };
     let first = turn(None);
@@ -182,14 +186,14 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
         filters: vec![Box::new(Hosted(Box::new(Healthy)))],
         ..round_robin_profile()
     };
-    let hosted_roomless = || Profile {
+    let hosted_untried = || Profile {
         filters: vec![
             Box::new(Hosted(Box::new(Healthy))),
-            Box::new(Hosted(Box::new(HasRoom))),
+            Box::new(Hosted(Box::new(NotTried))),
         ],
         ..round_robin_profile()
     };
-    assert!(draws_first(&hosted()) && draws_first(&hosted_roomless()));
+    assert!(draws_first(&hosted()) && draws_first(&hosted_untried()));
     // A host's filter whose answer moves between two asks of one row, as
     // a filter that reads what another decision moves can: it refuses
     // `row` the first time it is asked of it, and keeps it after.
@@ -255,14 +259,19 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             stalled: &every,
             ..Constraints::default()
         };
+        let ids: Vec<_> = full.iter().map(|row| row.id).collect();
+        let excluded = Constraints {
+            excluded: &ids,
+            ..free
+        };
         // A profile, its pool and what the host holds the request to.
         type State<'a> = (fn() -> Profile, &'a [Candidate], &'a Constraints<'a>);
         let refused: [State<'_>; 6] = [
             (round_robin_profile, &ailing, &free),
             (hosted, &ailing, &free),
             (round_robin_profile, &full, &vetoed),
-            (roomless, &full, &free),
-            (hosted_roomless, &full, &free),
+            (untried, &full, &excluded),
+            (hosted_untried, &full, &excluded),
             (round_robin_profile, &full, &doubted),
         ];
         for (state, (profile, pool, cx)) in refused.into_iter().enumerate() {

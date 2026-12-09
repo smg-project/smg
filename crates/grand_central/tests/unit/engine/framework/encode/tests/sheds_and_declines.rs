@@ -27,7 +27,7 @@ fn encode_profile(engine: &Engine) -> Option<u16> {
 fn an_encode_decision_says_the_list_it_sheds_over() {
     let mut shedding = engine();
     shedding.shed_when_all_vetoed(0);
-    let saturated = (ShedReason::Saturated, "not-overloaded");
+    let saturated = (ShedReason::Saturated, "has-capacity");
     let mut scratch = Scratch::new();
     // The one encoder is over its thresholds.
     let mut bed = Bed::new();
@@ -157,7 +157,7 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
 fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds() {
     let mut shedding = engine();
     shedding.shed_when_all_vetoed(0);
-    let saturated = (ShedReason::Saturated, "not-overloaded");
+    let saturated = (ShedReason::Saturated, "has-capacity");
     let missing = (ShedReason::NoEndpoints, "encoders");
     // Every encoder that takes the request is over its thresholds.
     let mut bed = Bed::new();

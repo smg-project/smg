@@ -221,7 +221,7 @@ fn a_profile_that_leaves_out_a_test_of_health_is_asked_its_decision() {
         let profile = document.profiles.get_mut("power_of_two");
         profile.expect("the preset's profile").pick = pick.into();
         assert_eq!(first_under(&engine_of(&document)), first, "{pick}");
-        for left_out in ["healthy", "not-overloaded"] {
+        for left_out in ["healthy", "has-capacity"] {
             let mut unfiltered = document.clone();
             let profile = unfiltered.profiles.get_mut("power_of_two");
             let filters = &mut profile.expect("the preset's profile").filter;
@@ -422,7 +422,7 @@ async fn the_place_drawn_is_the_bare_decisions_first_target_at_one_seed() {
     assert!(placed.len() > 2 && emptied.is_empty(), "{placed:?}");
     // Under a binding that sheds there, the veto's lists are refused too.
     let emptied = held_to_its_decision(shedding, &lists);
-    assert_eq!(emptied, ["healthy", "not-overloaded"]);
+    assert_eq!(emptied, ["has-capacity", "healthy"]);
     task.abort();
     task_too.abort();
 }

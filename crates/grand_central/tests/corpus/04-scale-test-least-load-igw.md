@@ -15,19 +15,19 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   encode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
   prefill:
-    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, has-room, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   least_load:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:

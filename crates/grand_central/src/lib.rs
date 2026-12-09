@@ -256,13 +256,7 @@ pub use self::document as spec;
 ///   and of the stream of the seed under each holder's number or row, one
 ///   value each, for the order one depth's holders are asked in;
 /// - the seed under the canary's mask: whether a binding's canary decides
-///   a request that carries no session key;
-/// - the seed under the refused draw's mask: the seed a pair's whole pass
-///   decides under behind a draw of the pair that its host's admission
-///   refused, whose stages derive their streams from it as above. The
-///   refused draw read the seed's own stream, and that whole pass reads
-///   none of its values again. Its trace keeps the request's seed, from
-///   which the whole decision replays.
+///   a request that carries no session key.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw(u64);
 

@@ -1,33 +1,19 @@
-//! How a pair is picked: the partners the classes name, a prefill's
-//! capacity and a decode's room, the places and the demands each side is
-//! held to, the ring and the reports a side reads, the ranks a retry
-//! leaves, the places the all-vetoed and the lifted rule keep to, and
-//! what a pair that cannot be picked is shed under. Beside a pair's
-//! first decision, cases here read a later call behind it, a filter's
-//! name, the stamp a list's records carry, and how a side is judged by
-//! its part of a demand.
+//! How a pair is picked among its partners and under each side's places,
+//! demands, ring, reports and vetoes. The cases also cover a later decode
+//! call, the class each record carries and the stage that names a shed.
 
 use super::*;
 
 #[test]
-fn the_capacity_filters_name_is_the_one_a_full_list_is_read_by() {
-    assert_eq!(HasCapacity.name(), HAS_CAPACITY);
-}
-
-#[test]
-fn a_stamp_writes_each_records_class_and_its_sides_admission_bit() {
+fn a_stamp_writes_each_records_class() {
     let (mut prefills, mut decodes) = lists(3, 2);
     let classes = PartnerClasses::number(2, [&[0u32][..], &[1][..]]);
-    let gates = Gates(|at| at != 1, |at| at == 1);
-    stamp(&mut prefills, &mut decodes, &classes, &gates);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let class = |rows: &[Candidate]| rows.iter().map(|row| row.pair_class).collect::<Vec<_>>();
     // The third prefill stands past the classes: it pairs with nobody.
     assert_eq!(class(&prefills), [1, 2, 0]);
     assert_eq!(class(&decodes), [1, 2]);
-    let capacity: Vec<bool> = prefills.iter().map(|row| row.has_capacity).collect();
-    assert_eq!(capacity, [true, false, true]);
-    let room: Vec<bool> = decodes.iter().map(|row| row.has_room).collect();
-    assert_eq!(room, [false, true]);
 }
 
 /// Two groups that never pair: whichever prefill the rotation lands
@@ -37,7 +23,8 @@ fn a_pair_is_decided_among_the_partners_the_classes_name() {
     let (spec, _) = hearing();
     let (mut prefills, mut decodes) = lists(2, 4);
     let classes = PartnerClasses::number(4, [&[0u32, 1][..], &[2, 3][..]]);
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let mut seen = [false; 2];
     for seed in 0..16 {
         let facts = RequestFacts { seed, ..facts() };
@@ -50,71 +37,13 @@ fn a_pair_is_decided_among_the_partners_the_classes_name() {
     assert_eq!(seen, [true; 2], "the rotation reaches both prefills");
 }
 
-/// The capacity bit is the host's own read: a full prefill takes no
-/// request while another has room, and a list of full prefills is not
-/// a refusal but a request that waits.
-#[test]
-fn a_full_prefill_is_passed_over_and_a_list_of_full_prefills_reads_as_full() {
-    let (spec, _) = hearing();
-    let (mut prefills, mut decodes) = lists(2, 1);
-    let classes = every(2, 1);
-    stamp(
-        &mut prefills,
-        &mut decodes,
-        &classes,
-        &Gates(|at| at == 1, |_| true),
-    );
-    for seed in 0..4 {
-        let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_over(&spec, &facts, &prefills, &decodes, &classes);
-        assert_eq!(picked(&decision), (2, 101));
-        assert!(!prefills_full(&decision));
-    }
-    stamp(
-        &mut prefills,
-        &mut decodes,
-        &classes,
-        &Gates(|_| false, |_| true),
-    );
-    let decision = decide_over(&spec, &facts(), &prefills, &decodes, &classes);
-    assert!(prefills_full(&decision), "{decision:?}");
-}
-
-/// The room bit is soft: a decode with no room is passed over while
-/// another has one, and where none has the list stands and the
-/// dispatch waits at its pick's gate.
-#[test]
-fn a_decode_with_no_room_is_passed_over_and_stands_where_none_has_one() {
-    let (spec, _) = hearing();
-    let (mut prefills, mut decodes) = lists(1, 2);
-    let classes = every(1, 2);
-    stamp(
-        &mut prefills,
-        &mut decodes,
-        &classes,
-        &Gates(|_| true, |at| at == 1),
-    );
-    for seed in 0..4 {
-        let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_over(&spec, &facts, &prefills, &decodes, &classes);
-        assert_eq!(picked(&decision), (1, 102));
-    }
-    stamp(
-        &mut prefills,
-        &mut decodes,
-        &classes,
-        &Gates(|_| true, |_| false),
-    );
-    let none_has = decide_over(&spec, &facts(), &prefills, &decodes, &classes);
-    assert_eq!(picked(&none_has).0, 1, "the list stands: {none_has:?}");
-}
-
 #[test]
 fn a_request_that_states_what_a_pair_is_not_narrowed_by_is_shed_under_that_stage() {
     let (spec, _) = hearing();
     let (mut prefills, mut decodes) = lists(1, 1);
     let classes = every(1, 1);
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let shed_under = |cx: &Constraints<'_>| {
         let decision = decide_stated(
             spec.engine(),
@@ -198,7 +127,8 @@ fn one_side_alone_is_no_pair() {
     for (prefills, decodes, side) in sides {
         let classes = every(prefills as usize, decodes as u32);
         let (mut prefills, mut decodes) = lists(prefills, decodes);
-        stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+        stamp(&mut prefills, classes.prefills());
+        stamp(&mut decodes, classes.decodes());
         let decision = decide_over(&spec, &facts(), &prefills, &decodes, &classes);
         // A pair's first decision over no candidate is emptied by no
         // stage.
@@ -206,29 +136,21 @@ fn one_side_alone_is_no_pair() {
             panic!("not shed: {decision:?}");
         };
         assert_eq!((shed.emptied_by, shed.side), ("none", Some(side)));
-        assert!(!prefills_full(&decision));
     }
 }
 
 /// A decision names each worker by its place in the list its host
-/// handed and by its id, and reads the workers and the host's admission
-/// as they stand at the call.
+/// handed and reads the workers as they stand at the call.
 #[test]
 fn a_pair_is_decided_over_the_hosts_two_lists_as_they_stand_at_the_call() {
     let host = Host::of(2, 3);
     let mut seen = [false; 2];
     for seed in 0..16 {
-        seen[host.picked(&host.decide(&OPEN, seed, None)).0] = true;
+        seen[host.picked(&host.decide(seed, None)).0] = true;
     }
     assert_eq!(seen, [true; 2], "the rotation reaches both prefills");
-    // A prefill that stopped being ready and a decode with no room: the
-    // next decision reads both where the host keeps them.
     host.prefills[0].set_status(WorkerStatus::NotReady);
-    let one_room = Gates(|_| true, |at| at == 2);
-    assert_eq!(host.picked(&host.decide(&one_room, 1, None)), (1, 2));
-    // The one prefill left is at its limit: the request waits.
-    let full = Gates(|_| false, |_| true);
-    assert!(prefills_full(&host.decide(&full, 1, None)));
+    assert_eq!(host.picked(&host.decide(1, None)), (1, 0));
 }
 
 /// A pair its host holds to places is decided over the pools' own lists,
@@ -245,40 +167,33 @@ fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
         let mut seen = ([false; 3], [false; 4]);
         for seed in 0..64 {
             let both = [Some(&[1][..]), Some(&[0, 3][..])];
-            let picked =
-                host.picked(&host.decide_among(&OPEN, seed, None, Constraints::default(), both));
+            let picked = host.picked(&host.decide_among(seed, None, Constraints::default(), both));
             seen.0[picked.0] = true;
             seen.1[picked.1] = true;
         }
         assert_eq!(seen, ([false, true, false], [true, false, false, true]));
         for seed in 0..32 {
             let prefills = [Some(&[0, 2][..]), None];
-            let picked = host.picked(&host.decide_among(
-                &OPEN,
-                seed,
-                None,
-                Constraints::default(),
-                prefills,
-            ));
+            let picked =
+                host.picked(&host.decide_among(seed, None, Constraints::default(), prefills));
             assert_ne!(picked.0, 1, "seed {seed}");
             let decodes = [None, Some(&[2][..])];
             let picked =
-                host.picked(&host.decide_among(&OPEN, seed, None, Constraints::default(), decodes));
+                host.picked(&host.decide_among(seed, None, Constraints::default(), decodes));
             assert_eq!(picked.1, 2, "seed {seed}");
         }
         // No decode kept: no pair is picked, whatever is ready.
         let none = [None, Some(&[][..])];
         assert!(host
-            .decide_among(&OPEN, 1, None, Constraints::default(), none)
+            .decide_among(1, None, Constraints::default(), none)
             .pick()
             .is_none());
         // The decode asked again behind a sent prefill.
-        let (sent, _) = host.picked(&host.decide(&OPEN, 3, None));
+        let (sent, _) = host.picked(&host.decide(3, None));
         let held = prefill_alone(worker_id(host.prefills[sent].as_ref()));
         for seed in 0..16 {
             let decodes = [None, Some(&[1][..])];
-            let again =
-                host.decide_among(&OPEN, seed, Some(&held), Constraints::default(), decodes);
+            let again = host.decide_among(seed, Some(&held), Constraints::default(), decodes);
             assert_eq!(host.picked(&again), (sent, 1), "seed {seed}");
         }
     }
@@ -303,7 +218,8 @@ fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
     let free = Constraints::default();
     let decide = |seed: u64, first_ready: bool, places: [Option<&[u32]>; 2]| {
         let (mut prefills, mut decodes) = lists(2, 2);
-        stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+        stamp(&mut prefills, classes.prefills());
+        stamp(&mut decodes, classes.decodes());
         decodes[0].health.healthy = first_ready;
         let facts = RequestFacts { seed, ..facts() };
         decide_stated(
@@ -351,7 +267,7 @@ fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_noth
     let mut decodes = [false; 4];
     for seed in 0..64 {
         let prefill = [Some(&[1][..]), None];
-        let picked = host.picked(&host.decide_among(&OPEN, seed, None, free(), prefill));
+        let picked = host.picked(&host.decide_among(seed, None, free(), prefill));
         assert_eq!(picked.0, 1, "seed {seed}");
         decodes[picked.1] = true;
     }
@@ -359,7 +275,7 @@ fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_noth
     let mut prefills = [false; 3];
     for seed in 0..64 {
         let decode = [None, Some(&[3][..])];
-        let picked = host.picked(&host.decide_among(&OPEN, seed, None, free(), decode));
+        let picked = host.picked(&host.decide_among(seed, None, free(), decode));
         assert_eq!(picked.1, 3, "seed {seed}");
         prefills[picked.0] = true;
     }
@@ -371,20 +287,20 @@ fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_noth
             ..Constraints::default()
         };
         let among = [None, Some(&[0, 3][..])];
-        let picked = host.picked(&host.decide_among(&OPEN, seed, None, excluding, among));
+        let picked = host.picked(&host.decide_among(seed, None, excluding, among));
         assert_eq!(picked.1, 3, "seed {seed}");
     }
     let none = [Some(&[][..]), None];
-    let unheld = host.decide_among(&OPEN, 1, None, free(), none);
+    let unheld = host.decide_among(1, None, free(), none);
     assert_eq!(shed_for(&unheld), (ShedReason::NoEndpoints, "none"));
     let held = prefill_alone(worker_id(host.prefills[2].as_ref()));
     for seed in 0..16 {
         let other = [Some(&[0][..]), Some(&[1][..])];
-        let again = host.decide_among(&OPEN, seed, Some(&held), free(), other);
+        let again = host.decide_among(seed, Some(&held), free(), other);
         assert_eq!(host.picked(&again), (2, 1), "seed {seed}");
     }
     let none = [None, Some(&[][..])];
-    let again = host.decide_among(&OPEN, 1, Some(&held), free(), none);
+    let again = host.decide_among(1, Some(&held), free(), none);
     assert_eq!(shed_for(&again), (ShedReason::NoEndpoints, "partners"));
 }
 
@@ -435,7 +351,7 @@ fn a_pairs_demand_is_judged_among_the_places_its_host_states() {
     });
     let held = places_named(&host, pixels, [Some(&[0, 1]), Some(&[1, 2])]);
     assert_eq!(held, (BTreeSet::from([1]), BTreeSet::from([1, 2])));
-    let blind = host.decide_among(&OPEN, 0, None, pixels, [None, Some(&[0])]);
+    let blind = host.decide_among(0, None, pixels, [None, Some(&[0])]);
     assert_eq!(shed_of(&blind), (ShedReason::NoEndpoints, "vision"));
 }
 
@@ -460,7 +376,7 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
             vision: sees,
             ..FixedFacts::default()
         });
-        let decision = host.decide_among(&OPEN, 0, None, stated, [None, None]);
+        let decision = host.decide_among(0, None, stated, [None, None]);
         assert_eq!(shed_of(&decision), declined, "takes images: {sees}");
     }
 }
@@ -498,13 +414,13 @@ fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
         let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
         for (demands, stated) in [(pixels, "a demand"), (Demands::default(), "no demand")] {
             let cx = numbered(demands);
-            let first = host.decide_among(&OPEN, 0, None, cx, [None, None]);
+            let first = host.decide_among(0, None, cx, [None, None]);
             assert_eq!(
                 (shed_of(&first), side_of(&first)),
                 declined,
                 "{fleet}, {stated}"
             );
-            let again = host.decide_among(&OPEN, 0, Some(&held), cx, [None, None]);
+            let again = host.decide_among(0, Some(&held), cx, [None, None]);
             assert_eq!(
                 (shed_of(&again), side_of(&again)),
                 declined,
@@ -542,7 +458,6 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &classes,
-            admission: &OPEN,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -916,7 +831,8 @@ fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     let (mut prefills, mut decodes) = lists(6, 6);
     let own: Vec<[u32; 1]> = (0..6).map(|at| [at]).collect();
     let classes = PartnerClasses::number(6, own.iter().map(|one| one.as_slice()));
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let free = Constraints::default();
     for seed in 0..24 {
         let facts = RequestFacts { seed, ..facts() };
@@ -946,7 +862,8 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
     let (spec, _) = hearing();
     let (mut prefills, mut decodes) = lists(3, 2);
     let classes = every(3, 2);
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     prefills[0].health.healthy = false;
     for decode in &mut decodes {
         decode.health.overloaded = true;
@@ -1006,7 +923,8 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     // decode list held to its second place.
     let decide = |spec: &AppliedSpec, health: &dyn Fn(&mut [Candidate])| {
         let (mut prefills, mut decodes) = lists(2, 2);
-        stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+        stamp(&mut prefills, classes.prefills());
+        stamp(&mut decodes, classes.decodes());
         health(&mut decodes);
         decide_stated(
             spec.engine(),
@@ -1031,7 +949,7 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
         assert_eq!(steered.trace().lifted, LiftedVeto::Overload);
         assert_eq!(
             shed_of(decide(&sheds, &over)),
-            (ShedReason::Saturated, "not-overloaded"),
+            (ShedReason::Saturated, "has-capacity"),
             "first over {first_over}"
         );
     }
@@ -1079,7 +997,8 @@ fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     let (mut prefills, mut decodes) = lists(6, 6);
     let own: Vec<[u32; 1]> = (0..6).map(|at| [at]).collect();
     let classes = PartnerClasses::number(6, own.iter().map(|one| one.as_slice()));
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     for decode in &mut decodes {
         decode.health.overloaded = true;
     }
@@ -1249,7 +1168,7 @@ fn places_named(
     places: [Option<&[u32]>; 2],
 ) -> (BTreeSet<usize>, BTreeSet<usize>) {
     let picks = (0..12).map(|seed| {
-        let decision = host.decide_among(&OPEN, seed, None, cx, places);
+        let decision = host.decide_among(seed, None, cx, places);
         host.picked(&decision)
     });
     picks.unzip()
@@ -1292,7 +1211,7 @@ fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_wa
         input_window: 8_000,
         ..Demands::default()
     });
-    let decision = host.decide_among(&OPEN, 0, None, prompt, [None, None]);
+    let decision = host.decide_among(0, None, prompt, [None, None]);
     let narrow = (ShedReason::NoEndpoints, "context-window");
     assert_eq!(shed_of(&decision), narrow);
 }
@@ -1360,7 +1279,7 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
         let lists = [start.to_vec(), start.to_vec()];
         BUFFERS.with_borrow_mut(|buffers| buffers.meeting = lists);
         let (cx, vetoes) = (demanding(demands), [vetoes, [&[][..]; 2]]);
-        let decision = host.decide_vetoed(&OPEN, (seed, None), cx, [places, None], vetoes);
+        let decision = host.decide_vetoed((seed, None), cx, [places, None], vetoes);
         let written = BUFFERS.with_borrow(|buffers| {
             let [prefills, decodes] = &buffers.meeting;
             [prefills.as_slice() != start, decodes.as_slice() != start]
@@ -1774,7 +1693,7 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
                 references,
                 ..Demands::default()
             });
-            let decision = host.decide_among(&OPEN, 0, None, cx, [None, None]);
+            let decision = host.decide_among(0, None, cx, [None, None]);
             let told = format!("{hosts:?}, {references:?}");
             // The first side whose worker has the other pipeline.
             let Some(unmet) = hosts.iter().position(|&has| has != wanted) else {
@@ -1811,7 +1730,7 @@ fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
         ..FixedFacts::default()
     });
     let shed_under = |demands: Demands| {
-        let decision = host.decide_among(&OPEN, 0, None, demanding(demands), [None, None]);
+        let decision = host.decide_among(0, None, demanding(demands), [None, None]);
         (shed_of(&decision), side_of(&decision))
     };
     let pixels = Demands {
@@ -1851,7 +1770,7 @@ fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
         .clone_from(&stock.bindings[0].sessions);
     let host = host_of(document, 4, 4);
     let drawn = |seeds: std::ops::Range<u64>| {
-        let prefill = |seed| host.picked(&host.decide(&OPEN, seed, None)).0;
+        let prefill = |seed| host.picked(&host.decide(seed, None)).0;
         let mut prefills: Vec<usize> = seeds.map(prefill).collect();
         prefills.sort_unstable();
         prefills.dedup();

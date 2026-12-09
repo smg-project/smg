@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use smg_grand_central::document::PolicySpec;
 
-/// The specs the validator takes, each beside its digest. The first six
+/// The specs the validator takes, each beside its digest. The first four
 /// digests were taken on the build before a spec listed `admissions`: a
 /// spec that names no admission keeps its digest, and so does one that
 /// writes the block v1 reserved on a binding.
@@ -32,17 +32,17 @@ const DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "pair-and-single.yaml",
-        "sha256:a812d06756f667c678a0f5431c054d9a61eb42cf4abc20a65bfb6a95230e02c4",
+        "sha256:9c143a681269f483d3d3e5154789aed9a3248ae3668a09d1a3938da247ed09b6",
     ),
     (
         "single-and-overload.yaml",
-        "sha256:1f1e532687a3e429a295a48c620043d1acc7fe7555e887530a673a94cb6fcfb3",
+        "sha256:a9e3f536b2d6b683b8c0c79b6922668222661c3b9a27ae9033790e40c82e7a99",
     ),
     // One model's pair binding and its single binding, beside two
     // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:ae28e422b157e8a4d075f39e6779129756e6664421ddded3226f670580bfdd20",
+        "sha256:8933522e5389ac51b851434dca3b3582da857f7e2bd72b22cd744cf9be0bb9c7",
     ),
 ];
 

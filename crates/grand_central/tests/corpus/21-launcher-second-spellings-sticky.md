@@ -21,7 +21,7 @@ index:
   "*": { sweep_s: 90 }
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8, miss_share: 0.4 }
       - prefix-affinity:

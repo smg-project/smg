@@ -14,7 +14,7 @@ use std::{cell::Cell, sync::Arc, time::Instant};
 use smg_worker::identity::basic::Worker;
 
 use super::super::{
-    pair::{PairAdmission, PairLists},
+    pair::PairLists,
     single::tests::{pool, request, Asks},
     InProcess,
 };
@@ -90,21 +90,6 @@ fn both(engine: &InProcess, maker: &impl LendsLists, now: Instant) -> (Answer, A
     (bare, theirs)
 }
 
-/// A host with room everywhere: every prefill has capacity and every
-/// decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A request stated ahead with the lists its host hands for it, and how
 /// many times the engine made it. It states no plain request.
 struct Hands<'a> {
@@ -173,7 +158,6 @@ impl Paired {
                 prefill: prefill.lent(),
                 decode: decode.lent(),
                 classes: &self.classes,
-                admission: &Open,
                 prefill_places: None,
                 decode_places: None,
                 prefill_stalled: &[],

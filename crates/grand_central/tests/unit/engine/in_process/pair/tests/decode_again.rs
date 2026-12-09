@@ -5,10 +5,8 @@
 
 use super::*;
 
-/// The second ask runs over the records of its own instant: the held
-/// prefill's partners, with the room each has then. Its pick names the
-/// held prefill, and its issue is told dated at the call under the
-/// lease's own id.
+/// The second ask runs over the held prefill's partners. Its pick names
+/// the held prefill, and the decode's issue keeps the lease's id.
 #[test]
 fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     let pair = decided(2);
@@ -16,15 +14,10 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     let issued = issue(pair.spec.engine(), &facts, &pair.decision, LeaseId(9), true);
     let (lease, session) = issued.expect("a pair's lease");
     pair.words();
-    // At the call the first decode has no room and the second has one.
     let (mut prefills, mut decodes) = lists(1, 2);
     let classes = every(1, 2);
-    stamp(
-        &mut prefills,
-        &mut decodes,
-        &classes,
-        &Gates(|_| true, |at| at == 1),
-    );
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let again = decode_stated(
         pair.spec.engine(),
         &facts,
@@ -34,13 +27,13 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &prefill_alone(WorkerId(1)),
         &mut Scratch::default(),
     );
-    assert_eq!(picked(&again), (1, 102));
+    assert_eq!(picked(&again), (1, 101));
     let engine = pair.spec.engine();
     let decode = issue_decode(engine, engine, &facts, &again, &lease, 9_500);
     let decode = decode.expect("the decode side's lease");
     assert_eq!(
         (decode.id, decode.side, decode.booked, decode.session),
-        (LeaseId(9), Side::Decode, WorkerId(102), session)
+        (LeaseId(9), Side::Decode, WorkerId(101), session)
     );
     assert_eq!(
         decode.issued_micros, 7_000,
@@ -48,7 +41,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     );
     assert_eq!(
         pair.words(),
-        [("issued", Side::Decode, 102, 0, session, 9_500, 1)]
+        [("issued", Side::Decode, 101, 0, session, 9_500, 1)]
     );
 }
 
@@ -57,7 +50,8 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     let pair = decided(1);
     let (mut prefills, mut decodes) = lists(1, 1);
     let classes = every(1, 1);
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let again = decode_stated(
         pair.spec.engine(),
         &facts(),
@@ -90,7 +84,8 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let (mut prefills, mut decodes) = lists(2, 2);
     let own: Vec<[u32; 1]> = (0..2).map(|at| [at]).collect();
     let classes = PartnerClasses::number(2, own.iter().map(|one| one.as_slice()));
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let free = Constraints::default();
     let again = |seed: u64, places: &[u32]| {
         let facts = RequestFacts { seed, ..facts() };
@@ -125,16 +120,16 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
 fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
     let host = Host::under(presets("round_robin"), 1, 3);
     for seed in 0..12 {
-        let held = first_target(&host.decide(&OPEN, seed, None));
+        let held = first_target(&host.decide(seed, None));
         let named = held.pair.expect("a decode").decode_position;
         let other = (named + 1) % 3;
         // A host states its places ascending.
         let (with, without) = ([named.min(other), named.max(other)], [other]);
         let among = [None, Some(&with[..])];
-        let again = host.decide_among(&OPEN, seed, Some(&held), Constraints::default(), among);
+        let again = host.decide_among(seed, Some(&held), Constraints::default(), among);
         assert_eq!(host.picked(&again).1, named as usize, "seed {seed}");
         let outside = [None, Some(&without[..])];
-        let again = host.decide_among(&OPEN, seed, Some(&held), Constraints::default(), outside);
+        let again = host.decide_among(seed, Some(&held), Constraints::default(), outside);
         assert_eq!(host.picked(&again).1, other as usize, "seed {seed}");
     }
 }
@@ -144,14 +139,14 @@ fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
 #[test]
 fn the_decode_asked_again_reads_the_hosts_lists_of_its_own_instant() {
     let host = Host::of(2, 2);
-    let (sent, chosen) = host.picked(&host.decide(&OPEN, 3, None));
+    let (sent, chosen) = host.picked(&host.decide(3, None));
     let held = worker_id(host.prefills[sent].as_ref());
     // The decode the first pick named stops being ready behind it.
     host.decodes[chosen].set_status(WorkerStatus::NotReady);
-    let again = host.decide(&OPEN, 4, Some(held));
+    let again = host.decide(4, Some(held));
     assert_eq!(host.picked(&again), (sent, 1 - chosen));
     // A prefill no list holds any more sheds the call.
-    match host.decide(&OPEN, 5, Some(WorkerId(held.0 ^ 1))) {
+    match host.decide(5, Some(WorkerId(held.0 ^ 1))) {
         Decision::Shed(shed) => assert_eq!(shed.emptied_by, "prefill-gone"),
         other => panic!("not shed: {other:?}"),
     }
@@ -172,35 +167,17 @@ fn the_decode_asked_again_by_a_target_alone_finds_a_prefill_registered_again() {
     let again = worker(first.prefills[0].url().to_owned(), WorkerType::Prefill);
     assert!(!Arc::ptr_eq(&again, &first.prefills[0]));
     let host = Host::over(hearing(), [again].into(), Arc::clone(&first.decodes));
-    let picked = host.decide(&OPEN, 4, Some(held));
+    let picked = host.decide(4, Some(held));
     assert_eq!(host.picked(&picked).0, 0);
 }
 
-/// The decode asked again reads one prefill, the held one: its host's
-/// prefill limit is asked of that prefill's place alone.
+/// The decode call writes just the prefill it was handed.
 #[test]
-fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
-    /// A host with no limit that keeps the places its prefill limit
-    /// was asked of.
-    #[derive(Debug, Default)]
-    struct Asked(RefCell<Vec<usize>>);
-
-    impl PairAdmission for Asked {
-        fn has_capacity(&self, prefill: usize) -> bool {
-            self.0.borrow_mut().push(prefill);
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
-    }
-
-    let (host, asked) = (Host::of(3, 2), Asked::default());
+fn the_decode_asked_again_reads_its_held_prefill_alone() {
+    let host = Host::of(3, 2);
     let held = worker_id(host.prefills[1].as_ref());
-    let again = host.decide(&asked, 4, Some(held));
+    let again = host.decide(4, Some(held));
     assert_eq!(host.picked(&again).0, 1);
-    assert_eq!(asked.0.take(), [1]);
     // The thread's buffer holds the one prefill record written.
     let written = BUFFERS.with(|buffers| buffers.borrow().rows[0].rows().len());
     assert_eq!(written, 1);
@@ -218,7 +195,7 @@ fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
 /// that left its list.
 #[test]
 fn a_decode_asked_again_over_no_decode_is_not_shed_as_a_prefill_that_left() {
-    let shed_under = |host: &Host, held: &Target| match host.decide_held(&OPEN, 4, Some(held)) {
+    let shed_under = |host: &Host, held: &Target| match host.decide_held(4, Some(held)) {
         Decision::Shed(shed) => (shed.reason, shed.emptied_by, shed.side),
         other => panic!("not shed: {other:?}"),
     };
@@ -226,7 +203,7 @@ fn a_decode_asked_again_over_no_decode_is_not_shed_as_a_prefill_that_left() {
     let held = worker_id(host.prefills[0].as_ref());
     let no_partner = (ShedReason::NoEndpoints, "partners", Some(PairSide::Decode));
     assert_eq!(shed_under(&host, &prefill_alone(held)), no_partner);
-    let first = first_target(&Host::of(1, 1).decide(&OPEN, 3, None));
+    let first = first_target(&Host::of(1, 1).decide(3, None));
     assert_eq!((first.id, first.pair.is_some()), (held, true));
     assert_eq!(shed_under(&host, &first), no_partner);
     let gone = (
@@ -257,7 +234,8 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
     let shed_under = |prefills: u8, decodes: u8| {
         let classes = every(usize::from(prefills), u32::from(decodes));
         let (mut prefills, mut decodes) = lists(u64::from(prefills), u64::from(decodes));
-        stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+        stamp(&mut prefills, classes.prefills());
+        stamp(&mut decodes, classes.decodes());
         let again = decode_stated(
             pair.spec.engine(),
             &facts(),
@@ -296,17 +274,17 @@ fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
     });
     let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
     for seed in 0..6 {
-        let again = host.decide_among(&OPEN, seed, Some(&held), pixels, [None, None]);
+        let again = host.decide_among(seed, Some(&held), pixels, [None, None]);
         assert_eq!(host.picked(&again), (0, 1));
     }
     // The pair's first decision judges its prefills.
-    let first = host.decide_among(&OPEN, 0, None, pixels, [None, None]);
+    let first = host.decide_among(0, None, pixels, [None, None]);
     assert_eq!(shed_of(&first), (ShedReason::NoEndpoints, "vision"));
     assert_eq!(side_of(&first), Some(PairSide::Prefill));
     // No decode takes images.
     let blind = stating(1, 2, |_, _| FixedFacts::default());
     let held = prefill_alone(worker_id(blind.prefills[0].as_ref()));
-    let again = blind.decide_among(&OPEN, 0, Some(&held), pixels, [None, None]);
+    let again = blind.decide_among(0, Some(&held), pixels, [None, None]);
     assert_eq!(shed_of(&again), (ShedReason::NoEndpoints, "vision"));
     assert_eq!(
         side_of(&again),
@@ -326,21 +304,21 @@ fn the_decode_asked_again_keeps_its_first_decode_under_round_robin() {
     let host = Host::under(presets("round_robin"), 1, 2);
     let mut sent = [0; 2];
     for seed in 0..8 {
-        let held = first_target(&host.decide(&OPEN, seed, None));
+        let held = first_target(&host.decide(seed, None));
         let named = held.pair.expect("a decode").decode_position as usize;
-        let again = host.decide_held(&OPEN, seed, Some(&held));
+        let again = host.decide_held(seed, Some(&held));
         assert_eq!(host.picked(&again).1, named, "seed {seed}");
         sent[named] += 1;
     }
     assert_eq!(sent, [4; 2]);
-    let held = first_target(&host.decide(&OPEN, 8, None));
+    let held = first_target(&host.decide(8, None));
     let named = held.pair.expect("a decode").decode_position as usize;
-    let alone = host.decide(&OPEN, 8, Some(held.id));
+    let alone = host.decide(8, Some(held.id));
     assert_eq!(host.picked(&alone).1, 1 - named, "no decode handed");
-    let held = first_target(&host.decide(&OPEN, 9, None));
+    let held = first_target(&host.decide(9, None));
     let named = held.pair.expect("a decode").decode_position as usize;
     host.decodes[named].set_status(WorkerStatus::NotReady);
-    let again = host.decide_held(&OPEN, 9, Some(&held));
+    let again = host.decide_held(9, Some(&held));
     assert_eq!(host.picked(&again).1, 1 - named);
 }
 
@@ -419,9 +397,9 @@ fn a_ranked_decode_is_kept_by_its_rank() {
     let host = Host::over(presets("round_robin"), Arc::from(vec![prefill]), ranks);
     let mut named_ranks = [0; 2];
     for seed in 0..4 {
-        let held = first_target(&host.decide(&OPEN, seed, None));
+        let held = first_target(&host.decide(seed, None));
         let named = held.pair.expect("a decode");
-        let again = first_target(&host.decide_held(&OPEN, seed, Some(&held)));
+        let again = first_target(&host.decide_held(seed, Some(&held)));
         assert_eq!(again.pair, Some(named), "seed {seed}");
         named_ranks[usize::from(named.decode_dp_rank)] += 1;
     }
@@ -435,10 +413,10 @@ fn a_ranked_decode_is_kept_by_its_rank() {
 fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
     for (decodes, kept) in [(2, false), (1, true)] {
         let host = Host::under(presets("round_robin"), 1, decodes);
-        let held = first_target(&host.decide(&OPEN, 0, None));
+        let held = first_target(&host.decide(0, None));
         let first = held.pair.expect("a decode");
         let excluded = [first.decode_id];
-        let again = host.decide_excluding(&OPEN, 0, Some(&held), &excluded);
+        let again = host.decide_excluding(0, Some(&held), &excluded);
         let named = first.decode_position as usize;
         assert_eq!(host.picked(&again).1 == named, kept, "{decodes}");
     }
@@ -446,17 +424,19 @@ fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
 
 /// `passthrough` takes no turn, so its decode asked again is decided
 /// again, whatever the call is handed. A pair's first decision names
-/// the first decode of the list that has a room. A decode ahead of that
-/// one has its room by the second call, and the answer is that decode.
+/// the first ready decode. Another decode becomes ready ahead of it
+/// before the second call.
 #[test]
 fn the_decode_asked_again_under_passthrough_is_the_lists_first() {
     let host = Host::under(presets("passthrough"), 1, 3);
-    let no_room_ahead = Gates(|_| true, |at| at != 0);
-    let held = first_target(&host.decide(&no_room_ahead, 0, None));
+    assert_eq!(host.picked(&host.decide(0, None)), (0, 0));
+    host.decodes[0].set_status(WorkerStatus::NotReady);
+    let held = first_target(&host.decide(0, None));
     assert_eq!(held.pair.expect("a decode").decode_position, 1);
-    let again = host.decide_held(&OPEN, 0, Some(&held));
+    host.decodes[0].set_status(WorkerStatus::Ready);
+    let again = host.decide_held(0, Some(&held));
     assert_eq!(host.picked(&again).1, 0);
-    let alone = host.decide(&OPEN, 0, Some(held.id));
+    let alone = host.decide(0, Some(held.id));
     assert_eq!(host.picked(&alone).1, 0, "no decode handed");
 }
 
@@ -474,7 +454,8 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
     let pair = decided(2);
     let (mut prefills, mut decodes) = lists(1, 2);
     let classes = every(1, 2);
-    stamp(&mut prefills, &mut decodes, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut decodes, classes.decodes());
     let again = |held: u64, cx: &Constraints<'_>, places: Option<&[u32]>| {
         decode_stated(
             pair.spec.engine(),

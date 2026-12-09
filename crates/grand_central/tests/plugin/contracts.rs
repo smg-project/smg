@@ -85,11 +85,11 @@ fn candidate_record() -> &'static [&'static str] {
     mirrored::candidate()
 }
 
-/// A candidate's affinity facts: a column beside the rows in the crate, five
-/// fields of the candidate's own record on both wires, at the numbers they
-/// were given as fields of the row.
-fn affinity_record() -> &'static [&'static str] {
-    mirrored::affinity_facts()
+/// Both wires carry the affinity column and two booleans on each candidate.
+/// The booleans follow the overlap and prediction fields in wire order.
+fn candidate_wire_only() -> Vec<&'static str> {
+    let (blocks, rest) = mirrored::affinity_facts().split_at(2);
+    [blocks, &["has_capacity", "has_room"], rest].concat()
 }
 
 fn request_record() -> &'static [&'static str] {

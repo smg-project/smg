@@ -24,8 +24,6 @@ pub(super) mod trace_rows;
 mod trees;
 #[path = "pair/rule/turns.rs"]
 pub(super) mod turns;
-#[path = "pair/rule/waits.rs"]
-mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -36,21 +34,6 @@ use smg_worker::{
 };
 
 use super::{super::pair::ask, *};
-
-/// The caller's admission as two tests of a place: the prefills', then the
-/// decodes'.
-#[derive(Debug)]
-struct Gates(fn(usize) -> bool, fn(usize) -> bool);
-
-impl PairAdmission for Gates {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        (self.0)(prefill)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        (self.1)(decode)
-    }
-}
 
 /// What the pickers of a document heard, a list a picker.
 type HeardBy = Arc<Mutex<Vec<Heard>>>;
@@ -163,15 +146,10 @@ impl Lists {
     }
 
     /// The lists as their caller hands them for one request.
-    fn under<'a>(
-        &'a self,
-        classes: &'a PartnerClasses,
-        admission: &'a dyn PairAdmission,
-    ) -> PairLists<'a> {
+    fn under<'a>(&'a self, classes: &'a PartnerClasses) -> PairLists<'a> {
         let [prefill, decode] = &self.published;
         PairLists {
             decode: decode.lent(),
-            admission,
             ..pair_of(prefill, classes)
         }
     }
@@ -230,7 +208,7 @@ fn a_pair_is_placed_on_the_first_target_both_of_whose_workers_can_be_sent_to() {
                 decode.set_status(WorkerStatus::NotReady);
             }
         }
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         let mut placement = engine.place(&request).expect("a placement");
         assert_eq!(lists.places(&placement), (0, down));
@@ -261,7 +239,7 @@ fn a_pair_is_placed_on_the_first_target_both_of_whose_workers_can_be_sent_to() {
     let lists = Lists::of(1, 1);
     let classes = lists.every();
     trip(&lists.prefills[0]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     assert_eq!(engine.place(&request).err(), Some(Unplaced::NoWorkers));
 }
@@ -280,7 +258,7 @@ fn a_pairs_first_decision_is_kept_and_found_by_its_request() {
     let classes = lists.every();
     let request = PlaceRequest {
         request_id: Some("pair-1"),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("a placement");
     let record = engine.explained(b"pair-1").expect("the decision is kept");
@@ -312,7 +290,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     let classes = lists.every();
     let request = PlaceRequest {
         request_id: Some("pair-1"),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let _ = engine.place(&request).expect("a placement");
     let record = engine.explained(b"pair-1").expect("the decision is kept");
@@ -339,7 +317,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     let lists = Lists::of(2, 2);
     let classes = lists.every();
     lists.prefills[0].set_status(WorkerStatus::NotReady);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut call = Call::default();
     let first = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
@@ -422,7 +400,7 @@ fn no_pair_crosses_the_classes_its_caller_states() {
     let lists = Lists::of(2, 2);
     // Prefill 0 pairs with decode 0 alone, and prefill 1 with decode 1.
     let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut taken = [0_u32; 2];
     for _ in 0..8 {
@@ -444,7 +422,7 @@ fn no_pair_crosses_the_classes_its_caller_states() {
 
     let (keeps, _) = paired(false);
     let lists = Lists::of(2, 2);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     lists.decodes[0].set_status(WorkerStatus::NotReady);
     let mut call = Call::default();
@@ -473,7 +451,7 @@ fn a_pair_of_first_partners_is_placed_ahead_of_every_other() {
     // first.
     let both: &[u32] = &[0, 1];
     let classes = PartnerClasses::number_first(2, [(both, &[][..]), (both, &[1][..])]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     for _ in 0..8 {
         let placement = engine.place(&request).expect("a placement");
@@ -490,103 +468,34 @@ fn a_pair_of_first_partners_is_placed_ahead_of_every_other() {
     assert!(taken[0] > 0 && taken[1] > 0, "{taken:?}");
 }
 
-/// Prefills that all stand but for their caller's admission limit, each
-/// beside an open partner, answer the word on which the caller waits for
-/// room, and no refusal: no lease was issued and nothing is said. With one
-/// prefill under its limit the request is placed on it.
-///
-/// The classic router answers the same way where each prefill at its limit
-/// has a partner that can be sent to: "Selection was not run; the request
-/// waits for a slot"
-/// (`model_gateway/src/routers/common/placement.rs:332-334`, `:2532-2545`).
-/// Where a prefill at its limit has none, neither waits for it
-/// ([`a_pairs_shed_is_answered_by_its_name`]).
-#[test]
-fn prefills_all_at_their_limit_answer_the_word_their_caller_waits_on() {
-    let (engine, heard) = paired(false);
-    let lists = Lists::of(2, 2);
-    let classes = lists.every();
-    let full = Gates(|_| false, |_| true);
-    let pair = lists.under(&classes, &full);
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    assert_eq!(engine.place(&request).err(), Some(Unplaced::PrefillsFull));
-    assert!(said(&heard).is_empty(), "a shed issues no lease");
-
-    let second = Gates(|prefill| prefill == 1, |_| true);
-    let pair = lists.under(&classes, &second);
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    let placement = engine.place(&request).expect("a placement");
-    assert_eq!(lists.places(&placement), (1, 0));
-}
-
 /// A pair's decision that sheds is answered its shed by name: the reason,
 /// and the stage that left nobody. Under the stock pair document a pair
 /// none of whose decodes is ready has no worker for the request, by its
 /// `healthy` filter.
-///
-/// The classic router answers such lists that no pair is open
-/// (`model_gateway/src/routers/common/placement.rs:2503-2530` on main
-/// `30f636706`). It asks a prefill's limit of the prefills that still have
-/// a partner to send to, and of no other (`:2479-2502`, `:2532-2545`
-/// there), and so does the pair's decision. One prefill at its limit whose
-/// one partner is not ready has no pair, and no request waits for it. With
-/// two classes, one prefill at its limit beside its ready decode and the
-/// other's decode not ready, the request waits for the full prefill,
-/// whichever of the two it is.
 #[test]
 fn a_pairs_shed_is_answered_by_its_name() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
-    let stock = || hosted(engine_of(&document));
-    let no_worker = |answer: Option<Unplaced>, stage: &str| {
-        let by = |emptied_by: &str| emptied_by == stage;
-        matches!(
-            answer,
-            Some(Unplaced::Shed { reason: ShedReason::NoEndpoints, emptied_by, .. }) if by(emptied_by)
-        )
-    };
-
-    // No decode is ready.
-    let engine = stock();
+    let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
     for decode in lists.decodes.iter() {
         decode.set_status(WorkerStatus::NotReady);
     }
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let answer = engine.place(&request).err();
-    assert!(no_worker(answer, "healthy"), "{answer:?}");
-
-    // One prefill at its limit, whose one partner is not ready: no pair,
-    // ahead of the limit.
-    let engine = stock();
-    let lists = Lists::of(1, 1);
-    let classes = lists.every();
-    lists.decodes[0].set_status(WorkerStatus::NotReady);
-    let full = Gates(|_| false, |_| true);
-    let pair = lists.under(&classes, &full);
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    let answer = engine.place(&request).err();
-    assert!(no_worker(answer, "healthy"), "{answer:?}");
-
-    // Two classes: one prefill is at its limit beside its ready decode, and
-    // the other's decode is not ready. The request waits for the full
-    // prefill, asked both ways round.
-    let one_full = [
-        Gates(|prefill| prefill != 0, |_| true),
-        Gates(|prefill| prefill != 1, |_| true),
-    ];
-    for (full, gates) in one_full.iter().enumerate() {
-        let engine = stock();
-        let lists = Lists::of(2, 2);
-        let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
-        lists.decodes[1 - full].set_status(WorkerStatus::NotReady);
-        let pair = lists.under(&classes, gates);
-        let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-        let answer = engine.place(&request).err();
-        assert_eq!(answer, Some(Unplaced::PrefillsFull), "prefill {full}");
-    }
+    assert!(
+        matches!(
+            answer,
+            Some(Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                emptied_by: "healthy",
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
 }
 
 /// A pair's placement names the request's routing value where its document
@@ -596,7 +505,7 @@ fn a_pairs_placement_names_the_routing_value_its_document_derived() {
     let (engine, _) = paired(true);
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest {
         request_id: Some("request-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -608,7 +517,7 @@ fn a_pairs_placement_names_the_routing_value_its_document_derived() {
     let (engine, _) = paired(false);
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest {
         request_id: Some("request-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -639,7 +548,7 @@ fn a_pair_whose_caller_asks_its_decode_again_books_its_prefill_alone() {
         let (engine, heard) = paired_picking(false, pick);
         let lists = Lists::of(1, 2);
         let classes = lists.every();
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let request = PlaceRequest {
             decode_again: true,
             ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -675,7 +584,7 @@ fn a_pair_whose_caller_asks_its_decode_again_books_its_prefill_alone() {
         for decode in lists.decodes.iter() {
             decode.set_status(WorkerStatus::NotReady);
         }
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let request = PlaceRequest {
             decode_again: true,
             ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -721,7 +630,7 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         lists.prefills[1].increment_load();
         lists.decodes[1].increment_load();
         let classes = lists.every();
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let headers = [(MANUAL_SESSION_HEADER, "talk-pair")];
         let keyed = PlaceRequest {
             decode_again: true,
@@ -759,8 +668,8 @@ fn a_pairs_decision_that_panics_is_refused() {
     let (engine, _) = paired(false);
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let failing = Gates(|_| panic!("the caller's admission failed"), |_| true);
-    let pair = lists.under(&classes, &failing);
+    let mut pair = lists.under(&classes);
+    pair.prefill.facts = Some(&[]);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     assert_eq!(
         engine.place(&request).err(),
@@ -768,7 +677,7 @@ fn a_pairs_decision_that_panics_is_refused() {
     );
     assert_eq!(engine.faults(), 1);
 
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let placement = engine.place(&request).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
@@ -790,7 +699,7 @@ fn the_routes_rule_is_asked_of_both_workers_of_a_pairs_target() {
     let (engine, _) = paired(false);
     let lists = Lists::of(2, 3);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     // The first decode is not ready, and the rule refuses the second: the
     // decision's third target holds.
     lists.decodes[0].set_status(WorkerStatus::NotReady);
@@ -843,7 +752,7 @@ fn a_pairs_call_makes_three_decisions_at_most() {
     for prefill in &lists.prefills[..3] {
         prefill.set_status(WorkerStatus::NotReady);
     }
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     assert_eq!(engine.place(&request).err(), Some(Unplaced::NoWorkers));
     let decode = lists.decode_id(0);
@@ -876,7 +785,7 @@ fn a_rule_that_panics_loses_no_lease() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest {
         admits: Some(&failing),
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -929,7 +838,7 @@ fn a_rule_that_panics_loses_no_lease() {
             ..Prompt::NONE
         },
         admits: Some(&once),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert!(passed(&|| engine.place(&request).is_ok()));
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
@@ -952,7 +861,7 @@ fn a_decode_decided_again_is_asked_the_routes_rule() {
     let request = PlaceRequest {
         decode_again: true,
         admits: Some(&admits),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let mut placement = engine.place(&request).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
@@ -996,7 +905,7 @@ fn a_pair_that_lends_its_ring_has_each_side_placed_where_its_walk_reaches() {
     let request = PlaceRequest {
         headers: &headers,
         ring: Some(&ring),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("a placement");
     // Each side's first worker along the ring from where the key stands.
@@ -1034,7 +943,7 @@ fn a_pair_that_states_a_demand_is_placed_on_the_workers_that_meet_it() {
     let stating = |demands: Demands| PlaceRequest {
         demands,
         decode_again: true,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     // With no demand the picker's order names the first worker of each.
     let plain = stating(Demands::default());
@@ -1085,7 +994,7 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_pair_again() {
     let engine = hosted(InProcess::new(spec));
     let lists = Lists::of(2, 4);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let tokens: Vec<u32> = (1_000..5_096).collect();
     let prompt = Prompt {
         tokens: Some(&tokens),
@@ -1166,7 +1075,7 @@ fn a_pairs_placement_states_what_its_prefill_holds() {
     let engine = hosted(InProcess::new(spec.expect("the stages hold the picker")));
     let lists = Lists::of(2, 3);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let tokens: Vec<u32> = (0..256).collect();
     let prompt = Prompt {
         tokens: Some(&tokens),
@@ -1216,7 +1125,7 @@ fn a_pairs_placement_states_what_its_prefill_holds() {
     let classes = lists.every();
     let request = PlaceRequest {
         prompt,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     for _ in 0..2 {
         let placement = decode_alone.place(&request).expect("a pair");
@@ -1277,7 +1186,7 @@ fn a_pairs_prefill_under_a_hash_index_counts_what_is_left_by_the_record() {
             tokens: Some(&tokens),
             ..Prompt::NONE
         },
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let send = || {
         let mut placement = engine.place(&request).expect("a pair");
@@ -1328,7 +1237,7 @@ fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
         let lists = Lists::of(1, 2);
         lists.decodes[1].increment_load();
         let classes = lists.every();
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
         let keyed = PlaceRequest {
             decode_again: true,
@@ -1380,7 +1289,7 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     lists.decodes[1].increment_load();
     lists.decodes[2].increment_load();
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let headers = [(MANUAL_SESSION_HEADER, "talk-thrice")];
     let keyed = PlaceRequest {
         decode_again: true,
@@ -1475,7 +1384,7 @@ async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_
                     tokens: Some(tokens),
                     ..Prompt::NONE
                 },
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             let mut placement = engine.place(&request).expect("a pair");
             placement.sent(Side::Prefill);

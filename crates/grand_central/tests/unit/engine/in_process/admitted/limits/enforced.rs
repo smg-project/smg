@@ -251,7 +251,6 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -373,13 +372,10 @@ fn a_limit_that_a_pushed_document_turns_to_enforce_refuses_at_once() {
     );
 }
 
-/// A pair that took its limit's last unit and waits for a prefill's room
-/// is placed when the room opens. Its host asks it again at one attempt
-/// and says so ([`PlaceRequest::asked_again`]): a limit in `enforce`
-/// neither charges nor refuses that ask. A pair that does not say so is a
-/// new request's, and is shed over the budget.
+/// An enforced limit lets the host ask again after taking the last unit.
+/// A new request is over the budget.
 #[test]
-fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
+fn a_pair_that_took_the_last_unit_is_placed_when_asked_again() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -387,13 +383,11 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
     let decodes = side("decode", WorkerType::Decode, 1);
     let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
     let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
-    let room = Room(Cell::new(false));
     let ask = |again: bool| {
         let lists = PairLists {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &room,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -407,18 +401,8 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
         };
         engine.place(&request).map(drop)
     };
-    let waits = ask(false);
-    assert!(
-        matches!(waits, Err(Unplaced::PrefillsFull)),
-        "charged the one unit, and no room yet: {waits:?}"
-    );
-    let waits = ask(true);
-    assert!(
-        matches!(waits, Err(Unplaced::PrefillsFull)),
-        "asked again with the budget spent: it waits, and is not refused: {waits:?}"
-    );
-    room.0.set(true);
-    ask(true).expect("asked again with room: neither charged nor refused");
+    ask(false).expect("the last unit");
+    ask(true).expect("asked again with the budget spent");
     let refused = ask(false);
     assert!(
         matches!(refused, Err(Unplaced::Shed { .. })),

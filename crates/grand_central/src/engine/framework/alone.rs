@@ -324,14 +324,9 @@ impl Engine {
     ///
     /// It is, where the picker says so, no scorer of the profile stands in
     /// the way, and its filters are the two tests of a worker's health
-    /// with no other but the tests the caller's own pass holds for the
-    /// place. That pass
-    /// tests a worker as the worker tests itself for routing, which is the
-    /// two health tests. It steps past the workers a retry tried by its own
-    /// rule at every place. At a prefill place it has narrowed the
-    /// candidates to the prefills with a free slot of their window, and at
-    /// a decode place to the decodes with a free room, before it asks: both
-    /// are bits a host supplies, and that pass is the host. Any other
+    /// and the optional test of tried workers. The caller's pass tests a
+    /// worker's health as the worker does for routing. It steps past the
+    /// workers a retry tried by its own rule at every place. Any other
     /// filter is one the pick would drop, so a profile that holds one is
     /// not picked so, and the answer names it.
     ///
@@ -1528,7 +1523,7 @@ impl Engine {
     /// more of a decision than one pick of its picker at a place of
     /// `phase`. `None` where no stage does.
     fn stage_in_the_way(&self, index: u16, profile: &Profile, phase: Phase) -> Option<InTheWay> {
-        let held = RowTests::held_by_a_pass(phase);
+        let held = RowTests::held_by_a_pass();
         let mut tests = RowTests::none();
         for filter in &profile.filters {
             match RowTests::of(std::slice::from_ref(filter)) {

@@ -25,7 +25,7 @@ fn by_size() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
           "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
-          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "short":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
@@ -124,7 +124,7 @@ fn by_estimate() -> (&'static InProcess, Arc<ChainIndex>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
-          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "warm":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"cold"},
           {"match":{"model":"*"},"profile":"warm"}]}"#;
@@ -264,8 +264,8 @@ fn a_match_by_the_estimate_makes_every_request() {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{
-                  "long":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-                  "short":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}}}},
+                  "long":{{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
+                  "short":{{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}}}},
                 "bindings":[
                   {{"match":{{"model":"*","{field}":{{"min":8}}}},"profile":"long"}},
                   {{"match":{{"model":"*"}},"profile":"short"}}]}}"#
@@ -296,7 +296,7 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
         "view":{"headers":["x-tier"]},
         "profiles":{
           "reserved":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
-          "shared":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "shared":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"reserved"},
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
@@ -579,7 +579,7 @@ fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
         "profiles":{
           "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "next":{"filter":["healthy","not-tried"],"pick":"random"},
-          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "short":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
            "canary":{"profile":"next","percent":50}},

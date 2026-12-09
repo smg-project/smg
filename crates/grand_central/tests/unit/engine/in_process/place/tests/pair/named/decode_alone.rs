@@ -92,7 +92,7 @@ fn a_decode_named_alone_is_counted_behind_the_prefill_its_profile_picks() {
     assert!(engine.spec().names_target());
     let lists = Lists::of(2, 3);
     let classes = PartnerClasses::number(3, [&[0_u32, 1][..], &[1, 2][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let both = |first, second| (BTreeSet::from([first, second]), 0);
     assert_eq!(asked(engine, &lists, pair, "0", 4), both((0, 0), (1, 1)));
     assert_eq!(asked(engine, &lists, pair, "1", 4), both((0, 1), (1, 2)));
@@ -121,7 +121,7 @@ fn a_number_past_the_picks_partners_sheds_the_pair_behind_that_pick() {
     let lists = Lists::of(2, 3);
     // Prefill 0 pairs with decode 0 alone, prefill 1 with decodes 1 and 2.
     let classes = PartnerClasses::number(3, [&[0_u32][..], &[1, 2][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (pairs, missed) = asked(engine, &lists, pair, "1", 6);
     assert_eq!(pairs, BTreeSet::from([(1, 2)]), "behind prefill 1 alone");
     assert!(missed > 0, "prefill 0 has no second partner");
@@ -154,7 +154,7 @@ fn the_decodes_number_counts_the_decodes_that_can_be_sent_to() {
     let lists = Lists::of(2, 3);
     let classes = lists.every();
     lists.decodes[0].set_status(WorkerStatus::NotReady);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     assert_eq!(decodes(&lists, pair, "0"), one(1), "past the one not ready");
     assert_eq!(decodes(&lists, pair, "1"), one(2));
     assert_eq!(decodes(&lists, pair, "2"), none, "two decodes are counted");
@@ -162,14 +162,14 @@ fn the_decodes_number_counts_the_decodes_that_can_be_sent_to() {
     let lists = Lists::of(2, 3);
     let classes = lists.every();
     lists.decodes[1].set_overloaded(true);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     assert_eq!(decodes(&lists, pair, "1"), one(2), "past the one over");
 
     let lists = Lists::of(2, 3);
     let classes = lists.every();
     let held = PairLists {
         decode_places: Some(&[0, 2][..]),
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     };
     assert_eq!(decodes(&lists, held, "1"), one(2), "among the places");
     assert_eq!(decodes(&lists, held, "2"), none);
@@ -184,7 +184,7 @@ fn the_decodes_number_counts_the_decodes_that_can_be_sent_to() {
     let request = PlaceRequest {
         headers: &headers,
         admits: Some(&rule),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let (_, decode) = placed(engine, &lists, &request).expect("a placement");
     assert_eq!(decode, 1, "past the decode the rule refuses");
@@ -212,7 +212,7 @@ fn a_decode_named_alone_is_placed_behind_a_prefill_the_rule_takes() {
         let request = PlaceRequest {
             headers: &headers,
             admits: Some(&rule),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         assert_eq!(placed(engine, &lists, &request), Ok((3, 1)));
     }
@@ -234,7 +234,7 @@ fn a_decode_named_alone_is_counted_among_the_picks_first_partners() {
     // and 2 first.
     let all: &[u32] = &[0, 1, 2];
     let classes = PartnerClasses::number_first(3, [(all, &[][..]), (all, &[1, 2][..])]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let only = |pair| (BTreeSet::from([pair]), 0);
     assert_eq!(asked(engine, &lists, pair, "0", 3), only((1, 1)));
     assert_eq!(asked(engine, &lists, pair, "1", 3), only((1, 2)));
@@ -263,7 +263,7 @@ fn where_no_decode_can_be_sent_to_the_decodes_number_is_not_read() {
     }
     lists.decodes[0].increment_load();
     lists.decodes[2].increment_load();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     for number in ["0", "2", "7", "one"] {
         let (pairs, missed) = asked(engine, &lists, pair, number, 2);
         let least = BTreeSet::from([1_usize]);
@@ -271,24 +271,12 @@ fn where_no_decode_can_be_sent_to_the_decodes_number_is_not_read() {
     }
 }
 
-/// A named decode with no free room is taken, and a retry is handed the
-/// decode it names again, though its failed attempt was sent there. The
-/// prefill's side is not held: it steps aside from the prefill the
-/// request tried.
-///
-/// The classic router runs no room filter and no retry's narrowing over
-/// the decodes of a pair whose decode policy reads the header (`P:2895`,
-/// `P:2902`, `P:2978-2987`), and narrows the prefills of another policy
-/// (`P:2826`).
+/// A retry takes its named decode again. It steps past the prefill it tried.
 #[test]
-fn a_decode_named_alone_is_taken_full_and_handed_to_a_retry_again() {
+fn a_decode_named_alone_is_handed_to_a_retry_again() {
     let engine = ring_decode();
     let lists = Lists::of(2, 2);
     let classes = lists.every();
-    let full = Gates(|_| true, |decode| decode != 1);
-    let (pairs, missed) = asked(engine, &lists, lists.under(&classes, &full), "1", 2);
-    assert_eq!((decodes_of(&pairs), missed), (BTreeSet::from([1]), 0));
-
     let headers = [(TARGET, "1")];
     let tried = [lists.prefill_id(0), lists.decode_id(1)];
     for _ in 0..2 {
@@ -296,7 +284,7 @@ fn a_decode_named_alone_is_taken_full_and_handed_to_a_retry_again() {
             headers: &headers,
             attempt: 1,
             tried: &tried,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let pair = placed(engine, &lists, &request);
         assert_eq!(pair, Ok((1, 1)), "the other prefill, the decode named");
@@ -342,7 +330,7 @@ fn a_decode_named_alone_that_cannot_take_the_request_after_all_is_never_replaced
         let request = PlaceRequest {
             headers: &headers,
             admits: Some(&rule),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         placed(engine, &lists, &request).map(|(_, decode)| decode)
     };
@@ -386,7 +374,7 @@ fn a_decode_named_alone_that_cannot_take_the_request_after_all_is_never_replaced
     let request = PlaceRequest {
         headers: &headers,
         admits: Some(&rule),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let on_decodes = Err(missed_on(PairSide::Decode));
     assert_eq!(placed(steering, &lists, &request), on_decodes);
@@ -434,7 +422,7 @@ fn a_decode_named_alone_is_shed_on_the_side_its_last_ask_lost() {
         let request = PlaceRequest {
             headers: &headers,
             admits: Some(&rule),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let answer = placed(steering, &lists, &request);
         let asks = "the count's three, the two prefills held, two decisions' picks";
@@ -468,7 +456,7 @@ fn a_decode_named_alone_takes_no_number_behind_a_mask_or_a_demand() {
     let classes = lists.every();
     let masked = PairLists {
         decode_stalled: &[0],
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     };
     let (pairs, missed) = asked(engine, &lists, masked, "0", 4);
     assert_eq!((decodes_of(&pairs), missed), (BTreeSet::from([1]), 0));
@@ -499,7 +487,7 @@ fn a_decode_named_alone_takes_no_number_behind_a_mask_or_a_demand() {
         let request = PlaceRequest {
             headers: &headers,
             demands: wire,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placement = engine.place(&request);
         placement.map(|placement| lists.places(&placement).1)
@@ -519,7 +507,7 @@ fn a_decode_named_alone_takes_no_number_behind_a_mask_or_a_demand() {
     lists.decodes[2].set_status(WorkerStatus::NotReady);
     let unnamed = PlaceRequest {
         demands: wire,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let refused = placed(engine, &lists, &unnamed).expect_err("no decode on the wire is ready");
     assert_ne!(refused, MISSED, "no header, no target's name");
@@ -554,68 +542,13 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     lists.prefills[0].set_overloaded(true);
     lists.decodes[0].set_overloaded(true);
     lists.prefills[1].set_status(WorkerStatus::NotReady);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
     for number in ["0", "1", "one"] {
         let by_load = (BTreeSet::from([(0, 0)]), 0);
         assert_eq!(asked(engine, &lists, pair, number, 2), by_load, "{number}");
     }
-}
-
-/// Where no prefill the route's rule takes opens the pair, the decode's
-/// number is not read, and the call goes as one that names no worker: the
-/// wait its first decision says goes to the rule. Here the one prefill
-/// stands at its admission limit beside one open decode, and the request
-/// names that decode. Under a rule that refuses the prefill, the count
-/// asks the rule of the two workers and finds no prefill that opens the
-/// pair. The first decision, over the lists whole, says the wait, the
-/// rule is asked of the prefill again, and the pair is shed with no
-/// endpoint under `admits`. A rule that takes the prefill and no decode
-/// opens no pair either: it is asked of both workers again, and the pair
-/// is shed the same way. Under a rule that takes both workers the number
-/// is read: the call is held to the rule's prefill ahead of its first
-/// ask, and the wait that ask says answers it, with the rule asked of no
-/// worker behind it.
-///
-/// The classic router refuses for the prefill's role where its filter
-/// takes no prefill, and for the decode's role where it takes the prefill
-/// and no decode: each ahead of the prefills' limit and of the header
-/// (`P:3469-3472`, `P:3522-3540`, `P:3565-3592` on main `9db3fdac9`).
-#[test]
-fn a_decode_named_alone_whose_number_is_not_read_asks_its_rule_ahead_of_the_wait() {
-    let engine = ring_decode();
-    let lists = Lists::of(1, 1);
-    let classes = lists.every();
-    let full = Gates(|_| false, |_| true);
-    let (prefill, decode) = (lists.prefills[0].url(), lists.decodes[0].url());
-    // The call's answer, and how often its rule was asked of a worker.
-    let waiting = |takes: [bool; 2]| {
-        let asked = Cell::new(0_u32);
-        let rule = |worker: &dyn Worker| {
-            asked.set(asked.get() + 1);
-            (takes[0] || worker.url() != prefill) && (takes[1] || worker.url() != decode)
-        };
-        let headers = [(TARGET, "0")];
-        let request = PlaceRequest {
-            headers: &headers,
-            admits: Some(&rule),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
-        };
-        (placed(engine, &lists, &request), asked.get())
-    };
-    let ruled = || {
-        Err(Unplaced::Shed {
-            reason: ShedReason::NoEndpoints,
-            emptied_by: "admits",
-            retry_after_secs: 1,
-            side: None,
-        })
-    };
-    let waits = Err(Unplaced::PrefillsFull);
-    assert_eq!(waiting([false, true]), (ruled(), 3), "no prefill taken");
-    assert_eq!(waiting([true, false]), (ruled(), 4), "no decode taken");
-    assert_eq!(waiting([true, true]), (waits, 3), "read");
 }
 
 /// A prefill opens the pair by a partner the call counts, and by no other
@@ -647,7 +580,7 @@ fn a_prefill_with_no_counted_partner_opens_no_pair() {
     lists.decodes[0].set_overloaded(true);
     lists.decodes[1].set_stall(Some(StallReason::Wedged));
     lists.prefills[1].set_status(WorkerStatus::NotReady);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let nobody = placed(engine, &lists, &unnamed);
     // The decode side: the prefill that can be sent to has no partner
@@ -684,7 +617,7 @@ fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
     for prefill in lists.prefills.iter() {
         prefill.set_overloaded(true);
     }
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     for (number, decode) in [("0", 0), ("2", 2)] {
         let (pairs, missed) = asked(engine, &lists, pair, number, 2);
         let named = (BTreeSet::from([decode]), 0);
@@ -717,7 +650,7 @@ fn a_prefill_over_its_thresholds_opens_no_pair_under_a_profile_that_does_not_wei
     for _ in 0..8 {
         lists.prefills[1].increment_load();
     }
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
     for number in ["0", "1", "one"] {
@@ -762,7 +695,7 @@ fn under_a_binding_that_sheds_a_prefill_over_its_thresholds_opens_no_pair() {
     lists.decodes[0].set_overloaded(true);
     lists.decodes[1].set_stall(Some(StallReason::Wedged));
     lists.prefills[1].set_overloaded(true);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let nobody = placed(shedding, &lists, &unnamed);
     // The decode side, as above: with its shedding on the classic router
@@ -806,7 +739,7 @@ fn a_prefill_behind_a_mask_or_a_demand_opens_no_pair() {
     over(&lists);
     let masked = PairLists {
         prefill_stalled: &[0],
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     };
     let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(masked));
     assert_eq!(placed(engine, &lists, &unnamed), Ok((1, 1)), "by load");
@@ -831,7 +764,7 @@ fn a_prefill_behind_a_mask_or_a_demand_opens_no_pair() {
     };
     let pinned = || PlaceRequest {
         demands: wire,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert_eq!(placed(engine, &lists, &pinned()), Ok((1, 1)), "by load");
     let headers = [(TARGET, "0")];
@@ -865,7 +798,7 @@ fn the_prefills_are_read_as_far_as_the_first_that_opens_the_pair() {
     let (prefills, decodes) = (urls(&lists.prefills), urls(&lists.decodes));
 
     let every = lists.every();
-    let (pair, asks) = rule_asks(engine, &lists, lists.under(&every, &Open), Some("0"));
+    let (pair, asks) = rule_asks(engine, &lists, lists.under(&every), Some("0"));
     assert_eq!(pair.map(|(_, decode)| decode), Ok(0), "the decode named");
     // Both decodes, the first prefill, the rule's own read of the four
     // prefills, and behind them the pick's two workers.
@@ -879,7 +812,7 @@ fn the_prefills_are_read_as_far_as_the_first_that_opens_the_pair() {
     let apart = PartnerClasses::number(2, [zero, zero, zero, one]);
     lists.decodes[0].set_overloaded(true);
     lists.prefills[3].set_status(WorkerStatus::NotReady);
-    let pair = lists.under(&apart, &Open);
+    let pair = lists.under(&apart);
     let (unnamed, _) = rule_asks(engine, &lists, pair, None);
     let (named, asks) = rule_asks(engine, &lists, pair, Some("0"));
     assert_eq!(named, unnamed, "the header is not read");
@@ -913,7 +846,7 @@ fn turns_beside_a_named_decode(
         for _ in 0..2 {
             let plain = PlaceRequest {
                 headers: &key,
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             let (prefill, _) = placed(engine, lists, &plain).expect("a placement");
             prefills[0][prefill] += 1;
@@ -921,7 +854,7 @@ fn turns_beside_a_named_decode(
         let request = PlaceRequest {
             headers: &headers,
             admits: Some(rule),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         match placed(engine, lists, &request) {
             Ok((prefill, _)) => prefills[1][prefill] += 1,
@@ -1024,21 +957,21 @@ fn a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_lea
     let classes = lists.every();
     for (number, reached) in [("1", 1), ("2", 2)] {
         for _ in 0..4 {
-            let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+            let answer = named(engine, &lists, lists.under(&classes), number);
             let (prefill, decode) = answer.expect("a placement");
             assert!(prefill < 2, "names {number}: prefill {prefill}");
             assert_eq!(decode, reached, "names {number}");
         }
     }
     for number in ["0", "3", "7"] {
-        let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+        let answer = named(engine, &lists, lists.under(&classes), number);
         assert_eq!(answer, Err(missed_on(PairSide::Decode)), "names {number}");
     }
     for _ in 0..6 {
         let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
         let request = PlaceRequest {
             headers: &headers,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
         assert!(prefill < 2 && decode > 0, "({prefill}, {decode})");

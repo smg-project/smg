@@ -30,7 +30,7 @@ fn a_pairs_trace_names_its_best_rows_for_whoever_can_read_them() {
     let classes = lists.every();
     let request = PlaceRequest {
         request_id: Some("pair-1"),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     // The debug text of a placement prints the decision its lease keeps.
     // Each document here takes a word of a pair's lease: `least_load` the
@@ -99,7 +99,7 @@ fn a_placement_answers_its_readers_alike_where_its_trace_names_no_best_row() {
         let engine = hosted(engine_of(&document));
         let request = PlaceRequest {
             request_id: Some("pair-1"),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placement = engine.place(&request).expect("a placement");
         let rows = best_rows(&format!("{placement:?}")).join(",");

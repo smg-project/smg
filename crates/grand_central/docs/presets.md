@@ -13,7 +13,7 @@ A name the crate does not hold is refused.
 
 - Each preset has one profile, under the preset's own name.
 
-- Each profile starts with the same three filters: `healthy`, `not-overloaded` and `not-tried`.
+- Each profile uses the three filters `healthy`, `has-capacity` and `not-tried`.
 
 - Where those filters leave no worker, a fallback can still place the request: [When no worker is left](guarantees.md#when-no-worker-is-left) has the rules.
 
@@ -62,17 +62,13 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 - The profiles are named `prefill` and `decode`, and the third `encode`.
 
-- The prefill profile gains the filter `has-capacity`, and the decode profile gains `has-room`.
-  Each stands behind `not-overloaded`.
-
 - The plan is `pd-pair`, or `epd` with an encode side.
 
 - The binding is built anew, with no sessions rule.
   Its routing key is the prefill's preset's or the decode's, whichever names more sources.
   It names none where neither preset names one.
 
-- [The host's two bits](stages.md#the-hosts-two-bits) says what the two filters read.
-  [Plans](policy-spec.md#plans) says how a pair is picked.
+- [Plans](policy-spec.md#plans) says how a pair is picked.
 
 ## Each preset's spec
 
@@ -90,7 +86,7 @@ The profile names no scorer.
 apiVersion: smg.policy/v1
 profiles:
   random:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     pick: random
 bindings:
   - match: { model: "*" }
@@ -115,7 +111,7 @@ The picker rotates through a worker list, or through a set of survivors.
 apiVersion: smg.policy/v1
 profiles:
   round_robin:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     pick: round-robin
 bindings:
   - match: { model: "*" }
@@ -131,7 +127,7 @@ The picker takes the first survivor in the host's order.
 apiVersion: smg.policy/v1
 profiles:
   passthrough:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     pick: passthrough
 bindings:
   - match: { model: "*" }
@@ -148,7 +144,7 @@ A draw that meets refused workers can leave the pick to a pass over the whole po
 apiVersion: smg.policy/v1
 profiles:
   power_of_two:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: power-of-two
 bindings:
@@ -166,7 +162,7 @@ The one scorer favors the shortest estimated wait, and `best` picks by that scor
 apiVersion: smg.policy/v1
 profiles:
   least_load:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:
@@ -199,7 +195,7 @@ The scorer favors the key's owner on a hash ring, then the ring's next members.
 apiVersion: smg.policy/v1
 profiles:
   consistent_hashing:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
 bindings:
@@ -252,7 +248,7 @@ The ring places a request by its routing key, or by its prompt's prefix where it
 apiVersion: smg.policy/v1
 profiles:
   prefix_hash:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - consistent-hash:
           weight: 8
@@ -292,7 +288,7 @@ view:
   headers: [x-smg-routing-key]
 profiles:
   manual:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     pick: manual
 bindings:
   - match: { model: "*" }
@@ -328,7 +324,7 @@ The picker is `best` with a sample of 16.
 apiVersion: smg.policy/v1
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
@@ -351,7 +347,7 @@ The standalone controller serves this preset.
 apiVersion: smg.policy/v1
 profiles:
   bucket:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [bucket]
     pick: best
 bindings:

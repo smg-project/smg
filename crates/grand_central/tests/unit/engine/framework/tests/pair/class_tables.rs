@@ -460,7 +460,7 @@ fn under_a_table_a_shed_is_named_by_the_decodes_a_routable_prefill_lists() {
     decodes[0].health.overloaded = true;
     assert_eq!(
         shed_of(&decide_pair(&engine, &prefills, &decodes)),
-        Some((ShedReason::Saturated, "not-overloaded"))
+        Some((ShedReason::Saturated, "has-capacity"))
     );
 }
 
@@ -479,7 +479,7 @@ fn a_scratch_carries_no_class_from_one_pair_decision_into_the_next() {
     let engine = Engine::new(
         vec![Profile {
             name: "first".into(),
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             scorers: vec![],
             picker: Box::new(FirstKept),
         }],
@@ -639,11 +639,7 @@ fn a_table_decides_as_the_same_fleet_spelled_a_decode_row_a_prefill_class() {
     fn engine_of(picker: Box<dyn Picker>) -> Engine {
         let profile = Profile {
             name: "drawn".into(),
-            filters: vec![
-                Box::new(Healthy),
-                Box::new(NotOverloaded),
-                Box::new(NotTried),
-            ],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)],
             scorers: vec![WeightedScorer {
                 scorer: Box::new(LeastRequests),
                 weight: 1.0,

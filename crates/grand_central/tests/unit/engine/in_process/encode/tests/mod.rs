@@ -28,7 +28,7 @@ use crate::{
         demands::{DemandFacts, References},
         explain::shadow::ShadowSide,
         framework::{pair_classes::PartnerClasses, DecisionScope, Filter, Picker, TieBand},
-        in_process::{lists::PublishedList, pair::PairAdmission},
+        in_process::lists::PublishedList,
         prompt_hashes::{HashSeeds, PromptHashes},
         records::worker_id,
         view::{
@@ -54,25 +54,9 @@ mod signals;
 mod trees;
 mod vetoes;
 
-/// A host's reads of its own admission, as two tests of a place: whether
-/// the prefill there has capacity, then whether the decode there has a room.
-#[derive(Debug)]
-struct Gates(fn(usize) -> bool, fn(usize) -> bool);
-
-impl PairAdmission for Gates {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        (self.0)(prefill)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        (self.1)(decode)
-    }
-}
-
 /// A host's three lists of ready workers as it publishes them, each with
 /// its cell: the prefills (list `0`), the decodes (`1`), the encoders (`2`). Every
-/// prefill pairs with every decode and every gate is open, until a case
-/// says otherwise, under the stock encode document.
+/// prefill pairs with every decode until a case says otherwise.
 /// `loads` is the snapshot of load reports the host hands with a decision.
 /// `images` says the request states an image, and `video` a video.
 /// `excluded` are the workers
@@ -96,7 +80,6 @@ struct Host {
     engine: InProcess,
     lists: [PublishedList; 3],
     partners: PartnerClasses,
-    gates: Gates,
     loads: Option<Arc<LoadSnapshot>>,
     images: bool,
     video: bool,
@@ -197,7 +180,6 @@ impl Host {
             engine,
             lists,
             partners,
-            gates: Gates(|_| true, |_| true),
             loads: None,
             images: false,
             video: false,
@@ -247,7 +229,6 @@ impl Host {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &self.partners,
-            admission: &self.gates,
             prefill_places: self.places[0].as_deref(),
             decode_places: self.places[1].as_deref(),
             prefill_stalled: &self.vetoes[0][0],
@@ -1144,15 +1125,9 @@ fn an_encode_requests_retry_hands_the_threads_list_back() {
 /// The pair's records take their pair classes and their host's admission
 /// by each worker's place in its own list, and the engine's call takes the
 /// table of the classes that pair: a decode is its prefill's partner though
-/// another reports the shorter queue, and a prefill its host says is at its
-/// limit steps aside. The classic router picks an encode request's pair so
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2217-2229`
-/// on main ddd8a44cb): it draws the decode from its prefill's partners
-/// (`model_gateway/src/routers/common/placement.rs:1551-1553`) and, under
-/// its prefill admission, takes a prefill at its limit out before its
-/// policy picks (`:1470-1473`).
+/// another reports the shorter queue.
 #[test]
-fn the_pair_is_one_its_hosts_classes_pair_and_a_prefill_at_its_limit_steps_aside() {
+fn the_pair_is_one_its_hosts_classes_pair() {
     let mut host = Host::of(2, 2, 2);
     // Prefill 0 pairs with decode 1 alone, and prefill 1 with decode 0.
     host.partners = PartnerClasses::number(2, [&[1u32][..], &[0][..]]);
@@ -1162,9 +1137,6 @@ fn the_pair_is_one_its_hosts_classes_pair_and_a_prefill_at_its_limit_steps_aside
     let mut placed = EncodePlaced::new();
     let (decision, prefill, _) = host.decide(said, &keys, None, &mut placed);
     assert_eq!((prefill, decode_of(&decision)), (Some(0), Some(1)));
-    host.gates = Gates(|prefill| prefill != 0, |_| true);
-    let (decision, prefill, _) = host.decide(said, &keys, None, &mut placed);
-    assert_eq!((prefill, decode_of(&decision)), (Some(1), Some(0)));
 }
 
 /// A decision asked while this thread's buffers are lent, as a stage asks

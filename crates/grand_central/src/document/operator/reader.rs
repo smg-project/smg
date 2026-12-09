@@ -14,7 +14,7 @@ use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
 /// mebibytes. By run a YAML document of this size holds under 56 MiB.
 /// An apply runs one at a time, and a dry run one at a time
 /// beside it when the host takes its turns. A fleet's document is far under the bound: 143 names
-/// with a binding each write 11,523 bytes.
+/// with a binding each write 11,497 bytes.
 pub const MAX_DOCUMENT_BYTES: u64 = DOCUMENT_BYTES;
 
 /// A document's size, where it is over the bound.

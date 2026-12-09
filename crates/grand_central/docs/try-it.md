@@ -59,7 +59,7 @@ profiles:
   round_robin:
     filter:
     - healthy
-    - not-overloaded
+    - has-capacity
     - not-tried
     score: []
     pick: round-robin
@@ -74,7 +74,7 @@ A *profile* is one way to choose a worker, in three steps:
 
 | Step | Here | What it does |
 |---|---|---|
-| `filter` | `healthy`, `not-overloaded`, `not-tried` | Removes workers that are down, overloaded, or already tried for this request. |
+| `filter` | `healthy`, `has-capacity`, `not-tried` | Removes workers that are down, overloaded, or already tried for this request. |
 | `score` | none | Rates the workers that are left. Round robin rates nothing. |
 | `pick` | `round-robin` | Chooses one worker: here, the next in turn. |
 
@@ -207,7 +207,7 @@ profiles:
   round_robin:
     filter:
     - healthy
-    - not-overloaded
+    - has-capacity
     - not-tried
     score:
     - consistent-hash

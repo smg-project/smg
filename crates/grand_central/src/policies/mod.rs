@@ -35,9 +35,5 @@ pub mod round_robin;
 
 /// The three filters every named policy starts with.
 fn standard_filters() -> Vec<FilterSpec> {
-    vec![
-        "healthy".into(),
-        "not-overloaded".into(),
-        "not-tried".into(),
-    ]
+    vec!["healthy".into(), "has-capacity".into(), "not-tried".into()]
 }

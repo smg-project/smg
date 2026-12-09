@@ -300,7 +300,7 @@ async fn a_worker_judged_overloaded_is_passed_over_and_the_next_opens() {
         seen().await;
         assert!(fleet.fills(&fleet.busy));
         // The worker's host judges its engine at an overload threshold,
-        // and the document's `not-overloaded` drops it: the next opens.
+        // and the document's `has-capacity` drops it: the next opens.
         fleet.busy.set_overloaded(true);
         assert_eq!(fleet.pick().as_deref(), Some(fleet.idle.url()));
         // The verdict is lifted and the worker fills again.

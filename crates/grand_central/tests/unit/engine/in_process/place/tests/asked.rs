@@ -1182,12 +1182,7 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     // The call's own rule states no cause, with a session and with none.
     let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
     assert!(host.ask(&no_list).await.unavailable().is_none());
-    let three = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE];
     let headers = [(target::TARGET, "1")];
     let naming = PlaceRequest {
@@ -1306,7 +1301,7 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     // A pair: both sides in one word, and the host's own pair tells its
     // two ends under one id.
     let pair = PairHost::of(paired(), 2, 0, &peer);
-    let stated = PairHost::request("\u{2}", pair.lists(&Open));
+    let stated = PairHost::request("\u{2}", pair.lists());
     let late = spanning(pairs_of(&[pair.rows(1)]), 0);
     let (_, asked) = pair.host.asked(&mut peer, &stated, late).await;
     let (placed, gave_up) = asked.place_saying(&stated);
@@ -1503,15 +1498,9 @@ impl PairHost {
         (self.host.rows[at], &self.host.workers[at])
     }
 
-    /// The pair's lists with `admission` for the host's gate, every place
-    /// open and none masked.
-    fn lists<'a>(&'a self, admission: &'a dyn PairAdmission) -> PairLists<'a> {
-        PairLists::of(
-            self.prefills.lent(),
-            self.decodes.lent(),
-            &self.classes,
-            admission,
-        )
+    /// The pair's lists with every place open and none masked.
+    fn lists(&self) -> PairLists<'_> {
+        PairLists::of(self.prefills.lent(), self.decodes.lent(), &self.classes)
     }
 
     /// The pair's request over `lists`, under the id of one byte `id`.
@@ -1568,27 +1557,6 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
     })
 }
 
-/// A pair's admission that holds back the prefill at one place and the
-/// decode at another, and notes each place it was asked of.
-#[derive(Debug)]
-struct Gate {
-    full: usize,
-    no_room: usize,
-    asked: RefCell<Vec<(&'static str, usize)>>,
-}
-
-impl PairAdmission for Gate {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        self.asked.borrow_mut().push(("capacity", prefill));
-        prefill != self.full
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        self.asked.borrow_mut().push(("room", decode));
-        decode != self.no_room
-    }
-}
-
 /// The release of both sides of the answer's lease in one, under `reason`.
 fn released_whole(reason: Reason) -> Frame {
     Frame::Released(proto::Released {
@@ -1632,7 +1600,7 @@ fn encoding() -> InProcess {
 fn again(pair: &PairHost) -> PlaceRequest<'_> {
     PlaceRequest {
         decode_again: true,
-        ..PairHost::request(ID, pair.lists(&Open))
+        ..PairHost::request(ID, pair.lists())
     }
 }
 

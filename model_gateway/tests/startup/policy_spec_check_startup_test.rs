@@ -21,7 +21,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:

@@ -161,11 +161,9 @@ fn a_host_counts_each_document_it_cannot_apply() {
     );
 }
 
-/// A null under a built-in rule's name, the slip of a bare name written
-/// with a colon, is told both forms at the rule's own path, in both
-/// formats: the door hands the rule's type what the document wrote.
+/// Both readers refuse a null at the rule's path and name the required fields.
 #[test]
-fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
+fn a_null_under_a_built_in_rule_is_refused_at_its_path() {
     let store = Arc::new(MemoryStore::new());
     let door = DocumentManager::new(store, Arc::new(StageRegistry::builtin()), Vec::new());
     let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random","filter":[{"has-room":null}]}}}"#;
@@ -181,9 +179,8 @@ fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
                 &refused,
                 SpecRejected::Unparsed { path, message, .. }
                     if path == "profiles.p.filter[0].has-room"
-                        && message.contains(
-                            "expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`"
-                        )
+                        && message.contains("expected a rule with `used` and `capacity_per_worker`")
+                        && !message.contains("bare name")
             ),
             "{refused:?}"
         );

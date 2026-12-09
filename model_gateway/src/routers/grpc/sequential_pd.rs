@@ -926,7 +926,6 @@ pub(crate) async fn execute_sequential_pd(
                 wire,
                 tried,
                 ledger,
-                claimed: held.claimed(),
             };
             // Where the request's clients hold the decode's, for a decode
             // that moves.

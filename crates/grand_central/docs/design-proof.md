@@ -81,6 +81,7 @@ Five things follow, and they are the first work of section 16.
    The four pair sheets that hold a refusal have theirs compared by reason and by role, where classic names the role.
 
    They hold 54 recorded refusals on 27 lines, and all 54 agree on both: the pair's decision judges one list for its refusal, as classic's selection does (section 8.2).
+   The wait at the prefill admission's bound is the replay's own word: the engine reads no bound, so the replay holds that admission's part behind the engine's pick, as a host does.
 
    The limit: the 12 ring lines of `all_vetoed` name their workers by the key's order on the engine's own ring.
    They prove the walk past a vetoed worker, not that a key lands on classic's worker (decision 3).

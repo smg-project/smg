@@ -46,7 +46,7 @@ fn a_binding_that_sheds_keeps_the_veto_for_a_key() {
     }
     assert_eq!(
         shed_of(&decide(&engine, &request, &pool)),
-        (ShedReason::Saturated, "not-overloaded")
+        (ShedReason::Saturated, "has-capacity")
     );
 }
 
@@ -121,10 +121,7 @@ fn a_kept_keys_pool_is_put_to_no_rule() {
     let mut engine = Engine::new(
         vec![Profile {
             name: "counted".into(),
-            filters: vec![
-                Box::new(NotOverloaded),
-                Box::new(Counts(Arc::clone(&asked))),
-            ],
+            filters: vec![Box::new(HasCapacity), Box::new(Counts(Arc::clone(&asked)))],
             scorers: vec![],
             picker: Box::new(Best),
         }],
@@ -247,7 +244,7 @@ fn an_engine_built_by_hand_lifts_nothing_for_a_key() {
     let engine = Engine::new(
         vec![Profile {
             name: "ring".into(),
-            filters: vec![Box::new(NotOverloaded)],
+            filters: vec![Box::new(HasCapacity)],
             scorers: vec![WeightedScorer {
                 scorer: Box::new(ConsistentHash::new(None)),
                 weight: 1.0,
@@ -448,10 +445,7 @@ fn scoped_ring(picker: Box<dyn Picker>) -> (Engine, Arc<Scope>) {
     let mut engine = Engine::new(
         vec![Profile {
             name: "ring".into(),
-            filters: vec![
-                Box::new(NotOverloaded),
-                Box::new(Scoped(Arc::clone(&scope))),
-            ],
+            filters: vec![Box::new(HasCapacity), Box::new(Scoped(Arc::clone(&scope)))],
             scorers: vec![WeightedScorer {
                 scorer: Box::new(ConsistentHash::new(None)),
                 weight: 1.0,

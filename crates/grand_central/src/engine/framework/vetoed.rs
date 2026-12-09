@@ -47,9 +47,9 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, leads, places, reason_of, run_single, shed,
-    single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide, PairTable,
-    Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
+    classed, engines::run_owned, filter, leads, places, run_single, single_emptied, trace_of,
+    Assignment, Binding, Buffers, Engine, Filter, PairTable, Picker, Plan, Profile, Scratch,
+    SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -58,7 +58,7 @@ use crate::{
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role},
     },
     stages::{
-        filters::{HasCapacity, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         pickers::Best,
         scorers::LeastRequests,
     },
@@ -296,7 +296,7 @@ pub(super) fn all_vetoed(
     buf: &mut Buffers,
 ) -> bool {
     let candidates = set.candidates;
-    let stands = |row: u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
+    let stands = |row: u32| HasCapacity.keep(facts, &candidates[row as usize], cx);
     !buf.any_kept(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
 }
 
@@ -338,9 +338,8 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
 /// decides, as it does where the pass keeps nobody. Under a profile that
 /// lists no such filter the pass stands as its hard filters leave it. A
 /// request that names no tried worker takes the pass with the list set
-/// aside alone. The pair presets list the soft filter behind the room
-/// filter, the order the gateway narrows in. The host's list of workers it
-/// just failed to reach stays in every pass: the soft filter passes over
+/// aside alone. The host's list of workers it just failed to reach stays
+/// in every pass: the soft filter passes over
 /// such a worker while another usable one stands, and takes it as the last
 /// resort.
 ///
@@ -401,8 +400,8 @@ pub(super) fn emptied(
     // take ([`places::rows`]). Each pass of the rule opens its set with the
     // places a request is held to, so a row at no place gains it nobody.
     if steers
-        && veto_ran(profile, NotOverloaded.name(), emptied_by)
-        && places::rows(candidates, cx).any(|row| !NotOverloaded.keep(facts, row, cx))
+        && veto_ran(profile, HasCapacity.name(), emptied_by)
+        && places::rows(candidates, cx).any(|row| !HasCapacity.keep(facts, row, cx))
     {
         let pass = lifted_cx(cx, true, false);
         // On a retry a chosen prefill's partners keep to the ones the
@@ -707,10 +706,6 @@ pub(super) struct Half<'a> {
     facts: &'a RequestFacts<'a>,
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
-    /// Whether the admission limit is set aside where a row is judged: a
-    /// pair's prefill side's, whose limit is asked behind the pick, and
-    /// either side's for the name of a shed ([`Half::refused_room`]).
-    limit_aside: bool,
 }
 
 impl<'a> Half<'a> {
@@ -727,40 +722,22 @@ impl<'a> Half<'a> {
             facts,
             rows,
             cx,
-            limit_aside: false,
         }
     }
 
-    /// Whether the side's hard filters keep `row` under `cx`, on the
-    /// request's own facts. On the prefill side the admission limit is set
-    /// aside: it is asked of the one prefill the default takes, behind its
-    /// pick. No soft filter is asked: a room or the built-in filter of tried
-    /// workers steers no default. The row's class is not asked: a row
-    /// outside any pairing stands in its pool, and pairs with nobody
-    /// ([`paired`]).
-    fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
+    /// Whether the side's hard filters keep `row` under `cx`. The row's
+    /// class is judged separately when the sides are paired.
+    fn stands_under(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
         self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
-    /// The side's hard filters, in the profile's order: the filters a row
-    /// of the side is judged by wherever the pair's default or a pair's
-    /// shed reads one. No soft filter, and not the admission limit on a
-    /// side whose limit is set aside.
+    /// The side's hard filters in the profile's order.
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> {
-        let aside = self.limit_aside;
-        let hard = self.profile.filters.iter().filter(|f| !f.soft());
-        let asked = hard.filter(move |f| !(aside && f.name() == HasCapacity.name()));
-        asked.map(|f| &**f)
-    }
-
-    /// This side with its admission limit set aside: a pair's prefill
-    /// side wherever a row of it is judged, and either side for the name
-    /// of a shed ([`Self::refused_room`]).
-    const fn limit_aside(self) -> Self {
-        Self {
-            limit_aside: true,
-            ..self
-        }
+        self.profile
+            .filters
+            .iter()
+            .filter(|f| !f.soft())
+            .map(|f| &**f)
     }
 
     /// The side's rows the request may take ([`places::rows`]).
@@ -776,26 +753,15 @@ impl<'a> Half<'a> {
     /// before its default asks that profile's filters
     /// ([`Engine::shadow_side`]).
     pub(super) fn reads_rows_alone(&self) -> bool {
-        let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
-        hard.all(|f| f.row_wise() && f.scope().is_none())
-    }
-
-    /// Whether `row` stands but for the side's admission limit: the side's
-    /// hard filters keep it with the limit set aside, under the side's own
-    /// constraints. A pair's decision judges the limit over the prefills
-    /// that stand so and have an open partner, and names a refusal by the
-    /// partners of every prefill that stands so ([`Engine::decide_pair`]).
-    pub(super) fn but_for_the_limit(&self, row: &Candidate) -> bool {
-        self.limit_aside().stands(row, self.cx)
+        self.hard().all(|f| f.row_wise() && f.scope().is_none())
     }
 
     /// How the gateway's own pair selection would read `rows`, rows of
     /// this side, for its overload shed: wholly over their thresholds
     /// where one of them is ready and over them, and none that is ready is
     /// under them (`all_overloaded` in
-    /// `model_gateway/src/routers/common/overload.rs`). A pair's decision
-    /// sheds as saturated by this count,
-    /// and says the list it shed over by it ([`Engine::decide_pair`]).
+    /// `model_gateway/src/routers/common/overload.rs`). This count names
+    /// the list a pair sheds over as saturated ([`Engine::decide_pair`]).
     ///
     /// That selection counts a worker under a liveness doubt as ready. So a
     /// row is ready here as the pass that lifts the liveness veto reads it
@@ -823,7 +789,7 @@ impl<'a> Half<'a> {
             if !Healthy.keep(self.facts, &with_no_doubt(row), &lifted) {
                 continue;
             }
-            if NotOverloaded.keep(self.facts, row, self.cx) {
+            if HasCapacity.keep(self.facts, row, self.cx) {
                 return Count::Room(row);
             }
             over = over.or(Some(row));
@@ -835,21 +801,14 @@ impl<'a> Half<'a> {
     /// that was left nobody ended at the overload veto. `read` is the
     /// count of this side's list, the one the gateway's own selection
     /// judges ([`Self::count`]), and the request is not shed over it. The
-    /// veto's name is the engine's word for saturation ([`reason_of`]), so
-    /// such a shed takes the name of the stage that refused a worker with
-    /// room. This is the one rule for that name: no site of the decision
-    /// spells one.
+    /// veto's name stands for saturation ([`super::reason_of`]). The shed
+    /// takes the name of the stage that refused a worker with room.
     ///
     /// A worker with room is ready and under its thresholds, by the count.
     /// The stage that refused it is the first of the side's hard filters
-    /// that refuses it as it stands ([`Self::hard`]), the overload veto
-    /// and the admission limit set aside. The veto keeps a worker with
-    /// room. The limit's name says that a prefill waits for room, and a
-    /// host waits on it (`prefills_full`): no shed of this rule says so,
-    /// on either side. The health stage refuses a worker under a liveness
-    /// doubt. A worker no such filter refuses is named `partnered`: it
-    /// stands and pairs with nobody that stands, or its own admission
-    /// limit alone refuses it beside a partner over its thresholds.
+    /// that refuses it with the overload veto lifted ([`lifted_cx`]). The
+    /// health stage refuses a worker under a liveness doubt. A worker no
+    /// hard filter refuses names `partnered`.
     /// Where two stages each refused a worker with room, the first such
     /// worker in the list's order names the shed, the one the count ends
     /// at.
@@ -870,63 +829,32 @@ impl<'a> Half<'a> {
             Count::NobodyReady(first) => first,
         };
         let pass = lifted_cx(self.cx, true, false);
-        let judged = self.limit_aside();
-        let refused = |row| judged.hard().find(|f| !f.keep(self.facts, row, &pass));
+        let refused = |row| self.hard().find(|f| !f.keep(self.facts, row, &pass));
         row.and_then(refused)
             .map_or(PARTNERED, |stage| stage.name())
     }
 
-    /// The stage that leaves the side's rows at the request's places nobody
-    /// with the admission limit set aside: the side's hard filters in the
-    /// profile's order ([`Self::hard`]), each over the rows the ones before
-    /// it kept, from the rows at those places ([`places::open`]). `None`
-    /// where no row is at them, and where a row passes every such filter.
-    ///
-    /// A pair's decision asks it behind its default and its question of
-    /// saturation, where no prefill at the request's places stands but
-    /// for its limit ([`Engine::decide_pair`]). The limit's name says
-    /// that a prefill waits for room, and a host waits on it
-    /// (`prefills_full`). No prefill there stands but for its limit, so
-    /// the prefill side's stage is read with the limit set aside. Where
-    /// this names a stage, a pass of all the side's hard filters over
-    /// those rows ends at that stage too under a profile that lists the
-    /// limit behind its other hard filters, or lists none. That holds for
-    /// filters whose word on a row does not turn on how often they are
-    /// asked.
+    /// The first hard filter that empties the side at the request's places.
+    /// Each filter sees the rows its predecessors kept, in profile order.
+    /// `None` where the set starts empty or a row passes every filter.
     ///
     /// The rows are left in `buf.kept` as the last filter asked left them.
     /// Cold and out of line: asked behind a pair's shed alone.
     #[cold]
     #[inline(never)]
-    pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
+    pub(super) fn emptied_by(&self, buf: &mut Buffers) -> Option<&'static str> {
         buf.keep_none();
         buf.open(self.rows.len(), self.cx);
         if buf.is_empty() {
             return None;
         }
-        for hard in self.limit_aside().hard() {
+        for hard in self.hard() {
             buf.retain_by(hard, self.facts, self.rows, self.cx);
             if buf.is_empty() {
                 return Some(hard.name());
             }
         }
         None
-    }
-
-    /// Whether one of the side's rows of `classes` stands but for the
-    /// side's admission limit ([`Self::but_for_the_limit`]): the limit
-    /// alone left the side's run nobody among them. A pair's decision sheds
-    /// such a request under the limit's stage, on which its host waits for
-    /// room ([`Engine::decide_pair`]). A prefill side's shadow asks the
-    /// same test ([`Engine::shadow_side`]).
-    ///
-    /// In line at each caller: as a call, it cost a pair's decision that
-    /// never asks it 3 instructions.
-    #[inline(always)]
-    pub(super) fn waits_among(&self, classes: &[u32]) -> bool {
-        let listed = |row: &&Candidate| classed(classes, row.pair_class);
-        let mut among = self.places().filter(listed);
-        among.any(|row| self.but_for_the_limit(row))
     }
 
     /// The side's rows that stand in the pass that lifts `lifted`
@@ -941,7 +869,7 @@ impl<'a> Half<'a> {
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         // The mark is left with the rows the pass keeps.
         let keep = |buf: &mut Buffers, read: &[Candidate]| {
-            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
+            buf.keep_lifted(lifted, read, self.cx, |row| self.stands_under(row, &pass));
         };
         if own {
             buf.with_undoubted(self.rows, keep);
@@ -975,11 +903,10 @@ impl<'a> Half<'a> {
         pairs_in(row, table, self.rows)
     }
 
-    /// Whether the side's hard filters keep `row` as the side's own
-    /// constraints read it, with no veto lifted ([`Self::stands`]).
+    /// Whether the side's hard filters keep `row` under its own constraints.
     #[inline(always)]
-    fn stands_unlifted(&self, row: &Candidate) -> bool {
-        self.stands(row, self.cx)
+    pub(super) fn stands(&self, row: &Candidate) -> bool {
+        self.stands_under(row, self.cx)
     }
 
     /// The constraints of the side's pass that lifts a veto
@@ -994,19 +921,6 @@ impl<'a> Half<'a> {
     #[inline(always)]
     fn steered(&self, pool: &PoolFacts<'_>, buf: &mut Buffers) -> Decision {
         steered(self.index, self.facts, pool, self.rows, buf)
-    }
-
-    /// The side's admission limit where it refuses `row` under the side's
-    /// own constraints: the hard filter of that name, where the profile
-    /// lists one. It is asked whether or not the limit is set aside where a
-    /// row is judged: the pair's default asks it of the one prefill it
-    /// takes, behind its pick.
-    #[inline(always)]
-    fn limit_refusing(&self, row: &Candidate) -> Option<&'a dyn Filter> {
-        let mut hard = self.profile.filters.iter().filter(|f| !f.soft());
-        let limit = hard.find(|f| f.name() == HasCapacity.name());
-        let refusing = limit.filter(|limit| !limit.keep(self.facts, row, self.cx));
-        refusing.map(|limit| &**limit)
     }
 }
 
@@ -1034,13 +948,13 @@ impl<'a> Half<'a> {
 /// It answers for a prefill pool no worker of which stands (`:1395-1413`
 /// there) and for a decode pool no worker of which stands (`:1438-1465`).
 /// It answers `None`, and the caller's refusal stands, where:
-/// - a prefill with an open partner stands with its limit aside, under the
-///   constraints its profile's own run read. Under a prefill profile that
+/// - a prefill with an open partner stands under the constraints its
+///   profile's own run read. Under a prefill profile that
 ///   weighs load against affinity (`weighs`, [`Engine::weighs`]) and a
 ///   binding that steers, that run had the
 ///   overload veto lifted ([`Engine::weighing_lift`]), so a prefill over
 ///   its thresholds alone stands there (`:1327-1346`): the run's own
-///   refusal is the answer, its admission limit's among them;
+///   refusal is the answer.
 /// - a prefill and a decode both stand as they are, with no lift: the
 ///   prefills fail for want of a partner, and the decode pool is not vetoed
 ///   on every worker. A weighing profile's pool is judged so too, as it was
@@ -1053,11 +967,6 @@ impl<'a> Half<'a> {
 ///   among them;
 /// - nothing pairs.
 ///
-/// The admission limit has the last word on the prefill taken, where the
-/// prefill profile lists it as a hard filter (`:1148-1153`). At its limit
-/// the request is shed under the limit's stage, and that refusal's trace
-/// names no lifted veto: no request was steered.
-///
 /// Two steps make it, and a side's shadow asks its own step alone
 /// ([`Engine::shadow_side`]): the prefill ([`paired_prefill`]), then that
 /// prefill's decode ([`paired_decode`]).
@@ -1069,11 +978,7 @@ pub(super) fn paired(
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let [prefill, decode] = sides;
-    let step = paired_prefill::<false>(sides, table, words, pool, scratch)?;
-    let Decision::Pick(taken) = &step else {
-        // The admission limit's shed of the prefill taken.
-        return Some(step);
-    };
+    let taken = paired_prefill::<false>(sides, table, words, pool, scratch)?;
     let first = *taken.targets.first()?;
     let class = prefill.row(first.position)?.pair_class;
     let mut pair = paired_decode::<false>(&decode, table, class, pool, &mut scratch.decode);
@@ -1086,11 +991,10 @@ pub(super) fn paired(
 }
 
 /// The first step of the pair's default ([`paired`]): the prefill it takes,
-/// which is the prefill of the least pair, or the admission limit's shed of
-/// that prefill. `None` where the default answers nothing. The pass that
-/// paired leaves its mark in both buffers ([`Half::usable`]) and the
-/// decodes it kept in `scratch.decode.kept`, where the second step reads
-/// them ([`paired_decode`]).
+/// which is the prefill of the least pair. `None` where the default
+/// answers nothing. The pass leaves its mark in both buffers
+/// ([`Half::usable`]) and the decodes it kept in `scratch.decode.kept`,
+/// where the second step reads them ([`paired_decode`]).
 ///
 /// A prefill side's shadow whose own run shed asks this step alone
 /// ([`shadow_prefill`]).
@@ -1105,8 +1009,7 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
     (steers, weighs): (bool, bool),
     pool: &PoolFacts<'_>,
     scratch: &mut Scratch,
-) -> Option<Decision> {
-    let prefill = prefill.limit_aside();
+) -> Option<Pick> {
     let lift = prefill.lifted(steers && weighs, false);
     let open = |row: &&Candidate| classed(&scratch.classes, row.pair_class);
     let mut partnered = prefill.places().filter(open);
@@ -1115,9 +1018,9 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
     // and every decode at the places.
     let pairs = |row: &&Candidate| decode.pairs(row, table);
     let mut prefills = prefill.places().filter(pairs);
-    if partnered.any(|row| prefill.stands(row, &lift))
-        || (prefills.any(|row| prefill.stands_unlifted(row))
-            && decode.places().any(|row| decode.stands_unlifted(row)))
+    if partnered.any(|row| prefill.stands_under(row, &lift))
+        || (prefills.any(|row| prefill.stands(row))
+            && decode.places().any(|row| decode.stands(row)))
     {
         return None;
     }
@@ -1148,19 +1051,7 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         };
         // The trace counts the prefills the pass kept, not the least pair's.
         taken.trace.survivors = usable;
-        let first = *taken.targets.first()?;
-        let row = prefill.row(first.position)?;
-        if let Some(limit) = prefill.limit_refusing(row) {
-            let trace = Trace {
-                lifted: LiftedVeto::None,
-                ..taken.trace
-            };
-            // The prefill the default took is at its limit: the prefill
-            // side's refusal.
-            let refused = shed(reason_of(limit.name()), limit.name(), trace);
-            return Some(refused.of_side(PairSide::Prefill));
-        }
-        return Some(Decision::Pick(taken));
+        return Some(taken);
     }
     None
 }
@@ -1210,7 +1101,7 @@ pub(super) fn shadow_prefill(
         std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
     }
     let back = PutBack { scratch, mark };
-    paired_prefill::<true>(sides, table, words, pool, &mut *back.scratch)
+    paired_prefill::<true>(sides, table, words, pool, &mut *back.scratch).map(Decision::Pick)
 }
 
 /// The second step of the pair's default ([`paired`]): the decode, which is

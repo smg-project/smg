@@ -11,6 +11,34 @@
 
 use super::*;
 
+/// A call that places at its first ask makes one decision under a rule
+/// too: the rule is asked of the pick's two workers, and of no list. Two
+/// workers stand on each side, so a rule asked of the lists would be asked
+/// four times.
+#[test]
+fn a_pair_placed_at_its_first_ask_makes_one_decision_under_a_rule() {
+    let (engine, heard) = paired(false);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let asks = Cell::new(0_u32);
+    let rule = |_: &dyn Worker| {
+        asks.set(asks.get() + 1);
+        true
+    };
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    assert_eq!(lists.places(&placement), (0, 0));
+    assert_eq!(asks.get(), 2, "the pick's two workers, and no list");
+    let issued = |worker| ("issued at 0".to_owned(), worker);
+    let both = [issued(lists.prefill_id(0)), issued(lists.decode_id(0))];
+    assert_eq!(said(&heard), both, "one decision issued");
+    drop(placement);
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// What the stages hear of a pair's decision that is given up: both sides
 /// issued, then both released.
 fn both_given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4] {
@@ -47,7 +75,7 @@ fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_by_the_second_decision()
     let (engine, heard) = paired(false);
     let lists = Lists::of(13, 13);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (prefill, decode) = (lists.prefill_id(12), lists.decode_id(12));
     let calls = Cell::new(0);
     let admits = |worker: &dyn Worker| {
@@ -93,7 +121,7 @@ fn a_pair_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     lists.prefills[1].set_overloaded(true);
     let (refused, decode) = (lists.prefill_id(0), lists.decode_id(0));
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
@@ -129,7 +157,7 @@ fn a_pair_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (refused, decode) = (lists.prefill_id(0), lists.decode_id(0));
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
     let tried = [lists.prefill_id(1)];
@@ -172,7 +200,7 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     let lists = Lists::of(3, 2);
     lists.decodes[1].set_status(WorkerStatus::NotReady);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let prefills = [0, 1, 2].map(|at| lists.prefill_id(at));
     let asked = RefCell::new(Vec::new());
     let admits = |worker: &dyn Worker| {
@@ -205,20 +233,17 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A caller's admission that answers a count of reads of a prefill's limit
-/// and panics at the next: a decision reads each prefill's limit once.
+/// A prefill filter that panics after the route's rule has run.
 #[derive(Debug)]
-struct FailsBehind(Cell<usize>);
+struct FailsBehind(Arc<atomic::AtomicBool>);
 
-impl PairAdmission for FailsBehind {
-    fn has_capacity(&self, _: usize) -> bool {
-        let left = self.0.get();
-        assert!(left > 0, "the caller's admission failed");
-        self.0.set(left - 1);
-        true
+impl Filter for FailsBehind {
+    fn name(&self) -> &'static str {
+        "fails-behind"
     }
 
-    fn has_room(&self, _: usize) -> bool {
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        assert!(!self.0.load(atomic::Ordering::Relaxed), "the filter failed");
         true
     }
 }
@@ -230,18 +255,33 @@ impl PairAdmission for FailsBehind {
 /// that decision, so the fault is the next decision's. It is counted once.
 #[test]
 fn a_decision_more_that_panics_is_the_calls_refusal() {
-    let (engine, _) = paired(false);
+    let cue = Arc::new(atomic::AtomicBool::new(false));
+    let failing = Arc::clone(&cue);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("fails-behind", move || {
+            Box::new(FailsBehind(Arc::clone(&failing)))
+        })
+        .expect("a free name");
+    let mut document = PolicySpec::pair_presets("random", "random").expect("presets");
+    let profile = document
+        .profiles
+        .get_mut("prefill")
+        .expect("the prefill profile");
+    profile.filter.push("fails-behind".into());
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("a valid document");
+    let engine = hosted(InProcess::new(spec));
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    // The first decision reads the one prefill's limit, and the decision
-    // held to the rule's prefills reads it again.
-    let failing = FailsBehind(Cell::new(1));
-    let pair = lists.under(&classes, &failing);
+    let pair = lists.under(&classes);
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
     let asked = RefCell::new(Vec::new());
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
         asked.borrow_mut().push(id);
+        if id == decode {
+            cue.store(true, atomic::Ordering::Relaxed);
+        }
         id == prefill
     };
     let request = PlaceRequest {
@@ -267,7 +307,7 @@ fn a_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     let lists = Lists::of(2, 2);
     // Prefill 0 pairs with decode 0 alone, and prefill 1 with decode 1.
     let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(1));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -308,7 +348,7 @@ fn a_pair_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
         prefill.set_status(WorkerStatus::NotReady);
     }
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (last, decode) = (lists.prefill_id(5), lists.decode_id(0));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -330,51 +370,9 @@ fn a_pair_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair held to the rule's workers answers the word its caller waits on
-/// where each prefill the rule takes stands but for the caller's admission
-/// limit beside an open partner, as a pair over whole lists does. The
-/// decision that names a prefill with room is given up first, and nothing
-/// is issued for the one that sheds.
-///
-/// The classic router asks a prefill's limit of the open prefills the rule
-/// takes, and answers that they are at capacity
-/// (`model_gateway/src/routers/common/placement.rs:2664-2674` on main
-/// `77d6a42d3`, over the rule's test at `:2495-2500`).
+/// A pair held to the rule's overloaded decode is shed as saturated.
 #[test]
-fn a_held_pair_whose_prefills_are_at_their_limit_answers_the_word_its_caller_waits_on() {
-    let (engine, heard) = paired(false);
-    let lists = Lists::of(2, 1);
-    let classes = lists.every();
-    // The second prefill is at its limit.
-    let gates = Gates(|prefill| prefill != 1, |_| true);
-    let pair = lists.under(&classes, &gates);
-    let (refused, decode) = (lists.prefill_id(0), lists.decode_id(0));
-    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
-    let request = PlaceRequest {
-        admits: Some(&admits),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
-    };
-    assert_eq!(engine.place(&request).err(), Some(Unplaced::PrefillsFull));
-    assert_eq!(
-        said(&heard),
-        both_given_up(refused, decode),
-        "one decision issued"
-    );
-    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
-}
-
-/// Under a binding that sheds a list wholly over its overload thresholds,
-/// a pair held to a decode the rule takes that is over them is shed as
-/// saturated, at once. The prefill the rule takes is at its limit, and the
-/// request does not wait for it beside a partner that cannot be sent to.
-///
-/// The classic router counts a prefill only while one of its partners is
-/// open, ahead of the prefill's limit, and sheds such a request by its
-/// overload protection
-/// (`model_gateway/src/routers/common/placement.rs:2583-2588`,
-/// `:2632-2659` on main `77d6a42d3`).
-#[test]
-fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() {
+fn a_held_pair_whose_decode_is_overloaded_is_shed_as_saturated() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     document.bindings[0].overload = Some(OverloadSpec {
@@ -384,11 +382,8 @@ fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() 
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
-    // The second prefill is at its limit, and the second decode over its
-    // thresholds.
-    let gates = Gates(|prefill| prefill != 1, |_| true);
     lists.decodes[1].set_overloaded(true);
-    let pair = lists.under(&classes, &gates);
+    let pair = lists.under(&classes);
     let taken = [lists.prefill_id(1), lists.decode_id(1)];
     let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
     let request = PlaceRequest {
@@ -420,7 +415,7 @@ fn a_pair_whose_decision_asks_the_rule_itself_is_held_to_the_rules_workers() {
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(13, 13);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let tokens: Vec<u32> = (1_000..5_096).collect();
     let taken = [lists.prefill_id(12), lists.decode_id(12)];
     let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
@@ -451,7 +446,7 @@ fn the_rule_is_asked_among_the_places_a_pairs_caller_states() {
     let stated = [0, 1, 2];
     let pair = PairLists {
         prefill_places: Some(&stated),
-        ..lists.under(&classes, &Open)
+        ..lists.under(&classes)
     };
     // The rule takes the third prefill and the fifth, and every decode.
     let refused = [0, 1, 3].map(|at| lists.prefill_id(at));
@@ -490,7 +485,7 @@ fn three_lists_with_no_item_are_held_to_the_rules_workers_as_their_pair() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(13, 13);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (prefill, decode) = (lists.prefill_id(12), lists.decode_id(12));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -520,7 +515,7 @@ fn three_lists_with_no_item_are_held_to_the_rules_workers_as_their_pair() {
 fn a_pair_that_states_no_rule_keeps_no_places() {
     let lists = Lists::of(3, 2);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let (mut prefills, mut decodes) = (None, None);
     let asked = hold_to_rule(&request, Some(pair.prefill), None, &mut prefills);
@@ -543,7 +538,7 @@ fn a_pairs_lists_are_asked_of_the_rule_once_a_call() {
     let lists = Lists::of(2, 1);
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (held, decode) = (lists.prefill_id(1), lists.decode_id(0));
     let asked = Cell::new(0);
     let admits = |worker: &dyn Worker| {
@@ -571,7 +566,7 @@ fn a_held_pairs_third_decision_is_held_to_the_rules_workers_too() {
     let (engine, _heard) = paired(false);
     let lists = Lists::of(6, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let (last, decode) = (lists.prefill_id(5), lists.decode_id(0));
     let asked = Cell::new(0);
     let admits = |worker: &dyn Worker| {
@@ -600,7 +595,7 @@ fn a_pairs_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let calls = Cell::new(0);
     // The decision's prefill and its decode are refused, and the first
     // prefill of the list panics.
@@ -640,7 +635,7 @@ fn a_pair_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() 
     let lists = Lists::of(1, 2);
     // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     lists.decodes[0].set_overloaded(true);
     let refused = lists.decode_id(1);
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
@@ -667,7 +662,7 @@ fn a_pair_shed_under_no_rule_keeps_its_shed() {
     let lists = Lists::of(1, 2);
     // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     lists.decodes[0].set_overloaded(true);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let Some(Unplaced::Shed {
@@ -681,27 +676,14 @@ fn a_pair_shed_under_no_rule_keeps_its_shed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A shed stands where the decision among the rule's workers sheds the
-/// request too. The rule takes the idle decode no prefill pairs with, so
-/// its decodes are not wholly over their thresholds, and it refuses the
-/// one prefill under its limit. The request is shed with no endpoint,
-/// under `partnered`, and does not wait for the prefill at its limit: no
-/// decode would pair with that prefill.
-///
-/// The classic router counts a prefill only while one of its partners is
-/// open, and judges such a miss from the decode side, ahead of the
-/// prefills' limit
-/// (`model_gateway/src/routers/common/placement.rs:2778-2822` on main
-/// `cf6f0c15e`).
+/// Both prefills pair with the overloaded decode. The idle decode keeps
+/// the list from being wholly overloaded, so the ruled pair has no partner.
 #[test]
-fn a_pair_shed_twice_does_not_wait_for_its_prefills_limit() {
+fn a_pair_shed_twice_names_its_missing_partner() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 2);
-    // Both prefills pair with the first decode alone, and the first
-    // prefill is at its limit.
     let classes = PartnerClasses::number(2, [&[0_u32][..], &[0][..]]);
-    let gates = Gates(|prefill| prefill != 0, |_| true);
-    let pair = lists.under(&classes, &gates);
+    let pair = lists.under(&classes);
     lists.decodes[0].set_overloaded(true);
     let refused = lists.prefill_id(1);
     let asked = Cell::new(0);
@@ -749,7 +731,7 @@ fn a_pair_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_s
     let lists = Lists::of(1, 2);
     // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     lists.decodes[0].set_overloaded(true);
     let prefill = lists.prefill_id(0);
     let asked = RefCell::new(Vec::new());
@@ -795,7 +777,7 @@ fn a_pair_shed_whose_rules_workers_do_not_pair_is_answered_by_the_decision() {
     let lists = Lists::of(1, 2);
     // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     lists.decodes[0].set_overloaded(true);
     let refused = lists.decode_id(0);
     let asked = Cell::new(0);
@@ -835,7 +817,7 @@ fn a_held_pairs_call_makes_three_decisions() {
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     lists.prefills[2].set_status(WorkerStatus::NotReady);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let refused = lists.prefill_id(0);
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
     let request = PlaceRequest {

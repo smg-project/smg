@@ -921,8 +921,8 @@ mod lent {
 
     use smg_grand_central::engine::{
         CacheIndex, CacheIndexes, EncodeLists, EncoderFacts, HashSeeds, LentList, ListCell,
-        Members, PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, PublishedList,
-        WorkerData, WorkerLists,
+        Members, PairLists, PartnerClasses, PlaceRequest, Prompt, PublishedList, WorkerData,
+        WorkerLists,
     };
     use smg_worker::{
         identity::basic::Worker,
@@ -933,20 +933,6 @@ mod lent {
     /// No worker: a list's value is never asked in these cases.
     fn nobody() -> Arc<[Arc<dyn Worker>]> {
         Arc::from(Vec::new())
-    }
-
-    /// A host's reads of its admission that hold nobody back.
-    #[derive(Debug)]
-    struct NoLimit;
-
-    impl PairAdmission for NoLimit {
-        fn has_capacity(&self, _: usize) -> bool {
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
     }
 
     /// A registry's generation that keeps its members and nothing else.
@@ -1010,7 +996,7 @@ mod lent {
             decode_stalled,
             decode_held,
             ..
-        } = PairLists::of(prefills.lent(), decodes.lent(), &classes, &NoLimit);
+        } = PairLists::of(prefills.lent(), decodes.lent(), &classes);
         assert!(std::ptr::eq(prefill.cell, prefills.lent().cell));
         assert!(std::ptr::eq(decode.cell, decodes.lent().cell));
         assert!(std::ptr::eq(read, &classes));
@@ -1027,7 +1013,7 @@ mod lent {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));
         let encoders = PublishedList::new(nobody());
         let classes = PartnerClasses::number(0, std::iter::empty());
-        let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &NoLimit);
+        let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes);
         let (of_encoders, prefill_classes) = ([EncoderFacts::default()], [3_u32]);
         let EncodeLists {
             pair: read_pair,

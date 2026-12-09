@@ -22,7 +22,7 @@ A binding says where its requests' key comes from, under `routing_key`:
 apiVersion: smg.policy/v1
 profiles:
   consistent_hashing:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
 bindings:
@@ -89,7 +89,7 @@ view:
   headers: [x-session-id]
 profiles:
   chat:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:
@@ -167,7 +167,7 @@ view:
   headers: [x-smg-routing-key]
 profiles:
   manual:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     pick: manual
 bindings:
   - match: { model: "*" }

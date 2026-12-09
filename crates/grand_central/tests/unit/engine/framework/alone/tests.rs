@@ -11,7 +11,7 @@ use crate::{
         view::{Candidate, PoolFacts, RequestFacts},
     },
     stages::{
-        filters::{Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         scorers::tests::{candidate, kept},
         Lifecycle,
     },
@@ -428,7 +428,7 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
         (
             "a health test left out",
             unfiltered,
-            InTheWay::NoFilter("not-overloaded"),
+            InTheWay::NoFilter("has-capacity"),
         ),
     ];
     for (what, document, in_the_way) in &places {
@@ -670,7 +670,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
         (
             "a health test left out",
             unfiltered,
-            InTheWay::NoFilter("not-overloaded"),
+            InTheWay::NoFilter("has-capacity"),
         ),
         ("the prefix form", preset("prefix_hash"), scorer),
         ("a bounded load", bounded, scorer),
@@ -774,7 +774,7 @@ fn no_other_place_is_decided_with_no_request_made() {
         (
             "a health test left out",
             unfiltered,
-            InTheWay::NoFilter("not-overloaded"),
+            InTheWay::NoFilter("has-capacity"),
         ),
     ];
     for (what, document, in_the_way) in &places {
@@ -1480,11 +1480,7 @@ impl Scorer for Named {
 #[test]
 fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
     let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
-    profile.filters = vec![
-        Box::new(Healthy),
-        Box::new(NotOverloaded),
-        Box::new(NotTried),
-    ];
+    profile.filters = vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)];
     let scorer = WeightedScorer::of(Box::new(Named("least-cost")), 1.0);
     profile.scorers = vec![scorer];
     let binding = Binding::of("*".to_owned(), 0);
@@ -1689,11 +1685,7 @@ impl Scorer for Says {
 fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
     for word in ["a lease", "a report", "a scope", "a request"] {
         let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
-        profile.filters = vec![
-            Box::new(Healthy),
-            Box::new(NotOverloaded),
-            Box::new(NotTried),
-        ];
+        profile.filters = vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)];
         profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
         let binding = Binding::of("*".to_owned(), 0);
         let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());

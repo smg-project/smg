@@ -19,8 +19,8 @@ use crate::{
         framework::{DecisionScope, Filter},
         in_process::{lists::PublishedList, LendsLists, WorkerLists},
         view::{Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts},
-        EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, InProcess, PairAdmission, PairLists,
-        PartnerClasses, PlaceRequest,
+        EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, InProcess, PairLists, PartnerClasses,
+        PlaceRequest,
     },
     stages::{registry::StageRegistry, Lifecycle},
     store::GatewayId,
@@ -185,20 +185,6 @@ fn side(name: &str, worker_type: WorkerType) -> Arc<[Arc<dyn Worker>]> {
     (0..2).map(ready).collect()
 }
 
-/// Every prefill has capacity and every decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// The turning itself: none stated is the widest, and a stated budget
 /// is shown as stated, the widest one too.
 #[test]
@@ -256,7 +242,6 @@ fn a_pair_with_no_budget_shows_each_side_the_widest_at_both_kinds_of_entry() {
         prefill: members[0].lent(),
         decode: members[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -310,7 +295,6 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         prefill: members[0].lent(),
         decode: members[1].lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

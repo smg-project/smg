@@ -47,8 +47,8 @@ use smg_grand_central::{
         RoutingKeyOverrideSettings, RoutingSettings,
     },
     engine::{
-        HeaderRead, InProcess, LentList, ListCell, PairAdmission, PairLists, PartnerClasses,
-        PlaceRequest, Unplaced, WorkerId, WorkerLists,
+        HeaderRead, InProcess, LentList, ListCell, PairLists, PartnerClasses, PlaceRequest,
+        Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Outcome as Ended, Side as Sent, TransportClass},
@@ -186,21 +186,6 @@ fn spec(row: &Row) -> Result<PolicySpec, String> {
         ..RoutingSettings::default()
     };
     settings.policy_document().map_err(|err| err.to_string())
-}
-
-/// A host with no admission of its own: every prefill has capacity and
-/// every decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _prefill: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _decode: usize) -> bool {
-        true
-    }
 }
 
 /// A row's two lists of worker objects in the row's starting state, with
@@ -372,7 +357,6 @@ impl<'r> Bed<'r> {
             LentList::of(&self.prefills, prefill_cell),
             LentList::of(&self.decodes, decode_cell),
             &self.classes,
-            &Open,
         );
         let (key, id) = (key.map(|key| self.key(key)), id.map(|id| self.key(id)));
         let keyed;
@@ -397,8 +381,7 @@ impl<'r> Bed<'r> {
         let mut placement = match self.engine.place(&request) {
             Ok(placement) => placement,
             // A shed by its reason, its stage and its side, as the pair
-            // placement's replay reads one. No row runs behind an admission,
-            // so no request waits at one.
+            // placement's replay reads one.
             Err(Unplaced::Shed {
                 reason,
                 emptied_by,

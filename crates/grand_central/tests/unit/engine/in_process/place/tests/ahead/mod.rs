@@ -201,8 +201,8 @@ fn a_canarys_binding_has_a_decision_asked_first() {
     let text = r#"{
       "apiVersion": "smg.policy/v1",
       "profiles": {
-        "live": { "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" },
-        "next": { "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }
+        "live": { "filter": ["healthy", "has-capacity", "not-tried"], "pick": "round-robin" },
+        "next": { "filter": ["healthy", "has-capacity", "not-tried"], "score": ["least-requests"], "pick": "best" }
       },
       "bindings": [
         { "match": { "model": "*" }, "profile": "live", "canary": { "profile": "next", "percent": 100 } }
@@ -383,7 +383,7 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
 #[test]
 fn a_fault_at_a_charged_place_costs_its_request_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"turns":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},

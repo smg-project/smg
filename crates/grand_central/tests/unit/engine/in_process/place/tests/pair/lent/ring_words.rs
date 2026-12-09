@@ -96,7 +96,7 @@ fn stated_by_id(
             ..Prompt::NONE
         },
         ring: Some(&ring),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let made = Made::new(&engine, &request, &[]);
     let read = || {
@@ -327,7 +327,7 @@ fn a_pair_of_two_ring_words_is_placed_from_each_sides_own_place() {
             ring: Some(&ring),
             decode_again: true,
             admits: Some(&admits),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let mut placement = engine.place(&request).expect("a placement");
         let own = (along(prefill_at, true)[0], decodes[0]);

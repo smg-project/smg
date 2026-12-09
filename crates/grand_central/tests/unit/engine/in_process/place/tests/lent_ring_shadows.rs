@@ -1,8 +1,7 @@
 //! The cases of a shadow profile on the ring a request's caller lends: which
 //! shadow is lent the ring, where it walks it beside a live profile that
 //! reads none, what a filter of it that declares the ring need is shown,
-//! the ring a prefill's shadow judges its admission limit on, and what the
-//! lender is asked for a pair's two sides' shadows.
+//! and what the lender is asked for a pair's two sides' shadows.
 
 use super::*;
 
@@ -1023,16 +1022,12 @@ impl Filter for OwnerAlone {
     }
 }
 
-/// A prefill's shadow one of whose filters declares the ring need judges
-/// its admission limit on the lent ring too. The pair is made among first
-/// partners that do not list the key's owner, and the filter keeps the
-/// owner alone where it is shown a ring. The shadow's run among them is
-/// refused and none of them stands but for the limit: the shadow runs
-/// again over every open class and names the owner, as a live profile with
-/// that filter does. It does not say the limit's shed. Its two runs and
-/// the test between them read one answer: the lender is asked once.
+/// The pair's first partners leave out the key's owner. The prefill
+/// shadow's filter keeps only the owner on the lent ring, so the shadow
+/// runs again over every open class and picks the owner. The lender is
+/// asked once across both runs.
 #[test]
-fn a_prefills_shadow_judges_its_admission_limit_on_the_lent_ring() {
+fn a_prefills_shadow_finds_the_rings_owner_among_all_open_classes() {
     let list = pool(2);
     let owner = worker_id(list[1].as_ref());
     let name = "owner-alone";

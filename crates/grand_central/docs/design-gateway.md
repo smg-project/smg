@@ -105,9 +105,11 @@ request ──> route (HTTP or gRPC, any family)
   The engine's own line keeps its whole answer: at `debug`, or at `warn` where the engine refused the decision itself.
 
   A pair's route answers by the engine's own answer.
-  It is told to wait for a slot where the prefill side's filters leave its run nobody and a prefill with an open partner stands but for its admission limit.
-  It is told so too where the pair's default takes a prefill at that limit, under a profile that lists it as a hard filter.
-  The route's own test is asked before that word is said, as classic asks it.
+  The wait for a prefill's slot is the gateway's own: the limit is its option, and the engine reads none.
+  With prefill admission enabled, the gateway checks the picked prefill under its lock.
+  A pick whose prefill stands at the limit is given up ahead of every count, and the request waits for a slot.
+  It joins the prefill queue if space remains.
+  The gRPC route asks its decode gate for rooms on the selected worker before dispatch.
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code `no_policy_plan_for_model`, with no retry hint.
   The start's warning names that family too.
@@ -581,10 +583,10 @@ The stage's one selection then runs, handed the answer, and holds it to the stag
 
 The HTTP pair router asks the controller for both workers of a pair, once, with the same wait.
 The ask goes out ahead of the route's prefill admission, which selects under a lock and waits for nobody.
-The answer is read as the pair arrives at that admission, over the pair index as it stands then and under the admission's read.
+The gateway reads the answer under its admission lock, over the pair index as it stands when the pair arrives.
 A refusal, by a shed or a queue, is the pair's answer there, and the pair takes no place in the queue.
-A pick is placed where a target holds and its prefill has a slot.
 The first target both of whose workers hold is taken, and each side's dispatch and end are reported.
+A pick stands where its prefill has a slot: the gateway checks that behind the placing.
 No answer is held across the admission's wait.
 
 Under a document that picks the decode after the prefill, the pair's ask states the later decode, and the answer comes under the prefill's lease alone.
@@ -597,7 +599,8 @@ A pair the gateway's own engine placed goes the same road: the first half asks n
 Where no target holds, the gateway's own engine decides the pair in the answer's placing.
 Under a session that stands such a pair tells the controller each side's end, as a single request does.
 A pair that must wait for a prefill's slot is the gateway's own too.
-Its controller's pick is given up as a commit that failed, and the gateway's own engine decides the pair at the queue's head: that pair tells the controller nothing.
+Its controller's pick is given up unsent, which releases its lease as abandoned.
+The gateway's own engine decides the pair at the queue's head, and that pair tells the controller nothing.
 The admission hides its capacity from a pair that arrives while another waits, so no pick holds for such a pair.
 While a queue stands, every pair the controller picks for is the gateway's own, and costs the controller one decision and one release.
 The pair of the route's deep health probe is the gateway's own too.

@@ -4,9 +4,9 @@ A routing policy written as a WebAssembly component: a filter, a scorer and a
 picker for Grand Central's plugin host
 (`crates/grand_central/src/plugins/wasm`).
 
-The policy: among the healthy workers that have capacity, prefer the one with
-the fewest requests in flight, with a bonus for the worker that already holds
-the request's session.
+The policy: among the healthy workers, prefer the one with the fewest requests
+in flight, with a bonus for the worker that already holds the request's
+session.
 
 This guest is not gateway middleware. The other examples in this directory
 target the gateway's middleware host and build for `wasm32-wasip2`. This one
@@ -36,9 +36,10 @@ which a `wasm32-wasip2` build of the standard library carries.
 - Two of the four host imports: `log` and `counter`.
 
 It reads four fields of a candidate row: `health`, `has-capacity`,
-`in-flight` and `session-hit`. The host fills them. `session-hit` is true only
-for the worker the host's session table pins the request's key to: where a
-host marks none, the bonus does nothing and the policy is least loaded alone.
+`in-flight` and `session-hit`. The host fills them, and `has-capacity` reads
+true for every worker. `session-hit` is true only for the worker the host's
+session table pins the request's key to: where a host marks none, the bonus
+does nothing and the policy is least loaded alone.
 
 It keeps no state across decisions beyond its configuration. A policy that
 learns from the lifecycle is a different example.

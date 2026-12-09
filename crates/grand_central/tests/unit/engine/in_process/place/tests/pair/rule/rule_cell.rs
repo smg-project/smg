@@ -26,7 +26,7 @@ fn placed_kept(
     let request = PlaceRequest {
         admits: Some(admits),
         admits_kept: Some(cell),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("a placement");
     let (prefill, decode) = lists.places(&placement);
@@ -179,7 +179,7 @@ fn a_cell_is_not_read_where_its_caller_states_places() {
     let placed = |_| {
         let pair = PairLists {
             prefill_places: Some(stated),
-            ..lists.under(&classes, &Open)
+            ..lists.under(&classes)
         };
         let request = PlaceRequest {
             admits: Some(&narrows),
@@ -326,7 +326,7 @@ fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
     let request = PlaceRequest {
         admits: Some(&admits),
         admits_kept: Some(&cell),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let shed = Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -370,7 +370,7 @@ fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
     let request = PlaceRequest {
         admits: Some(&admits),
         admits_kept: Some(&cell),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
     let panic = placed.expect_err("the hold panics");
@@ -443,7 +443,7 @@ fn a_pair_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_li
             let request = PlaceRequest {
                 admits: Some(&none_of_it),
                 admits_kept: Some(&cell),
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             assert!(engine.place(&request).is_err(), "list {list}");
         }

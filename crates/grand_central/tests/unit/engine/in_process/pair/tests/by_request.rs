@@ -135,7 +135,7 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
             };
             let decide = |places: [Option<&[u32]>; 2]| {
                 let free = Constraints::default();
-                host.decide_stated(&OPEN, (stated, None), free, places, UNMASKED)
+                host.decide_stated((stated, None), free, places, UNMASKED)
             };
             RECORDS_WRITTEN.with(|written| written.set(0));
             let drawn = decide([None, None]);
@@ -204,7 +204,7 @@ fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
                 ..facts()
             };
             let free = Constraints::default();
-            let decision = host.decide_stated(&OPEN, (stated, None), free, [None, None], UNMASKED);
+            let decision = host.decide_stated((stated, None), free, [None, None], UNMASKED);
             let pick = decision.pick().expect("a pair is picked");
             (format!("{:?}", pick.targets), binding_rest::counts_read())
         };
@@ -237,11 +237,11 @@ fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
         };
         let free = Constraints::default;
         kept_rows::at_rest(|| {
-            let first = host.decide_stated(&OPEN, (stated, None), free(), [None, None], UNMASKED);
+            let first = host.decide_stated((stated, None), free(), [None, None], UNMASKED);
             let pick = first.pick().expect("a pair is picked");
             let held = *pick.targets.first().expect("a target");
             let again = (stated, Some(&held));
-            let again = host.decide_stated(&OPEN, again, free(), [None, None], UNMASKED);
+            let again = host.decide_stated(again, free(), [None, None], UNMASKED);
             assert!(again.pick().is_some(), "{tokens} token ids");
             binding_rest::counts_read()
         })

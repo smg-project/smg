@@ -194,11 +194,7 @@ fn a_shadow_turns_no_rotation_of_the_live_list() {
 #[test]
 fn shadow_uses_the_bindings_all_vetoed_rule() {
     let profile = Profile {
-        filters: vec![
-            Box::new(Healthy),
-            Box::new(NotOverloaded),
-            Box::new(NotTried),
-        ],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)],
         ..least_requests_profile()
     };
     let mut engine = with_shadow(profile, None);
@@ -295,7 +291,7 @@ fn shadow_sampling_draws_from_the_seed_and_leaves_the_live_draw_alone() {
 fn shadow_puts_a_kept_keys_doubted_pool_to_the_liveness_tier() {
     for sessions in [None, Some(SESSIONS)] {
         let profile = Profile {
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             ..least_requests_profile()
         };
         let mut engine = with_shadow(profile, sessions);
@@ -340,7 +336,7 @@ fn shadow_puts_a_kept_keys_doubted_pool_to_the_liveness_tier() {
 #[test]
 fn shadow_twin_decides_as_the_live_profile_on_every_path() {
     let stages = || Profile {
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         ..least_requests_profile()
     };
     let twin = |sessions: Option<SessionRule>, keeps: bool| {
@@ -639,7 +635,7 @@ fn shadow_behind_a_respills_commit_hands_the_key_on_by_its_own_stages() {
 #[test]
 fn shadow_twin_behind_a_commit_on_an_alternate_names_the_live_targets() {
     let stages = || Profile {
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         ..least_requests_profile()
     };
     let targets = |decision: &Decision| {
@@ -692,7 +688,7 @@ fn shadow_twin_behind_a_commit_on_an_alternate_names_the_live_targets() {
 #[test]
 fn shadow_behind_a_claims_commit_follows_the_pin_its_own_filters_keep() {
     let live_stages = Profile {
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         ..least_requests_profile()
     };
     let engine = Engine::new(
@@ -753,7 +749,7 @@ fn shadow_reading_is_kept_by_the_keeping_entry_alone() {
 #[test]
 fn shadow_behind_a_decision_that_read_nothing_takes_no_earlier_reading() {
     let live_stages = Profile {
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         ..least_requests_profile()
     };
     let engine = Engine::new(
@@ -886,7 +882,7 @@ fn shadow_of_a_request_of_another_seed_takes_no_reading() {
 #[test]
 fn shadow_follows_a_pin_the_live_filters_left_out() {
     let live_stages = Profile {
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         ..least_requests_profile()
     };
     let engine = Engine::new(
@@ -1059,13 +1055,13 @@ fn shadow_follows_the_pin_that_came_in_where_the_claim_was_not_taken() {
     for kept in [false, true] {
         let (picker, went, did) = Turned::new();
         let live = Profile {
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             picker: Box::new(picker),
             ..least_requests_profile()
         };
         let other = Profile {
             name: "first".into(),
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             picker: Box::new(FirstKept),
             ..least_requests_profile()
         };
@@ -1207,7 +1203,7 @@ fn shadow_uses_session_pins_without_claiming_touching_or_sweeping() {
 fn shadow_can_keep_a_key_over_the_overload_veto_and_writes_no_pin() {
     for sessions in [None, Some(SESSIONS)] {
         let profile = Profile {
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             ..least_requests_profile()
         };
         let mut engine = with_shadow(profile, sessions);

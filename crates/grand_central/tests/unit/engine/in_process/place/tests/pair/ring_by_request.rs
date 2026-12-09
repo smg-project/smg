@@ -108,7 +108,7 @@ fn asked(
         },
         headers,
         ring: lent,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = match name {
         Some(name) => engine.place_overriding(&request, name.as_bytes()),
@@ -254,7 +254,7 @@ fn a_pairs_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
             headers: &headers,
             ring: Some(lent),
             decode_again: true,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         // The prompt each call states, and the key each call reads.
         for (first, again, keys) in [
@@ -359,7 +359,7 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
         },
         ring: Some(lent),
         decode_again: true,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     // The first call's prompt and the decode label it writes: the canary's
     // for a short prompt, the ring's for a long one.
@@ -438,7 +438,7 @@ fn two_pair_bindings_each_read_the_lent_ring_by_their_own_decode_rule() {
                 ..Prompt::NONE
             },
             ring: Some(&ring),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placement = engine.place(&request).expect("a placement");
         (lists.places(&placement).1, placement.decode_profile)

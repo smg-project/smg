@@ -272,7 +272,7 @@ The judge refuses a spec for a reason the crate cannot know, such as a field no 
 
 The [example program](../../../examples/grand-central) registers a scorer with `stages.scorer("pack", || Box::new(Pack))?`.
 The scorer favors workers with more reported running requests.
-Its spec names it in `score: [pack]`, and uses `not-overloaded` to steer away at the threshold.
+Its spec names it in `score: [pack]`, and uses `has-capacity` to steer away at the threshold.
 
 ```sh
 cargo build --release --locked -p grand-central-example

@@ -427,7 +427,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let preset = PolicySpec::preset("manual").expect("a built-in preset");
     let mut document = serde_json::to_value(preset).expect("the preset's text");
     document["view"]["labels"] = serde_json::json!(["tier=gold"]);
-    let filters = ["healthy", "not-overloaded", "not-tried"];
+    let filters = ["healthy", "has-capacity", "not-tried"];
     document["profiles"]["gold"] = serde_json::json!({"filter": filters, "pick": "round-robin"});
     let gold = serde_json::json!({
         "match": {"model": "gold-*", "labels": ["tier=gold"]},

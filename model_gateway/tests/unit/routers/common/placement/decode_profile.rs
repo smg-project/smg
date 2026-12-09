@@ -81,7 +81,6 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
             inputs_of(tokens),
             &pair.decode,
             ahead,
-            false,
         )
     };
 

@@ -171,9 +171,8 @@ pub trait Filter: Any + Send + Sync + Debug {
     /// its filters declares the need, every stage of the shadow's own run
     /// is shown what its lender answers: the ring and the shadow's place
     /// on it, or the facts as they stand where it answers none. So are
-    /// the hard filters a prefill's shadow asks once more at its admission
-    /// limit's test, and those a side's shadow asks in the steps of the
-    /// pair's default that it follows. Where no filter declares it, the
+    /// the hard filters a side's shadow asks in the steps of the pair's
+    /// default that it follows. Where no filter declares it, the
     /// scoring half alone is: the filters are shown no ring and no place.
     ///
     /// Asked only while the stage's generation is built, perhaps more than
@@ -1735,11 +1734,10 @@ pub(crate) enum ShedOver {
     /// decodes' with its own ([`Self::Decodes`]). So a call that holds
     /// the pair to places tells the encoders' shed by this word.
     Encoders,
-    /// A pair's prefills: of the prefills at the request's places that
-    /// pair with a decode of the pool none stands as it is, its limit
-    /// aside, and they are wholly over their thresholds. A prefill that
-    /// pairs with no decode is no part of that list: the gateway's own
-    /// selection holds no such prefill ([`vetoed::pairs_in`]).
+    /// The prefills at the request's places that pair with a decode of the
+    /// pool. None stands without a lift, and the list is wholly over its
+    /// thresholds. The gateway's own selection counts these prefills
+    /// ([`vetoed::pairs_in`]).
     Prefills,
     /// A pair's decodes, beside a prefill that pairs with a decode of the
     /// pool and stands: the whole decode list at the request's places is
@@ -3884,7 +3882,7 @@ fn shed(reason: ShedReason, emptied_by: &'static str, trace: Trace) -> Decision 
 /// overload filter empties a pool only when every row it saw was over the
 /// thresholds with the veto in force, so that stage alone means saturation.
 fn reason_of(emptied_by: &str) -> ShedReason {
-    if emptied_by == "not-overloaded" {
+    if emptied_by == "has-capacity" {
         ShedReason::Saturated
     } else {
         ShedReason::NoEndpoints
@@ -4961,10 +4959,8 @@ fn side_pass_over<'r, const HELD: bool>(
 }
 
 /// `facts` with the ring and the places a lender answered, where it
-/// answered any. A shadow's run ([`run_side_lent`]), the admission
-/// limit's test behind it and the steps of the pair's default that a
-/// side's shadow follows (`shadow_side`) all state the request through
-/// this, so each judges on the facts the run shows its filters.
+/// answered any. A shadow's run ([`run_side_lent`]) and the pair's
+/// default in `shadow_side` use the same facts for their filters.
 fn with_lent<'f>(
     facts: &RequestFacts<'f>,
     lent: Option<(&'f dyn LentRing, &'f [u64])>,
@@ -6159,13 +6155,12 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
 
 /// One side of a pair asked by its draw: the
 /// fixed rows of its list, the buffer a record is written into, and the
-/// writer of one record, which says whether the pair's host admits the
-/// record's place.
+/// writer of one record.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
     &'a mut [Candidate],
-    &'a mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    &'a mut dyn FnMut(&Candidate, &mut Candidate),
 );
 
 /// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
@@ -6745,7 +6740,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
@@ -6765,19 +6760,14 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let mut refused = false;
     // The row a draw lands on, written at its place: the written record
-    // is the one the tests are asked about. Its writer asks the pair's
-    // host of that place, and a place the host refuses is kept by no test.
+    // is the one the tests are asked about.
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
-            let admitted = write(fixed, row);
-            let row = &*row;
-            admitted
-                && match tests {
-                    Some(tests) => {
-                        tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
-                    }
-                    None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-                }
+            write(fixed, row);
+            match tests {
+                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
+                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            }
         });
         refused |= !kept;
         kept
@@ -13121,7 +13111,7 @@ impl Engine {
         self.set_turns[at]
             && self.profiles[at].scorers.is_empty()
             && self.row_tests[at].is_some_and(|tests| {
-                tests.tests_tried() && tests.health_or(RowTests::held_by_a_pass(Phase::Single))
+                tests.tests_tried() && tests.health_or(RowTests::held_by_a_pass())
             })
     }
 

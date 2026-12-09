@@ -400,7 +400,6 @@ pub enum Unplaced {
     Shed { reason: ShedReason, emptied_by: &'static str, retry_after_secs: u16, side: Option<PairSide> },
     Queued,
     Held(Ticket), // an admission of this engine or of its controller holds the request: the host awaits the ticket's turn
-    PrefillsFull, // the host's admission holds back every prefill of a pair that has an open partner: the host waits for room
     NoWorkers,
     Refused(DecisionRefused),
 }
@@ -451,12 +450,10 @@ A pair's first decision that sheds the request as saturated has the rule asked t
 It judged the overload over the whole lists, and the next decision judges it over the workers the rule takes.
 So has a pair's first decision that sheds the request with no endpoint for a side of the pair.
 
-So has one that says the wait for room on the prefill side, for a pair that names no worker.
-So has one for a pair that names its decode alone where no prefill the rule takes opens the pair: its number is not read.
-The next decision says the wait again where the rule's prefills stand at their limit.
 An encode request's first decision has the rule asked in each of those cases too, where it answers for its pair, with an item and with none.
 
-A pair or an encode request that was held ahead of its first decision to the workers its rule takes of both lists (a picker that takes turns, section 5.6) keeps that decision's shed and its wait.
+A picker that takes turns can hold a pair or an encode request to the rule's workers before its first decision (section 5.6).
+A request held on both lists keeps that decision's shed.
 The decision judged the rule's workers alone, so the rule is asked no second time and no decision more is made.
 
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the workers the rule takes.
@@ -496,13 +493,13 @@ A shed that stands names the side of the list the gateway's own selection judges
 That is the decision's own side, but the prefill side where none of the rule's prefills can take the request, whichever list the decision said.
 
 The fourth case stands where the rule takes a prefill and no decode, and no shed as saturated stands.
-So it is behind a first decision that picked, shed the request with no endpoint or said the wait.
+It follows a first decision that picked or shed the request with no endpoint.
 It is also behind a shed as saturated that does not stand.
 The request is held to no part of a list, as in the second and the third.
 One decision more is then held to the rule's prefills, with no decode lent.
 
 Under a binding that sheds a list wholly over its thresholds, that decision may shed the request as saturated: that shed is the answer, for the prefill side.
-It does where the rule's prefills that pair with a decode are so and none of them stands under the prefill side's hard filters, its limit set aside.
+It does where the rule's pairable prefills are wholly over their thresholds and none passes the prefill side's hard filters.
 Under a side that lists no overload veto, one over its thresholds may stand, and the answer stays as it was.
 
 Any other shed of that decision leaves the answer as it was.
@@ -510,9 +507,10 @@ So does a shed as saturated that an encode request's decision makes over its enc
 A decision that panics there is answered as refused, as any is.
 The gateway's own selection judges the rule's prefills first there (`pair_pass` in `model_gateway/src/routers/common/placement.rs`, where no prefill is eligible).
 
-A pair's decision asks one question where its prefill side sheds, with no pair for its default and no prefill that waits on its admission limit alone.
+A pair's decision asks one question where its prefill side sheds and its default finds no pair.
 The question is the gateway's own selection's: is the one list that selection judges wholly over its thresholds?
-The list is every decode at the request's places, where a prefill at those places that pairs with a decode of the pool stands as it is, its limit aside.
+Consider the prefills at the request's places that pair with a decode in the pool.
+Where one stands without a lift, the list is every decode at the request's places.
 A decode that pairs with no prefill is of that list too.
 Else the list is those prefills.
 
@@ -547,21 +545,8 @@ Behind a part the decision says its list as it did before the question stood, wh
 That is the decode list whole beside a prefill that stands, and else the prefills that pair, each where wholly over its thresholds.
 The count is read there for that word alone, and names no shed.
 
-Over whole lists and behind a part alike, a shed under the prefill side's admission limit says a wait for room.
-A picker's decline aside, where the side's own run sheds the request, the decision names that limit for a prefill with an open partner that stands but for its limit.
-It names it too where the pair's default takes a prefill at its limit, under a profile that lists the limit as a hard filter.
-
-A rule the request states is asked before the call waits.
-A pair that names a worker has it asked at its count, ahead of its first decision.
+A pair that names a worker has its rule asked at its count, ahead of its first decision.
 An encode request is asked as its pair is, with an item and with none.
-
-Behind the pair's default and its question of saturation, where no prefill at the request's places stands but for its limit, the limit names no shed.
-The prefill side's stage is read there with the limit set aside.
-So the limit's place among the prefill side's filters changes no answer there, under filters whose word on a row does not turn on how often they are asked.
-
-Under this rule the limit is set aside on the prefill side alone.
-A decode side that lists the limit reads it in its own profile's order, where the pass over the partners names the shed.
-That pass can end at the limit.
 
 The places a host states for the prefills or the decodes hand the decision the workers at them, and it counts those.
 So do the places of an encode request's pass: the prefills an open encoder serves for an item, and the decodes that take images for a decode held to them.
@@ -591,8 +576,6 @@ A pair's call and an encode request's count as a single request's does: one budg
 A pair's shed under `budget` names no side.
 
 Where one decision more is held to the rule's prefills alone and no budget is left, it is not made: the call answers the rule's own shed.
-A call's first decision may say the wait for a prefill's room.
-Where none of its budget is left once its rule was asked, the call does not wait: it is shed under `budget` too.
 
 One answer of a pair stands open there under rule 6.
 In it the engine's answer is of another kind than the gateway's own selection's: a shed as saturated beside anything but its overload shed, or a shed with no endpoint beside anything but its answer that it has no worker.
@@ -735,9 +718,8 @@ The mask (`PairLists::prefill_stalled`, `PairLists::decode_stalled`) states a ve
 Where the decode's side is the ring's too, its number counts those partners of the prefill reached, and the pair's one decision is held to the two places (`PairLists::prefill_places`, `PairLists::decode_places`).
 Where it is not, the decision is held to the prefill's place and the decode is its own profile's pick.
 
-A named prefill at the admission limit is waited for (`Unplaced::PrefillsFull`) where the count reached its pair and the decision held to it says the wait.
-Classic's selection tests the capacity of its prefill pick too, ahead of its decode.
-A named decode with no free room is taken, because the `has-room` filter is soft (classic, `retain_decodes_with_a_room`).
+With prefill admission enabled, classic tests its prefill pick's capacity before it picks the decode.
+The engine can pick a named decode whose window is full.
 A retry is handed the pair again.
 A number that reaches no worker on a side sheds the pair under `target-worker` and names that side, as classic refuses for the role whose policy found no target.
 
@@ -901,7 +883,7 @@ Two things keep the short path of section 5.6 as cheap as it is today.
 The route's rule is asked of the one picked worker.
 It is asked of a whole list only behind a decision that leaves its call no placement.
 That is one none of whose picks can be sent to, or an encode request's whose encoder cannot be.
-So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.
+The two cases above also apply when a pair's or encode request's first decision sheds its pair.
 
 A picker that takes turns is one exception, and a scorer that orders by its rows is the other (`Scorer::orders_by_its_rows`).
 Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
@@ -928,7 +910,7 @@ No such request is shed ahead of a decision.
 Where its rule takes no worker of a list, or no prefill that pairs with a decode, its first decision is made over the lists whole, and the rule is asked of both again behind it.
 On a side that every profile that may decide it runs under the crate's own `round-robin`, that first decision takes no turn of a list.
 A decision behind it is made among the rule's workers, as any held request's is.
-Where the rule takes a worker of each list, the first decision is made among the rule's workers, and its shed or its wait answers the call.
+Where the rule takes a worker of each list, the first decision is made among the rule's workers, and its shed answers the call.
 
 A rule that is the same for every request of a route belongs to the list itself.
 And a plain request touches neither the load snapshot nor the other fields of the request, with one exception in a gateway's own process:

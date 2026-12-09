@@ -24,7 +24,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   round_robin:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
 bindings:

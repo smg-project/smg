@@ -442,17 +442,17 @@ The filter has three keys:
 | `refusal` | The status and the headers of that refusal: [The refusal](#the-refusal). | Status 503 |
 
 **What it replaces.**
-Today four places ask whether a worker is too busy: three filters, and a binding's `overload` block.
+Today four places ask whether a worker is too busy: two filters, the gateway's own admission, and a binding's `overload` block.
 
 | Today | In the target design |
 |---|---|
-| The filter `not-overloaded`: two numbers that the gateway's flags or a worker's registration set. | The two numbers are the limits built into `has-capacity`, where a spec writes no limit on a load. |
+| The filter `has-capacity`: two numbers that the gateway's flags or a worker's registration set. | The two numbers are the limits built into `has-capacity`, where a spec writes no limit on a load. |
 | The filter `has-room` with a rule of its own. | `has-capacity` with `limits` of its own. |
-| The filters `has-capacity` and `has-room` alone: two signs that the gateway sets from its own prefill and decode admission. | Load limits, which `has-capacity` reads. |
+| The gateway's own prefill and decode admission, which hold a pick behind the engine. | Load limits, which `has-capacity` reads. |
 | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A binding's `overload.enabled: false`. | A profile that leaves the filter out. |
 
-The names `not-overloaded` and `has-room` go.
+The name `has-room` goes.
 
 ## A request's priority
 
@@ -897,7 +897,7 @@ The interfaces that a gateway or a plugin builds on stay.
 
 | Part | On main today | In the target design |
 |---|---|---|
-| Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
+| Who asks whether a worker is overloaded | Two filters, `has-capacity` and `has-room` with a rule, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's form | A map `used` of value name to multiplier, against `capacity_per_worker`, for a `pool`. | A `limit` and a list `metrics`, each a `name` and a `multiplier`, written by role. |
 | A load limit's test | The scheduler adds a pool's workers up, and a filter judges one worker. | One test: each worker by itself. The scheduler holds a request while every worker is overloaded. |

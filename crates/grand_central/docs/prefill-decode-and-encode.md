@@ -32,11 +32,11 @@ This spec picks each side of a pair by round-robin:
 apiVersion: smg.policy/v1
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
   decode:
-    filter: [healthy, not-overloaded, has-room, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
 bindings:
@@ -44,14 +44,6 @@ bindings:
     plan: pd-pair
     profiles: { prefill: prefill, decode: decode }
 ```
-
-| Filter | Side | What it reads |
-|---|---|---|
-| `has-capacity` | Prefill | Whether the worker is under the gateway's limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker`, and no older request is queued. With the flag unset, every worker passes. |
-| `has-room` | Decode | Whether the worker can run one more request now, by the window it reports, or already has a place reserved for this request. |
-
-Each of the two filters reads a yes-or-no value that the gateway sets for the worker.
-The crate's [pair presets](presets.md) add the two filters the same way, each after `not-overloaded`.
 
 ## How a pair is picked
 
@@ -139,15 +131,15 @@ So do a request that asks for more than one choice on the HTTP pair router, and 
 apiVersion: smg.policy/v1
 profiles:
   encode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
   prefill:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:

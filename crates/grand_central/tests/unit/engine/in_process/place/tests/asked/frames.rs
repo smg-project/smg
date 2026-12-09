@@ -260,11 +260,6 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
     peer.read_hello().await;
     let keyed = [("x-smg-routing-key", "conv-1")];
     let tokens: Vec<u32> = (0..64).collect();
-    let gate = Gate {
-        full: usize::MAX,
-        no_room: usize::MAX,
-        asked: RefCell::default(),
-    };
     let mut asks = 0_u8;
     // The prefill side's places as the host's own request states them,
     // whether the decode side is stated a list of its own, and the
@@ -284,7 +279,7 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
             },
             headers,
             ring: Some(ring),
-            ..PairHost::request(&id, pair.lists(&gate))
+            ..PairHost::request(&id, pair.lists())
         };
         let made = Made::new(pair.host.engine, &request, &[]);
         let own = made.make(pair.host.engine.standing_spec()).facts;
@@ -745,7 +740,7 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
         },
         headers: &stated,
         decode_again: true,
-        ..PairHost::request(id, pair.lists(&Open))
+        ..PairHost::request(id, pair.lists())
     };
     // The keys a pair's two frames state: its first call states a prompt
     // of `first` token ids, and its decode call one of `again`.
@@ -798,12 +793,7 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
 
     let ids = [7; 8];
     let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
-    let three = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let item = [Identity::NONE];
     let items = EncodeItems {
         keys: &item,

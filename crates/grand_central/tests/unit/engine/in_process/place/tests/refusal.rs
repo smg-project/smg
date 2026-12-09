@@ -67,11 +67,7 @@ fn a_shed_under_the_closes_name_is_a_closed_step_with_its_hint() {
 /// admission holds is no refusal: its ticket says so.
 #[test]
 fn an_answer_that_is_no_shed_has_no_typed_word() {
-    for other in [
-        Unplaced::Queued,
-        Unplaced::NoWorkers,
-        Unplaced::PrefillsFull,
-    ] {
+    for other in [Unplaced::Queued, Unplaced::NoWorkers] {
         assert_eq!(other.refusal(), None);
     }
 }

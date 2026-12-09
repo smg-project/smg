@@ -73,7 +73,7 @@ fn a_pair_a_lent_ring_places_on_both_sides_is_made_with_no_block_hashed() {
                     ..Prompt::NONE
                 },
                 ring,
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             let lent = PlaceRequest {
                 ring: Some(&ring),
@@ -137,7 +137,7 @@ fn a_pair_of_two_ring_words_is_made_with_no_block_hashed_where_each_side_states_
                 ..Prompt::NONE
             },
             ring,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let lent = PlaceRequest {
             ring: Some(&ring),
@@ -203,7 +203,7 @@ fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
                 ..Prompt::NONE
             },
             ring,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let lent = PlaceRequest {
             ring: Some(&ring),
@@ -255,7 +255,7 @@ fn a_pair_that_states_an_entry_is_hashed_at_its_making_under_a_lookup_of_holders
     };
     let request = PlaceRequest {
         prompt,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let (hashed, _, _) = stated_of(engine, &request);
     assert!(hashed > 0, "a pair's sides read the list in their columns");

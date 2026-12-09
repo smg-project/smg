@@ -123,14 +123,8 @@ pub const MAX_ZONES: usize = 256;
 /// are.
 pub const MAX_ENGINES: usize = 64;
 
-/// The filters this build carries.
-pub const FILTERS: [&str; 5] = [
-    "healthy",
-    "not-overloaded",
-    "has-capacity",
-    "has-room",
-    "not-tried",
-];
+/// The filters the stock build accepts by name alone.
+pub const FILTERS: [&str; 3] = ["healthy", "has-capacity", "not-tried"];
 
 /// The scorers of v1. Each has a parameter struct; the ones
 /// this build lacks parse and are refused as not in this build.

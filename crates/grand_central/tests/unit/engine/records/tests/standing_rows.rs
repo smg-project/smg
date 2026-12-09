@@ -219,15 +219,11 @@ fn a_callers_own_write_leaves_no_rows_standing() {
         assert_eq!(picked(&decided).0, 0);
         assert_eq!(with_buffers(|buffers| stood(&mut buffers.whole)), second);
         // A caller's own buffer over the same list and snapshot, as a
-        // pair's decision writes it: no row stands in it, so the pin, the
-        // admission bits and the pair class written behind one write are
-        // gone at the next.
+        // pair's decision writes it. The next write clears the pin and pair class.
         let (written, _) = pool.write(&workers, &live, &mut own);
         assert!(!stood(written));
         for row in written {
             row.session_hit = true;
-            row.has_capacity = false;
-            row.has_room = false;
             row.pair_class = 7;
         }
     }
@@ -310,15 +306,11 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
     });
 }
 
-/// The rows a pair's front hands its decision: `rows` as their write left
-/// them, stamped with a pair class and two admission bits of the
-/// decision's own, as the front stamps every row behind its write.
+/// The rows a pair's front hands its decision, stamped with its pair class.
 #[cfg(feature = "in-process")]
 fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
     for row in rows.iter_mut() {
         row.pair_class = class;
-        row.has_capacity = class.is_multiple_of(2);
-        row.has_room = class.is_multiple_of(3);
     }
     rows.iter().map(text).collect()
 }

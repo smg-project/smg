@@ -24,7 +24,7 @@ use crate::{
         view::{FixedFacts, Identity, WireModes},
     },
     policies::consistent_hashing::tests::InOrder,
-    stages::{Best, HasCapacity, StageRegistry},
+    stages::{Best, StageRegistry},
     store::GatewayId,
     tracking::{
         lease::{Dispatch, EventKind, EventSet, Outcome, ReleaseReason, Said, TransportClass},
@@ -44,7 +44,6 @@ mod decode_again;
 mod kept_rows;
 mod labels;
 mod leases;
-mod open_sides;
 mod selection;
 mod trees;
 
@@ -171,24 +170,6 @@ fn hearing_under(number: u64, prefill: Option<OwnPicker>) -> (AppliedSpec, Arc<M
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
     (spec.expect("a valid document"), heard)
 }
-
-/// The host's admission as two tests of a place: the prefills', then
-/// the decodes'.
-#[derive(Debug)]
-struct Gates(fn(usize) -> bool, fn(usize) -> bool);
-
-impl PairAdmission for Gates {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        (self.0)(prefill)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        (self.1)(decode)
-    }
-}
-
-/// Every prefill has capacity and every decode a room.
-const OPEN: Gates = Gates(|_| true, |_| true);
 
 /// A ready record of `role` at `position` of its list.
 fn row(position: u32, id: u64, role: Role) -> Candidate {
@@ -361,7 +342,8 @@ fn decided(decodes: u64) -> Decided {
     let (spec, heard) = hearing();
     let (mut prefills, mut rows) = lists(1, decodes);
     let classes = every(1, decodes as u32);
-    stamp(&mut prefills, &mut rows, &classes, &OPEN);
+    stamp(&mut prefills, classes.prefills());
+    stamp(&mut rows, classes.decodes());
     let decision = decide_over(&spec, &facts(), &prefills, &rows, &classes);
     Decided {
         spec,
@@ -399,9 +381,6 @@ struct Host {
     prefills: Arc<[Arc<dyn Worker>]>,
     decodes: Arc<[Arc<dyn Worker>]>,
     lists: [PublishedList; 2],
-    /// The instant the host stamps its decisions with, where a case
-    /// states one; the clock's own at each decision where it states none.
-    stamped: Mutex<Option<Instant>>,
 }
 
 /// A pair's request stated ahead, with the lists its host hands for it
@@ -463,7 +442,6 @@ impl Host {
             prefills,
             decodes,
             lists,
-            stamped: Mutex::new(None),
         }
     }
 
@@ -492,7 +470,6 @@ impl Host {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes,
-            admission: &OPEN,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -523,27 +500,21 @@ impl Host {
     /// One decision over the lists as they stand now, every pair open,
     /// drawing by `seed`: the pair's first, or the decode's again
     /// behind the `held` prefill, with no decode handed.
-    fn decide(&self, admission: &dyn PairAdmission, seed: u64, held: Option<WorkerId>) -> Decision {
+    fn decide(&self, seed: u64, held: Option<WorkerId>) -> Decision {
         let held = held.map(prefill_alone);
-        self.decide_held(admission, seed, held.as_ref())
+        self.decide_held(seed, held.as_ref())
     }
 
     /// [`Self::decide`] behind the `held` target: its prefill, and the
     /// decode it names.
-    fn decide_held(
-        &self,
-        admission: &dyn PairAdmission,
-        seed: u64,
-        held: Option<&Target>,
-    ) -> Decision {
-        self.decide_excluding(admission, seed, held, &[])
+    fn decide_held(&self, seed: u64, held: Option<&Target>) -> Decision {
+        self.decide_excluding(seed, held, &[])
     }
 
     /// [`Self::decide_held`] for a request whose host names `excluded`,
     /// the workers it just failed to reach.
     fn decide_excluding(
         &self,
-        admission: &dyn PairAdmission,
         seed: u64,
         held: Option<&Target>,
         excluded: &[WorkerId],
@@ -552,7 +523,7 @@ impl Host {
             excluded,
             ..Constraints::default()
         };
-        self.decide_among(admission, seed, held, constraints, [None, None])
+        self.decide_among(seed, held, constraints, [None, None])
     }
 
     /// [`Self::decide_held`] for a request that states `constraints`
@@ -560,14 +531,13 @@ impl Host {
     /// and those of the decode list it may take.
     fn decide_among(
         &self,
-        admission: &dyn PairAdmission,
         seed: u64,
         held: Option<&Target>,
         constraints: Constraints<'_>,
         places: [Option<&[u32]>; 2],
     ) -> Decision {
         let unmasked = [[&[][..]; 2]; 2];
-        self.decide_vetoed(admission, (seed, held), constraints, places, unmasked)
+        self.decide_vetoed((seed, held), constraints, places, unmasked)
     }
 
     /// [`Self::decide_among`] for a host whose standing vetoes mask
@@ -575,21 +545,19 @@ impl Host {
     /// the places masked and those of them a hold stands on.
     fn decide_vetoed(
         &self,
-        admission: &dyn PairAdmission,
         (seed, held): (u64, Option<&Target>),
         constraints: Constraints<'_>,
         places: [Option<&[u32]>; 2],
         vetoes: [[&[u32]; 2]; 2],
     ) -> Decision {
         let stated = RequestFacts { seed, ..facts() };
-        self.decide_stated(admission, (stated, held), constraints, places, vetoes)
+        self.decide_stated((stated, held), constraints, places, vetoes)
     }
 
     /// [`Self::decide_vetoed`] for a request that states `stated` whole:
     /// a retry names there the workers it tried.
     fn decide_stated(
         &self,
-        admission: &dyn PairAdmission,
         (stated, held): (RequestFacts<'_>, Option<&Target>),
         constraints: Constraints<'_>,
         places: [Option<&[u32]>; 2],
@@ -602,7 +570,6 @@ impl Host {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &classes,
-            admission,
             prefill_places: places[0],
             decode_places: places[1],
             prefill_stalled,
@@ -615,7 +582,7 @@ impl Host {
             facts: stated,
             constraints,
         };
-        let now = (*self.stamped.lock()).unwrap_or_else(Instant::now);
+        let now = Instant::now();
         let engine = &self.engine;
         let decision = lists.decide(engine, None, now, &mut request, held);
         assert_eq!(request.facts.now_micros, engine.clock().micros(now));

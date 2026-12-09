@@ -20,8 +20,11 @@
 //! A drawn row counts how often each pair took its one request.
 //!
 //! The replay asks the pair's decision of the engine a document builds:
-//! each side under its preset, the binding's word for a pool vetoed on
-//! every worker, and each worker's bits as a host writes them. A host
+//! each side under its preset, and the binding's word for a pool vetoed on
+//! every worker. The engine reads no bound of a host's admission, so the
+//! replay holds the prefill admission's part as a host does, behind the
+//! engine's pick: a pick whose prefill holds the bound is the wait
+//! ([`held_at_the_bound`]). A host
 //! answers two lists of which one is empty over no worker, and names the
 //! side of the list that holds none, the prefills' first; so does the
 //! replay. Of a refusal the replay holds why and the role: a shed names
@@ -84,21 +87,14 @@ impl State {
     }
 }
 
-/// A decode's running window and the rooms of it the admission has claimed.
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct Rooms {
-    window: u32,
-    admitted: u32,
-}
-
-/// One worker of a row.
+/// One worker of a row. A decode's `rooms` on the sheet, its running window
+/// and the rooms of it the gateway's decode admission has claimed, is not
+/// read: the engine is told no room.
 #[derive(Clone, Debug, Deserialize)]
 struct Worker {
     in_flight: u32,
     state: State,
     transport: Option<String>,
-    #[serde(default)]
-    rooms: Option<Rooms>,
     /// `other` or `unknown`, where it is not on the sheet's one runtime.
     #[serde(default)]
     runtime: Option<String>,
@@ -201,7 +197,7 @@ fn engine(row: &Row) -> Result<Engine, String> {
     spec.validate().map_err(|err| err.to_string())
 }
 
-/// One worker's row in a pool of the replay, every admission bit set.
+/// One worker's row in a pool of the replay.
 fn candidate(at: usize, first: u64, role: Role, worker: &Worker) -> Candidate {
     let id = first + at as u64;
     let mut row = Candidate::default();
@@ -210,8 +206,6 @@ fn candidate(at: usize, first: u64, role: Role, worker: &Worker) -> Candidate {
     row.role = role;
     row.health = worker.state.health();
     row.in_flight = worker.in_flight;
-    row.has_capacity = true;
-    row.has_room = true;
     row.key = id as u32;
     row
 }
@@ -340,16 +334,30 @@ fn pairing(row: &Row) -> Pairing {
     }
 }
 
-/// Why the gateway answers no pair, read from a shed: an overload shed,
-/// the prefill admission's bound, a role with no worker at all, and
-/// `unavailable` for every other.
+/// Why the gateway answers no pair, read from a shed: an overload shed, a
+/// role with no worker at all, and `unavailable` for every other.
 pub(super) fn why(reason: ShedReason, stage: &str) -> &'static str {
     match (reason, stage) {
         (ShedReason::Saturated, _) => "overloaded",
-        (_, "has-capacity") => "at_capacity",
         (_, "none") => "no_candidates",
         _ => "unavailable",
     }
+}
+
+/// Why the gateway answers no pair while a prefill holds the bound of the
+/// prefill admission: its route waits on this word.
+pub(super) const AT_THE_BOUND: &str = "at_capacity";
+
+/// What a host's prefill admission answers a pick of the engine's: the
+/// engine reads no bound, so a host holds its own behind the pick, and a
+/// prefill that holds `bound` requests keeps the request waiting.
+pub(super) fn held_at_the_bound(bound: Option<u32>, in_flight: u32) -> Option<Here> {
+    let held = bound.is_some_and(|bound| in_flight >= bound);
+    held.then_some(Here::None(
+        AT_THE_BOUND,
+        "prefill-admission",
+        Some(PairSide::Prefill),
+    ))
 }
 
 /// What this crate answers one request of a row: the pair, or why none,
@@ -367,7 +375,6 @@ fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<V
         .map(|(at, worker)| {
             let mut record = candidate(at, 1_000, Role::Prefill, worker);
             record.pair_class = classes.prefills[at];
-            record.has_capacity = (row.prefill_bound).is_none_or(|bound| worker.in_flight < bound);
             record
         })
         .collect();
@@ -375,7 +382,6 @@ fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<V
         .map(|(at, worker)| {
             let mut record = candidate(at, 2_000, Role::Decode, worker);
             record.pair_class = classes.decodes[at];
-            record.has_room = (worker.rooms).is_none_or(|rooms| rooms.admitted < rooms.window);
             record
         })
         .collect();
@@ -415,7 +421,9 @@ fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<V
                 Decision::Pick(pick) => {
                     let target = pick.targets.first().expect("a target");
                     let decode = target.pair.expect("a pair").decode_position;
-                    Here::Pair([target.position as usize, decode as usize])
+                    let prefill = target.position as usize;
+                    held_at_the_bound(row.prefill_bound, row.prefills[prefill].in_flight)
+                        .unwrap_or(Here::Pair([prefill, decode as usize]))
                 }
                 Decision::Shed(shed) => {
                     let decodes = |side| if no_decode { PairSide::Decode } else { side };

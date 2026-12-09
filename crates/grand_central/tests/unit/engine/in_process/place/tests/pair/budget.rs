@@ -5,39 +5,7 @@
 //! as a single request's does, and counts its request's one budget so.
 
 use super::*;
-
-/// A pair's host that admits every worker and takes a millisecond over
-/// each answer: the time a decision of its pair takes is the request's.
-#[derive(Debug)]
-struct Slow;
-
-impl PairAdmission for Slow {
-    fn has_capacity(&self, _: usize) -> bool {
-        thread::sleep(Duration::from_millis(1));
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        thread::sleep(Duration::from_millis(1));
-        true
-    }
-}
-
-/// A pair's host that admits every worker and counts its answers of a
-/// prefill's limit: a decision reads each prefill's limit once.
-#[derive(Debug)]
-struct Counted(Cell<usize>);
-
-impl PairAdmission for Counted {
-    fn has_capacity(&self, _: usize) -> bool {
-        self.0.set(self.0.get() + 1);
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
+use crate::engine::records::RECORDS_WRITTEN;
 
 /// The shed of a request none of whose budget is left: under `budget`, and
 /// on no side of a pair.
@@ -51,36 +19,26 @@ const SPENT: Unplaced = Unplaced::Shed {
 /// A pair's call gives its first decision the request's whole budget, and
 /// a later one what the call has left of it. Over two prefills the first
 /// of which cannot be sent to, the call decides twice: the first decision
-/// names that prefill, the second the other. The host's admission takes a
-/// millisecond over each answer, so the second decision is given less than
-/// the first by that at least. A request none of whose budget is left
-/// behind its first decision is shed under `budget`, with no further
-/// decision, as a single request is.
+/// names that prefill, the second the other. The prefill picker takes a
+/// millisecond, so the second decision gets at least that much less.
+/// A shorter budget runs out before the second decision.
 #[test]
 fn a_pairs_later_decision_is_given_what_the_call_has_left_of_the_budget() {
-    let (engine, _, budgets) = paired_told(false, DecodePick::default());
-    let lists = Lists::of(2, 2);
+    use super::super::encode::budget::{noting, one_decisions};
+
+    let (engine, budgets) = noting();
+    let lists = Lists::of(2, 1);
     let classes = lists.every();
     lists.prefills[0].set_status(WorkerStatus::NotReady);
     let request = PlaceRequest {
         budget_micros: 10_000_000,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Slow)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("the call's second ask");
     assert_eq!(lists.places(&placement), (1, 0));
     drop(placement);
     let given = std::mem::take(&mut *budgets.lock());
-    // Two decisions, each side's pick told its decision's budget.
-    assert_eq!(given.len() % 2, 0, "{given:?}");
-    let (first, second) = given.split_at(given.len() / 2);
-    assert_eq!(first.first(), Some(&10_000_000), "{given:?}");
-    // Less by one answer of the admission at least, and not a tenth of the
-    // budget gone: what is left of it, and no other number.
-    let left = 9_000_000..=10_000_000 - 1_000;
-    assert!(
-        !second.is_empty() && second.iter().all(|told| left.contains(told)),
-        "the second decision is given what is left: {given:?}"
-    );
+    let first = one_decisions(&given);
 
     let short = PlaceRequest {
         budget_micros: 500,
@@ -88,7 +46,7 @@ fn a_pairs_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     };
     assert_eq!(engine.place(&short).err(), Some(SPENT));
     let one = budgets.lock().len();
-    assert_eq!(one, first.len(), "one decision and no second");
+    assert_eq!(one, first, "one decision and no second");
 }
 
 /// The count starts at the call's first ask where no hold stands ahead of
@@ -100,7 +58,7 @@ fn a_pairs_first_ask_keeps_its_instant_for_a_request_that_states_a_budget() {
     let (engine, _, budgets) = paired_told(false, DecodePick::default());
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let unbounded = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut call = Call::default();
     let asked = ask::<false, false>(
@@ -159,7 +117,7 @@ fn a_pairs_decision_behind_its_rule_is_given_what_the_rule_left_of_the_budget() 
     let request = PlaceRequest {
         budget_micros: 10_000_000,
         admits: Some(&slow),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("the rule's pair");
     assert_eq!(lists.places(&placement), (1, 1));
@@ -190,9 +148,8 @@ fn a_pairs_decision_behind_its_rule_is_given_what_the_rule_left_of_the_budget() 
 /// to the rule's prefills alone, and the call answers the rule's own shed
 /// where that decision sheds nothing. A call none of whose budget is left
 /// makes no such decision: it answers the rule's shed all the same, since
-/// the rule's word of the lists is true whatever the clock reads. The
-/// host's admission counts the decisions: each reads the one prefill's
-/// limit once.
+/// the rule's word of the lists is true whatever the clock reads.
+/// Each decision writes the two workers' records.
 #[test]
 fn a_spent_budget_leaves_the_rules_own_shed_where_one_decision_more_was_due() {
     let told = Unplaced::Shed {
@@ -202,10 +159,11 @@ fn a_spent_budget_leaves_the_rules_own_shed_where_one_decision_more_was_due() {
         side: None,
     };
     for (budget_micros, decisions) in [(10_000_000, 2), (1_000, 1)] {
-        let (engine, _) = paired(false);
+        let document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+        let engine = hosted(engine_of(&document));
         let lists = Lists::of(1, 1);
         let classes = lists.every();
-        let counted = Counted(Cell::new(0));
+        RECORDS_WRITTEN.with(|written| written.set(0));
         let prefill = lists.prefill_id(0);
         let slow = |worker: &dyn Worker| {
             thread::sleep(Duration::from_millis(2));
@@ -214,12 +172,12 @@ fn a_spent_budget_leaves_the_rules_own_shed_where_one_decision_more_was_due() {
         let request = PlaceRequest {
             budget_micros,
             admits: Some(&slow),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &counted)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         assert_eq!(engine.place(&request).err(), Some(told), "{budget_micros}");
         assert_eq!(
-            counted.0.get(),
-            decisions,
+            RECORDS_WRITTEN.with(Cell::get),
+            decisions * 2,
             "{budget_micros}: the decisions made"
         );
         assert_eq!((engine.faults(), engine.unheard()), (0, 0));
@@ -279,7 +237,7 @@ fn a_spent_budget_answers_a_pairs_call_as_it_answers_a_single_requests() {
     let request = PlaceRequest {
         budget_micros: 1_000,
         admits: Some(&slow),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let paired = engine.place(&request).err();
     assert_eq!(paired, alone, "the two calls answer alike");
@@ -299,7 +257,7 @@ fn a_spent_budget_answers_a_pairs_call_as_it_answers_a_single_requests() {
 /// it is asked of the two lists ahead of the call's first decision, and
 /// the count of the budget starts ahead of it. Under a budget of one
 /// millisecond the call makes no decision: the request is shed under
-/// `budget`, on no side, and the host's admission is asked of no prefill.
+/// `budget`, on no side. It writes no record.
 /// Under a budget the rule does not spend, the first decision is made
 /// among the rule's workers.
 #[test]
@@ -316,15 +274,15 @@ fn a_pairs_hold_ahead_spends_the_requests_budget() {
         thread::sleep(Duration::from_millis(2));
         worker_id(worker) != refused
     };
-    let counted = Counted(Cell::new(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
     let request = PlaceRequest {
         budget_micros: 1_000,
         admits: Some(&slow),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &counted)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert_eq!(engine.place(&request).err(), Some(SPENT));
     assert_eq!(asked.get(), 4, "the rule was asked of each worker once");
-    assert_eq!(counted.0.get(), 0, "no decision was made");
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0, "no decision was made");
 
     let roomy = PlaceRequest {
         budget_micros: 10_000_000,
@@ -359,16 +317,16 @@ fn a_request_that_fills_its_cell_spends_its_budget_on_the_rules_asks() {
         thread::sleep(Duration::from_millis(2));
         worker_id(worker) != refused
     };
-    let counted = Counted(Cell::new(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
     let cell = RuleCell::new();
     let request = PlaceRequest {
         budget_micros: 1_000,
         admits: Some(&slow),
         admits_kept: Some(&cell),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &counted)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert_eq!(engine.place(&request).err(), Some(SPENT));
-    assert_eq!(counted.0.get(), 0, "no decision was made");
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0, "no decision was made");
     assert_eq!(
         format!("{cell:?}"),
         "RuleCell { prefills: Some(Some(1)), decodes: Some(None) }",
@@ -378,127 +336,8 @@ fn a_request_that_fills_its_cell_spends_its_budget_on_the_rules_asks() {
     let placement = engine.place(&request).expect("the rule's pair");
     assert_eq!(lists.places(&placement).0, 1, "the prefill the rule takes");
     drop(placement);
-    assert_ne!(counted.0.get(), 0, "a decision was made");
+    assert_ne!(RECORDS_WRITTEN.with(Cell::get), 0, "a decision was made");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
-}
-
-/// A call held ahead to its rule's workers counts its budget from the
-/// hold on, and answers its first decision's wait as it is. Both pickers
-/// of the pair take turns. The rule refuses the first prefill and takes a
-/// worker of each list: it is asked of the two lists ahead of the call's
-/// first decision, and the call is marked held to its workers. The one
-/// prefill it takes stands at its host's admission limit. Under a budget
-/// the rule does not spend, the first decision says the wait and the wait
-/// answers the call: the rule is asked no second time, and no second
-/// decision is made. Under a budget of one millisecond the hold spends it:
-/// the request is shed under `budget`, and no decision is made. The host's
-/// admission counts the decisions by the limits they read: a request with
-/// no rule, which one decision answers the wait, says how many one reads.
-#[test]
-fn a_call_held_to_its_rules_workers_counts_the_hold_and_answers_its_wait() {
-    for (budget_micros, answer, decisions) in
-        [(10_000_000, Unplaced::PrefillsFull, 1), (1_000, SPENT, 0)]
-    {
-        let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-        document.generation = 1;
-        let engine = hosted(engine_of(&document));
-        let lists = Lists::of(2, 2);
-        let classes = lists.every();
-        // What one decision reads of the host's admission.
-        let plain = Full(Cell::new(0));
-        let unruled = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &plain)));
-        assert_eq!(engine.place(&unruled).err(), Some(Unplaced::PrefillsFull));
-        let one = plain.0.get();
-        assert!(one > 0, "a decision reads the prefills' limits");
-        let refused = lists.prefill_id(0);
-        let asked = Cell::new(0);
-        let slow = |worker: &dyn Worker| {
-            asked.set(asked.get() + 1);
-            thread::sleep(Duration::from_millis(2));
-            worker_id(worker) != refused
-        };
-        let full = Full(Cell::new(0));
-        let request = PlaceRequest {
-            budget_micros,
-            admits: Some(&slow),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
-        };
-        assert_eq!(
-            engine.place(&request).err(),
-            Some(answer),
-            "{budget_micros}"
-        );
-        assert_eq!(
-            asked.get(),
-            4,
-            "{budget_micros}: the rule was asked of each worker once"
-        );
-        assert_eq!(
-            full.0.get(),
-            decisions * one,
-            "{budget_micros}: the decisions made, by the limits they read"
-        );
-        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
-    }
-}
-
-/// A pair's host whose prefills stand at their admission limit, and that
-/// counts its answers of that limit: a decision reads each prefill's once.
-#[derive(Debug)]
-struct Full(Cell<usize>);
-
-impl PairAdmission for Full {
-    fn has_capacity(&self, _: usize) -> bool {
-        self.0.set(self.0.get() + 1);
-        false
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
-/// A call none of whose budget is left does not wait for a prefill's room.
-/// The one prefill stands at its host's admission limit: the call's first
-/// decision says the wait, and the rule the request states is asked of the
-/// two lists before the call waits. It takes both workers, and two
-/// milliseconds over each. Under a budget it does not spend, the decision
-/// among the rule's workers says the wait again. Under a budget of one
-/// millisecond that decision is not made: the request is shed under
-/// `budget`, on no side. The host's admission counts the decisions.
-#[test]
-fn a_spent_budget_answers_behind_a_first_decisions_wait_once_its_rule_was_asked() {
-    for (budget_micros, answer, decisions) in
-        [(10_000_000, Unplaced::PrefillsFull, 2), (1_000, SPENT, 1)]
-    {
-        let (engine, _) = paired(false);
-        let lists = Lists::of(1, 1);
-        let classes = lists.every();
-        let full = Full(Cell::new(0));
-        let asked = Cell::new(0);
-        let slow = |_: &dyn Worker| {
-            asked.set(asked.get() + 1);
-            thread::sleep(Duration::from_millis(2));
-            true
-        };
-        let request = PlaceRequest {
-            budget_micros,
-            admits: Some(&slow),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
-        };
-        assert_eq!(
-            engine.place(&request).err(),
-            Some(answer),
-            "{budget_micros}"
-        );
-        assert_eq!(asked.get(), 2, "{budget_micros}: the rule's calls");
-        assert_eq!(
-            full.0.get(),
-            decisions,
-            "{budget_micros}: the decisions made"
-        );
-        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
-    }
 }
 
 /// A pair's own request that states a hard demand and reads a cell whose
@@ -524,7 +363,7 @@ fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
     let refused = lists.prefill_id(0);
     let rule = |worker: &dyn Worker| worker_id(worker) != refused;
     let cell = RuleCell::new();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let filling = PlaceRequest {
         budget_micros: 10_000_000,
         admits: Some(&rule),
@@ -626,7 +465,7 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
         worker_id(worker) != refused
     };
     let cell = RuleCell::new();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let met = Demands {
         input_window: 1_024,
         ..Demands::default()

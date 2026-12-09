@@ -25,7 +25,7 @@ use crate::{
             fingerprint, Constraints, FixedFacts, HashKind, Header, Identity, MediaCounts,
             ModelFingerprint, Phase, RequestFacts, SessionCountedUnder, WireModes, WorkerId,
         },
-        PairAdmission, PairLists,
+        PairLists,
     },
     policies::consistent_hashing::LentRing,
     service::{
@@ -73,20 +73,6 @@ fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
     .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
-}
-
-/// A host's admission with every prefill free and every decode's room open.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
 }
 
 /// A frame that states its model and its seed, and what `edit` writes.
@@ -986,7 +972,6 @@ fn a_pairs_frame_is_decided_over_its_two_lists_and_shed_where_it_hints_0() {
         prefill: prefill.lent(),
         decode: decode.lent(),
         classes: &classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

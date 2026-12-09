@@ -33,7 +33,7 @@ This is the preset's spec:
 apiVersion: smg.policy/v1
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
@@ -181,7 +181,7 @@ This is the preset's spec:
 apiVersion: smg.policy/v1
 profiles:
   prefix_hash:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - consistent-hash:
           weight: 8
@@ -229,7 +229,7 @@ This is the preset's spec:
 apiVersion: smg.policy/v1
 profiles:
   consistent_hashing:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
 bindings:
@@ -268,7 +268,7 @@ index:
   "chat-*": { kind: tree, max_size: 33554432 }
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [prefix-affinity, least-load]
     pick: best
 ```

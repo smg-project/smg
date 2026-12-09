@@ -38,7 +38,7 @@ fn an_all_overloaded_pool_sheds_as_saturated() {
         Decision::Shed(shed) => {
             assert_eq!(shed.reason, ShedReason::Saturated);
             assert_eq!(
-                shed.emptied_by, "not-overloaded",
+                shed.emptied_by, "has-capacity",
                 "the stage that emptied the pool is named"
             );
         }
@@ -66,7 +66,7 @@ fn a_pool_emptied_behind_the_healthy_filter_names_the_later_stage() {
         &mut scratch,
     ) {
         Decision::Shed(shed) => {
-            assert_eq!(shed.emptied_by, "not-overloaded");
+            assert_eq!(shed.emptied_by, "has-capacity");
             assert_eq!(
                 shed.reason,
                 ShedReason::Saturated,
@@ -132,7 +132,7 @@ fn a_class_over_its_thresholds_beside_a_decode_apart_is_no_saturation() {
     decodes[1].health.overloaded = true;
     assert_eq!(
         shed_of(&decide_pair(&shedding, &prefills, &decodes)),
-        Some((ShedReason::Saturated, "not-overloaded"))
+        Some((ShedReason::Saturated, "has-capacity"))
     );
 }
 
@@ -225,7 +225,7 @@ fn a_saturated_decode_fleet_sheds_as_saturated() {
     }
     match decide_pair(&engine, &prefills, &decodes) {
         Decision::Shed(shed) => {
-            assert_eq!(shed.emptied_by, "not-overloaded");
+            assert_eq!(shed.emptied_by, "has-capacity");
             assert_eq!(shed.reason, ShedReason::Saturated);
         }
         other => panic!("a saturated decode fleet answered {other:?}"),

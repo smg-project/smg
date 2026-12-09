@@ -16,7 +16,7 @@ use crate::{
         in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         records::worker_id,
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
-        PairAdmission, PairLists, PartnerClasses,
+        PairLists, PartnerClasses,
     },
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
@@ -154,20 +154,6 @@ impl Picker for Hears {
         out: &mut Targets,
     ) {
         push_drawn(candidates, kept, out);
-    }
-}
-
-/// A host that admits every worker of a pair.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
     }
 }
 
@@ -334,7 +320,6 @@ impl Host {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

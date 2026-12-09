@@ -19,7 +19,7 @@ view:
   boundaries: [256, 1024, 4096]
 profiles:
   prefix_hash:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - consistent-hash:
           weight: 8

@@ -67,8 +67,8 @@ fn document(percent: u8, rest: &str) -> PolicySpec {
           "apiVersion": "smg.policy/v1",
           "view": {{ "headers": ["x-session-id"] }},
           "profiles": {{
-            "live": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }},
-            "next": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }}
+            "live": {{ "filter": ["healthy", "has-capacity", "not-tried"], "pick": "round-robin" }},
+            "next": {{ "filter": ["healthy", "has-capacity", "not-tried"], "score": ["least-requests"], "pick": "best" }}
           }},
           "bindings": [
             {{ "match": {{ "model": "*" }}, "profile": "live",
@@ -518,7 +518,7 @@ fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
         (next.profile.as_str(), next.picker.as_str()),
         ("next", "best")
     );
-    assert_eq!(next.filters, ["healthy", "not-overloaded", "not-tried"]);
+    assert_eq!(next.filters, ["healthy", "has-capacity", "not-tried"]);
     assert_eq!(next.scorers, ["least-requests"]);
     let live = names(false);
     assert_eq!(

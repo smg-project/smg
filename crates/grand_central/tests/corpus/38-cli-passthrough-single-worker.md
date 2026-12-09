@@ -15,7 +15,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   passthrough:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: passthrough
 bindings:

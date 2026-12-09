@@ -27,7 +27,7 @@ use smg_worker::{
     worker::{WorkerStatus, WorkerType},
 };
 
-use super::{admitting, counted, pool, side, stock, Open};
+use super::{admitting, counted, pool, side, stock};
 use crate::{
     document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
     engine::{
@@ -36,7 +36,7 @@ use crate::{
             document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
         },
         view::Phase,
-        PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
+        PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
     stages::registry::StageRegistry,
     tracking::lease::Side,
@@ -369,7 +369,6 @@ fn a_pair_is_charged_once_ahead_of_its_two_sides() {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -395,29 +394,9 @@ fn a_pair_is_charged_once_ahead_of_its_two_sides() {
     );
 }
 
-/// A pair's host whose prefills have no room, or have it: the word of its
-/// own admission of prefills ([`PairAdmission`]).
-#[derive(Debug)]
-struct Room(Cell<bool>);
-
-impl PairAdmission for Room {
-    fn has_capacity(&self, _: usize) -> bool {
-        self.0.get()
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
-/// A pair that waits for a prefill's room is charged once. Its first ask
-/// is charged and answered the prefills' wait: its host keeps the
-/// request and asks again at the same attempt, with no ticket, and says
-/// so ([`PlaceRequest::asked_again`]). That ask is the same request's,
-/// and no limit counts it again, placed or not. An ask that does not say
-/// so is a new request's.
+/// A host that asks a pair again at the same attempt pays one charge.
 #[test]
-fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
+fn a_pair_asked_again_at_one_attempt_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -425,13 +404,11 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
     let decodes = side("decode", WorkerType::Decode, 1);
     let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
     let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
-    let room = Room(Cell::new(false));
     let ask = |again: bool| {
         let lists = PairLists {
             prefill: published[0].lent(),
             decode: published[1].lent(),
             classes: &classes,
-            admission: &room,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -445,29 +422,19 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
         };
         engine.place(&request).map(drop)
     };
-    let waits = ask(false);
-    assert!(
-        matches!(waits, Err(Unplaced::PrefillsFull)),
-        "the one prefill has no room: {waits:?}"
-    );
+    ask(false).expect("the first placement");
     assert_eq!(
         limits_of(engine),
         [([1, 0, 0, 0, 0], 1)],
         "charged at its first ask"
     );
-    let waits = ask(true);
-    assert!(
-        matches!(waits, Err(Unplaced::PrefillsFull)),
-        "asked again, and no room yet: {waits:?}"
-    );
-    room.0.set(true);
-    ask(true).expect("the prefill has room");
+    ask(true).expect("the same request");
     assert_eq!(
         limits_of(engine),
         [([1, 0, 0, 0, 0], 1)],
         "the same request, asked again at one attempt: one charge"
     );
-    ask(false).expect("the prefill has room");
+    ask(false).expect("a new request");
     assert_eq!(
         limits_of(engine),
         [([2, 0, 0, 0, 0], 1)],
@@ -1048,7 +1015,7 @@ fn charged_once(document: &PolicySpec, other: Option<&str>) {
 #[test]
 fn a_pick_charges_the_binding_that_names_the_limit_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"turns":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
@@ -1079,7 +1046,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
 fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     const LONG: [u32; 8] = [7; 8];
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"turns":{"filter":["healthy","has-capacity","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
@@ -1215,7 +1182,7 @@ fn labelled_under(limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) 
 fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
-        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"gold":{"filter":["healthy","has-capacity","not-tried"],
           PICK}},
         "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[

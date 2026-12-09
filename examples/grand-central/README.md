@@ -175,7 +175,7 @@ a request goes.
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded]
+    filter: [healthy, has-capacity]
     score: [pack]
     pick: best
 ```
@@ -188,7 +188,7 @@ typed parameters: the crate's page
 shows one. The command line is the crate's, and it refuses a flag it does
 not know.
 
-The stock `not-overloaded` filter is where `pack` stops filling a worker. It
+The stock `has-capacity` filter is where `pack` stops filling a worker. It
 drops a worker judged overloaded: the queue or the KV-cache usage in its
 engine's load reports stands at or over a threshold.
 

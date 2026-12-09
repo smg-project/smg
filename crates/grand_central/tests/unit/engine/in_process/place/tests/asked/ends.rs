@@ -58,12 +58,7 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    let three = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let three = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let stated = PlaceRequest {
         request_id: Some(ID),
         encode: Some(items),
@@ -241,7 +236,7 @@ async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     }
 
     let pair = PairHost::of(paired(), 2, 0, &peer);
-    let request = PairHost::request(ID, pair.lists(&Open));
+    let request = PairHost::request(ID, pair.lists());
     let (_, asked) = pair.host.asked(&mut peer, &request, busy()).await;
     let placement = asked.place(&request).expect("the host's own placement");
     assert!(pair.host.link.stands() && placement.owes_events());
@@ -497,7 +492,7 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
     // The session's first request under the rule runs on the same decode.
     let first = PlaceRequest {
         headers: &talks,
-        ..PairHost::request("\u{2}", pair.lists(&Open))
+        ..PairHost::request("\u{2}", pair.lists())
     };
     let session = host.engine.place(&first).expect("the session's first");
     (0..2).for_each(|_| other.decrement_load());

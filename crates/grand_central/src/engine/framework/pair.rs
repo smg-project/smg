@@ -65,10 +65,7 @@ use crate::{
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
     policies::consistent_hashing::LentRing,
-    stages::{
-        filters::{HasCapacity, NotOverloaded},
-        pickers::target_of,
-    },
+    stages::{filters::HasCapacity, pickers::target_of},
 };
 
 /// Whether a request states what a pair asked by its draws does not read:
@@ -158,43 +155,21 @@ impl Engine {
     ///
     /// Where that run sheds, a pool whose every usable worker is vetoed
     /// goes to the pair's default: the usable prefill and partner of the
-    /// least load, the pairs the overload veto alone refuses first, with the
-    /// admission limit asked of the prefill taken. A prefill pool refused
-    /// whole pairs so, and so does a decode pool the liveness veto refuses
-    /// on every worker. Each side's workers are those at the places its
-    /// host states.
+    /// least load, the pairs the overload veto alone refuses first. This
+    /// covers a prefill pool refused whole and a decode pool where the
+    /// liveness veto refuses every worker. Each side's workers are those
+    /// at the places its host states.
     ///
-    /// The prefill admission limit is judged over the prefills that still
-    /// have a partner to go to. Where one of them stands but for its limit,
-    /// the limit alone left the run nobody, and the request is shed under
-    /// the limit's stage, on which its host waits for room. Outside the
-    /// pair's default, a prefill at its limit with no open partner makes no
-    /// request wait: its refusal is named by what its partners' own stages
-    /// say, as the refusal of a prefill under its limit is.
-    ///
-    /// Behind the pair's default and its question of saturation, where no
-    /// prefill at the request's places stands but for its limit, the limit
-    /// names no shed: its name is the word a host waits on for room. The
-    /// prefill side's stage is read there with the limit set aside
-    /// (`vetoed::Half::emptied_limit_aside`): a prefill at its limit stays
-    /// in that pass until another filter refuses it. So where the prefill
-    /// side's profile lists the limit among its filters changes no answer
-    /// there, under filters whose word on a row does not turn on how
-    /// often they are asked. The gateway's own pair selection asks its
-    /// overload shed ahead of its capacity test (`pair_pass` in
-    /// `model_gateway/src/routers/common/placement.rs`).
-    ///
-    /// Where the prefill side's run sheds, no default pairs and no prefill
-    /// waits on its limit alone, one question says whether the request is
-    /// shed as saturated: the count of the one list the gateway's own pair
+    /// Where the prefill side's run sheds and no default pairs, saturation
+    /// depends on the count of the one list the gateway's own pair
     /// selection judges (`vetoed::Half::count`). That list is every decode
     /// at the request's places, a decode that pairs with no prefill too,
     /// where a prefill at those places that pairs with a decode of the pool
-    /// stands as it is, its limit aside and with no lift. Else it is those
-    /// prefills. Under a binding that sheds, the shed is saturated exactly
-    /// where that list is wholly over its thresholds, and the decision
-    /// says the list (`ShedOver`). Under a binding that steers no such
-    /// shed is saturated. A picker that declines keeps its own reason.
+    /// stands with no lift. Else it is those prefills. Under a binding
+    /// that sheds, the shed is saturated exactly where that list is wholly
+    /// over its thresholds, and the decision says the list (`ShedOver`).
+    /// Under a binding that steers no such shed is saturated. A picker
+    /// that declines keeps its own reason.
     /// Every other shed there has no endpoint, under
     /// the name of the stage that left a pass nobody. Where that stage is
     /// the overload veto, whose name is the word for saturation, the shed
@@ -208,15 +183,12 @@ impl Engine {
     ///
     /// The question is asked over whole lists alone. Behind a part of a
     /// list (`PairPools::part`: a hard demand the encode door judged) it is
-    /// not asked. The shed
-    /// keeps the name of the stage that left a pass nobody: it is
-    /// saturated where that stage is the overload veto. It says its list
-    /// there as it did before the question stood: the prefills that pair
-    /// where no prefill stands, and else the decode list whole, each
-    /// where wholly over its thresholds. That selection judges another
-    /// list there than this decision is handed (`admitted_pool` in the
-    /// same file), so the question over the part would answer for
-    /// another list.
+    /// not asked. The shed keeps the name of the stage that left a pass
+    /// nobody. It is saturated where that stage is the overload veto. It
+    /// names the prefills that pair where no prefill stands, and else the
+    /// decode list whole, each where wholly over its thresholds. That
+    /// selection judges another list there (`admitted_pool` in the same
+    /// file), so the question over the part would answer for another list.
     ///
     /// Each shed of that question names the side that selection refuses
     /// for ([`Shed::side`](crate::engine::decision::Shed::side)). Three
@@ -233,12 +205,11 @@ impl Engine {
     /// Where the host states first partners ([`PairPools::first`]), the
     /// pair is made among the prefills with a first partner open and those
     /// partners, while there is one. The prefill profile is shown those
-    /// prefills alone, the admission limit is judged over them, and the
-    /// decode is one of the pick's first partners. Where the profile's own
-    /// stages refuse each such prefill, the pair is made among every
-    /// prefill with an open partner, as it is where no first partner is
-    /// open. The pair's default reads every partner alike. The gateway's
-    /// own pair selection orders its candidates so
+    /// prefills alone, and the decode is one of the pick's first partners.
+    /// Where the profile's stages refuse each such prefill, the pair is
+    /// made among every prefill with an open partner, as it is where no
+    /// first partner is open. The pair's default reads every partner alike.
+    /// The gateway's own pair selection orders its candidates so
     /// (`model_gateway/src/routers/common/placement.rs:2479-2502`,
     /// `:2532-2545`, `:2615-2618`, and its default at `:1804-1813`, on main
     /// `30f636706`).
@@ -413,9 +384,8 @@ impl Engine {
         // No prefill class has an open decode. The decode pool is put to
         // the binding's all-vetoed rule once. Where the overload veto alone
         // left it nobody, every decode the hard filters keep with that veto
-        // lifted opens its prefills. A soft filter of that pass hides no
-        // class: a room narrows a prefill's partners, not the prefills. The
-        // decode run of the chosen prefill then meets its partners emptied
+        // lifted opens its prefills. Soft filters may narrow the partners
+        // of the chosen prefill. Its decode run meets those partners emptied
         // the same way, and the rule picks among them. Decodes the rule
         // keeps past a doubt open no prefill: the prefill side sheds, and
         // that pool goes to the pair's default below.
@@ -456,11 +426,9 @@ impl Engine {
         // whether the default made the pair ([`Self::shadow_side`]).
         scratch.single.no_lift();
         // A prefill profile that weighs load against affinity runs with the
-        // overload veto lifted ([`Self::weighing_lift`]): its run, the
-        // admission limit's tests and the count of its routable prefills
-        // read `run_cx`. The lifted constraints are a second value beside
-        // the stated ones, which the pair's default still reads: it judges
-        // the pool as it stands with no lift.
+        // overload veto lifted ([`Self::weighing_lift`]). Its run and the
+        // count of its routable prefills read `run_cx`. The pair's default
+        // reads the stated constraints and judges the pool with no lift.
         let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
         let run_cx = lifted_run.as_ref().unwrap_or(cx);
         debug_assert!(
@@ -529,26 +497,8 @@ impl Engine {
         if firsts {
             let stands = match &prefill {
                 Decision::Pick(_) => true,
-                // One of those prefills that stands but for its admission
-                // limit keeps the request for them: it waits, though a
-                // prefill with no first partner open has room. Where none
-                // stands, the pairs with any open partner are next.
-                Decision::Shed(refused) if refused.reason != ShedReason::PolicyDeclined => {
-                    let takes = Half::new(
-                        prefill_profile,
-                        prefill_index,
-                        &prefill_facts,
-                        prefills,
-                        run_cx,
-                    );
-                    if takes.waits_among(&scratch.firsts) {
-                        let limit = HasCapacity.name();
-                        *room =
-                            shed(reason_of(limit), limit, refused.trace).of_side(PairSide::Prefill);
-                        return;
-                    }
-                    false
-                }
+                // Try every open partner where the first partners left no pick.
+                Decision::Shed(refused) if refused.reason != ShedReason::PolicyDeclined => false,
                 // A picker's decline passes through, as the prefill side's.
                 _ => {
                     *room = prefill.of_side(PairSide::Prefill);
@@ -595,24 +545,10 @@ impl Engine {
         // The prefill's pick is read where its decision stands: a pick is
         // 256 bytes, and taking it out copies them.
         let Decision::Pick(prefill_pick) = &prefill else {
-            // A prefill pool its filters emptied goes to the pair's default,
-            // then to the admission limit's shed, for a prefill with an open
-            // partner alone, and then to the one question that says whether
-            // the request is shed as saturated: the count of the list the
-            // gateway's own pair selection judges, asked over whole lists
-            // alone. Every other shed is named by a stage. It is the
-            // prefill side's where no prefill stands but for its admission
-            // limit, read with that limit set aside, and "none" where that
-            // pass ends at no stage. It is "partnered" for a class with no
-            // decode at all and for a routable prefill of class 0, and else
-            // what the decode pool's own stages say about the partners of
-            // the prefills that stand so (those were dropped by the
-            // partnered test alone). Where those stages name none, the
-            // prefill's own shed stands. Over whole lists each such shed
-            // has no endpoint, and where its stage is the overload veto,
-            // the list judged names it again ([`Half::refused_room`]).
-            // Behind a part a pass the overload veto ended is shed as
-            // saturated. A picker's decline passes through.
+            // Try the default before counting the list for saturation. If
+            // no prefill stands, its hard filters name the shed. Otherwise
+            // judge the partners of the prefills that stand. A picker's
+            // decline keeps its own reason.
             if let Decision::Shed(prefill_shed) = &prefill {
                 if prefill_shed.reason != ShedReason::PolicyDeclined {
                     // A refused pool vetoed on every usable worker goes to
@@ -633,29 +569,9 @@ impl Engine {
                         *room = pair;
                         return;
                     }
-                    // The admission limit is judged over the prefills with
-                    // an open partner. Where one of them stands but for its
-                    // limit, the limit alone left the run nobody: the shed
-                    // is the limit's, and a host waits on it. Asked before
-                    // the classes with an open partner are written over,
-                    // of a side that reads the constraints the run itself
-                    // read: the default above read the stated ones.
+                    // Count the routable prefills under the constraints of
+                    // their run. Their classes replace the open classes.
                     let takes = Half::new(prefill_profile, first, &prefill_facts, prefills, run_cx);
-                    if takes.waits_among(&scratch.classes) {
-                        let limit = HasCapacity.name();
-                        *room = shed(reason_of(limit), limit, prefill_shed.trace)
-                            .of_side(PairSide::Prefill);
-                        return;
-                    }
-                    // No stage placed the pair, no default paired it and no
-                    // prefill waits on its limit alone. The prefills the
-                    // request may take that stand, the limit set aside: one
-                    // outside its side's places is no routable prefill of
-                    // it, and one at its limit with no open partner is named
-                    // by its partners' stage as any other. A prefill is
-                    // routable under the constraints the run itself read.
-                    // Their classes are written over the classes with an
-                    // open partner, which nothing below reads.
                     let has_partner = |c: &Candidate| vetoed::pairs_in(c, &pools.table, decodes);
                     // Whether a prefill of the pool pairs with a decode of
                     // it at all, in whatever state, asked once: where none
@@ -668,11 +584,10 @@ impl Engine {
                     // a weighing profile's lifted run the stated
                     // constraints are asked of it once more, as the default
                     // above read them.
-                    let unlifted =
-                        |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(c);
+                    let unlifted = |c: &Candidate| lifted_run.is_none() || sides[0].stands(c);
                     let (mut routable, mut pair_stands) = (0usize, false);
                     scratch.classes.clear();
-                    for c in takes.places().filter(|c| takes.but_for_the_limit(c)) {
+                    for c in takes.places().filter(|c| takes.stands(c)) {
                         routable += 1;
                         if c.pair_class != 0 {
                             scratch.classes.push(c.pair_class);
@@ -733,32 +648,24 @@ impl Engine {
                     let part = pools.part;
                     let asked = (says && !part).then(&judged);
                     if let Some((Count::WhollyOver(_), over)) = asked {
-                        let veto = NotOverloaded.name();
+                        let veto = HasCapacity.name();
                         scratch.shed_over = Some(over);
                         *room = shed(reason_of(veto), veto, prefill_shed.trace).of_side(side);
                         return;
                     }
                     // Else the shed takes a first name. Where no prefill of
-                    // the request's stands but for its limit it is the
-                    // stage that leaves the prefill side's pass nobody, the
-                    // limit aside, and `none` where that pass ends at no
-                    // stage. Where those that stand pair with no decode it
-                    // is `partnered`. Else it is what the decode pool's own
-                    // stages say about the partners of the prefills that
-                    // stand, and the prefill's own shed stands where they
-                    // name none. A first name that is the overload veto's
-                    // sheds as saturated behind a part, and over whole
-                    // lists gives way to the name the list judged gives
-                    // it, below. Every other shed has no endpoint.
+                    // the request's stands it is the stage that leaves the
+                    // prefill side's hard filters nobody, and `none` where
+                    // that pass ends at no stage. Where those that stand
+                    // pair with no decode it is `partnered`. Else the
+                    // decode stages name the shed over the partners of the
+                    // prefills that stand. Where they name none, the
+                    // prefill's own shed stands. The overload veto names
+                    // saturation behind a part. Over whole lists the list
+                    // judged names the shed below. Every other shed has
+                    // no endpoint.
                     let named = if routable == 0 {
-                        // The limit's name says a wait for room, and no
-                        // prefill here stands but for its limit. So the
-                        // side's stage is read by a pass that sets the
-                        // limit aside, wherever the profile lists it: a
-                        // prefill at its limit stays in that pass until
-                        // another filter refuses it.
-                        let buf = &mut scratch.single;
-                        Some(takes.emptied_limit_aside(buf).unwrap_or(NO_STAGE))
+                        Some(takes.emptied_by(&mut scratch.single).unwrap_or(NO_STAGE))
                     } else if scratch.classes.is_empty() {
                         Some(PARTNERED)
                     } else {
@@ -1005,14 +912,10 @@ impl Engine {
     /// a session key: a host's keyed requests, each of which the question
     /// refuses.
     ///
-    /// Asked by the records' word of the same decision
-    /// ([`PoolRecords::pair_drawn_now`](crate::engine::records::PoolRecords::pair_drawn_now)),
-    /// which asks its prefill list behind this. That word stands out of
-    /// line and this one is inlined into it: no value of either lives in
-    /// the pair's own function, which keeps a list's stamp loop in
-    /// registers.
+    /// Out of line: no value of it lives in the pair's own function, which
+    /// keeps a list's stamp loop in registers.
     #[cfg(feature = "in-process")]
-    #[inline]
+    #[inline(never)]
     pub(crate) fn pairs_drawn_over(
         &self,
         rests: bool,
@@ -1200,10 +1103,7 @@ impl Engine {
         targets.pair_under(prefill_target, *session_verdict, placed, false);
         let lifted = trace.lifted;
         *trace = prefill_pick.trace;
-        // The whole pass counts the prefills it keeps. A pair that draws
-        // asked its host of the prefills it drew alone, and counts every
-        // row of the list: one its host would refuse is counted too where
-        // no draw named it.
+        // Both lists stand and every prefill pairs. Count the whole list.
         trace.survivors = Survivors::counted(prefill_rows as u32);
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
@@ -1427,10 +1327,6 @@ impl Engine {
     /// A prefill's shadow that sheds goes the live decision's way
     /// ([`Self::decide_pair`]), in this order:
     ///
-    /// - Among first partners, the admission limit's test of the prefills
-    ///   shown. Where one of them waits on its limit, the shed is the
-    ///   limit's and names the prefill side. The test reads the facts the
-    ///   shadow's run showed its filters.
     /// - Among first partners, its run over every open class.
     /// - The default's first step, which answers its prefill
     ///   ([`vetoed::shadow_prefill`]). The live decode profile stands on
@@ -1482,12 +1378,12 @@ impl Engine {
     ///
     /// `None` too for a prefill's shadow whose default may not be asked,
     /// as said above, and only where the default would be asked. Its own
-    /// pick stands, and so does its limit's shed.
+    /// pick stands.
     ///
     /// A shadow profile that shows its rows to a plugin runs under a scope
     /// of its own ([`Self::open_side_shadow`]): one over the side's whole
     /// list, opened ahead of the side's first run and closed on every path
-    /// out. Its runs, the limit's test and the default's steps that ask
+    /// out. Its runs and the default's steps that ask
     /// its own hard filters read under it. Such a side says `None` ahead
     /// of the open over rows that carry a mask beside them, and for a
     /// request that has not its plugins' frames left: `facts` state what
@@ -1620,28 +1516,9 @@ impl Engine {
                 } else {
                     own(&scratch.classes, &mut scratch.single)
                 };
-                // A run that sheds goes the live decision's way. Among
-                // first partners, one of the prefills shown that stands
-                // but for its admission limit keeps the request under the
-                // limit's stage. Else the side runs again over every open
-                // class, which stand in `firsts` behind that decision's
-                // swap. The limit's test asks the hard filters on the facts
-                // the run showed them: with what the lender answered that
-                // run where one of them declares the ring need. The answer
-                // stands, and the lender is asked nothing more.
-                let firsts_shed = scratch.among_first && refused(&run);
-                let waits = firsts_shed && {
-                    let stated = with_lent(&prefill_facts, ahead_lent());
-                    let shown = stated.as_ref().unwrap_or(&prefill_facts);
-                    let takes = Half::new(profile, index, shown, prefills, run_cx);
-                    takes.waits_among(&scratch.classes)
-                };
-                if waits {
-                    // The limit's shed names the prefill side, as the live
-                    // decision's does.
-                    let limit = HasCapacity.name();
-                    run = shed(reason_of(limit), limit, *run.trace()).of_side(PairSide::Prefill);
-                } else if firsts_shed {
+                // A shadow that sheds among first partners tries every open
+                // class. The live decision left those classes in `firsts`.
+                if scratch.among_first && refused(&run) {
                     run = if placed {
                         ruled(true, scratch)
                     } else {
@@ -1655,7 +1532,7 @@ impl Engine {
                 // profile's hard filters on the request's facts as they
                 // came, as the pair's decision asked them: with the ring
                 // the request lends, where the shadow itself is lent none.
-                if !waits && refused(&run) {
+                if refused(&run) {
                     let live_decode = lives[PairSide::Decode.index()];
                     let live_decode_profile = self.profiles.get(usize::from(live_decode))?;
                     let whole = if unlent.is_some() {
@@ -1665,8 +1542,7 @@ impl Engine {
                     };
                     let live_decode_facts = whole.as_ref().unwrap_or(&decode_facts);
                     // The shadow's own hard filters are asked there on the
-                    // facts its run showed them, as the limit's test asks
-                    // them.
+                    // facts its run showed them.
                     let stated = with_lent(&prefill_facts, ahead_lent());
                     let shown = stated.as_ref().unwrap_or(&prefill_facts);
                     let sides = [

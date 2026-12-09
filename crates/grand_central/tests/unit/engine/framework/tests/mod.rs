@@ -19,7 +19,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{HasRoom, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         pickers::{self, Best, CountFirst},
         scorers::{self, LeastRequests},
     },
@@ -102,7 +102,7 @@ fn engine() -> Engine {
 fn strict_profile() -> Profile {
     Profile {
         name: "strict".into(),
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         scorers: vec![],
         picker: Box::new(Best),
     }
@@ -344,7 +344,7 @@ fn strict_pair_engine() -> Engine {
 fn round_robin_profile() -> Profile {
     Profile {
         name: "rotated".into(),
-        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
         scorers: vec![],
         picker: Box::new(RoundRobin::new()),
     }

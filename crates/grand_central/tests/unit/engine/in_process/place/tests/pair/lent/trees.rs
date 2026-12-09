@@ -63,7 +63,7 @@ fn a_pairs_conversation_placed_by_the_one_call_goes_back_to_its_pair() {
                 entry: Some(&entry),
                 ..Prompt::NONE
             },
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placement = engine.place(&request).expect("a placement");
         assert_eq!(entry.asked.get(), 1, "the entry is asked for once");
@@ -115,7 +115,7 @@ fn asked(
     prompt: Prompt<'_>,
 ) -> ((usize, usize), (usize, bool), (u16, u16)) {
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest {
         prompt,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
@@ -422,7 +422,7 @@ fn pairs_lent_no_tree(size: Option<u32>, page: u32, prompts: [&[u32]; 3]) -> [(u
                 tokens: Some(tokens),
                 ..Prompt::NONE
             },
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let mut placement = engine.place(&request).expect("a placement");
         let (prefill, decode) = lists.places(&placement);

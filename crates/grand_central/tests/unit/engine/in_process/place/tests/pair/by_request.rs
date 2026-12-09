@@ -61,7 +61,7 @@ fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
     let lists = Lists::of(2, 2);
     let classes = lists.every();
     let placed_by = |tokens: Option<&'static [u32]>, id: &'static str| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = tokens;
         request.request_id = Some(id);
@@ -128,7 +128,7 @@ fn a_pair_is_placed_by_the_binding_its_caller_names() {
     let classes = lists.every();
     let acme = fingerprint(b"acme");
     let placed_by = |tenant: Option<&'static str>, hash: u64, band: i32, id: &'static str| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         (request.tenant, request.tenant_hash, request.priority) = (tenant, hash, band);
         request.request_id = Some(id);
@@ -173,7 +173,7 @@ fn a_pairs_name_is_ignored_beside_a_match_on_the_request() {
     for (tokens, id, prefill, binding) in
         [(LONG, "eight", "long", 1), (SHORT, "seven", "prefill", 2)]
     {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.request_id = Some(id);
@@ -199,7 +199,7 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_sta
     let lists = Lists::of(1, 2);
     let classes = lists.every();
     let sized = |tokens: &'static [u32]| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.decode_again = true;
@@ -249,7 +249,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     let classes = lists.every();
     let session = [("x-talk", "s-1")];
     let sized = |tokens: &'static [u32], again: bool| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.headers = &session;
@@ -296,7 +296,7 @@ fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_bind
     let lists = Lists::of(1, 2);
     let classes = lists.every();
     let sized = |tokens: &'static [u32]| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.decode_again = true;
@@ -346,7 +346,7 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     let lists = Lists::of(1, 2);
     let classes = lists.every();
     let sized = |tokens: &'static [u32]| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.decode_again = true;
@@ -416,7 +416,7 @@ fn a_fact_of_the_request_chooses_the_labels_a_pair_is_held_to() {
     let loaded = &lists.decodes[0];
     loaded.increment_load();
     let placed = |tokens: &'static [u32]| -> BTreeSet<(usize, usize)> {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         let mut taken = BTreeSet::new();
@@ -447,7 +447,7 @@ fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
     let lists = named::carrying([&[true], &[true, false]]);
     let classes = lists.every();
     let sized = |tokens: &'static [u32]| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.decode_again = true;
@@ -491,7 +491,7 @@ fn a_pairs_binding_beside_a_match_takes_a_name() {
             1,
         ),
     ] {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.request_id = Some(id);
@@ -528,7 +528,7 @@ fn a_named_pairs_decode_decided_again_beside_a_match_goes_by_its_name() {
     let classes = lists.every();
     let loaded = &lists.decodes[0];
     for turn in 0..2 {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(LONG);
         request.decode_again = true;
@@ -575,7 +575,7 @@ fn talk<'a>(
     tokens: &'static [u32],
     again: bool,
 ) -> PlaceRequest<'a> {
-    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)));
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes)));
     request.prompt.tokens = Some(tokens);
     request.headers = &TALK;
     request.decode_again = again;
@@ -871,7 +871,7 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
     let lists = Lists::of(1, 2);
     let classes = lists.every();
     let stated = |tokens: &'static [u32], headers: &'static dyn HeaderRead, id: &'static str| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.headers = headers;
@@ -942,7 +942,7 @@ fn a_rule_pins_a_pairs_routing_key_at_both_of_its_calls() {
     let lists = Lists::of(1, 2);
     let classes = lists.every();
     let sized = |tokens: &'static [u32], headers: &'static dyn HeaderRead, again: bool| {
-        let pair = lists.under(&classes, &Open);
+        let pair = lists.under(&classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
         request.prompt.tokens = Some(tokens);
         request.headers = headers;

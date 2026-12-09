@@ -1197,7 +1197,7 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
     use super::binding_labels::{holding, six, turned_among_gold};
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
-        "profiles":{"live":{"filter":["healthy","not-overloaded","not-tried"],
+        "profiles":{"live":{"filter":["healthy","has-capacity","not-tried"],
                             "score":["least-load"],"pick":"best"}},
         "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"live"}]}"#;
     let counting = holding(&serde_json::from_str(text).expect("a well-formed document"));

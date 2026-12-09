@@ -70,8 +70,8 @@ fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     let written = engine(r#""profiles": { "prefill": "turns", "decode": "turns" }"#);
     let (lists, others) = (Lists::of(4, 4), Lists::of(4, 4));
     let (classes, other_classes) = (lists.every(), others.every());
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
-    let pair = others.under(&other_classes, &Open);
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
+    let pair = others.under(&other_classes);
     let other = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut named = Vec::new();
     for turn in 0..8 {
@@ -106,7 +106,7 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
         engine(r#""profiles": { "prefill": "first", "decode": "turns" }, "override": "allowed""#);
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
     let (mut own_decodes, mut turned_prefills) = (Vec::new(), Vec::new());
     for turn in 0..8 {
         let own = allowed.place(&request).expect("a placement");
@@ -167,7 +167,7 @@ fn a_name_both_sides_already_hold_names_nothing() {
 
         let lists = Lists::of(4, 4);
         let classes = lists.every();
-        let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+        let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
         for name in [&b""[..], b"turns"] {
             let placed = engine
                 .place_overriding(&request, name)
@@ -203,7 +203,7 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     };
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
 
     let prefill_alone = engine(&rule(r#", "sides": ["prefill"]"#));
     for name in ["nobody", "shade", "sticky", "Turns", "turns "] {
@@ -235,7 +235,7 @@ fn a_pair_whose_name_has_no_number_is_declined() {
     let engine = hosted(engine.with_no_number());
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
     let named = engine.place_overriding(&request, b"turns");
     assert_eq!(named.err(), Some(DECLINED), "a name with no number");
     for name in [&b""[..], b"first"] {
@@ -255,7 +255,7 @@ fn a_named_pair_reads_each_list_under_the_spec_in_force_first() {
     let engine = engine(FIRST_ALLOWED);
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
     let named = engine.place_overriding(&request, b"turns");
     assert_eq!(
         named.as_ref().map(labels).ok(),
@@ -298,8 +298,8 @@ fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     let written = hosted(InProcess::new(validated(&spec_later(sides, 1))));
     let (lists, others) = (Lists::of(4, 4), Lists::of(4, 4));
     let (classes, other_classes) = (lists.every(), others.every());
-    let request = later(lists.under(&classes, &Open));
-    let other = later(others.under(&other_classes, &Open));
+    let request = later(lists.under(&classes));
+    let other = later(others.under(&other_classes));
     let mut decided_again = Vec::new();
     for turn in 0..6 {
         let placed = allowed.place_overriding(&request, b"turns");
@@ -341,7 +341,7 @@ fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_fi
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let placed = engine.place_overriding(&request, b"turns");
     let mut placed = placed.expect("a placement under the name");
     placed.sent(Side::Prefill);
@@ -357,7 +357,7 @@ fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_fi
         let read = list.lent().cell.first_under(in_force);
         assert!(read.is_none(), "{side}: a list no call has read");
     }
-    let again = later(anew.under(&classes, &Open));
+    let again = later(anew.under(&classes));
     assert_eq!(placed.decode_again(&again), Ok(()));
     for (list, side) in anew.published.iter().zip(["prefill", "decode"]) {
         let first = list.lent().cell.first_under(in_force);
@@ -378,7 +378,7 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let named = || {
         let placed = engine.place_overriding(&request, b"turns");
         let mut placed = placed.expect("a placement under the name");
@@ -430,7 +430,7 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     let engine = hosted(InProcess::new(validated(&spec_later(turns, 1))));
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = later(lists.under(&classes, &Open));
+    let request = later(lists.under(&classes));
     let placed = |name: &[u8]| {
         let placed = engine.place_overriding(&request, name);
         let mut placed = placed.expect("a placement under the binding's own profile");
@@ -585,7 +585,7 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
     let lists = Lists::of(4, 4);
     let classes = lists.every();
-    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
     for name in ["p", "q", "nobody"] {
         let named = engine.place_overriding(&request, name.as_bytes());
         assert_eq!(named.err(), Some(DECLINED), "{name}");

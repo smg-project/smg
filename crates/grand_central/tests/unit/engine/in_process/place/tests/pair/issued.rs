@@ -15,7 +15,7 @@ fn asked<'a>(
     (headers, issued): (&'a dyn HeaderRead, &'a IssuedSession<'a>),
     again: bool,
 ) -> PlaceRequest<'a> {
-    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)));
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes)));
     request.headers = headers;
     request.issued_session = Some(issued);
     request.decode_again = again;

@@ -27,7 +27,7 @@ use crate::{
         manual::Manual,
     },
     stages::{
-        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         lifecycle::Lifecycle,
         pickers::Best,
         registry::StageRegistry,
@@ -167,7 +167,7 @@ fn pairs_side_shed(
     };
     let decode_side = Profile {
         name: "plain".into(),
-        filters: vec![Box::new(NotOverloaded)],
+        filters: vec![Box::new(HasCapacity)],
         scorers: vec![],
         picker: Box::new(Best),
     };
@@ -224,7 +224,7 @@ fn pair_engine(shed: bool) -> Engine {
 
 /// The health stage and the overload veto: a side's filters.
 fn vetoes() -> Vec<Box<dyn Filter>> {
-    vec![Box::new(Healthy), Box::new(NotOverloaded)]
+    vec![Box::new(Healthy), Box::new(HasCapacity)]
 }
 
 /// [`pair_engine`] with its live sides' filters given: the prefill
@@ -582,7 +582,7 @@ fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
     let mut engine = Engine::new(
         vec![Profile {
             name: "ring".into(),
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded), last],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity), last],
             scorers: vec![WeightedScorer {
                 scorer: Box::new(ConsistentHash::new(None)),
                 weight: 1.0,
@@ -800,7 +800,7 @@ fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
     let engine = Arc::new(Engine::new(
         vec![Profile {
             name: "ring".into(),
-            filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+            filters: vec![Box::new(Healthy), Box::new(HasCapacity)],
             scorers: vec![WeightedScorer {
                 scorer: Box::new(ScoresInTheGap(Arc::clone(&gap), ConsistentHash::new(None))),
                 weight: 1.0,

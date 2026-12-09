@@ -191,6 +191,9 @@ pub(crate) fn all() -> Vec<Probe> {
     let pair = Pair::default();
     let target = Target::default();
     let outcome = Outcome::reported(0, TransportClass::Ok);
+    // The interface's candidate record keeps two bits that a row holds no
+    // more: each is written `true` there.
+    let (has_capacity, has_room) = (&true, &true);
     vec![
         probe!("load", before [], LoadRow {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
@@ -200,8 +203,8 @@ pub(crate) fn all() -> Vec<Probe> {
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
                 in_flight, load, load_sampled_at_micros, session_hit, session_in_flight,
-                pair_class, has_capacity, has_room, zone, labels, ec_compatible, vision,
-                host_local, active_sessions, key, engine,
+                pair_class, zone, labels, ec_compatible, vision, host_local, active_sessions,
+                key, engine,
             } = &candidate,
             AffinityFacts {
                 overlap_blocks, predicted_blocks, admitted_age_ms, indexed_growth, indexed_blocks,

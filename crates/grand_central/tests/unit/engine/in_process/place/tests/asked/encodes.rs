@@ -19,7 +19,7 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE; 2];
     let items = EncodeItems {
@@ -147,7 +147,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let request = PlaceRequest {
         request_id: Some(ID),
@@ -174,7 +174,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let request = PlaceRequest {
         request_id: Some(ID),
@@ -196,7 +196,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let no_item = PlaceRequest {
         request_id: Some(ID),
@@ -247,12 +247,7 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     };
     let (first, second) = (pair.encoder(0).0, pair.encoder(1).0);
     let both = Some(placed_on(&[first, second], false));
-    let open = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let open = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let other_class = EncoderFacts { class: 2, ..HANDS };
     let no_end = EncoderFacts { class: 0, ..HANDS };
     let references = EncodeItems {
@@ -361,12 +356,7 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         keys: &keys,
         ..EncodeItems::default()
     };
-    let open = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let open = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let facts = |facts| EncodeLists { facts, ..open };
     let classes = |prefill_classes| EncodeLists {
         prefill_classes,
@@ -475,7 +465,7 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     peer.read_hello().await;
     let pair = PairHost::of(preset("consistent_hashing"), 2, 2, &peer);
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let headers = [(target::TARGET, "1")];
     let keys = [Identity::NONE];

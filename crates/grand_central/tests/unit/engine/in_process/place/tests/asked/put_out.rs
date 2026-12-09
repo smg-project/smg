@@ -334,7 +334,7 @@ async fn a_pair_is_put_out_behind_its_prefills_end() {
     peer.read_hello().await;
     let pair = PairHost::of(with_the_right(), 2, 0, &peer);
     let host = &pair.host;
-    let request = PairHost::request(ID, pair.lists(&Open));
+    let request = PairHost::request(ID, pair.lists());
     let told = pairs_of(&[pair.rows(1)]);
     let (_, asked) = host.asked(&mut peer, &request, told).await;
     let (placed, wait) = host.engine.preemptible(|| asked.place(&request));
@@ -421,7 +421,7 @@ async fn an_encode_request_takes_its_pairs_one_wait() {
     peer.read_hello().await;
     let pair = PairHost::of(with_the_right(), 2, 2, &peer);
     let host = &pair.host;
-    let lists = pair.lists(&Open);
+    let lists = pair.lists();
     let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE; 2];
     let items = EncodeItems {

@@ -122,7 +122,7 @@ fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
 
         let mut scratch = Scratch::new();
         let (shed, _) = bed.decide_asked_in(&sheds, &sized(tokens), &pool, &mut scratch);
-        let saturated = (ShedReason::Saturated, "not-overloaded");
+        let saturated = (ShedReason::Saturated, "has-capacity");
         assert_eq!(shed_of(&shed), saturated, "{tokens} token ids");
         assert_eq!(scratch.shed_over, Some(ShedOver::Encoders));
     }

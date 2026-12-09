@@ -232,7 +232,7 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
 /// request asked first: the named profile's spec for a request that names
 /// a profile, the spec in force for one that names its binding's own.
 /// `turns`, the rotation's preset profile, has the place asked, ahead of
-/// the request's maker. `whole` is that profile with the `not-overloaded`
+/// the request's maker. `whole` is that profile with the `has-capacity`
 /// filter left out. One pick always holds that test, so its place asks a
 /// whole decision. Under a binding that writes either, the requests that
 /// name `turns` take that rotation's turns, a worker each, and the

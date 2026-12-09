@@ -1577,7 +1577,6 @@ async fn the_controller_hears_the_release_of_a_decode_calls_answer_that_is_not_p
                         router.decode_call(MODEL, &pairs, inputs),
                         first,
                         ahead,
-                        false,
                         answer,
                     )
                 };
@@ -1791,7 +1790,6 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
                 router.decode_call(MODEL, &pairs, inputs),
                 first,
                 ahead,
-                false,
                 answer,
             )
         };

@@ -46,8 +46,8 @@ use smg_grand_central::{
         RoutingKeyOverrideSettings, RoutingSettings,
     },
     engine::{
-        HeaderRead, InProcess, LentList, ListCell, PairAdmission, PairLists, PartnerClasses,
-        PlaceRequest, WorkerLists,
+        HeaderRead, InProcess, LentList, ListCell, PairLists, PartnerClasses, PlaceRequest,
+        WorkerLists,
     },
     tracking::{Outcome as Ended, Side as Sent, TransportClass},
 };
@@ -231,21 +231,6 @@ fn spec(row: &Row) -> Result<PolicySpec, String> {
     settings.policy_document().map_err(|err| err.to_string())
 }
 
-/// A host with no admission of its own: every prefill has capacity and
-/// every decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _prefill: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _decode: usize) -> bool {
-        true
-    }
-}
-
 /// A row's three lists of worker objects in the row's starting state, with
 /// the pair classes of the two sides' transports, under the row's engine.
 struct Bed<'r> {
@@ -390,7 +375,6 @@ impl<'r> Bed<'r> {
             LentList::of(prefills, prefill_cell),
             LentList::of(decodes, decode_cell),
             &self.classes,
-            &Open,
         );
         let (key, id) = (key.map(|key| self.key(key)), id.map(|id| self.key(id)));
         let keyed;

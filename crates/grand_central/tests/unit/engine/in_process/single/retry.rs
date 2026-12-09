@@ -29,7 +29,7 @@ fn a_retry_and_a_pool_no_turn_admits_are_put_to_the_whole_pass() {
     let asks = Asks::of(request(), Some(&members));
     match decided(&engine, &asks).decision {
         Decision::Pick(pick) => assert_eq!(pick.trace.lifted, LiftedVeto::Overload),
-        Decision::Shed(shed) => assert_eq!(shed.emptied_by, "not-overloaded"),
+        Decision::Shed(shed) => assert_eq!(shed.emptied_by, "has-capacity"),
         Decision::Queue(_) => panic!("no queue is planned"),
     }
 }

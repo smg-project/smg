@@ -488,7 +488,7 @@ fn a_pinned_keys_request_whose_step_passes_follows_its_pin_by_one_record() {
 /// keep, by a pass over the list.
 fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
     let plain = json!({
-        "filter": ["healthy", "not-overloaded", "not-tried"],
+        "filter": ["healthy", "has-capacity", "not-tried"],
         "score": ["least-requests"],
         "pick": "best",
     });
@@ -838,7 +838,7 @@ fn a_canarys_request_of_a_pinned_key_is_its_forms_behind_a_step() {
     let mut document = under_sessions(RulePlaced::Told);
     document.explain.sample = 1;
     let next = json!({
-        "filter": ["healthy", "not-overloaded", "not-tried"],
+        "filter": ["healthy", "has-capacity", "not-tried"],
         "score": ["least-requests"],
         "pick": "best",
     });
@@ -1174,7 +1174,7 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
-          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "warm":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{
           "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
           "scheduler":{"retry_after_s":{"min":1,"max":2},
@@ -2319,20 +2319,6 @@ fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
     );
 }
 
-/// The admission of a pair's caller that admits no prefill.
-#[derive(Debug)]
-struct Shut;
-
-impl PairAdmission for Shut {
-    fn has_capacity(&self, _: usize) -> bool {
-        false
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A pair that books its part and whose decision unwinds or places it
 /// nowhere leaves no part on either side's load limit. The step is taken
 /// inside the decision, and its booking stands outside it: the booking
@@ -2354,16 +2340,16 @@ fn a_pairs_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six panics");
 
-    // Its caller admits no prefill: the pair's profiles place it nowhere.
+    // The pair has no prefill at the stated places.
     let engine = kept(InProcess::new(pair_sized(pair_presets())));
     for _ in 0..6 {
         let lists = PairLists {
-            admission: &Shut,
+            prefill_places: Some(&[]),
             ..sides.lists()
         };
         let placed = engine.place(&pairing(-100, None, lists, &entry, &()));
         let nowhere = placed.map(|_| ());
-        assert!(nowhere.is_err(), "no prefill is admitted: {nowhere:?}");
+        assert!(nowhere.is_err(), "no prefill at the places: {nowhere:?}");
     }
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![0.0, 0.0], 0), "behind six empty picks");

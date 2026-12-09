@@ -35,7 +35,7 @@ fn a_pair_the_stock_document_places_holds_no_lease() {
     let engine = stock();
     let lists = Lists::of(2, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let before = ids(engine);
     let mut placement = engine.place(&request).expect("a pair of the lists");
@@ -79,7 +79,7 @@ fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     let engine = stock();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut earlier = engine.place(&request).expect("a pair of the lists");
     assert!(!earlier.owes_events());
@@ -129,7 +129,7 @@ fn a_rule_that_panics_over_a_pair_that_holds_no_lease_owes_nothing() {
     let engine = stock();
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
+    let pair = lists.under(&classes);
     let plain = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let ruled = PlaceRequest {
         admits: Some(&failing),

@@ -314,9 +314,7 @@ fn a_host_takes_back_a_shed_that_is_not_its_answer() {
     let named = named.map(|_| ()).expect_err("no worker");
     assert!(matches!(named, Unplaced::Shed { .. }), "{named:?}");
     engine.take_back(&named);
-    for miss in [Unplaced::PrefillsFull, Unplaced::NoWorkers] {
-        engine.take_back(&miss);
-    }
+    engine.take_back(&Unplaced::NoWorkers);
     assert_eq!(page(engine), once, "the named shed, and no other miss");
 }
 

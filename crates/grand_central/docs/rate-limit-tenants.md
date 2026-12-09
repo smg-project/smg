@@ -40,7 +40,7 @@ The two differ like this:
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -80,7 +80,7 @@ A spec that wrote `enabled: false` under a binding's name is refused in words th
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -113,7 +113,7 @@ Put it ahead of the binding with `model: "*"`: the first binding that matches a 
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:

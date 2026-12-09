@@ -660,18 +660,12 @@ fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
 
 /// The bounds are the size bound's, whatever a file's own size, so a
 /// small file that shares one profile among its names by alias runs as
-/// it does written out: four names on a profile of three filters, three
-/// scorers and a picker (277 bytes), and 143 names with a binding each
-/// on a profile of five filters (11,523 bytes).
+/// it does written out: four names on a profile of two filters, three
+/// scorers and a picker (261 bytes), and 143 names with a binding each
+/// on a profile of three filters (11,497 bytes).
 #[test]
 fn a_small_file_that_shares_a_profile_by_alias_runs_as_written_out() {
-    const FILTERS: [&str; 5] = [
-        "healthy",
-        "not-overloaded",
-        "has-capacity",
-        "has-room",
-        "not-tried",
-    ];
+    const FILTERS: [&str; 3] = ["healthy", "has-capacity", "not-tried"];
     let file = |filters: usize, names: usize, bound: bool, aliased: bool| {
         let filters: Vec<&str> = FILTERS.iter().take(filters).copied().collect();
         let body = format!(
@@ -697,7 +691,7 @@ fn a_small_file_that_shares_a_profile_by_alias_runs_as_written_out() {
         }
         text
     };
-    for (filters, names, bound, bytes) in [(3, 4, false, 277), (5, 143, true, 11_523)] {
+    for (filters, names, bound, bytes) in [(2, 4, false, 261), (3, 143, true, 11_497)] {
         let shared = file(filters, names, bound, true);
         assert_eq!(shared.len(), bytes);
         for (document, written) in [

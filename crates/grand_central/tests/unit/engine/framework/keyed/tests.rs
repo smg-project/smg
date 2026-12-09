@@ -95,8 +95,6 @@ fn pool(count: u32, shape: u64, down: usize, over: usize) -> Vec<Candidate> {
                     ..Health::default()
                 },
                 in_flight: draw.below(4) as u32,
-                has_capacity: true,
-                has_room: true,
                 ..Candidate::default()
             }
         })

@@ -837,7 +837,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -870,7 +870,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -909,7 +909,7 @@ No binding names the admission, so it is off and nothing is counted:
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -988,7 +988,7 @@ Bindings are ordered, and the first match wins.
 apiVersion: smg.policy/v1
 profiles:
   chat:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   batch:
@@ -1057,7 +1057,7 @@ A binding can take requests by the size of their prompt.
 apiVersion: smg.policy/v1
 profiles:
   long:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   short:
@@ -1191,7 +1191,7 @@ view:
   headers: [x-tier]
 profiles:
   reserved:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   shared:
@@ -1449,14 +1449,14 @@ A host takes it where the engine runs in its own process, and the standalone ser
 apiVersion: smg.policy/v1
 profiles:
   long:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   short:
     filter: [healthy, not-tried]
     pick: round-robin
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:
@@ -1964,7 +1964,7 @@ view:
   headers: [x-session-id]
 profiles:
   chat:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:
@@ -1992,7 +1992,7 @@ A ring places by that key, and a sessions rule pins it.
 apiVersion: smg.policy/v1
 profiles:
   consistent_hashing:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
 bindings:
@@ -2106,7 +2106,6 @@ bindings:
   Unlike a single request it keeps its key.
 
 - Otherwise a number that reaches no worker on a side sheds the pair under `target-worker`, and so does a value that is no number.
-  Where the decode's side alone reads the number, a pair can first wait for a prefill at its admission limit.
 
 - Where no decode can take the request and the binding does not shed, a decode that its overload thresholds alone hold back counts as a partner.
   The decode's number is then not read.
@@ -2855,7 +2854,7 @@ A host whose stage catalog does not say so refuses a spec that writes it, in the
 apiVersion: smg.policy/v1
 profiles:
   chat:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   spread:
@@ -3039,11 +3038,11 @@ A host that builds its spec from routing settings can ask which kinds of request
 apiVersion: smg.policy/v1
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 plans:
@@ -3118,23 +3117,21 @@ Workers of the standalone service pair by their labels:
 
 - Use `lenient` or `off` for workers whose labels report no transport.
 
-A host that supplies its own admission facts can also add `has-capacity` and `has-room` to the profiles.
-
 ### Encode with a pair
 
 ```yaml
 apiVersion: smg.policy/v1
 profiles:
   encode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
   prefill:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 bindings:

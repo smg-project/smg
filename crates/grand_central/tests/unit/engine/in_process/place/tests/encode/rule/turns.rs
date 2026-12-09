@@ -430,13 +430,9 @@ fn shedding(picks: &str) -> &'static InProcess {
 /// encode pass is laid, over a row's two lists
 /// ([`rows`](super::super::pair::rows)) and one open encoder: the places
 /// of its pair, or the call's refusal. Its route's rule takes the workers
-/// the row marks, and `gates` is its caller's admission of the prefills.
-fn laid_over(
-    engine: &'static InProcess,
-    lists: (&str, &str),
-    gates: &dyn PairAdmission,
-) -> Result<[usize; 2], Unplaced> {
-    asked_over(engine, lists, gates, true)
+/// the row marks.
+fn laid_over(engine: &'static InProcess, lists: (&str, &str)) -> Result<[usize; 2], Unplaced> {
+    asked_over(engine, lists, true)
 }
 
 /// [`laid_over`] for a request that carries its one item where `item`
@@ -445,10 +441,9 @@ fn laid_over(
 fn asked_over(
     engine: &'static InProcess,
     lists: (&str, &str),
-    gates: &dyn PairAdmission,
     item: bool,
 ) -> Result<[usize; 2], Unplaced> {
-    counted_over(engine, lists, gates, item).0
+    counted_over(engine, lists, item).0
 }
 
 /// [`asked_over`] beside the times the request's rule was asked of a
@@ -456,10 +451,9 @@ fn asked_over(
 fn counted_over(
     engine: &'static InProcess,
     lists: (&str, &str),
-    gates: &dyn PairAdmission,
     item: bool,
 ) -> (Result<[usize; 2], Unplaced>, usize) {
-    counted_lending(engine, lists, gates, item, None)
+    counted_lending(engine, lists, item, None)
 }
 
 /// [`counted_over`] for a request that lends `cell` with its rule
@@ -468,7 +462,6 @@ fn counted_over(
 fn counted_lending(
     engine: &'static InProcess,
     (prefills, decodes): (&str, &str),
-    gates: &dyn PairAdmission,
     item: bool,
     cell: Option<&RuleCell>,
 ) -> (Result<[usize; 2], Unplaced>, usize) {
@@ -490,14 +483,7 @@ fn counted_lending(
         taken.contains(&worker_id(worker))
     };
     let classes = vec![1; prefills.len()];
-    let whole = three.lists((&[PLAIN], &classes));
-    let lists = EncodeLists {
-        pair: PairLists {
-            admission: gates,
-            ..whole.pair
-        },
-        ..whole
-    };
+    let lists = three.lists((&[PLAIN], &classes));
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
@@ -531,21 +517,8 @@ fn counted_lending(
 /// shed. Held to the rule's workers the default crosses the doubt, and
 /// the request is placed on the two under both documents.
 ///
-/// Its wait. The first prefill stands at its caller's admission limit and
-/// the rule refuses it. The second, which the rule takes, is not ready.
-/// Over the whole lists the first decision says the wait, and under a
-/// document that keeps no order the rule is asked before the call waits.
-/// Held to the rule's prefill, the request is shed with no endpoint under
-/// the health stage, for the prefill side, under both documents. A
-/// request with no item is its pair's alone, and is answered so too.
-///
-/// The gateway's own selection of an encode, prefill and decode set puts
-/// its own rule of the pair in the request's filter's place, and its pair
-/// selection narrows by that rule ahead of every judgment of a worker.
-/// Run over these two states on main `943e7a38d`, that rule refusing the
-/// idle decode and then the prefill at its limit, it places the first
-/// request across the doubt and answers the second that it has no worker
-/// for the prefill's role.
+/// The rule can also refuse an open prefill and keep one that is not ready.
+/// The health stage names the shed for the prefill side, with an item or without.
 #[test]
 fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahead() {
     let (turns, keeps) = (shedding("round_robin"), shedding("power_of_two"));
@@ -560,22 +533,20 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
         other => panic!("a shed, and not {other:?}"),
     };
     let unready = (ShedReason::NoEndpoints, "healthy", Some(PairSide::Prefill));
-    let limit = ("o- u+", "o+");
-    // The first prefill is at its limit.
-    let gates = Capacity(|prefill| prefill != 0);
+    let prefills = ("o- u+", "o+");
     for engine in [turns, keeps] {
-        assert_eq!(laid_over(engine, doubt, &Open), Ok([0, 1]));
+        assert_eq!(laid_over(engine, doubt), Ok([0, 1]));
         // With no item the request is its pair's alone.
         for item in [true, false] {
-            let held = shed(asked_over(engine, limit, &gates, item));
+            let held = shed(asked_over(engine, prefills, item));
             assert_eq!(held, unready);
         }
     }
 }
 
 /// An encode request held ahead to the workers its rule takes of both
-/// lists keeps its first decision's shed and its wait, as a pair does
-/// ([`pair::again`]): the rule is asked of each list once, ahead of that
+/// lists keeps its first decision's shed, as a pair does
+/// ([`pair::again`]). The rule is asked of each list once, ahead of that
 /// decision, and no more. With one item the encode pass is laid, and the
 /// request's own hold marks the call. With none the request is its
 /// pair's alone.
@@ -587,18 +558,14 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
 /// nothing: it is asked of the two prefills ahead, and of the two again
 /// behind the shed, as under a picker that keeps no order.
 ///
-/// Its wait. The one prefill stands at its caller's admission limit
-/// beside an open decode, and the rule takes both. It is asked of the
-/// two ahead, and the first decision's wait answers the call.
-///
 /// With a cell lent beside its rule the call is marked by the cell's word
-/// of the two lists, and its shed and its wait stand so too: for the
+/// of the two lists, and its shed stands for the
 /// request that fills the cell, which asks the rule ahead as with none,
 /// and for one that reads it. That one asks the rule of no worker, but in
 /// a build with debug assertions, whose own check of the cell asks both
 /// lists again.
 #[test]
-fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
+fn a_held_encode_requests_first_shed_asks_its_rule_no_more() {
     let engine = shedding("round_robin");
     let said = |(answer, asks): (Result<[usize; 2], Unplaced>, usize)| -> (Answer, usize) {
         match answer {
@@ -608,27 +575,16 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
             other => panic!("a shed, and not {other:?}"),
         }
     };
-    // Every prefill is at its limit.
-    let full = Capacity(|_| false);
     for item in [true, false] {
-        let shed = |lists| said(counted_over(engine, lists, &Open, item));
+        let shed = |lists| said(counted_over(engine, lists, item));
         assert_eq!(shed(("v+", "v+")), (SATURATED, 2), "item: {item}");
         assert_eq!(shed(("v+ v-", "o+")), (SATURATED, 3), "item: {item}");
         assert_eq!(shed(("v- v-", "o+")), (SATURATED, 2 + 2), "item: {item}");
-        let waits = counted_over(engine, ("o+", "o+"), &full, item);
-        assert_eq!(waits, (Err(Unplaced::PrefillsFull), 2), "item: {item}");
-        // A cell for the shed and one for the wait, each lent by the
-        // request that fills it and then by one that reads it.
-        let (shed_cell, wait_cell) = (RuleCell::new(), RuleCell::new());
+        let shed_cell = RuleCell::new();
         let looks = |ahead: usize| if cfg!(debug_assertions) { ahead } else { 0 };
         for asks in [3, looks(3)] {
-            let lent = counted_lending(engine, ("v+ v-", "o+"), &Open, item, Some(&shed_cell));
+            let lent = counted_lending(engine, ("v+ v-", "o+"), item, Some(&shed_cell));
             assert_eq!(said(lent), (SATURATED, asks), "item: {item}, a cell lent");
-        }
-        for asks in [2, looks(2)] {
-            let lent = counted_lending(engine, ("o+", "o+"), &full, item, Some(&wait_cell));
-            let held = (Err(Unplaced::PrefillsFull), asks);
-            assert_eq!(lent, held, "item: {item}, a cell lent");
         }
     }
 }

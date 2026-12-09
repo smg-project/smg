@@ -254,10 +254,11 @@ message Candidate {
   // The row's pair class; 0 outside any pairing. The host says which
   // classes pair.
   uint32 pair_class = 15;
-  // Host-supplied admission bit: the prefill capacity window has a slot.
+  // Kept for a plugin that reads it: no host states it, and it is true
+  // for every worker.
   bool has_capacity = 16;
-  // Host-supplied admission bit: the decode's running window has a room
-  // nobody waiting at its gate is in line for.
+  // Kept for a plugin that reads it: no host states it, and it is true
+  // for every worker.
   bool has_room = 17;
   uint32 admitted_age_ms = 18;  // since admission to the pool, saturating
   // Blocks the index learned about the worker since admission.

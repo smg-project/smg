@@ -19,7 +19,7 @@ view:
   headers: [x-session-id, x-smg-routing-key]
 profiles:
   least_load:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - least-load: { kv_pressure_weight: 0.3 }
     pick: best

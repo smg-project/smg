@@ -13,9 +13,9 @@
 //!
 //! Where no target of a call's first decision holds, or that decision
 //! sheds the request, as saturated or with no endpoint over lists that
-//! pair, or says the wait for a prefill's room, and the request
-//! states a rule, the rule is asked of the two lists once, the prefills'
-//! first, and the call's later decisions are held to the workers it takes
+//! pair, and the request states a rule, the rule is asked of the two
+//! lists once, the prefills first. The call's later decisions are held
+//! to the workers it takes
 //! on each ([`again`]): they are lent the same two lists with each side's
 //! places beside it ([`PairLists::prefill_places`],
 //! [`PairLists::decode_places`]). A list the rule takes no worker of ends
@@ -32,7 +32,7 @@
 //! hands three lists and states a hard demand is held so behind a shed of
 //! its first decision only where that shed is as saturated, as it was
 //! before a pair's decision asked its one question: its shed with no
-//! endpoint answers the call. Its wait goes to the rule. It is not asked
+//! endpoint answers the call. It is not asked
 //! that one decision more. A pair's own request that states a hard demand
 //! is held as one that states none, and its rule is asked among the
 //! workers that meet the demand ([`meeting`]).
@@ -73,7 +73,6 @@ use crate::{
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
-        prefills_full,
         view::{Role, WorkerId},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
@@ -328,26 +327,14 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// made. It answers the call: it goes to no rule
 /// ([`goes_to_the_rule`]). It answers so behind a first decision's shed
 /// as saturated too, once the rule was asked: that shed does not stand
-/// in its place, as none stands for a single request's call. Nor does a
-/// first decision's wait for a prefill's room
-/// ([`Unplaced::PrefillsFull`]), once the rule was asked: the call does
-/// not wait. Behind a
+/// in its place, as none stands for a single request's call. Behind a
 /// rule that takes prefills and no decode, where one decision more is
 /// held to those prefills alone ([`again`]), that decision is then not
 /// made and the call answers the rule's own shed, as where that decision
 /// sheds nothing.
 ///
-/// The decision's shed, its queue or its refusal. Where the prefill
-/// side's filters leave its run nobody and a prefill with an open
-/// partner stands but for the caller's admission limit, the decision is
-/// shed under the capacity filter's name ([`prefills_full`]): that is no
-/// refusal, and the answer is [`Unplaced::PrefillsFull`], on which the
-/// caller waits for room. So it is where the pair's default takes a
-/// prefill at that limit, under a profile that lists it as a hard
-/// filter. Behind the first ask of a pair that names no worker, where it
-/// answers so, a rule the request states is asked before the call waits
-/// ([`goes_to_the_rule`]). A place
-/// answered for a pair is the engine's fault
+/// The decision's shed, its queue or its refusal. A place answered for a
+/// pair is the engine's fault
 /// ([`DecisionRefused::Faulted`]): no ask after it would leave anything
 /// new out.
 ///
@@ -414,9 +401,6 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let (None, Some((decided, later))) = (alone, &whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
     };
-    if prefills_full(&decided.decision) {
-        return Err(Unplaced::PrefillsFull);
-    }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
     let unsent = Some(&mut call.unsent);
@@ -550,8 +534,8 @@ pub(super) fn place<'a>(
 /// Where the rule takes a worker of each list ([`Ahead::takes_of_both`]),
 /// the call's first decision judges the rule's workers alone, whether the
 /// hold kept places or the rule refused no worker. The call is marked
-/// held to them ([`Named::ByRule`](super::Named)), and an ask's shed or
-/// wait then answers it: the routine behind an ask would ask the rule of
+/// held to them ([`Named::ByRule`](super::Named)), and an ask's shed
+/// answers it. The routine behind an ask would ask the rule of
 /// the same workers a second time and make one decision more among them,
 /// which would answer the same ([`again`]). Behind an ask none of whose
 /// targets holds, that routine goes on as before.
@@ -1285,8 +1269,8 @@ fn kept_ahead<'c>(
 /// the asks of the call behind it: where no target of an ask holds, the
 /// call's next ask answers in its place ([`again`]), three asks a call at
 /// most ([`Call::again`]), and no worker for the request behind the last.
-/// An ask that sheds the request or says the wait goes there too, where a
-/// rule may change its answer ([`goes_to_the_rule`]).
+/// An ask that sheds the request goes there too, where a rule may change
+/// its answer ([`goes_to_the_rule`]).
 ///
 /// A pair held to the prefill its request names is asked so over its lists
 /// with that prefill's place beside them
@@ -1298,7 +1282,7 @@ fn kept_ahead<'c>(
 /// asked so too, over its lists with the rule's places beside them
 /// ([`held_first`]): the routine behind an ask then asks the rule of those
 /// places alone, and acts on no word of a list that decision counted.
-/// Where the rule takes a worker of each list, an ask's shed or wait
+/// Where the rule takes a worker of each list, an ask's shed
 /// answers such a call as it is ([`again`]).
 ///
 /// A pair nobody can take has its first ask made by the instance whose
@@ -1339,8 +1323,7 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
 ///
 /// For a call held ahead to the workers its rule takes of both lists
 /// ([`Named::ByRule`](super::Named)), the routine returns a shed as it
-/// is, and the wait goes there for no such call: what is said below of a
-/// next decision is every other call's.
+/// is. The next decision described here is every other call's.
 ///
 /// A shed as saturated goes there, behind whichever ask: the decision
 /// judged the overload over the lists it was lent, which a rule may
@@ -1366,34 +1349,6 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
 /// states a hard demand is held to no part ([`demands_alone`]): its
 /// decision asked its question among the workers that meet the demand,
 /// and its shed goes to the rule as one's that states none.
-///
-/// The wait for a prefill's room that a call's first ask says
-/// ([`Unplaced::PrefillsFull`]) goes there too, for a pair that names no
-/// worker, or that names its decode alone where no prefill the rule takes
-/// opens the pair: its number is not read. It goes there where the
-/// request states a rule and a prefill of the lists pairs with a decode:
-/// the rule is asked before the call waits. Where it takes no worker of a
-/// list the request is shed. Else the next decision, made among the
-/// rule's workers, answers the call: the wait again where the rule's
-/// prefills stand at their limit. A call none of whose budget is left
-/// behind the rule's calls makes no such decision: the budget's shed
-/// answers it ([`ask`]). A hard demand does not keep the wait:
-/// the reason above is the shed with no endpoint's alone. An encode
-/// request's wait goes there as its pair's does, with an item and with
-/// none. That selection counts a prefill only while its filter takes it,
-/// and reads the prefills' limit behind that (`eligible` and the limit's
-/// test in `pair_pass`).
-///
-/// Three calls keep that wait, with no rule asked behind it. A call held
-/// ahead to the workers its rule takes of both lists waits for a prefill
-/// the rule took ahead of its first decision ([`held_first`]). A call held
-/// to a worker its request names ([`super::Named`]) had the rule asked of
-/// each available worker of both lists where its pair was counted, ahead
-/// of its first decision ([`target::pair`](super::target::pair)): the
-/// prefill it waits for is one the rule took there. A pair whose decode's
-/// side alone reads the name, where a prefill the rule takes opens it, is
-/// held to the rule's prefills ahead of its first ask, and its call then
-/// stands one ask on: no ask of it is a first ask here.
 ///
 /// A shed with no endpoint that names no side answers the call too: a
 /// pair's refused ahead of both lists, and one an encode request's own
@@ -1427,15 +1382,6 @@ pub(super) fn goes_to_the_rule(
         } => {
             let whole = request.demands == demands_alone(request);
             whole && call.spent.get() == 0 && request.admits.is_some() && !nothing_pairs(lists)
-        }
-        // The wait of a call's first ask, under a rule: the rule is asked
-        // before the call waits. A call held to a worker its request
-        // names had the rule asked where its pair was counted.
-        Unplaced::PrefillsFull => {
-            call.named == super::Named::Neither
-                && call.spent.get() == 0
-                && request.admits.is_some()
-                && !nothing_pairs(lists)
         }
         _ => false,
     }
@@ -1761,14 +1707,12 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 }
 
 /// The call's next ask (`next`) behind one none of whose targets held, or
-/// that shed the request (`shed`: as saturated, a first ask's shed with
-/// no endpoint for a side under a rule, or the wait a first ask says under
-/// one, [`goes_to_the_rule`]), which was lent
-/// `lent` ([`asks`]). Behind the call's first ask, a rule the request
-/// states is asked of the two lists first, while the call holds no
-/// decision ([`hold_to_rule`]): of the prefills, then of the decodes,
-/// among the places the caller states for each. It is asked whether it
-/// refused a side of the first decision or the sides were not ready: a
+/// that shed the request as saturated or with no endpoint for a side
+/// under a rule ([`goes_to_the_rule`]), which was lent `lent` ([`asks`]).
+/// Behind the call's first ask, a rule the request states is asked of the
+/// prefills and then of the decodes, among the places the caller states
+/// for each. The call holds no decision while it asks ([`hold_to_rule`]).
+/// It asks whether the rule refused a side or the sides were not ready: a
 /// side that is not ready is not asked of it, so a decision none of whose
 /// sides is ready learns nothing of the rule.
 ///
@@ -1829,29 +1773,24 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 /// said. In every other case but the one below the request is shed with
 /// no endpoint: by the first decision's own shed where that decision shed
 /// it so, with no side, and else under `admits`, as it is behind a first
-/// decision that picked, behind one that said no list and behind one that
-/// said the wait. Either shed
-/// takes the list's side for a pair held to its named prefill alone (the
-/// last paragraph).
+/// decision that picked or one that said no list. Either shed takes the
+/// list's side for a pair held to its named prefill alone (the last
+/// paragraph).
 ///
 /// Where the rule takes a prefill and no decode and no shed as saturated
 /// stands, one decision more is held to the rule's prefills, with no
-/// decode lent: behind a first decision that picked, behind one that shed
-/// the request with no endpoint, behind one that said the wait, and
-/// behind a shed as saturated that does not stand.
+/// decode lent. It follows a pick, a shed with no endpoint, or a shed as
+/// saturated that does not stand.
 /// Under a document that sheds a list wholly over its thresholds it may
 /// shed the request as saturated over the rule's prefills that pair with
 /// a decode, and that shed is the call's answer, for the prefill side. It
 /// does where they are so and none of them stands under the prefill
-/// side's hard filters, its limit set aside. Under a side that lists no
-/// overload veto, one over its thresholds may stand, and the answer
-/// stays as it was. Any other shed
-/// of it leaves the answer as it was: under a document that steers no shed
+/// side's hard filters. Under a side that lists no overload veto, one
+/// over its thresholds may stand. Any other shed leaves the answer as
+/// it was: under a document that steers no shed
 /// of a pair is saturated, and the binding's word is a decision's to say.
 /// An encode request's decision judges its encoders first: a shed as
 /// saturated it makes over them leaves the answer too.
-/// A wait it says leaves the answer too: the request waits for no prefill
-/// whose decodes the rule refuses.
 /// A refusal of it that is no shed is the call's answer, as behind any
 /// ask: a decision that panics is answered as refused.
 /// The gateway's own selection judges the rule's prefills first where

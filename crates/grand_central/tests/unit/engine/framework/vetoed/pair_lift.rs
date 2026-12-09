@@ -129,7 +129,7 @@ fn a_weighing_prefill_profile_places_a_pool_over_on_every_prefill() {
     assert_eq!(pair_of(&by_load), (1, 0));
     assert_eq!(by_load.trace().lifted, LiftedVeto::Overload);
     let shed = decide_pair(&holding(true, 0, true), &prefills, &decodes);
-    assert_eq!(shed_of(&shed), (ShedReason::Saturated, "not-overloaded"));
+    assert_eq!(shed_of(&shed), (ShedReason::Saturated, "has-capacity"));
 }
 
 /// The lifted constraints of a weighing profile's run are a second
@@ -197,17 +197,7 @@ fn a_weighing_shadows_default_judges_the_pool_with_no_lift() {
     assert_eq!(twin.map(|shadow| order(&shadow)[0]), Some(1));
 }
 
-/// A weighing profile's refusal is its lifted run's own. The one
-/// prefill is over its thresholds and at its admission limit: the
-/// lifted run ends at the limit, the default leaves that refusal, and
-/// the shed names the limit. Named with the veto standing, the stage
-/// would be the veto. No request was steered, so the trace names no
-/// lifted veto. The gateway refuses a lifted prefill at its limit the
-/// same way
-/// (`model_gateway/src/routers/common/placement.rs:2590-2595`, at main
-/// `55c35100d`).
-///
-/// The prefills that run could take are counted under the lift too.
+/// The prefills a weighing profile could take are counted under its lift.
 /// Where the one prefill is over its thresholds and its only partner
 /// is not ready, it is a routable prefill with no decode to go to, and
 /// the shed names the decode side's stage. Counted with the veto
@@ -215,57 +205,23 @@ fn a_weighing_shadows_default_judges_the_pool_with_no_lift() {
 /// the veto.
 #[test]
 fn a_weighing_profiles_refusal_names_the_stage_its_lifted_run_ended_at() {
-    let mut filters = vetoes();
-    filters.push(Box::new(HasCapacity));
-    let live = Some(Holds {
-        holder: 0,
-        reads: true,
-        weighs: true,
-    });
-    let engine = pair_engine_holding(false, [filters, vetoes()], [live, None]);
-    let full = decide_pair(
-        &engine,
-        &[classed(over(0, 1), 1)],
-        &[classed(free(0, 0), 1)],
-    );
-    assert_eq!(shed_of(&full), (ShedReason::NoEndpoints, "has-capacity"));
-    assert_eq!(full.trace().lifted, LiftedVeto::None);
     let mut down = classed(free(0, 0), 1);
     down.health.healthy = false;
     let alone = decide_pair(&holding(false, 0, true), &[classed(over(0, 1), 1)], &[down]);
     assert_eq!(shed_of(&alone), (ShedReason::NoEndpoints, "healthy"));
 }
 
-/// The pair's default is told the prefill profile's word, and judges a
-/// weighing profile's refusal under the lift its run read. Both
-/// prefills are over their thresholds. The busier one stands at its
-/// admission limit with an open partner. The other has a slot, and its
-/// one partner is over its thresholds beside a free decode, so no rule
-/// opened it. A weighing profile's lifted run ends at the limit, and
-/// the default leaves that refusal: the shed names the limit, and no
-/// veto was lifted for a request. A profile whose scorer says no such
-/// word ran with the veto standing, so the default pairs the pool by
-/// load, past the prefill at its limit.
+/// Both prefills are over their thresholds. The weighing profile takes the
+/// holder with an open partner. Without that lift the pair's default takes
+/// the less loaded prefill and its busy partner.
 #[test]
 fn the_pairs_default_is_told_the_prefill_profiles_word() {
-    let limited = |weighs: bool| {
-        let mut filters = vetoes();
-        filters.push(Box::new(HasCapacity));
-        let live = Some(Holds {
-            holder: 0,
-            reads: true,
-            weighs,
-        });
-        pair_engine_holding(false, [filters, vetoes()], [live, None])
-    };
-    let mut slot = classed(over(1, 0), 2);
-    slot.has_capacity = true;
-    let prefills = [classed(over(0, 4), 1), slot];
+    let prefills = [classed(over(0, 4), 1), classed(over(1, 0), 2)];
     let decodes = [classed(free(0, 0), 1), classed(over(1, 0), 2)];
-    let full = decide_pair(&limited(true), &prefills, &decodes);
-    assert_eq!(shed_of(&full), (ShedReason::NoEndpoints, "has-capacity"));
-    assert_eq!(full.trace().lifted, LiftedVeto::None);
-    let paired = decide_pair(&limited(false), &prefills, &decodes);
+    let placed = decide_pair(&holding(false, 0, true), &prefills, &decodes);
+    assert_eq!(pair_of(&placed), (0, 0));
+    assert_eq!(placed.trace().lifted, LiftedVeto::Overload);
+    let paired = decide_pair(&holding(false, 0, false), &prefills, &decodes);
     assert_eq!(pair_of(&paired), (1, 1));
     assert_eq!(paired.trace().lifted, LiftedVeto::Overload);
 }
@@ -438,7 +394,7 @@ fn the_affinity_stage_lifts_its_prefill_profile_in_every_engine() {
     };
     catalog.scorer("holds", reads_alone).expect("a free name");
     let built = |score: &str, view: &str| {
-        let stages = r#""filter":["healthy","not-overloaded"]"#;
+        let stages = r#""filter":["healthy","has-capacity"]"#;
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"decode":{{{stages},"pick":"best"}},"prefill":{{{stages},"score":[{score}],"pick":"best"}}}},"bindings":[{{"match":{{"model":"*","phase":["prefill","decode"]}},"plan":"pd-pair","profiles":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
         );

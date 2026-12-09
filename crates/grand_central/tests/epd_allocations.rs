@@ -167,8 +167,7 @@ fn an_encode_items_decision_allocates_nothing_after_the_first() {
     }
 }
 
-/// The rows of one side of a pair: ready, of pair class 1, every admission
-/// bit set.
+/// The ready rows of one side of a pair, all in pair class 1.
 fn side(role: Role, first: u32, n: u32) -> Vec<Candidate> {
     (0..n)
         .map(|i| {
@@ -179,8 +178,6 @@ fn side(role: Role, first: u32, n: u32) -> Vec<Candidate> {
             row.role = role;
             row.health.healthy = true;
             row.pair_class = 1;
-            row.has_capacity = true;
-            row.has_room = true;
             row.vision = true;
             row
         })

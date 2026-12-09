@@ -161,8 +161,6 @@ pub fn candidate() -> &'static [&'static str] {
             session_hit,
             session_in_flight,
             pair_class,
-            has_capacity,
-            has_room,
             zone,
             labels,
             ec_compatible,

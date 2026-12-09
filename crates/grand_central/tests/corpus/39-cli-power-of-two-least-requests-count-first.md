@@ -15,7 +15,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   power_of_two:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: count-first
 bindings:

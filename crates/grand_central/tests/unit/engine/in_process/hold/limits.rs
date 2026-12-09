@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Instant};
 use serde_json::{json, Value};
 use smg_worker::worker::WorkerStatus;
 
-use super::{held, holding, hosted, in_order, pool, request, stated, stock, Asks, Open, Sides};
+use super::{held, holding, hosted, in_order, pool, request, stated, stock, Asks, Sides};
 use crate::{
     document::spec::{Admission, BindingAdmission, DecodePick, PolicySpec},
     engine::{
@@ -301,7 +301,6 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
         prefill: sides.published[0].lent(),
         decode: sides.published[1].lent(),
         classes: &sides.classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -366,7 +365,6 @@ fn asked_again_by_a_controller(
         prefill: sides.published[0].lent(),
         decode: sides.published[1].lent(),
         classes: &sides.classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

@@ -71,8 +71,7 @@ use host::{dialed, serve_fleet, Host, MODEL};
 use smg_grand_central::{
     document::{AppliedSpec, DecodePick, PolicySpec},
     engine::{
-        DecodeAsked, PairAdmission, PairLists, PartnerClasses, PlaceRequest, PublishedList, Role,
-        WorkerLists,
+        DecodeAsked, PairLists, PartnerClasses, PlaceRequest, PublishedList, Role, WorkerLists,
     },
     tracking::{Outcome, Placement, PlacementSide, Side, TransportClass},
     worker_host::Members,
@@ -92,21 +91,6 @@ fn later() -> AppliedSpec {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     AppliedSpec::validate(&document).expect("the document validates")
-}
-
-/// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
 }
 
 /// One pair asked over the link and placed by its controller's answer,
@@ -191,7 +175,7 @@ fn main() {
     let classes = PartnerClasses::number(workers, (0..workers).map(|_| &every[..]));
     let ok = || Outcome::reported(200, TransportClass::Ok);
     for _ in 0..requests {
-        let lists = PairLists::of(prefills.lent(), decodes.lent(), &classes, &Open);
+        let lists = PairLists::of(prefills.lent(), decodes.lent(), &classes);
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
         request.decode_again = true;
         let (mut prefill, decode) = chosen(&host, &dials, &request).kept().sides();

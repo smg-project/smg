@@ -26,7 +26,7 @@ fn named_by_estimate(cold: &str, warm: &str) -> (&'static InProcess, Arc<ChainIn
         "view":{{"headers":["x-tier"]}},
         "profiles":{{
           "cold":{{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
-          "warm":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "warm":{{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
           "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
         "bindings":[
           {{"match":{{"model":"*","uncached_tokens":{{"min":512}}}},"profile":"cold"{cold}}},

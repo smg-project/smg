@@ -329,7 +329,6 @@ fn a_shed_for_want_of_a_worker_alone_is_asked_once_more() {
         shed(ShedReason::NoEndpoints, ADMISSION_LIMIT),
         Unplaced::Refused(DecisionRefused::PairSide),
         Unplaced::Queued,
-        Unplaced::PrefillsFull,
         Unplaced::NoWorkers,
     ];
     for unplaced in once {

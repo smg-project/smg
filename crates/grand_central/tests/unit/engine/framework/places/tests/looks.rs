@@ -17,7 +17,7 @@ use crate::{
         Scratch,
     },
     policies::random::Random,
-    stages::filters::{HasCapacity, Healthy, NotOverloaded},
+    stages::filters::{HasCapacity, Healthy},
 };
 
 /// A host's filter that keeps every row and counts the rows it is asked
@@ -87,7 +87,7 @@ fn places_not_ready() -> Vec<Candidate> {
 /// would be gained by no lift: the rule opens no pass for it.
 #[test]
 fn a_doubted_worker_at_no_place_opens_no_pass_of_the_rule() {
-    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(NotOverloaded)]);
+    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(HasCapacity)]);
     let mut rows = places_not_ready();
     rows[6].health.stalled = true;
     let (cx, mut scratch) = (stating(&[1, 4]), Scratch::new());
@@ -100,7 +100,7 @@ fn a_doubted_worker_at_no_place_opens_no_pass_of_the_rule() {
 /// doubts a row the request may take, or opens no pass.
 #[test]
 fn a_worker_at_no_place_in_the_hosts_mask_opens_no_pass_of_the_rule() {
-    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(NotOverloaded)]);
+    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(HasCapacity)]);
     let rows = places_not_ready();
     let cx = Constraints {
         stalled: &[6],
@@ -116,7 +116,7 @@ fn a_worker_at_no_place_in_the_hosts_mask_opens_no_pass_of_the_rule() {
 /// lifts that veto.
 #[test]
 fn a_worker_over_its_thresholds_at_no_place_opens_no_pass_of_the_rule() {
-    let (engine, asked) = counting(vec![Box::new(NotOverloaded), Box::new(Healthy)]);
+    let (engine, asked) = counting(vec![Box::new(HasCapacity), Box::new(Healthy)]);
     let mut rows = places_not_ready();
     rows[6].health.overloaded = true;
     let (cx, mut scratch) = (stating(&[1, 4]), Scratch::new());
@@ -129,7 +129,7 @@ fn a_worker_over_its_thresholds_at_no_place_opens_no_pass_of_the_rule() {
 /// and takes it: two passes over the two places.
 #[test]
 fn a_doubted_worker_at_a_place_opens_the_rules_pass() {
-    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(NotOverloaded)]);
+    let (engine, asked) = counting(vec![Box::new(Healthy), Box::new(HasCapacity)]);
     let mut rows = pool(8);
     rows[1].health.healthy = false;
     rows[4].health.stalled = true;
@@ -149,7 +149,7 @@ fn a_doubted_worker_at_a_place_opens_the_rules_pass() {
 #[test]
 fn a_hosts_filter_is_asked_under_a_lifted_veto_for_a_places_own_worker_alone() {
     let filters = || -> Vec<Box<dyn Filter>> {
-        vec![Box::new(Healthy), Box::new(NotOverloaded), Box::new(Lifted)]
+        vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(Lifted)]
     };
     let decided = |over: usize| {
         let mut rows = pool(8);
@@ -188,7 +188,7 @@ impl Filter for Untried {
 
 /// The health stage and the overload veto ahead of a host's hard filters.
 fn behind_stock(own: Vec<Box<dyn Filter>>) -> Engine {
-    let mut filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(NotOverloaded)];
+    let mut filters: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(HasCapacity)];
     filters.extend(own);
     engine_of(filters)
 }
@@ -254,16 +254,18 @@ fn a_veto_at_no_place_sets_no_tried_list_aside() {
 }
 
 /// A shed names the stage that refused the places in the request's own
-/// pass. A pass of the rule opened for a worker at no place would name a
-/// later one here: the host's filter keeps the places under the lift, and a
-/// stock hard filter behind it refuses them in every pass.
+/// pass. A lift for a worker at no place would name a later stage.
+/// The host's filter keeps the places under the lift. The health stage
+/// behind it refuses both places in every pass.
 #[test]
 fn a_shed_names_the_stage_that_refused_the_places() {
-    let engine = behind_stock(vec![Box::new(Lifted), Box::new(HasCapacity)]);
-    let mut rows = pool(8);
+    let engine = engine_of(vec![
+        Box::new(HasCapacity),
+        Box::new(Lifted),
+        Box::new(Healthy),
+    ]);
+    let mut rows = places_not_ready();
     rows[6].health.overloaded = true;
-    rows[1].has_capacity = false;
-    rows[4].has_capacity = false;
     let (cx, mut scratch) = (stating(&[1, 4]), Scratch::new());
     let decision = engine.decide(&facts(1), &of(&rows), &rows, &cx, &mut scratch);
     assert!(shed_at(&decision, "lifted"), "{decision:?}");

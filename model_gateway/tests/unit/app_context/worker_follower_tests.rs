@@ -1501,7 +1501,7 @@ fn spec_of(pairing: Option<&str>, pair_sheds: Option<bool>, single_sheds: Option
         })
     };
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, has-capacity]\n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
         block(pair_sheds),
         block(single_sheds),
     )

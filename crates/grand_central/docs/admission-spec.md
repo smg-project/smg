@@ -19,7 +19,7 @@ It turns these words of [The spec](#the-spec), which stand below as main has the
 | `share`, `1` by default | `auto` by default: a host takes one part in as many as there are hosts. A number still states the part. |
 | `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
 | A binding's `admission: { enabled: false }` | Refused: the key takes a name alone. |
-| The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands, their `mode` and their `profiles` key are main's. |
+| The two example specs | Their `used` maps, their ranges of bands, their `mode` and their `profiles` key are main's. |
 
 The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
 
@@ -122,7 +122,7 @@ view:
   max_report_age_ms: 15000
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:
@@ -154,11 +154,11 @@ view:
   max_report_age_ms: 15000
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   decode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
 admissions:

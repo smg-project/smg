@@ -106,7 +106,7 @@ async fn a_pairs_side_its_breaker_refuses_says_the_hosts_veto() {
     peer.read_hello().await;
     let pair = PairHost::new(3, &peer);
     pair.host.link.say_breaker_vetoes();
-    let stated = || PairHost::request(ID, pair.lists(&Open));
+    let stated = || PairHost::request(ID, pair.lists());
     trip(pair.workers(0).0);
     trip(pair.workers(1).1);
     let told = pairs_of(&[pair.rows(0), pair.rows(1), pair.rows(2)]);
@@ -162,7 +162,7 @@ async fn an_encoder_its_breaker_refuses_says_the_hosts_veto() {
     let host = &pair.host;
     host.link.say_breaker_vetoes();
     let encoders = pair.encoders.lent();
-    let three = EncodeLists::of(pair.lists(&Open), encoders, &[HANDS; 2], &[1, 1]);
+    let three = EncodeLists::of(pair.lists(), encoders, &[HANDS; 2], &[1, 1]);
     let keys = [Identity::NONE; 2];
     let items = EncodeItems {
         keys: &keys,

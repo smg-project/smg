@@ -18,7 +18,7 @@ view:
   headers: [x-smg-routing-key]
 profiles:
   manual:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: manual
 bindings:

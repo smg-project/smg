@@ -177,16 +177,7 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     // its own. A host's name with parameters is one key, no built-in's,
     // mapped to a map.
     let filters: Vec<&str> = StageRegistry::builtin().filters().collect();
-    assert_eq!(
-        filters,
-        [
-            "healthy",
-            "not-overloaded",
-            "has-capacity",
-            "has-room",
-            "not-tried"
-        ]
-    );
+    assert_eq!(filters, ["healthy", "has-capacity", "not-tried"]);
     assert_eq!(
         defs["FilterSpec"]["anyOf"],
         serde_json::json!([

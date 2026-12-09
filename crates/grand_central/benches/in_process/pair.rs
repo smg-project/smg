@@ -2,8 +2,8 @@
 //!
 //! A cell named `pair_...` is run here ([`runs`]), by the bench's own
 //! measuring. Its host hands the engine two lists of `--workers` workers
-//! each, the prefills and the decodes, every pair open, and a caller asks
-//! the one entry a host asks for a request ([`InProcess::decide_at`]).
+//! each, the prefills and the decodes. A caller asks the one entry a host
+//! asks for a request ([`InProcess::decide_at`]).
 //! Where a pair's decision is leased, its guard is told both dispatches and
 //! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
@@ -47,12 +47,7 @@
 //! dispatches and each side's end said of the placement. Under a host
 //! that lends a tree a side each side walks its tree by that entry, and
 //! the call hashes no block of the prompt. Such a request states no later
-//! decode, and its run
-//! takes every `--refused`. Under `limit` each request is answered the
-//! wait for a prefill's room, and a turn counts that wait: where the run
-//! states a rule, the rule is asked of both lists before the call waits,
-//! and one decision more says the wait under pickers that keep no order.
-//! `--entry place_ruled` and
+//! decode, and its run takes every `--refused`. `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
 //! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
@@ -83,11 +78,7 @@
 //! saturated, by the engine's entry and by the one call alike. `--refused
 //! outage` takes every decode out of service under such a binding, and
 //! `--refused partners` under the cell's own: each request is shed with no
-//! endpoint, by either entry too. `--no-room N` leaves the last `N`
-//! decodes of the cell with no room at their host's gate ([`Rooms`]): every
-//! other place stays open, and each pair goes to a decode that has one.
-//! `--live-gates 1` gives the cell a host that reads each place's worker at
-//! every answer of its gate ([`Gates`]), with `--no-room N` or without it.
+//! endpoint, by either entry too.
 //! `--classes 2` pairs each prefill with the decodes of its own parity:
 //! two partner classes a side, where every other run holds one.
 //! The result's `conversions=` counts the two lists together.
@@ -108,10 +99,10 @@ use kv_index::TokenTree;
 use smg_grand_central::{
     document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
-        prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
-        HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
-        PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, Request, RequestMaker,
-        ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
+        CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands, HashKind, Identity,
+        InProcess, LendsLists, LiftedVeto, PairLists, PartnerClasses, Phase, PlaceRequest, Plain,
+        PublishedList, Request, RequestMaker, ShedReason, TokenKey, Unplaced, WorkerId,
+        WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::GatewayId,
@@ -323,105 +314,11 @@ fn over(side: &[Arc<dyn Worker>]) {
     }
 }
 
-/// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room. It says both sides open at once, as a host that
-/// keeps no gate does, so a whole pass asks it of no place.
-#[derive(Debug)]
-pub(super) struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-
-    fn open_sides(&self) -> (bool, bool) {
-        (true, true)
-    }
-}
-
-/// A pair's host every prefill of which holds its limit: none has capacity.
-/// It keeps no gate on its decodes, and says that side open.
-#[derive(Debug)]
-struct Full;
-
-impl PairAdmission for Full {
-    fn has_capacity(&self, _: usize) -> bool {
-        false
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-
-    fn open_sides(&self) -> (bool, bool) {
-        (false, true)
-    }
-}
-
-/// A pair's host whose first decodes alone have a room: every prefill has
-/// capacity, and no decode from the stated place on has a room. It keeps
-/// no gate on its prefills, and says that side open: a whole pass asks it
-/// of each decode alone.
-#[derive(Debug)]
-struct Rooms(usize);
-
-impl PairAdmission for Rooms {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        decode < self.0
-    }
-
-    fn open_sides(&self) -> (bool, bool) {
-        (true, false)
-    }
-}
-
-/// A pair's host that reads each place's worker at every answer, as a
-/// gateway that keeps its gate on its workers does: a prefill has capacity
-/// by its load, and a decode ahead of the stated place has a room by its
-/// running window, its admitted requests and the rooms waited for at its
-/// gate. No decode from the stated place on has a room. A pair's draws ask
-/// the engine's host of the places they name alone, and a whole pass asks
-/// each place of the two lists once.
-#[derive(Debug)]
-struct Gates {
-    prefills: Arc<[Arc<dyn Worker>]>,
-    decodes: Arc<[Arc<dyn Worker>]>,
-    rooms: usize,
-}
-
-impl PairAdmission for Gates {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        self.prefills
-            .get(prefill)
-            .is_some_and(|worker| worker.load() < usize::MAX)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        decode < self.rooms
-            && self.decodes.get(decode).is_some_and(|worker| {
-                worker.max_running_requests().is_none_or(|window| {
-                    worker.pd_admitted() + worker.pd_waiting_rooms() < usize::from(window)
-                })
-            })
-    }
-}
-
 /// What a run states refuses every pair of its cell (`--refused`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refused {
-    /// Nothing: every pair is open.
+    /// The run requests no refusal.
     No,
-    /// The host's admission limit: every prefill holds it, beside open
-    /// partners.
-    Limit,
     /// The decode side: no decode is ready, and no prefill has a partner
     /// to go to.
     Partners,
@@ -438,7 +335,6 @@ impl Refused {
     /// What `--refused` names.
     pub(super) fn named(name: &str) -> Self {
         match name {
-            "limit" => Self::Limit,
             "partners" => Self::Partners,
             "overload" => Self::Overload,
             "outage" => Self::Outage,
@@ -448,12 +344,11 @@ impl Refused {
 }
 
 /// A pair's decodes as its host keeps them beside its prefills (the host's
-/// own list), with every worker's pair class, the host's admission and
-/// what the run states refuses every pair.
+/// own list), with every worker's pair class and what the run states
+/// refuses every pair.
 struct Decodes {
     list: PublishedList,
     classes: PartnerClasses,
-    admission: &'static (dyn PairAdmission + Sync),
     refused: Refused,
     /// The hard demands the cell's request states: a request by the one
     /// call states them too.
@@ -528,7 +423,6 @@ impl Decodes {
             host.list.lent(),
             self.list.lent(),
             &self.classes,
-            self.admission,
         ))
     }
 
@@ -569,18 +463,13 @@ impl Decodes {
         if self.alone {
             return matches!(answer, Err(Unplaced::Shed { .. })).then_some(0);
         }
-        // A run whose every prefill holds its limit counts the turns
-        // answered the wait for a prefill's room.
-        if self.refused == Refused::Limit {
-            return matches!(answer, Err(Unplaced::PrefillsFull)).then_some(0);
-        }
         // A run whose every decode is over its thresholds counts the turns
         // shed as saturated, and one whose every decode is out of service
         // the turns shed with no endpoint.
         let counted = match self.refused {
             Refused::Overload => Some(ShedReason::Saturated),
             Refused::Partners | Refused::Outage => Some(ShedReason::NoEndpoints),
-            Refused::Limit | Refused::No => None,
+            Refused::No => None,
         };
         if let Some(counted) = counted {
             let reason = match &answer {
@@ -623,21 +512,18 @@ impl Decodes {
             return None;
         };
         // A run that refuses every pair counts the turns refused the way it
-        // states: by full prefills under the limit, by a shed as saturated
-        // under the overload veto, by a shed with no endpoint under an
-        // outage, by any other answer where the decode side refuses.
+        // states. Overload sheds as saturated and an outage sheds with no
+        // endpoint. Under `partners` any decision without a pick counts.
         if self.refused != Refused::No {
             let decision = &decided.decision;
-            let full = prefills_full(decision);
             let reason = match decision {
                 Decision::Shed(shed) => Some(shed.reason),
                 _ => None,
             };
             let stated = match self.refused {
-                Refused::Limit => full,
-                Refused::Overload => reason == Some(ShedReason::Saturated) && !full,
-                Refused::Outage => reason == Some(ShedReason::NoEndpoints) && !full,
-                Refused::Partners | Refused::No => !full,
+                Refused::Overload => reason == Some(ShedReason::Saturated),
+                Refused::Outage => reason == Some(ShedReason::NoEndpoints),
+                Refused::Partners | Refused::No => true,
             };
             return (decision.pick().is_none() && stated).then_some(0);
         }
@@ -978,26 +864,6 @@ pub(super) fn runs(run: &Run) -> bool {
     let decode_side = Decodes {
         classes: PartnerClasses::number(decodes.len(), every),
         list: published(&decodes),
-        admission: if run.refused == Refused::Limit {
-            &Full
-        } else if run.live_gates || run.no_room != 0 {
-            assert!(
-                run.no_room < decodes.len(),
-                "a pair needs a decode with a room"
-            );
-            let rooms = decodes.len() - run.no_room;
-            if run.live_gates {
-                Box::leak(Box::new(Gates {
-                    prefills: Arc::clone(&prefills),
-                    decodes: Arc::clone(&decodes),
-                    rooms,
-                }))
-            } else {
-                Box::leak(Box::new(Rooms(rooms)))
-            }
-        } else {
-            &Open
-        },
         refused: run.refused,
         demands: request(0).constraints.demands,
         idle_out: rule.map(|rule| {

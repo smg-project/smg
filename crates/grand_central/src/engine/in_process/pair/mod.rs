@@ -9,8 +9,8 @@
 //! word of a pair's lease, a side at a time.
 //!
 //! **The lists.** A host lends its two lists for one decision
-//! ([`PairLists`]): each list with its cell, the pair class of every
-//! worker, and its own reads of its admission. The engine asks each side's
+//! ([`PairLists`]), each with its cell and the pair class of every
+//! worker. The engine asks each side's
 //! cell for its own value of the list, once a decision. A pair's first
 //! decision writes one record for each worker of the prefill list and of
 //! the decode list, each in its list's order, as the workers stand at that
@@ -28,10 +28,7 @@
 //! decode while its filters keep it
 //! ([`Engine::decide_decode`](crate::engine::framework::Engine::decide_decode)).
 //!
-//! **The records.** [`stamp`] writes on them what a pair reads beside a
-//! single: each record's pair class, and its side's admission bit as the
-//! host reads it at that instant ([`PairAdmission`]). The stock pair
-//! document filters by both bits (`has-capacity`, `has-room`).
+//! [`stamp`] writes each record's pair class by its place in the list.
 //!
 //! **A hard demand** ([`Demands`]). A pair's request that states one is
 //! held to it a side at a time: each side to the places of its list whose
@@ -143,7 +140,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    fmt,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -194,136 +190,9 @@ use crate::{
 mod partners;
 mod side_shadows;
 
-/// The filter a pair's shed names where the admission limit alone holds
-/// back a prefill with an open partner, or the one prefill the pair's
-/// default took.
-const HAS_CAPACITY: &str = "has-capacity";
-
-/// Whether `decision` sheds a pair at the prefill admission limit: the
-/// capacity bit its host stated ([`PairAdmission::has_capacity`]) alone
-/// left the prefills with an open partner nobody, or the one prefill the
-/// pair's default took by load is at its limit. Such a request is not
-/// refused. Its host makes it wait for a prefill's room and decides it
-/// again.
-#[must_use]
-pub fn prefills_full(decision: &Decision) -> bool {
-    matches!(decision, Decision::Shed(shed) if shed.emptied_by == HAS_CAPACITY)
-}
-
-/// What the host of a pair reads of its own admission at a decision's
-/// instant, a worker at a time. Each answer is a live read of the host's
-/// own gate: a decision asks a place once at most, and nothing of an
-/// answer is kept past it.
-pub trait PairAdmission: fmt::Debug {
-    /// Whether the prefill at place `prefill` of the prefill list can take
-    /// one more request by the host's prefill limit.
-    fn has_capacity(&self, prefill: usize) -> bool;
-
-    /// Whether the decode at place `decode` of the decode list has a room
-    /// for this request: one that nothing waiting at its gate is in line
-    /// for, or the room the request holds there already.
-    fn has_room(&self, decode: usize) -> bool;
-
-    /// The sides the host answers whole at this instant: whether every
-    /// prefill of the prefill list has capacity, and whether every decode
-    /// of the decode list has a room. A decision that reads its lists
-    /// whole asks it once, and asks no place of a side it says is open:
-    /// each row of that side reads as [`Self::has_capacity`] or
-    /// [`Self::has_room`] would answer it, with no call a row. A host that
-    /// keeps no gate on a side says so here. The provided body says
-    /// neither side, and every place is asked.
-    fn open_sides(&self) -> (bool, bool) {
-        (false, false)
-    }
-}
-
-/// What a pair's host answered of the places one decision's draws asked
-/// it about: a prefill's capacity bit and a decode's room bit, each with
-/// its place. A pair decided by each side's draw asks its host of a place
-/// where the draw writes that place's record, once a place, and of no
-/// other place: a place its draws name no record of costs it nothing.
-/// Where the draws give up, the whole pass that follows stamps those
-/// places' rows from these answers and asks the host of every other
-/// place ([`Self::stamp`]).
-#[derive(Debug, Default)]
-pub(super) struct GatesRead {
-    prefills: Vec<(u32, bool)>,
-    decodes: Vec<(u32, bool)>,
-}
-
-/// The mask of the stream a pair's whole pass draws from behind a draw of
-/// the pair that its host's admission refused: the request's seed under
-/// it. The refused draw read the seed's own stream, and a whole pass that
-/// read the same values again would pick by the place that draw named:
-/// with several places refused, the places the host admits would not be
-/// picked alike. The mask is that pass's alone: the decision's trace keeps
-/// the request's seed. No other site derives that stream.
-/// [`Draw`](crate::Draw) lists every stream a decision opens.
-const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
-
-impl GatesRead {
-    /// Whether the decision asked its host of a place.
-    fn asked(&self) -> bool {
-        !(self.prefills.is_empty() && self.decodes.is_empty())
-    }
-
-    /// Whether the host refused a place the decision asked it of.
-    fn refused(&self) -> bool {
-        let refused = |asked: &[(u32, bool)]| asked.iter().any(|&(_, has)| !has);
-        refused(&self.prefills) || refused(&self.decodes)
-    }
-
-    /// What the host answered of the place `at`, where the decision asked
-    /// it of that place already. A draw asks of a handful of places a
-    /// side, so the answers are read one behind the other.
-    fn answered(asked: &[(u32, bool)], at: u32) -> Option<bool> {
-        let answer = asked.iter().find(|(place, _)| *place == at);
-        answer.map(|&(_, has)| has)
-    }
-
-    /// The host's answer of the place `at`, asked once a decision: `ask`
-    /// runs where `asked` keeps no answer of the place, and its answer is
-    /// kept there. A draw that lands on one place twice asks once.
-    fn once(asked: &mut Vec<(u32, bool)>, at: u32, ask: impl FnOnce() -> bool) -> bool {
-        if let Some(has) = Self::answered(asked, at) {
-            return has;
-        }
-        let has = ask();
-        asked.push((at, has));
-        has
-    }
-
-    /// [`stamp`] with the answers kept here: a record takes the answer its
-    /// place was given, and `admission` is asked of every other place.
-    fn stamp(
-        &self,
-        prefills: &mut [Candidate],
-        decodes: &mut [Candidate],
-        classes: &PartnerClasses,
-        admission: &dyn PairAdmission,
-    ) {
-        let (capacity, room) = (&self.prefills[..], &self.decodes[..]);
-        stamp_with(
-            prefills,
-            decodes,
-            classes,
-            |at| match Self::answered(capacity, at as u32) {
-                Some(has) => has,
-                None => admission.has_capacity(at),
-            },
-            |at| match Self::answered(room, at as u32) {
-                Some(has) => has,
-                None => admission.has_room(at),
-            },
-        );
-    }
-}
-
-/// A pair's two lists as their host lends them for one decision: each list
-/// with its cell, the pair class of every worker of the two, and the
-/// host's reads of its own admission. A decision names a prefill by
-/// its place in the prefill list and a decode by its place in the decode
-/// list, so the host finds both workers with no lookup by id.
+/// A pair's two lists with their cells and the pair class of every worker.
+/// A decision names each worker by its place in its own list, so the host
+/// finds both workers with no lookup by id.
 ///
 /// A host that holds the request to a part of a pool states the places of
 /// that side's list it may take ([`Self::prefill_places`],
@@ -346,8 +215,6 @@ pub struct PairLists<'a> {
     /// The pair class of each worker by its place in its list, and the
     /// table of the classes that pair.
     pub classes: &'a PartnerClasses,
-    /// The host's reads of its prefill limit and of its decode rooms.
-    pub admission: &'a dyn PairAdmission,
     /// The places of the prefill list the request may take, ascending,
     /// each once; `None` for every place. The request's own fact and no
     /// veto of a worker: the prefill side's set opens with them under any
@@ -379,9 +246,8 @@ pub struct PairLists<'a> {
 }
 
 impl<'a> PairLists<'a> {
-    /// A pair's two lists, their pair classes and the host's reads of its
-    /// admission, with every place of each list open and none masked: the
-    /// places are `None`, the stalled and the held are empty. A host that
+    /// A pair's two lists and their pair classes. Every place is open.
+    /// The places are `None`, the stalled and the held are empty. A host that
     /// holds a side to a part of its list or masks a place assigns it. It
     /// checks nothing. Code outside this crate starts here: the record gains
     /// fields, so no literal of it builds there.
@@ -391,13 +257,11 @@ impl<'a> PairLists<'a> {
         prefill: LentList<'a>,
         decode: LentList<'a>,
         classes: &'a PartnerClasses,
-        admission: &'a dyn PairAdmission,
     ) -> Self {
         Self {
             prefill,
             decode,
             classes,
-            admission,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],
@@ -850,9 +714,8 @@ impl<'a> PairLists<'a> {
 
     /// One decision for a pair at `now`, over records written for it from
     /// both lists' worker objects and from `loads`, the host's snapshot of
-    /// its workers' reports, with each record's pair class and its side's
-    /// admission bit as the host reads it at this call. With no `held`
-    /// target it is the pair's first decision: the engine's pair entry.
+    /// its workers' reports. Each record carries its pair class. With no
+    /// `held` target it is the pair's first decision.
     /// With one, the target the pair's guard holds, it is the decode
     /// decided again behind that target's prefill: the engine's decode
     /// entry over the prefill's partners, handed the decode the target
@@ -897,13 +760,6 @@ impl<'a> PairLists<'a> {
     /// stage of the demand that took that side's last worker, the
     /// prefills' first. A request that states places of its own beside a
     /// demand is declined under the places' name.
-    ///
-    /// Where the prefill side's filters leave its run nobody and a prefill
-    /// with an open partner stands but for its admission limit, a first
-    /// decision is shed under that limit's name, which reads as a request
-    /// that waits ([`prefills_full`]). So is one whose pair's default takes
-    /// a prefill at that limit, under a profile that lists it as a hard
-    /// filter.
     ///
     /// The call writes the widest budget into the facts of a request that
     /// states none: a decision in process is unbounded
@@ -1242,45 +1098,20 @@ impl<'a> PairLists<'a> {
             // leaves at that one test, ahead of the word), in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
-            // named rows or number beside no places, and no draw over
-            // the prefill list was refused by its host within the last
-            // tenth of a second (the records' word, one call, which asks
-            // the engine's own first), the request
-            // states nothing else beside its two lists and every row of
-            // a side pairs with every row of the other.
-            // A decision that does not rest under a document whose pairs
-            // draw at rest alone, a pair under the floor and a request
-            // with a session key ask nothing more: none pays the
-            // question that would refuse it. A retry
-            // names the workers it tried on any list, with ranks or
-            // without, and is decided whole. The admission is asked
-            // behind the word, which read the classes' own, and behind the
-            // engine's own question and the lists': of each place a draw
-            // names a record of, where that record is written, and of no
-            // other place. A pair no draw is asked of pays none of it, and
-            // a pair with a drawn row refused leaves for the whole pass,
-            // which stamps that row from the answer and asks the host of
-            // every other place. The refusal is written on the prefill
-            // list's records, and the list's pairs behind it are told no at
-            // the word. A place no draw names is not asked: where the host
-            // would refuse it, the pair is the draws' all the same.
-            //
-            // The whole pass behind a refused draw reads the request's
-            // facts with a seed of its own (`apart`): by the seed as it
-            // came, its picker would read the values the refused draw
-            // read, and pick by the place that draw named. The trace
-            // keeps the seed as it came (`came`), which is written back
-            // behind that pass.
-            let mut read = None;
-            let apart;
-            let came = facts.seed;
-            let mut facts = facts;
+            // named rows or number beside no places (the engine's word,
+            // one call), the request states nothing else beside its two
+            // lists and every row of a side pairs with every row of the
+            // other. A decision that does not rest under a document whose
+            // pairs draw at rest alone, a pair under the floor and a
+            // request with a session key ask nothing more: none pays the
+            // question that would refuse it. A retry names the workers it
+            // tried on any list, with ranks or without, and is decided
+            // whole.
             if spec.engine().pairs_drawn()
                 && held.is_none()
-                && PoolRecords::pair_drawn_now(
-                    spec.engine(),
+                && spec.engine().pairs_drawn_over(
                     live.rests(),
-                    [prefill_records, decode_records],
+                    [prefill_records.len(), decode_records.len()],
                     facts,
                     cx,
                     self.classes,
@@ -1303,30 +1134,13 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
-                let (classes, admission) = (self.classes, self.admission);
-                let GatesRead {
-                    prefills: asked_prefills,
-                    decodes: asked_decodes,
-                } = &mut buffers.gates;
-                asked_prefills.clear();
-                asked_decodes.clear();
-                // A row a draw writes takes its host's answer of its place,
-                // asked there and once: the host is asked of the places the
-                // draws name and of no other. A refused place ends the draw,
-                // and the whole pass below reads the answers kept here.
+                let mut wrote = false;
                 let mut prefill_stamp = |row: &mut Candidate| {
-                    let at = row.position as usize;
-                    row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
-                    let asks = || admission.has_capacity(at);
-                    row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
-                    row.has_capacity
+                    wrote = true;
+                    stamp(std::slice::from_mut(row), self.classes.prefills());
                 };
                 let mut decode_stamp = |row: &mut Candidate| {
-                    let at = row.position as usize;
-                    row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
-                    let asks = || admission.has_room(at);
-                    row.has_room = GatesRead::once(asked_decodes, row.position, asks);
-                    row.has_room
+                    stamp(std::slice::from_mut(row), self.classes.decodes());
                 };
                 let drawn = PoolRecords::decide_pair_drawn(
                     spec.engine(),
@@ -1356,38 +1170,23 @@ impl<'a> PairLists<'a> {
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return;
                 }
-                if buffers.gates.asked() {
-                    read = Some(&buffers.gates);
-                    // The host's admission was asked of a place ahead of
-                    // the rows the whole pass now writes, and takes its own
-                    // time.
-                    // The decision rests on where both lists stand when
-                    // asked again behind it: anywhere else every record
-                    // is read from its worker object.
+                if wrote {
+                    // The draws gave up behind a record they wrote: a
+                    // filter refused a drawn row, or a worker of either
+                    // list published a veto meanwhile. The decision rests
+                    // on where both lists stand when asked again here:
+                    // anywhere else every record is read from its worker
+                    // object.
                     live = live.rested_where(live.rests(), |word| {
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
                     decode_live = live.counted_under(decode_key);
-                    if buffers.gates.refused() {
-                        // The copy of the facts is this road's alone: a
-                        // pair no drawn place of which is refused runs
-                        // none of it.
-                        apart = RequestFacts {
-                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
-                            ..*facts
-                        };
-                        facts = &apart;
-                    }
                 }
             }
             // No call of the host stands between the word's read
             // ([`Live::rested_where`]) and this write of the rows: at rest
-            // that stretch is the engine's own code, which no host's call
-            // lengthens. A call that must stand there reads the word again
-            // behind it, as the draw's admission does above and as an
-            // encode request's does for its encoders
-            // ([`Live::stands_still`]).
+            // that stretch is the engine's own code.
             //
             // The decode asked again reads one prefill, the held one.
             //
@@ -1436,10 +1235,8 @@ impl<'a> PairLists<'a> {
                     }
                 }
             }
-            match read {
-                Some(read) => read.stamp(prefills, decodes, self.classes, self.admission),
-                None => stamp(prefills, decodes, self.classes, self.admission),
-            }
+            stamp(prefills, self.classes.prefills());
+            stamp(decodes, self.classes.decodes());
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
             // One test of the document's word for the two things a pair is
             // asked ahead of its records' decision
@@ -1654,16 +1451,6 @@ impl<'a> PairLists<'a> {
                         }
                         let (sides, pool) = ((cx, sides), &prefill_facts);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
-                        // The trace keeps the request's seed, from which
-                        // the whole decision replays: the pass behind a
-                        // refused draw decided under that seed masked.
-                        if facts.seed != came {
-                            match room {
-                                Decision::Pick(pick) => pick.trace.seed = came,
-                                Decision::Shed(shed) => shed.trace.seed = came,
-                                Decision::Queue(queue) => queue.trace.seed = came,
-                            }
-                        }
                     }
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
@@ -1963,15 +1750,12 @@ fn held_prefill<'a, 'f>(
 /// decode by a number keeps in the encoders' list the places its number
 /// counts, where its demand refuses one of them: a pair has no encoder.
 /// A side whose phase reads who holds the prompt keeps its list's column
-/// here, the prefills' first. A pair asked by its draws keeps here, for
-/// that decision, what its host's admission answered of the places its
-/// draws asked about.
+/// here, the prefills' first.
 #[derive(Debug, Default)]
 pub(super) struct Buffers {
     pub(super) rows: [KeptRows; 2],
     pub(super) encoders: Vec<Candidate>,
     pub(super) scratch: Scratch,
-    pub(super) gates: GatesRead,
     pub(super) meeting: [Vec<u32>; 2],
     pub(super) columns: [overlap::Column; 2],
     pub(super) carrying: [Vec<u32>; 3],
@@ -2056,99 +1840,11 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-/// Writes on the two lists' records what a pair's decision reads beside a
-/// single's: each record's pair class, a prefill's capacity bit and a
-/// decode's room bit, as `admission` reads them now, each by the record's
-/// place in its list ([`Candidate::position`]): the decode asked again
-/// hands its one prefill's record. A record past the classes takes class
-/// `0`, which pairs with nobody.
-///
-/// The host is asked once for the sides it answers whole
-/// ([`PairAdmission::open_sides`]), ahead of the first record: a side it
-/// says is open is asked of no place, and each of its records takes the
-/// bit with no call. Laid in line: a host that says neither side is
-/// asked of its places in the caller's own two loops.
-///
-/// The line is that host's. A host that says a side open leaves it by a
-/// call whichever way the test is laid, so its two arms are marked as the
-/// roads off the line: the two loops in line keep their registers as they
-/// do with no test ahead of them.
-#[inline(always)]
-pub(super) fn stamp(
-    prefills: &mut [Candidate],
-    decodes: &mut [Candidate],
-    classes: &PartnerClasses,
-    admission: &dyn PairAdmission,
-) {
-    match admission.open_sides() {
-        (false, false) => stamp_with(
-            prefills,
-            decodes,
-            classes,
-            |at| admission.has_capacity(at),
-            |at| admission.has_room(at),
-        ),
-        (true, true) => {
-            std::hint::cold_path();
-            stamp_open(prefills, decodes, classes);
-        }
-        (capacity, room) => {
-            std::hint::cold_path();
-            stamp_one_open(prefills, decodes, classes, admission, capacity, room);
-        }
-    }
-}
-
-/// [`stamp`] for a host that says both sides open: every record takes
-/// its bit, and the host is asked of no place. Kept out of line: its two
-/// loops hold no call, and one body serves every caller.
-#[inline(never)]
-fn stamp_open(prefills: &mut [Candidate], decodes: &mut [Candidate], classes: &PartnerClasses) {
-    stamp_with(prefills, decodes, classes, |_| true, |_| true);
-}
-
-/// [`stamp`] for a host that says one side open: that side's records
-/// take the bit with no call, and the host is asked of each place of the
-/// other. Kept out of line, as [`stamp_open`] is.
-#[inline(never)]
-fn stamp_one_open(
-    prefills: &mut [Candidate],
-    decodes: &mut [Candidate],
-    classes: &PartnerClasses,
-    admission: &dyn PairAdmission,
-    capacity: bool,
-    room: bool,
-) {
-    stamp_with(
-        prefills,
-        decodes,
-        classes,
-        |at| capacity || admission.has_capacity(at),
-        |at| room || admission.has_room(at),
-    );
-}
-
-/// [`stamp`] with each place's two bits as `capacity` and `room` answer
-/// them: the host itself, a side it says is open, or what a decision
-/// read of it already ([`GatesRead::stamp`]). No side is taken whole
-/// behind a draw: the answers a draw was given stand.
-fn stamp_with(
-    prefills: &mut [Candidate],
-    decodes: &mut [Candidate],
-    classes: &PartnerClasses,
-    capacity: impl Fn(usize) -> bool,
-    room: impl Fn(usize) -> bool,
-) {
-    let class = |classes: &[u32], at: usize| classes.get(at).copied().unwrap_or(0);
-    for row in prefills.iter_mut() {
-        let at = row.position as usize;
-        row.pair_class = class(classes.prefills(), at);
-        row.has_capacity = capacity(at);
-    }
-    for row in decodes.iter_mut() {
-        let at = row.position as usize;
-        row.pair_class = class(classes.decodes(), at);
-        row.has_room = room(at);
+/// Stamps each record with the pair class of its place in the list.
+/// A record past the classes takes class `0`, which pairs with nobody.
+pub(super) fn stamp(rows: &mut [Candidate], classes: &[u32]) {
+    for row in rows {
+        row.pair_class = classes.get(row.position as usize).copied().unwrap_or(0);
     }
 }
 

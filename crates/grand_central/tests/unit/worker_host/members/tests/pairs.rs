@@ -16,11 +16,11 @@ use crate::store::pairing::{Member, PairClasses};
 use crate::{
     document::spec::{AppliedSpec, Pairing, PolicySpec},
     engine::{
-        Constraints, Decision, InProcess, PairAdmission, PairLists, Phase, Request, RequestFacts,
-        Role, WireModes, WorkerId,
+        Constraints, Decision, InProcess, PairLists, Phase, Request, RequestFacts, Role, WireModes,
+        WorkerId,
     },
     store::{pairing::PairingDescriptor, Registrant, WorkerFacts, WorkerPatch},
-    worker_host::{found::tests::PREPARED, pairing_descriptor, OpenAdmission},
+    worker_host::{found::tests::PREPARED, pairing_descriptor},
 };
 
 const PREFILL_1: &str = "http://prefill-1:8000";
@@ -835,9 +835,8 @@ fn a_member_derived_with_no_place_given_is_refused_in_a_debug_build() {
 }
 
 /// One fleet under the stock pair document, decided over the lists the
-/// holder lends, with the holder's pair classes and a controller's open
-/// admission. One prefill and one decode share a transport, so the fleet
-/// holds one pair, and the decision picks it.
+/// holder lends, with the holder's pair classes. One prefill and one
+/// decode share a transport, and the decision picks that pair.
 #[test]
 fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
     let replica = Replica::new();
@@ -890,7 +889,6 @@ fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
         prefill: lent(Role::Prefill),
         decode: lent(Role::Decode),
         classes: replica.objects.pair_classes(&generation, spec.pairing()),
-        admission: &OpenAdmission,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -898,7 +896,6 @@ fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
         decode_stalled: &[],
         decode_held: &[],
     };
-    assert!(OpenAdmission.has_capacity(0) && OpenAdmission.has_room(1));
     let now = Instant::now();
     let over_lists = lists.decide(&engine, None, now, &mut request, None);
     assert_eq!(picked(&over_lists), the_pair, "over the lists lent");

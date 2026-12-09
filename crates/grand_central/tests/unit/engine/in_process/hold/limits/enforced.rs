@@ -161,7 +161,6 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
         prefill: sides.published[0].lent(),
         decode: sides.published[1].lent(),
         classes: &sides.classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],

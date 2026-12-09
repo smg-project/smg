@@ -105,8 +105,8 @@ fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     (plugin, engine)
 }
 
-/// Four workers with capacity whose requests in flight descend from four to
-/// one; `healthy` says which of them are healthy.
+/// Four workers with descending in-flight counts, from four to one.
+/// `healthy` says which of them are healthy.
 fn pool(healthy: [bool; 4]) -> Vec<Candidate> {
     (0..4u32)
         .map(|i| {
@@ -115,7 +115,6 @@ fn pool(healthy: [bool; 4]) -> Vec<Candidate> {
             row.id = WorkerId(100 + u64::from(i));
             row.health.healthy = healthy[i as usize];
             row.in_flight = 4 - i;
-            row.has_capacity = true;
             row
         })
         .collect()
@@ -175,11 +174,6 @@ fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
         (4, 0, 0, 0, 0),
         "the constructor and the three stages answered: {stats:?}"
     );
-
-    // A healthy worker with no capacity left is no candidate either.
-    let mut full = pool([true, true, true, false]);
-    full[2].has_capacity = false;
-    assert_eq!(first_pick(&engine, &full), Some(101));
 
     // Two workers as idle as each other: the lower position is picked.
     let mut tied = pool([true, true, true, false]);
@@ -254,27 +248,20 @@ fn the_example_sheds_an_unusable_pool_and_counts_completions() {
     else {
         return;
     };
-    // No healthy worker; then healthy workers with no capacity left.
-    let mut full = pool([true; 4]);
-    for candidate in &mut full {
-        candidate.has_capacity = false;
-    }
-    let unusable = [pool([false; 4]), full];
+    let unusable = pool([false; 4]);
     for failure in [Failure::Closed, Failure::Open] {
         let mut spec = spec_with(component.clone(), &[20]);
         spec.failure = failure;
         let (plugin, engine) = engine_under(spec);
-        for pool in &unusable {
-            let decision = decide(&engine, pool);
-            assert!(
-                matches!(
-                    &decision,
-                    Decision::Shed(shed)
-                        if shed.reason == ShedReason::NoEndpoints && shed.emptied_by == "example"
-                ),
-                "failure {failure:?}: {decision:?}"
-            );
-        }
+        let decision = decide(&engine, &unusable);
+        assert!(
+            matches!(
+                &decision,
+                Decision::Shed(shed)
+                    if shed.reason == ShedReason::NoEndpoints && shed.emptied_by == "example"
+            ),
+            "failure {failure:?}: {decision:?}"
+        );
         let stats = plugin.stats();
         assert_eq!(
             (stats.declined, stats.traps, stats.invalid),

@@ -73,7 +73,7 @@ pub use in_process::membership::Members;
 #[cfg(feature = "in-process")]
 pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffinity};
 #[cfg(feature = "in-process")]
-pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
+pub use in_process::pair::PairLists;
 #[cfg(feature = "in-process")]
 pub use in_process::place::Asked;
 #[cfg(feature = "follower")]

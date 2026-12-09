@@ -88,7 +88,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A pair's shed with no endpoint, behind a pass the overload veto ended, is named by one worker of the list judged.
   That is the first worker with room, ready and under its thresholds, else the first ready one, else the list's first.
 
-- The shed names the first hard filter that refuses that worker, with the overload veto and the admission limit set aside.
+- The shed names the first hard filter that refuses that worker with the overload veto lifted.
   Where no filter refuses it, or the list judged holds no worker, the shed names `partnered`.
 
 - A pair that names its decode worker and sheds for want of it, with no endpoint or as saturated, answers with no endpoint at `target-worker`.

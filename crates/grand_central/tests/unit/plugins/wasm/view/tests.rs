@@ -39,8 +39,6 @@ fn candidate_row() -> Candidate {
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,
-        has_capacity: false,
-        has_room: true,
         zone: 23,
         labels: 0xff00,
         ec_compatible: true,
@@ -297,7 +295,12 @@ fn the_packed_row_puts_every_field_at_the_tables_offset() {
     assert_eq!(row[ROW_SOURCE], 3);
     assert_eq!(
         row[ROW_BITS],
-        BIT_SESSION_HIT | BIT_HAS_ROOM | BIT_EC_COMPATIBLE | BIT_HOST_LOCAL | BIT_LOAD_PRESENT
+        BIT_SESSION_HIT
+            | BIT_HAS_CAPACITY
+            | BIT_HAS_ROOM
+            | BIT_EC_COMPATIBLE
+            | BIT_HOST_LOCAL
+            | BIT_LOAD_PRESENT
     );
     assert_eq!(row[ROW_BITS + 1], 0);
     assert_eq!(le_u16(row, ROW_ACTIVE_SESSIONS), 24);

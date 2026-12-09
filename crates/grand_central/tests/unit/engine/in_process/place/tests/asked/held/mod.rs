@@ -426,12 +426,7 @@ async fn a_queue_the_hosts_engine_declines_is_given_up_with_the_stated_ticket() 
         keys: &keys,
         ..EncodeItems::default()
     };
-    let open = EncodeLists::of(
-        pair.lists(&Open),
-        pair.encoders.lent(),
-        &[HANDS; 2],
-        &[1, 1],
-    );
+    let open = EncodeLists::of(pair.lists(), pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
     let stating = |three, ticket| PlaceRequest {
         request_id: Some(ID),
         encode: Some(items),

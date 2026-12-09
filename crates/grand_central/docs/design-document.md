@@ -12,9 +12,9 @@ It turns four things that this section states as main has them:
 
 - A binding's fields: `phase` and `labels` leave the match, one key names the profile, and the blocks `overload`, `routing_key` and `sessions` leave the binding.
 
-- The filters `not-overloaded` and `has-room`: one filter, `has-capacity`, takes their place.
+- The filter `has-room` with a rule: the limits of the one filter `has-capacity` take its place.
 
-- The two documents of section 3.2, which name those filters and write `profiles`.
+- The two documents of section 3.2, which write `profiles`.
 
 - The document that the routing settings build, in section 3.3: it writes the same fields.
 
@@ -265,7 +265,7 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   cache_aware:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
@@ -285,11 +285,11 @@ apiVersion: smg.policy/v1
 generation: 1
 profiles:
   prefill:
-    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
   decode:
-    filter: [healthy, not-overloaded, has-room, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: []
     pick: round-robin
 bindings:
@@ -661,7 +661,7 @@ The built-in stages:
 
 | Kind | Names |
 |---|---|
-| filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
+| filter | `healthy`, `has-capacity`, `has-room` with a rule, `not-tried` |
 | scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost` |
 | picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
 

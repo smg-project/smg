@@ -121,8 +121,6 @@ fn rows(n: u32, class: fn(u32) -> u32) -> Vec<Candidate> {
     build_view(&fleet(n as usize), &mut rows);
     for row in &mut rows {
         row.pair_class = class(row.position);
-        row.has_capacity = true;
-        row.has_room = true;
     }
     rows
 }

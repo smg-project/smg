@@ -826,7 +826,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 105 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -917,14 +917,6 @@ pub struct Candidate {
     /// number are not a pair for that. A host that builds its own rows keys
     /// it by the open prefill a decode partners with.
     pub pair_class: u32,
-    /// Host-supplied admission bit: the prefill capacity window has a slot.
-    /// The store knows no window, so a row it builds reads the bit open.
-    pub has_capacity: bool,
-    /// Host-supplied admission bit: the decode's running window has a room
-    /// for the request, one nobody waiting at its gate is in line for or
-    /// the room the request holds there already. Open on a row the store
-    /// builds, as [`Self::has_capacity`] is.
-    pub has_room: bool,
     /// The zone, as a position into the spec's declared list; `0` when
     /// unzoned.
     pub zone: u16,
@@ -975,10 +967,10 @@ pub struct Candidate {
 
 impl Candidate {
     /// A record of a worker that can be sent to, for a caller that makes
-    /// records by hand: its status is ready and no other health bit is set,
-    /// both admission bits are open, and it is an engine of its own
-    /// ([`Self::engine`] is its position). Every other field is the
-    /// default's, and a caller assigns what its stage reads over it:
+    /// records by hand. Its status is ready, no other health bit is set,
+    /// and it is an engine of its own ([`Self::engine`] is its position).
+    /// Every other field takes its default. A caller assigns what its stage
+    /// reads, as in
     /// `let mut row = Candidate::ready(0, id, Role::Single); row.in_flight = 3;`.
     ///
     /// An engine states its place among the engines of its list, so the
@@ -986,9 +978,8 @@ impl Candidate {
     /// engine of its own. A caller that makes several records the ranks of
     /// one engine writes the engine of each record behind them too.
     ///
-    /// A default record is no such record. It is not ready and both of its
-    /// admission bits are closed, so the health and admission filters drop
-    /// it, and every default record states engine `0`.
+    /// The health filter drops a default record because it is not ready.
+    /// Every default record states engine `0`.
     #[must_use]
     pub fn ready(position: u32, id: WorkerId, role: Role) -> Self {
         Self {
@@ -999,8 +990,6 @@ impl Candidate {
                 healthy: true,
                 ..Health::default()
             },
-            has_capacity: true,
-            has_room: true,
             engine: position,
             ..Self::default()
         }
@@ -1645,8 +1634,7 @@ impl<'a> RequestFacts<'a> {
 }
 
 /// What only the deciding host knows now: its standing vetoes, the wires it
-/// speaks and the request-level lifts around the profile. The admission bits
-/// of a prefill window and a decode room ride the candidate rows.
+/// speaks and the request-level lifts around the profile.
 ///
 /// The record gains fields: code outside this crate starts from the default
 /// and assigns what it knows, and a pattern of it ends with `..`.

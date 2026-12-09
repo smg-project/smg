@@ -4,9 +4,7 @@
 
 use super::*;
 use crate::engine::{
-    framework::pair_classes::PartnerClasses,
-    in_process::pair::{PairAdmission, PairLists},
-    view::Phase,
+    framework::pair_classes::PartnerClasses, in_process::pair::PairLists, view::Phase,
 };
 
 /// What a side's stage read of the signal `held`: the side, each row it was
@@ -144,21 +142,6 @@ fn typed(url: &str, worker_type: WorkerType, rank: Option<usize>) -> Arc<dyn Wor
     Arc::new(worker)
 }
 
-/// A host with no limit of its own: every prefill has capacity and every
-/// decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A pair's host: its two lists of ready workers as it publishes them, the
 /// prefills' first, and every prefill paired with every decode.
 struct Lists {
@@ -252,7 +235,6 @@ impl Lists {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &self.classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

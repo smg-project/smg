@@ -52,7 +52,7 @@ profiles:
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - least-load: { weight: 3 }
       - least-requests

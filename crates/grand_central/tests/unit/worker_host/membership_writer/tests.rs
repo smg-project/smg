@@ -684,7 +684,7 @@ mod decided {
         store::{Registrant, WorkerFacts, WorkerStatus},
         worker_host::{
             facts, objects::tests::lay_standing, pairing_descriptor, Members,
-            MembershipWriteOutcome, MembershipWriter, Objects, OpenAdmission, Precondition,
+            MembershipWriteOutcome, MembershipWriter, Objects, Precondition,
         },
     };
 
@@ -815,7 +815,6 @@ mod decided {
                 prefill: lent(Role::Prefill),
                 decode: lent(Role::Decode),
                 classes,
-                admission: &OpenAdmission,
                 prefill_places: None,
                 decode_places: None,
                 prefill_stalled: &[],
@@ -941,7 +940,6 @@ mod decided {
                 prefill: holder.lent(&generation, Role::Prefill),
                 decode: holder.lent(&generation, Role::Decode),
                 classes,
-                admission: &OpenAdmission,
                 prefill_places: None,
                 decode_places: None,
                 prefill_stalled: &[],

@@ -32,7 +32,7 @@ use crate::{
         prompt_hashes::{HashSeeds, PromptHashes},
         records::worker_id,
         view::{Candidate, Constraints, Identity, Phase, RequestFacts, Session, WorkerId},
-        EncodeLists, InProcess, PairAdmission, PairLists, PartnerClasses,
+        EncodeLists, InProcess, PairLists, PartnerClasses,
     },
     stages::{registry::StageRegistry, Lifecycle},
     store::GatewayId,
@@ -261,20 +261,6 @@ fn workers(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Wo
     (0..count).map(ready).collect()
 }
 
-/// A host whose admission is open on both sides.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A host's two lists of ready workers, every prefill a partner of every
 /// decode, under the stock pair document with round robin on both sides
 /// and [`Takes`] among its decode side's scorers, so that every pair is
@@ -325,7 +311,6 @@ impl PairHost {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &self.classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

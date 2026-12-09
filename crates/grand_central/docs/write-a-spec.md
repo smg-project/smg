@@ -15,7 +15,7 @@ This spec sends long chat prompts to one profile and short ones to another:
 apiVersion: smg.policy/v1
 profiles:
   long:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [least-load]
     pick: best
   short:
@@ -88,7 +88,7 @@ score:
 ```
 
 `pick` is required; `filter` and `score` may be empty.
-[How a decision works](how-a-decision-works.md#5-the-profile-filters-scores-and-picks) lists the five built-in filters.
+[How a decision works](how-a-decision-works.md#5-the-profile-filters-scores-and-picks) lists the four built-in filters.
 These scorers and pickers are enough for a first spec:
 
 | Stage | Kind | What it does |

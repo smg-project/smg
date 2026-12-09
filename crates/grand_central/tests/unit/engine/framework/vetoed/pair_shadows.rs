@@ -156,7 +156,7 @@ fn a_pairs_decode_shadow_reads_its_bindings_word() {
         assert_eq!(taken, (1, LiftedVeto::Overload));
     }
     for shed in said(true) {
-        assert_eq!(shed_of(&shed), (ShedReason::Saturated, "not-overloaded"));
+        assert_eq!(shed_of(&shed), (ShedReason::Saturated, "has-capacity"));
     }
 }
 
@@ -175,7 +175,7 @@ fn a_first_decisions_decode_shadow_is_steered_past_a_doubt() {
         ..PairPools::default()
     };
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    let loaded: Vec<Box<dyn Filter>> = vec![Box::new(NotOverloaded)];
+    let loaded: Vec<Box<dyn Filter>> = vec![Box::new(HasCapacity)];
     let (engine, scratch) = (
         pair_engine_of(false, [vetoes(), loaded]),
         &mut Scratch::new(),
@@ -335,30 +335,16 @@ fn a_decodes_shadow_takes_its_ruled_run_behind_a_prefills_that_asked_the_default
 
 /// Among first partners a prefill's shadow that sheds over the prefills
 /// its live side was shown goes the live decision's way with its own
-/// profile. One of those prefills that stands but for its admission
-/// limit keeps the request under the limit's stage, and the shed names
-/// the prefill side. Else the shadow runs over every open class and
-/// takes its own pick there. Where that run sheds too it takes the
-/// default's prefill, by load. A default's prefill at its admission
-/// limit is the limit's shed, in place of the run's own refusal.
-///
-/// The default asked for the shadow reads every open class, as the live
-/// default does. A prefill of another open class that stands but for
-/// its limit makes it answer nothing, and the run's own refusal stands.
+/// profile. It runs over every open class and takes its own pick there.
+/// Where that run sheds too it takes the default's prefill by load.
 #[test]
 fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
     // The live prefill profile reads the health stage alone, so it
-    // takes the prefill with a first partner open whatever its load
-    // and its limit. Its shadow reads the vetoes and the limit.
+    // takes the prefill with a first partner open whatever its load.
+    // Its shadow also reads the overload veto.
     let healthy = || -> Vec<Box<dyn Filter>> { vec![Box::new(Healthy)] };
-    let mut limited = vetoes();
-    limited.push(Box::new(HasCapacity));
-    let engine = pair_engine_shadowed(false, [healthy(), vetoes(), limited], [None, None]);
-    let room = |mut worker: Candidate, class: u32| {
-        worker.has_capacity = true;
-        classed(worker, class)
-    };
+    let engine = pair_engine_shadowed(false, [healthy(), vetoes(), vetoes()], [None, None]);
     // Place 1 of each side holds the two workers that pair first.
     let open = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
     let shadow_beside = |prefills: [Candidate; 2], decodes: [Candidate; 2]| {
@@ -381,34 +367,23 @@ fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
         );
         shadow.expect("the prefill's shadow")
     };
-    // The prefill shown is at its limit and nothing else refuses it: the
-    // request waits on the limit, beside a prefill with room.
-    let waits = shadow_beside([room(free(0, 0), 2), classed(free(1, 0), 1)], open);
-    let limit = (ShedReason::NoEndpoints, "has-capacity");
-    assert_eq!(sided(&waits), (limit, Some(PairSide::Prefill)));
     // The prefill shown is over its thresholds: the shadow's profile
     // runs over every open class and takes the free prefill itself.
-    let own = shadow_beside([room(free(0, 0), 2), room(over(1, 0), 1)], open);
+    let own = shadow_beside([classed(free(0, 0), 2), classed(over(1, 0), 1)], open);
     assert_eq!((order(&own)[0], own.trace().lifted), (0, LiftedVeto::None));
     // Every prefill is over: that run sheds too, and the shadow takes
     // the default's prefill, the one of the least pair.
-    let default = shadow_beside([room(over(0, 1), 2), room(over(1, 5), 1)], open);
+    let default = shadow_beside([classed(over(0, 1), 2), classed(over(1, 5), 1)], open);
     let taken = (order(&default)[0], default.trace().lifted);
     assert_eq!(taken, (0, LiftedVeto::Overload));
-    // That prefill is at its limit: the shadow's answer is the limit's
-    // shed of the default, which names the prefill side and no lifted
-    // veto. The run's own refusal was the overload veto's.
-    let full = shadow_beside([classed(over(0, 1), 2), room(over(1, 5), 1)], open);
-    assert_eq!(sided(&full), (limit, Some(PairSide::Prefill)));
-    assert_eq!(full.trace().lifted, LiftedVeto::None);
-    // Every decode is over, so the default would pair past the overload
-    // veto. The prefill of the other open class stands but for its
-    // limit: the default answers nothing, and the run's own refusal
-    // stands. Read over the first partners' classes alone, the default
-    // would take the prefill over its thresholds, which holds fewer.
+    // The decode pool opens under the lift. The second run can take the
+    // free prefill of the other open class.
     let busy = [classed(over(0, 0), 2), classed(over(1, 0), 1)];
-    let kept = shadow_beside([classed(free(0, 3), 2), room(over(1, 0), 1)], busy);
-    assert_eq!(shed_of(&kept), (ShedReason::NoEndpoints, "has-capacity"));
+    let kept = shadow_beside([classed(free(0, 3), 2), classed(over(1, 0), 1)], busy);
+    assert_eq!(
+        (order(&kept)[0], kept.trace().lifted),
+        (0, LiftedVeto::None)
+    );
 }
 
 /// A picker that takes no row: its profile's run is a decline.
@@ -435,10 +410,7 @@ impl Picker for Declines {
 }
 
 /// A prefill shadow's picker that declines keeps its decline among
-/// first partners, as a live prefill's does. The shadow asks no limit,
-/// no second run and no default. Taken for a refusal, the decline
-/// would turn into the limit's shed: the prefill shown stands but for
-/// its limit.
+/// first partners, as a live prefill's does. Its first run answers.
 #[test]
 fn a_prefill_shadows_decline_passes_through_among_first_partners() {
     let profile_of = |name: &str, picker: Box<dyn Picker>| Profile {
@@ -620,7 +592,7 @@ fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_i
     // runs and in the default's overload pass, which leaves its mark. The
     // default's liveness pass reads the prefills with no doubt, and asks
     // the stage that panics.
-    let loaded: Vec<Box<dyn Filter>> = vec![Box::new(NotOverloaded)];
+    let loaded: Vec<Box<dyn Filter>> = vec![Box::new(HasCapacity)];
     let shadow: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(Unwinds)];
     let engine = pair_engine_shadowed(false, [loaded, vetoes(), shadow], [None, None]);
     // Place 1 of each side holds the two workers that pair first. The

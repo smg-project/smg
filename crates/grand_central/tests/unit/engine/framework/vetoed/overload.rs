@@ -37,96 +37,74 @@ fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
         let decision = decide(&engine_of(preset, true), &facts(1), &pool);
         assert_eq!(
             shed_of(&decision),
-            (ShedReason::Saturated, "not-overloaded"),
+            (ShedReason::Saturated, "has-capacity"),
             "{preset}"
         );
     }
 }
 
-/// A hard filter listed behind the overload filter does not hide an
-/// all-vetoed pool: the one worker with a free slot is over its
-/// thresholds and the free worker has no slot, so the later filter empties
-/// the pass, and the request still goes to the usable worker. The answer
-/// is the same with the two filters listed the other way round. Where no
-/// worker has a slot, lifting the veto gains nothing and the shed names
-/// the filter that says why, also when the veto itself emptied the first
-/// pass. A binding that sheds answers at the stage that emptied its
-/// pass, as before.
+/// A hard filter behind the overload veto still runs when the veto lifts.
+/// Only the busy worker is ready. Under either filter order it takes the
+/// request. A binding that sheds names the stage that emptied the pass.
 #[test]
 fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
-    let mut pool = [over(0, 4), over(1, 0)];
-    pool[0].has_capacity = true;
-    pool[1].health.overloaded = false;
-    let behind = ["healthy", "not-overloaded", "has-capacity", "not-tried"];
-    let ahead = ["healthy", "has-capacity", "not-overloaded", "not-tried"];
+    let mut pool = [over(0, 4), free(1, 0)];
+    pool[1].health.healthy = false;
+    let behind = ["has-capacity", "healthy", "not-tried"];
+    let ahead = ["healthy", "has-capacity", "not-tried"];
     for filters in [behind, ahead] {
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![0], "{filters:?}");
     }
     assert_eq!(
         shed_of(&decide(&engine_filtering(&behind, true), &facts(1), &pool)),
-        (ShedReason::NoEndpoints, "has-capacity")
+        (ShedReason::NoEndpoints, "healthy")
     );
     assert_eq!(
         shed_of(&decide(&engine_filtering(&ahead, true), &facts(1), &pool)),
-        (ShedReason::Saturated, "not-overloaded")
+        (ShedReason::Saturated, "has-capacity")
     );
-    pool[0].has_capacity = false;
+    pool[0].health.healthy = false;
     for filters in [behind, ahead] {
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(
             shed_of(&decision),
-            (ShedReason::NoEndpoints, "has-capacity"),
+            (ShedReason::NoEndpoints, "healthy"),
             "{filters:?}"
         );
     }
-    // Every worker over its thresholds and none with a slot: the veto
-    // empties the first pass, the later filter empties the second, and
-    // the shed names that filter, not the veto.
+    // Both workers are over their thresholds and neither is ready.
     pool[1].health.overloaded = true;
     assert_eq!(
         shed_of(&decide(&engine_filtering(&behind, false), &facts(1), &pool)),
-        (ShedReason::NoEndpoints, "has-capacity")
+        (ShedReason::NoEndpoints, "healthy")
     );
 }
 
 /// The law the example above is one instance of: the overload veto is the
 /// one filter that steps aside, so the pool is what the hard filters keep
 /// less the vetoed, or what the hard filters keep when that leaves
-/// nobody. Under every order of three hard filters (one of them the
-/// veto) the steer is the same two workers, fewest in flight first; and
-/// with one usable worker under its thresholds every order picks it.
+/// nobody. Both orders steer to the same two workers by load. With one
+/// ready worker under its thresholds both orders pick it.
 #[test]
 fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
-    let orders = [
-        ["healthy", "not-overloaded", "has-capacity"],
-        ["healthy", "has-capacity", "not-overloaded"],
-        ["not-overloaded", "healthy", "has-capacity"],
-        ["not-overloaded", "has-capacity", "healthy"],
-        ["has-capacity", "healthy", "not-overloaded"],
-        ["has-capacity", "not-overloaded", "healthy"],
-    ];
-    // Usable and over its thresholds: rows 0 and 3. Row 1 is free with no
-    // slot; row 2 is free with a slot and draining.
-    let mut pool = [over(0, 4), over(1, 0), over(2, 0), over(3, 6)];
-    pool[0].has_capacity = true;
-    pool[1].health.overloaded = false;
-    pool[2].health.overloaded = false;
-    pool[2].has_capacity = true;
+    let orders = [["healthy", "has-capacity"], ["has-capacity", "healthy"]];
+    // Only rows 0 and 3 are ready, and both are over their thresholds.
+    let mut pool = [over(0, 4), free(1, 0), free(2, 0), over(3, 6)];
+    pool[1].health.healthy = false;
     pool[2].health.draining = true;
-    pool[3].has_capacity = true;
     for hard in orders {
-        let filters = [hard[0], hard[1], hard[2], "not-tried"];
+        let filters = [hard[0], hard[1], "not-tried"];
         let engine = engine_filtering(&filters, false);
         for seed in 1..=4 {
             let decision = decide(&engine, &facts(seed), &pool);
             assert_eq!(order(&decision), vec![0, 3], "{hard:?}, seed {seed}");
         }
     }
-    // Row 1 gains a slot: one usable worker under its thresholds.
-    pool[1].has_capacity = true;
+    // Row 1 is ready and under its thresholds.
+    pool[1].health.healthy = true;
     for hard in orders {
-        let filters = [hard[0], hard[1], hard[2], "not-tried"];
+        let filters = [hard[0], hard[1], "not-tried"];
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![1], "{hard:?}");
     }
@@ -351,7 +329,7 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
             assert_eq!(pick.trace.survivors.get(), Some(rows), "{preset}");
             assert_eq!(
                 shed_of(&decide(&shedding, &facts(seed), &pool)),
-                (ShedReason::Saturated, "not-overloaded"),
+                (ShedReason::Saturated, "has-capacity"),
                 "{preset}, seed {seed}"
             );
         }
@@ -400,7 +378,7 @@ fn a_request_that_names_rows_ends_in_the_same_rule() {
         assert_eq!(pick.trace.survivors.get(), Some(rows), "seed {seed}");
         assert_eq!(
             shed_of(&decide(&shedding, &naming, &pool)),
-            (ShedReason::Saturated, "not-overloaded"),
+            (ShedReason::Saturated, "has-capacity"),
             "seed {seed}"
         );
     }
@@ -455,7 +433,7 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
             };
             assert_eq!(
                 shed_of(&decide(&engine, &shed, &pool)),
-                (ShedReason::Saturated, "not-overloaded"),
+                (ShedReason::Saturated, "has-capacity"),
                 "{rows} rows, the shedding binding first: {shedding_first}"
             );
         }
@@ -469,7 +447,7 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
 /// is filtered again, and sheds at the stage behind the veto.
 #[test]
 fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
-    let counted = |veto_first: bool| counted(Box::new(NotOverloaded), veto_first);
+    let counted = |veto_first: bool| counted(Box::new(HasCapacity), veto_first);
     let pool = [over(0, 1), over(1, 2)];
     // Listed ahead of the veto: the veto never ran.
     let (engine, asked) = counted(false);

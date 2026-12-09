@@ -232,7 +232,7 @@ A worker whose row states none meets no demand for media by reference or for a w
 It meets a demand for a runtime by its row's wire number alone (`WorkerRow.wire_number`).
 
 These things differ there from a gateway's own process (section 8.2).
-The rule, the order and the named prefill are open under rule 6.
+The rule and the order are open under rule 6.
 The booking at a dispatch and the refusal of a decode call stand only behind a frame that states its later decode.
 The crate's placing call states it (section 11), for a pair that names its worker too, so the booking at a dispatch stands for such a request.
 A handle its host asks by itself states its request's own word the same way (`DecisionGuard::asked`), over a session of protocol 2 or later.
@@ -247,11 +247,6 @@ The crate's placing call makes it over a link (section 11), and such a handle ma
   The number counts in the order the workers registered with the controller (10.2), and a gateway's own process counts in the order of its own list.
   It ends when a gateway under a controller follows the controller's list and keeps its order (section 11) **[partly]**.
   Such a gateway follows the list, and nothing holds its own list to the controller's order yet.
-
-- **A named prefill at its admission limit is not waited for.**
-  A gateway's own process can wait for it (section 8.2).
-  A controller keeps no gate: its count takes the prefill, and the gateway finds the limit.
-  It ends when a controller keeps a pair's admission **[planned]**.
 
 - **A later decode is booked at its dispatch.**
   A gateway's own process books the decode a pair names with its prefill.

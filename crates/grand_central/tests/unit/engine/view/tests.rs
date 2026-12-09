@@ -50,14 +50,13 @@ fn a_candidate_row_is_two_lines_and_its_affinity_facts_20_bytes() {
     assert_eq!(size_of::<AffinityFacts>(), 20);
 }
 
-/// A record made ready is one the health and admission filters keep
-/// and an engine of its own, and every field it does not write is the
-/// default's. A default record is dropped by three of those filters.
+/// A ready record passes both health filters and is an engine of its own.
+/// Every field the constructor leaves alone takes its default.
 #[test]
 fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
     use crate::{
         engine::framework::Filter,
-        stages::{HasCapacity, HasRoom, Healthy, NotOverloaded},
+        stages::{HasCapacity, Healthy},
     };
 
     let made = Candidate::ready(3, WorkerId(9), Role::Decode);
@@ -66,7 +65,7 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
         (3, WorkerId(9), Role::Decode, 3)
     );
     let (facts, cx) = (RequestFacts::default(), Constraints::default());
-    let stock: [&dyn Filter; 4] = [&Healthy, &NotOverloaded, &HasCapacity, &HasRoom];
+    let stock: [&dyn Filter; 2] = [&Healthy, &HasCapacity];
     let dropped = |record: &Candidate| {
         let refuses = stock
             .iter()
@@ -75,15 +74,13 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
     };
     assert!(dropped(&made).is_empty(), "{:?}", dropped(&made));
     let unset = Candidate::default();
-    assert_eq!(dropped(&unset), ["healthy", "has-capacity", "has-room"]);
+    assert_eq!(dropped(&unset), ["healthy"]);
 
     let rest = Candidate {
         position: 0,
         id: WorkerId::default(),
         role: Role::default(),
         health: Health::default(),
-        has_capacity: false,
-        has_room: false,
         engine: 0,
         ..made
     };
@@ -112,7 +109,7 @@ fn a_requests_facts_take_the_pinned_bytes() {
 }
 
 #[test]
-fn a_candidate_rows_fields_take_107_bytes() {
+fn a_candidate_rows_fields_take_105_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -147,8 +144,6 @@ fn a_candidate_rows_fields_take_107_bytes() {
         session_hit,
         session_in_flight,
         pair_class,
-        has_capacity,
-        has_room,
         zone,
         labels,
         ec_compatible,
@@ -158,7 +153,7 @@ fn a_candidate_rows_fields_take_107_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(107));
+    assert_eq!(ends.into_iter().max(), Some(105));
 }
 
 /// A request's size in blocks is its tokens over its block size: the size

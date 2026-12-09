@@ -73,7 +73,7 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
         in_process::{made::Answered, Loaded},
-        prefills_full, EncodeLists, PairLists, WorkerLists,
+        EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
 };
@@ -146,15 +146,7 @@ impl Drop for Kept {
 /// no side, with no decision made. It answers the call behind an ask
 /// given up for an encoder alone too, which is an ask of the same call.
 ///
-/// The decision's shed, its queue or its refusal. Where the prefill
-/// side's filters leave its run nobody and a prefill with an open
-/// partner stands but for the caller's admission limit, the answer is
-/// [`Unplaced::PrefillsFull`], as for a pair. So it is where the pair's
-/// default takes a prefill at that limit, under a profile that lists it
-/// as a hard filter. Behind a call's first ask that answers so, a rule
-/// the request states is asked before the call waits, where the request
-/// names no worker ([`pair::goes_to_the_rule`]). The budget's shed
-/// answers the ask behind that rule where none is left, as for a pair.
+/// The decision's shed, its queue or its refusal.
 ///
 /// `RULE` says whether the request may state a rule, as a pair's ask is
 /// told ([`pair::ask`]): the instance that asks none reads each side of a
@@ -253,9 +245,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // any other the decision says whether the canary took its pair.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
     let canary = named && under_canary(Some(decided));
-    if prefills_full(&decided.decision) {
-        return Err(Unplaced::PrefillsFull);
-    }
     let now = dated.get().unwrap_or_else(Instant::now);
     // Each item's encoder, and the id of each one that cannot be sent to.
     // A decision that placed nothing names none. An encoder the decision
@@ -389,7 +378,7 @@ pub(super) fn place<'a>(
 /// with those places beside that list of the pair, and the encoders' list
 /// as it stands: the pass is laid within the rule's places. Where the rule
 /// takes a worker of each of the pair's lists, the call is marked held to
-/// them, and an ask's shed or wait answers it, as a pair's does
+/// them, and an ask's shed answers it, as a pair's does
 /// ([`pair::again`]). Where the hold found that nobody the rule takes can
 /// be paired ([`pair::Ahead::nobody`]), the call's first decision takes no
 /// turn of a list of the pair ([`asks_turnless`]). The hold's time is the
@@ -521,7 +510,7 @@ pub(super) fn unnamed<'a>(
 /// lent the three lists with each side's places of the pair beside it: the
 /// pair's own routine does both ([`pair::again`]), whatever kept the ask
 /// from a placement, a side of the pair or an encoder. An ask that sheds
-/// the request or says the wait goes there too, by the pair's own test
+/// the request goes there too, by the pair's own test
 /// ([`pair::goes_to_the_rule`]). A shed as saturated made over a list of
 /// its pair judged the overload over the lists it was lent, which a rule
 /// may narrow. One made over the encoders stands there, and no rule is

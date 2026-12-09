@@ -308,7 +308,7 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
 /// queue, reads the holders alike and draws among them. What the decision
 /// keeps of the rows in front stands in buffers every first decision
 /// sized: their sums in the stage's, their list in the soft filter's
-/// backup. The preset is read with its soft filters and without them. A
+/// backup. The preset is read with its soft filter and without it. A
 /// whole pass by the profile's one test of a row asks for every buffer's
 /// room, as a draw does: the decision by rank behind it allocates
 /// nothing, with a soft filter or without.
@@ -316,9 +316,7 @@ fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
 fn a_decision_by_rank_after_the_first_allocates_nothing() {
     let mut bare = PolicySpec::preset("cache_aware").expect("a preset");
     for profile in bare.profiles.values_mut() {
-        profile
-            .filter
-            .retain(|entry| !matches!(entry.name(), "not-tried" | "has-room"));
+        profile.filter.retain(|entry| entry.name() != "not-tried");
     }
     let engines = [
         (true, engine_of("cache_aware")),
@@ -580,12 +578,10 @@ fn a_pair_decision_under_a_table_allocates_nothing_after_the_first() {
     let mut prefills = fleet(16);
     for p in &mut prefills {
         p.pair_class = p.position % 4 + 1;
-        p.has_capacity = true;
     }
     let mut decodes = fleet(64);
     for d in &mut decodes {
         d.pair_class = d.position % 8 + 1;
-        d.has_room = true;
     }
     // Prefill class k pairs with decode classes k and k + 4.
     let (ends, classes) = ([2, 4, 6, 8], [1, 5, 2, 6, 3, 7, 4, 8]);
@@ -624,12 +620,10 @@ fn a_pair_decision_after_the_first_allocates_nothing() {
     let mut prefills = fleet(16);
     for p in &mut prefills {
         p.pair_class = p.position % 4 + 1;
-        p.has_capacity = true;
     }
     let mut decodes = fleet(64);
     for d in &mut decodes {
         d.pair_class = d.position % 4 + 1;
-        d.has_room = true;
     }
     let cx = Constraints::default();
     let mut scratch = Scratch::new();
@@ -1000,8 +994,8 @@ mod in_process {
         document::{AppliedSpec, IndexKind, IndexSpec, PolicySpec, ScoreSpec, ScoreStage},
         engine::{
             CacheIndex, CacheIndexes, Candidate, Decision, InProcess, LentList, ListCell,
-            PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, PromptEntry,
-            RequestFacts, Scorer, Target, TieBand, TokenKey, WorkerLists,
+            PairLists, PartnerClasses, Phase, PlaceRequest, PromptEntry, RequestFacts, Scorer,
+            Target, TieBand, TokenKey, WorkerLists,
         },
         stages::{Lifecycle, StageRegistry},
         tracking::{
@@ -1206,7 +1200,6 @@ mod in_process {
                 LentList::of(&prefills, &prefill_cell),
                 LentList::of(&decodes, &decode_cell),
                 &classes,
-                &Open,
             );
             let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
             let guards = usize::from(hears);
@@ -1516,20 +1509,6 @@ mod in_process {
         Arc::new(worker)
     }
 
-    /// A pair's host that admits every worker.
-    #[derive(Debug)]
-    struct Open;
-
-    impl PairAdmission for Open {
-        fn has_capacity(&self, _: usize) -> bool {
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
-    }
-
     /// What the sides a host keeps with its sends allocate, counted from
     /// the split of a kept placement to the last drop: each side's send, a
     /// handle on its end, a report through the handle, and both drops.
@@ -1562,7 +1541,6 @@ mod in_process {
                 LentList::of(&prefills, &prefill_cell),
                 LentList::of(&decodes, &decode_cell),
                 &classes,
-                &Open,
             );
             let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
             let serve = || {

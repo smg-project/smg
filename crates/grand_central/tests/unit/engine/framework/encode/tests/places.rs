@@ -352,7 +352,7 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     assert!(matches!(steered, Decision::Pick(_)), "{steered:?}");
     let rows = placed.encoders().iter().map(|target| target.position);
     assert_eq!(rows.collect::<Vec<_>>(), [0]);
-    let saturated = (ShedReason::Saturated, "not-overloaded");
+    let saturated = (ShedReason::Saturated, "has-capacity");
     let mut shedding = engine();
     shedding.shed_when_all_vetoed(0);
     let held = decide_under(&bed, &shedding, &facts, bed.pools(), [&open, &open, &first]);

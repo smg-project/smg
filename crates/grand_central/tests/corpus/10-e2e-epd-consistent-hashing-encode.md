@@ -19,11 +19,11 @@ view:
   headers: []
 profiles:
   encode:
-    filter: [healthy, not-overloaded, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score: [consistent-hash]
     pick: best
   prefill:
-    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
@@ -32,7 +32,7 @@ profiles:
     pick:
       best: { sample: 16 }
   decode:
-    filter: [healthy, not-overloaded, has-room, not-tried]
+    filter: [healthy, has-capacity, not-tried]
     score:
       - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }

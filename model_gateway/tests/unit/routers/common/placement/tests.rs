@@ -6638,8 +6638,6 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
         MODEL,
         &pairs,
         None,
-        None,
-        None,
         PlacementInputs::default(),
         Stated::nothing(),
         Some(encode),
@@ -8765,7 +8763,6 @@ fn asked_again_over(
         inputs,
         &pair.decode,
         ahead,
-        false,
     )
 }
 
@@ -8864,7 +8861,6 @@ fn a_decode_asked_again_that_takes_no_other_worker_leaves_the_first_standing() {
         inputs,
         &pair.decode,
         sent,
-        false,
     );
     assert!(moved.is_none());
     assert!(guard.counts(pair.decode.worker()));
@@ -8998,7 +8994,6 @@ fn a_classic_decode_asked_again_reads_no_pair_index() {
         inputs,
         &pair.decode,
         ahead,
-        false,
     );
     assert!(moved.is_none());
     assert!(guard.counts(pair.decode.worker()));
@@ -9140,7 +9135,6 @@ fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_bindin
             inputs_of(tokens, &session),
             &pair.decode,
             ahead,
-            false,
         )
     };
 

@@ -7,7 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
+        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -83,14 +83,19 @@ fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<
     kept.retain(|&i| candidates[i as usize].health.routable_ignoring_overload() && !cx.masks(i));
 }
 
-/// Not over the overload thresholds, unless the host lifted the veto.
+/// The one filter that asks whether a worker is overloaded, as a document
+/// writes it bare: it passes over a row whose overload bit is set, unless
+/// the host lifted the veto. The bit is latched at each load report by the
+/// two limits built in, 8 queued requests and a KV usage of 0.8, the
+/// active part where a report splits it. A host's own settings and a
+/// worker's registration may state other numbers for the two.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
-pub struct NotOverloaded;
+pub struct HasCapacity;
 
-impl Filter for NotOverloaded {
+impl Filter for HasCapacity {
     fn name(&self) -> &'static str {
-        "not-overloaded"
+        "has-capacity"
     }
 
     // Refuses by the overload bit of a row's health, unless its host lifts it.
@@ -104,61 +109,6 @@ impl Filter for NotOverloaded {
 
     fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
         cx.overload_lifted || !c.health.overloaded
-    }
-}
-
-/// The prefill capacity window has a slot (a host-supplied bit).
-#[derive(Debug)]
-#[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
-pub struct HasCapacity;
-
-impl Filter for HasCapacity {
-    fn name(&self) -> &'static str {
-        "has-capacity"
-    }
-
-    // Refuses by a bit its host supplies.
-    fn refuses_by_reports(&self) -> bool {
-        false
-    }
-
-    fn row_wise(&self) -> bool {
-        true
-    }
-
-    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        c.has_capacity
-    }
-}
-
-/// The decode's running window has a room for the request: a free one, or
-/// the room the request holds there already (a host-supplied bit). Soft:
-/// with every candidate full the list stands and the dispatch waits at its
-/// pick's gate, as today.
-#[derive(Debug)]
-#[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
-pub struct HasRoom;
-
-impl Filter for HasRoom {
-    fn name(&self) -> &'static str {
-        "has-room"
-    }
-
-    // Refuses by a bit its host supplies.
-    fn refuses_by_reports(&self) -> bool {
-        false
-    }
-
-    fn row_wise(&self) -> bool {
-        true
-    }
-
-    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        c.has_room
-    }
-
-    fn soft(&self) -> bool {
-        true
     }
 }
 
@@ -184,8 +134,8 @@ macro_rules! by_names {
 /// `has-room` by a rule the document writes: a row has room where what it
 /// holds is at most its capacity less the headroom. What a row holds is the
 /// sum of the rule's named fields times their coefficients, in name order.
-/// A row that lacks a named value has no room. Soft and row-wise, as the
-/// host's bit is: where no row has room the list stands.
+/// A row that lacks a named value has no room. The rule is soft and
+/// row-wise. Where no row has room the list stands.
 #[derive(Debug)]
 pub(crate) struct HasRoomRule {
     terms: Coefficients,
@@ -749,18 +699,17 @@ pub(crate) struct RowTests(u64);
 impl RowTests {
     /// Not healthy, the breaker open, stalled or draining: a byte each.
     const HEALTHY: u64 = 0x0101_0101;
-    const NOT_OVERLOADED: u64 = 1 << 32;
-    const HAS_CAPACITY: u64 = 1 << 48;
-    const HAS_ROOM: u64 = 1 << 56;
+    /// The overload bit: the bare `has-capacity` refuses a row by it.
+    const HAS_CAPACITY: u64 = 1 << 32;
     /// A bit no row's word holds: this test reads the request's lists.
     const NOT_TRIED: u64 = 1 << 1;
-    /// The bits of a row's word a row is kept by: a filter's other bits
+    /// The bit of a row's word a row is kept by: a filter's other bits
     /// refuse.
-    const KEPT_BY: u64 = 1 | Self::HAS_CAPACITY | Self::HAS_ROOM;
-    /// The tests of the soft filters ([`Filter::soft`]): the room test and
-    /// the test of the request's lists, the workers a retry tried and
-    /// those its host excludes.
-    const SOFT: u64 = Self::HAS_ROOM | Self::NOT_TRIED;
+    const KEPT_BY: u64 = 1;
+    /// The test of the soft filter ([`Filter::soft`]): the test of the
+    /// request's lists, the workers a retry tried and those its host
+    /// excludes.
+    const SOFT: u64 = Self::NOT_TRIED;
 
     /// `filters` as one set, where each is a filter of this file, known by
     /// its type. A host's own filter is no test the engine holds, one that
@@ -772,12 +721,8 @@ impl RowTests {
             let filter: &dyn Any = filter.as_ref();
             tests |= if filter.is::<Healthy>() {
                 Self::HEALTHY
-            } else if filter.is::<NotOverloaded>() {
-                Self::NOT_OVERLOADED
             } else if filter.is::<HasCapacity>() {
                 Self::HAS_CAPACITY
-            } else if filter.is::<HasRoom>() {
-                Self::HAS_ROOM
             } else if filter.is::<NotTried>() {
                 Self::NOT_TRIED
             } else {
@@ -803,29 +748,20 @@ impl RowTests {
         Self(self.0 & !Self::SOFT)
     }
 
-    /// The tests a placement pass that asks for one pick holds itself at a
-    /// place of `phase`, so that the pick leaves them to the pass: the
-    /// test of the workers a retry tried at every place, the prefill
-    /// window's at a prefill place and the decode rooms' at a decode
-    /// place. The two windows are bits a host supplies, and such a pass
-    /// is the host: it narrows a side's candidates by them before it asks.
-    /// At an encode place no pass narrows by the workers a retry tried,
-    /// and none has to: a retry's list names the prefill and the decode it
-    /// tried and never an encoder, so that test passes every candidate
-    /// there.
-    pub(crate) const fn held_by_a_pass(phase: Phase) -> Self {
-        let side = match phase {
-            Phase::Prefill => Self::HAS_CAPACITY,
-            Phase::Decode => Self::HAS_ROOM,
-            Phase::Single | Phase::Encode => 0,
-        };
-        Self(Self::NOT_TRIED | side)
+    /// The test a placement pass that asks for one pick holds itself at
+    /// every place, so that the pick leaves it to the pass: the test of
+    /// the workers a retry tried. At an encode place no pass narrows by
+    /// them, and none has to: a retry's list names the prefill and the
+    /// decode it tried and never an encoder, so that test passes every
+    /// candidate there.
+    pub(crate) const fn held_by_a_pass() -> Self {
+        Self(Self::NOT_TRIED)
     }
 
     /// Whether every test of the set is a test of a row's health bits or
     /// one of `held`.
     pub(crate) const fn health_or(self, held: Self) -> bool {
-        self.0 & !(Self::HEALTHY | Self::NOT_OVERLOADED | held.0) == 0
+        self.0 & !(Self::HEALTHY | Self::HAS_CAPACITY | held.0) == 0
     }
 
     /// Whether the set holds the test of the workers a retry tried. A
@@ -842,8 +778,8 @@ impl RowTests {
     pub(crate) fn health_test_left_out(self) -> Option<&'static str> {
         if self.0 & Self::HEALTHY == 0 {
             Some(Healthy.name())
-        } else if self.0 & Self::NOT_OVERLOADED == 0 {
-            Some(NotOverloaded.name())
+        } else if self.0 & Self::HAS_CAPACITY == 0 {
+            Some(HasCapacity.name())
         } else {
             None
         }
@@ -857,7 +793,7 @@ impl RowTests {
     pub(crate) fn asked(self, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> Self {
         let mut tests = self.0;
         if cx.overload_lifted {
-            tests &= !Self::NOT_OVERLOADED;
+            tests &= !Self::HAS_CAPACITY;
         }
         if NotTried::names_none(facts, cx) {
             tests &= !Self::NOT_TRIED;
@@ -873,7 +809,7 @@ impl RowTests {
     }
 
     /// Whether every filter of the set keeps the row, as each one's own
-    /// `keep` answers. The four that read a row's own bits are asked in
+    /// `keep` answers. The two that read a row's own bits are asked in
     /// one compare of the row's word with the set, whatever the set holds.
     /// The health filter answers here for the row's own bits: the
     /// host's mask, its other half, is the caller's to ask where
@@ -887,7 +823,7 @@ impl RowTests {
     ) -> bool {
         // The overload test asks nothing where the host lifted that veto.
         let lifted = if cx.overload_lifted {
-            Self::NOT_OVERLOADED
+            Self::HAS_CAPACITY
         } else {
             0
         };
@@ -896,9 +832,9 @@ impl RowTests {
     }
 }
 
-/// The bits of a row that four filters of this file read, as one word: a
-/// byte a bit, in the row's own order. The byte between them that none of
-/// the four reads is read with them: the eight are one load.
+/// The bits of a row that two filters of this file read, as one word: a
+/// byte a bit, in the row's own order. The three bytes behind them that
+/// neither reads are read with them: the eight are one load.
 #[inline(always)]
 fn row_word(c: &Candidate) -> u64 {
     u64::from(c.health.healthy)
@@ -907,8 +843,8 @@ fn row_word(c: &Candidate) -> u64 {
         | u64::from(c.health.draining) << 24
         | u64::from(c.health.overloaded) << 32
         | u64::from(c.session_hit) << 40
-        | u64::from(c.has_capacity) << 48
-        | u64::from(c.has_room) << 56
+        | u64::from(c.ec_compatible) << 48
+        | u64::from(c.vision) << 56
 }
 
 #[cfg(test)]

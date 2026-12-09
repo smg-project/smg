@@ -93,9 +93,9 @@ fn labelled() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"labels":["tier=gold","zone"]},
         "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "gold":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"},
           "zoned":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
-          "rest":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+          "rest":{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"gold"},
           {"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"zoned"},
@@ -720,7 +720,7 @@ fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_sat
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let saturated = Unplaced::Shed {
         reason: ShedReason::Saturated,
-        emptied_by: "not-overloaded",
+        emptied_by: "has-capacity",
         retry_after_secs: 1,
         side: None,
     };
@@ -832,7 +832,7 @@ fn gold_turns(sampled: bool) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{explain}
             "view":{{"labels":["tier=gold","zone"]}},
-            "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
+            "profiles":{{"live":{{"filter":["healthy","has-capacity","not-tried"],
                                   "pick":"round-robin"}}}},
             "bindings":[
               {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
@@ -1202,7 +1202,7 @@ fn picked_among_gold(pick: &str, sampled: bool) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{explain}
             "view":{{"labels":["tier=gold"],"headers":["x-shown"]}},
-            "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
+            "profiles":{{"live":{{"filter":["healthy","has-capacity","not-tried"],
                                   "pick":"{pick}"}}}},
             "bindings":[
               {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#

@@ -13,7 +13,7 @@ use crate::{
     },
     policies::round_robin::RoundRobin,
     stages::{
-        filters::{Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         registry::StageRegistry,
         Lifecycle,
     },
@@ -192,11 +192,7 @@ fn built_in_code(words: bool, among: bool) -> (Engine, Arc<Asked>) {
         asked: Arc::clone(&asked),
     };
     let mut profile = Profile::of("turns".to_owned(), Box::new(picker));
-    profile.filters = vec![
-        Box::new(Healthy),
-        Box::new(NotOverloaded),
-        Box::new(NotTried),
-    ];
+    profile.filters = vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)];
     profile
         .scorers
         .push(WeightedScorer::of(Box::new(Level), 1.0));

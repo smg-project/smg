@@ -15,7 +15,7 @@ pub(crate) mod registry;
 pub(crate) mod retired_workers;
 pub(crate) mod scorers;
 
-pub use filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried};
+pub use filters::{HasCapacity, Healthy, NotTried};
 pub use lifecycle::Lifecycle;
 pub use pickers::{Best, BestWithTemperature, CountFirst, SampledBest};
 pub use registry::{Callers, StageBuild, StageError, StageKind, StageRegistry, StageRegistryError};

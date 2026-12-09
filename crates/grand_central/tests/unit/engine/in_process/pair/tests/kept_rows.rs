@@ -108,9 +108,9 @@ fn a_pair_read_whole_writes_over_its_rows_and_picks_as_a_first_decision() {
     let hosts = [(); 2].map(|()| host_of(pair(), 4, 4));
     for seed in 0..48 {
         records_written();
-        let kept = hosts[0].decide(&OPEN, seed, None);
+        let kept = hosts[0].decide(seed, None);
         assert_eq!(records_written(), 8, "seed {seed}: every worker is read");
-        let fresh = on_a_thread_of_its_own(|| named_by(&hosts[1].decide(&OPEN, seed, None)));
+        let fresh = on_a_thread_of_its_own(|| named_by(&hosts[1].decide(seed, None)));
         assert_eq!(named_by(&kept), fresh, "seed {seed}");
         // The request is counted on the pair it was sent to, on both hosts.
         let (prefill, decode) = hosts[0].picked(&kept);
@@ -145,7 +145,7 @@ fn another_writer_of_the_threads_rows_leaves_none_standing() {
             ..Constraints::default()
         };
         let unmasked = [[&[][..]; 2]; 2];
-        let decision = host.decide_stated(&OPEN, (stated, held), cx, [None, None], unmasked);
+        let decision = host.decide_stated((stated, held), cx, [None, None], unmasked);
         (named_by(&decision), first_target(&decision))
     };
     // The decision's first target and the records it wrote, one of

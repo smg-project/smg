@@ -70,7 +70,7 @@ fn a_binding_that_sheds_takes_a_doubted_worker_under_its_thresholds() {
     ] {
         assert_eq!(
             shed_of(&decide(&engine, &facts(1), &pool)),
-            (ShedReason::Saturated, "not-overloaded")
+            (ShedReason::Saturated, "has-capacity")
         );
     }
 }
@@ -222,7 +222,7 @@ fn a_shed_no_doubt_had_a_part_in_costs_no_further_pass() {
 fn the_rules_own_passes_are_put_to_no_rule() {
     let pool = [doubted_over(0, 1), doubted_over(1, 2)];
     let (engine, asked) =
-        counted_among(|refuses| vec![Box::new(NotOverloaded), Box::new(Healthy), refuses]);
+        counted_among(|refuses| vec![Box::new(HasCapacity), Box::new(Healthy), refuses]);
     assert_eq!(
         shed_of(&decide(&engine, &facts(1), &pool)),
         (ShedReason::NoEndpoints, "refuses")
@@ -262,14 +262,14 @@ fn a_pairs_prefill_pool_under_a_hold_sheds_at_the_health_stage() {
 /// overload veto, and that pool is shed as saturated.
 #[test]
 fn the_liveness_tier_follows_the_pass_the_overload_lift_ended() {
-    let filters = ["not-overloaded", "healthy", "not-tried"];
+    let filters = ["has-capacity", "healthy", "not-tried"];
     let pool = [doubted_over(0, 3), doubted_over(1, 1), doubted_over(2, 2)];
     let steering = engine_filtering(&filters, false);
     assert_eq!(order(&decide(&steering, &facts(1), &pool)), vec![1, 2, 0]);
     let shedding = engine_filtering(&filters, true);
     assert_eq!(
         shed_of(&decide(&shedding, &facts(1), &pool)),
-        (ShedReason::Saturated, "not-overloaded")
+        (ShedReason::Saturated, "has-capacity")
     );
 }
 

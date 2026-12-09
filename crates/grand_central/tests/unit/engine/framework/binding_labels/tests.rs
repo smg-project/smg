@@ -16,7 +16,7 @@ use crate::{
         view::{Candidate, Phase, RequestFacts},
     },
     stages::{
-        filters::{Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, Healthy, NotTried},
         registry::StageRegistry,
         Lifecycle,
     },
@@ -30,7 +30,7 @@ fn document(bindings: &str) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1",
             "view":{{"labels":["tier=gold","zone","pool=fast"]}},
             "profiles":{{"turns":{{
-              "filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}}}},
+              "filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}}}},
             "bindings":[{bindings}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
@@ -380,11 +380,7 @@ fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
     let names = ["round-robin", "passthrough", "random", "best", "mine"];
     let profile = |name: &'static str| {
         let mut profile = Profile::of(name.to_owned(), Box::new(Named(name)));
-        profile.filters = vec![
-            Box::new(Healthy),
-            Box::new(NotOverloaded),
-            Box::new(NotTried),
-        ];
+        profile.filters = vec![Box::new(Healthy), Box::new(HasCapacity), Box::new(NotTried)];
         profile
     };
     let bound = |(at, name): (u16, &str)| Binding::of(format!("{name}-*"), at);

@@ -27,8 +27,8 @@ use serde::Deserialize;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        EncodeItems, EncodeLists, EncoderFacts, Identity, InProcess, LentList, ListCell,
-        PairAdmission, PairLists, PartnerClasses, PlaceRequest, WorkerLists,
+        EncodeItems, EncodeLists, EncoderFacts, Identity, InProcess, LentList, ListCell, PairLists,
+        PartnerClasses, PlaceRequest, WorkerLists,
     },
     store::EncodeHandoff,
 };
@@ -100,20 +100,6 @@ const ROADS: [(&str, Road); 3] = [
         Road::Encode { item: true },
     ),
 ];
-
-/// An admission that admits every worker: a row holds nothing.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
 
 /// A fresh engine that stands, as a host's does, under the presets of
 /// `road`.
@@ -204,7 +190,6 @@ impl Row {
             LentList::of(&prefills, &cells[0]),
             LentList::of(&decodes, &cells[1]),
             &classes,
-            &Open,
         );
         // One encode class: every encoder hands to every prefill, at a
         // rendezvous.

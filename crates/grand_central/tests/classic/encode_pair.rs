@@ -104,8 +104,8 @@ use smg_grand_central::{
     engine::{
         fingerprint, Decision, EncodeClasses, EncodeItems, EncodeLists, EncodeMember, EncodePlaced,
         EncoderFacts, FixedFacts, HeaderRead, Identity, InProcess, LendsLists, LentList, ListCell,
-        PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Request as HostRequest,
-        RequestFacts, RequestMaker, Unplaced, WorkerLists,
+        PairLists, PartnerClasses, Phase, PlaceRequest, Request as HostRequest, RequestFacts,
+        RequestMaker, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::{EncodeHandoff, EncodeOffer},
@@ -567,21 +567,6 @@ fn takes_images(vision: bool) -> FixedFacts {
     said
 }
 
-/// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A row's fleet as a host of the engine keeps it: the prefills, the
 /// decodes and the encoders as three lists of worker objects, what the host
 /// says of each list's workers, the cell kept beside each list, and the
@@ -765,7 +750,7 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
         .map(|at| classes.prefill_class(at))
         .collect();
     let lists = EncodeLists::of(
-        PairLists::of(fleet.lent(0), fleet.lent(1), &fleet.partners, &Open),
+        PairLists::of(fleet.lent(0), fleet.lent(1), &fleet.partners),
         fleet.lent(2),
         &of_encoders,
         &prefill_classes,
@@ -999,7 +984,7 @@ fn decided_sticky(
         .map(|at| classes.prefill_class(at))
         .collect();
     let lists = EncodeLists::of(
-        PairLists::of(fleet.lent(0), fleet.lent(1), &fleet.partners, &Open),
+        PairLists::of(fleet.lent(0), fleet.lent(1), &fleet.partners),
         fleet.lent(2),
         &of_encoders,
         &prefill_classes,

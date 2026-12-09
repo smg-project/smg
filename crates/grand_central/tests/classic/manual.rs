@@ -191,8 +191,6 @@ impl Bed {
                     let mut record = *worker;
                     record.role = role;
                     record.pair_class = 1;
-                    record.has_capacity = true;
-                    record.has_room = true;
                     record
                 })
                 .collect()

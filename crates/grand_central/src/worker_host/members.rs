@@ -191,8 +191,6 @@ mod ring;
 #[cfg(feature = "in-process")]
 pub use encode::EncodeColumns;
 #[cfg(feature = "in-process")]
-pub use pairs::OpenAdmission;
-#[cfg(feature = "in-process")]
 pub(crate) use ring::MembersRing;
 
 #[cfg(test)]

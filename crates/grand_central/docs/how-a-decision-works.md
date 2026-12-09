@@ -13,7 +13,7 @@ Here is what happened to that request:
 | Step | What Grand Central did | Result |
 |---|---|---|
 | Binding | Read the bindings in order; the first one takes every model (`'*'`). | Profile `round_robin`, plan `single`. |
-| Filters | Ran `healthy`, `not-overloaded` and `not-tried` over both workers. | Both workers stay. |
+| Filters | Ran `healthy`, `has-capacity` and `not-tried` over both workers. | Both workers stay. |
 | Scorer | `consistent-hash` rated each worker by the key `alice`. | 39411 scored 1.0, 39412 scored 0.75. |
 | Picker | `best` chose the highest score. | 39411 first, and 39412 as its alternate, in case 39411 cannot take the request. |
 | Outcome | A pick. | The request went to 39411. |
@@ -94,14 +94,13 @@ score:
 The combined score is the weighted average.
 A scorer with no weight counts 1, so `least-load` counts for three quarters here.
 
-The five built-in filters:
+The four built-in filters:
 
 | Filter | Kind | It removes |
 |---|---|---|
 | `healthy` | Hard | Workers that are not ready, are draining, or have an open circuit breaker, among others. |
-| `not-overloaded` | Hard | Workers over their overload thresholds. |
-| `has-capacity` | Hard | Prefill workers at the gateway's limit of prefill requests in flight (`--prefill-max-inflight-requests-per-worker`). |
-| `has-room` | Soft | Decode workers that cannot run one more request now, by the number they report they run at once, or workers with no room by a spec's rule. |
+| `has-capacity` | Hard | Workers over their overload thresholds. |
+| `has-room` with a rule | Soft | Workers with no room by the spec's rule. |
 | `not-tried` | Soft | Workers an earlier attempt of this request already tried. |
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
@@ -200,7 +199,7 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
 | `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
-| overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
+| overload check | What keeps an overloaded worker out of a decision: the `has-capacity` filter. Other pages call it the overload veto. |
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |
 | fallback | Running the filters again with the overload check, then the liveness check, ignored. |
 | decision record | What Grand Central kept of one decision, read at `/policy/explain/{id}`. |

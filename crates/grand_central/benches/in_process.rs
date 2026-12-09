@@ -38,18 +38,13 @@
 //! service: the list then holds a worker that publishes a veto, so it does
 //! not rest, and a decision reads every worker it asks about. A single
 //! request's cell alone takes the switch, and a run under an `N` over 0
-//! says `N` on its row. `--refused limit` puts every prefill of a pair's
-//! cell at its host's admission limit, and `--refused partners` takes its
-//! every decode out of service: each decision is then refused, and a turn
-//! refused that way counts. `--refused overload` puts its every decode over
-//! its thresholds under a binding that sheds such a list: each request is
-//! then shed as saturated. `--refused outage` takes its every decode out of
-//! service under such a binding: each request is then shed with no
-//! endpoint. `--no-room N` leaves the last `N` decodes of a pair's cell
-//! with no room at their host's gate: each pair then goes to a decode that
-//! has one. `--live-gates 1` has a pair's host read each place's worker at
-//! every answer of its gate. `--classes 2` pairs each prefill of a pair's
-//! cell with the decodes of its own parity: two partner classes a side.
+//! says `N` on its row. `--refused partners` takes every decode of a pair's
+//! cell out of service. A turn counts when the decision is refused.
+//! `--refused overload` puts every decode over its thresholds under a
+//! binding that sheds such a list. Each request is shed as saturated.
+//! `--refused outage` takes every decode out of service under such a
+//! binding. Each request is shed with no endpoint. `--classes 2` pairs
+//! each prefill with the decodes of its own parity, two classes a side.
 //! `--shadow twin` names a copy of the cell's profile as its binding's
 //! shadow, so each decision is followed by its shadow profile's. On a
 //! pair's cell and on an encode request's it names a copy of each side's
@@ -1071,12 +1066,10 @@ const CELLS: &[Cell] = &[
     },
     // A pair whose two sides draw under `random`. Each side's draw is its
     // pass's, so a request that states nothing beside its two lists is
-    // decided by its draws where its records rest. With `--no-room 1`, a
-    // place its host's gate refuses, the draws decide the pair where they
-    // name no record of that place, and the whole pass decides it behind
-    // a draw that does. With `--classes 2`, two partner classes a side, no
-    // draw decides the pair: what such a pair pays for the draw's question
-    // is its count on a change less its count on main.
+    // decided by its draws where its records rest. With `--classes 2`,
+    // two partner classes a side, no draw decides the pair. What such a
+    // pair pays for the draw's question is its count on a change less
+    // its count on main.
     Cell {
         name: "pair_random",
         document: || pair::of("random"),
@@ -1832,7 +1825,7 @@ fn pair_beside_a_decode_ring() -> PolicySpec {
 /// and the cell holds it to that.
 fn two_beside_rotation() -> PolicySpec {
     let mut document = preset("power_of_two");
-    let turns = r#"{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}"#;
+    let turns = r#"{"filter":["healthy","has-capacity","not-tried"],"pick":"round-robin"}"#;
     let turns = serde_json::from_str(turns).expect("a profile");
     document.profiles.insert("turns".to_owned(), turns);
     let mut other = document.bindings[0].clone();
@@ -2349,15 +2342,9 @@ struct Run {
     /// How many lists of the cell's workers a caller asks by turns: one, or
     /// two.
     lists: u64,
-    /// Whether the host of a pair's cell reads each place's worker at every
-    /// answer of its gate: the bench's `pair` file reads it.
-    live_gates: bool,
     /// Whether each request of the keyed placing call states a key of its
     /// own, its seed's digits: each is then its session's first request.
     new_keys: bool,
-    /// How many decodes at the end of a pair's cell have no room at their
-    /// host's gate: the bench's `pair` file reads it.
-    no_room: usize,
     /// How many other models the document states, each bound to a copy of
     /// the cell's profile under a name of its own.
     other_models: usize,
@@ -2435,9 +2422,7 @@ fn run() -> Run {
         limit_elsewhere: false,
         line: admitted::Term::Requests,
         lists: 1,
-        live_gates: false,
         new_keys: false,
-        no_room: 0,
         other_models: 0,
         other_profile: None,
         overloaded: false,
@@ -2509,9 +2494,7 @@ fn run() -> Run {
             "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
-            "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
-            "--no-room" => run.no_room = number() as usize,
             "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),
@@ -2829,15 +2812,14 @@ fn main() {
         "--unready on a single request's cell alone"
     );
     // A pair's cell hands two lists and an encode request's three: such a
-    // run is its file's. A pair's cell alone runs refused, short of a
-    // room or in two partner classes.
+    // run is its file's. A pair's cell alone runs refused or in two
+    // partner classes.
     if pair::runs(&run) {
         return;
     }
-    let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
     assert!(
-        open && run.classes == 1,
-        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
+        run.refused == pair::Refused::No && run.classes == 1,
+        "a pair's cell alone runs refused or in two classes"
     );
     if encode::runs(&run) {
         return;

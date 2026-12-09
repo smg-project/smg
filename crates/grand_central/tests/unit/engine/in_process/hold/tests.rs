@@ -39,8 +39,7 @@ use crate::{
             Asker, InProcess, WorkerLists,
         },
         view::{Candidate, Phase, RequestFacts},
-        DecisionEngine, PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Ticket,
-        Turn, Unplaced,
+        DecisionEngine, PairLists, PartnerClasses, PlaceRequest, Prompt, Ticket, Turn, Unplaced,
     },
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
@@ -834,21 +833,6 @@ fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
     drop(fitted);
 }
 
-/// The admission of a pair's caller in these cases: every worker is
-/// admitted.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
 /// A side's list of `count` ready workers of `worker_type`.
 fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
@@ -889,7 +873,6 @@ impl Sides {
             prefill: self.published[0].lent(),
             decode: self.published[1].lent(),
             classes: &self.classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

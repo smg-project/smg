@@ -80,7 +80,7 @@ fn sent(
     let headers = Counted::of(carried);
     let mut request = PlaceRequest {
         headers: &headers,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     request.prompt.tokens = Some(tokens);
     (placed(engine, lists, &request), headers.reads.get())
@@ -191,7 +191,7 @@ fn a_named_decode_stands_where_its_decode_call_finds_another_binding() {
         let mut request = PlaceRequest {
             headers,
             decode_again: true,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         request.prompt.tokens = Some(tokens);
         request

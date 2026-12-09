@@ -80,7 +80,7 @@ use crate::{
         prompt_hashes::HashSeeds,
         records::worker_id,
         view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts, WireModes},
-        CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
+        CacheIndex, CacheIndexes, EncodeLists, PairLists, PartnerClasses,
     },
     policies::{
         consistent_hashing::{tests::InOrder as Lent, Head},
@@ -208,28 +208,12 @@ fn in_order_edited(
     (hosted(engine), heard, budgets)
 }
 
-/// A pair's host that admits every worker.
-#[derive(Debug)]
-struct Open;
-
-impl PairAdmission for Open {
-    fn has_capacity(&self, _: usize) -> bool {
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
-/// A pair's two lists, both `members`, under `classes`: every worker is
-/// admitted and neither side is held to places.
+/// A pair's two lists, both `members`, under `classes` at every place.
 fn pair_of<'a>(members: &'a PublishedList, classes: &'a PartnerClasses) -> PairLists<'a> {
     PairLists {
         prefill: members.lent(),
         decode: members.lent(),
         classes,
-        admission: &Open,
         prefill_places: None,
         decode_places: None,
         prefill_stalled: &[],
@@ -925,7 +909,6 @@ fn a_decline_is_read_by_its_name_in_one_method() {
     }
     assert_eq!(Unplaced::NoWorkers.declined(), None);
     assert_eq!(Unplaced::Queued.declined(), None);
-    assert_eq!(Unplaced::PrefillsFull.declined(), None);
     assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
 }
 

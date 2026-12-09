@@ -737,7 +737,7 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
     let now = Instant::now();
     let shed = Shed {
         reason: ShedReason::Saturated,
-        emptied_by: "not-overloaded",
+        emptied_by: "has-capacity",
         retry_after_secs: 3,
         wait_allowed: true,
         amount: None,
@@ -888,7 +888,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
     }
     assert_eq!(read("context-window"), "context-window");
     for other in [
-        "not-overloaded",
+        "has-capacity",
         "none",
         "",
         "Context-Window",
@@ -1074,7 +1074,7 @@ fn a_shed_made_ahead_of_every_profile_names_none_over_a_link() {
 
     let first = Decision::Shed(Shed {
         reason: ShedReason::Saturated,
-        emptied_by: "not-overloaded",
+        emptied_by: "has-capacity",
         retry_after_secs: 3,
         wait_allowed: true,
         amount: None,

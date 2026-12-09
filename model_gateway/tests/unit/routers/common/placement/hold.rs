@@ -1138,7 +1138,6 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
         inputs,
         &first.decode,
         ahead,
-        false,
     );
     assert!(moved.is_none(), "the first decision's decode stands");
 

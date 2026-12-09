@@ -137,7 +137,7 @@ fn a_placement_labels_each_side_by_the_profile_that_ran_it() {
             let request = PlaceRequest {
                 decode_again: true,
                 headers,
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             let mut placement = engine.place(&request).expect("a placement");
             let stands = (labels.map(Some), places);
@@ -164,7 +164,7 @@ fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
     let classes = lists.every();
     let request = PlaceRequest {
         decode_again: true,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let mut taken = 0;
     for turn in 0..64 {
@@ -204,7 +204,7 @@ fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() 
         let request = PlaceRequest {
             decode_again: true,
             tenant_hash,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let mut placement = engine.place(&request).expect("a placement");
         let stands = (labels.map(Some), places);
@@ -230,7 +230,7 @@ fn a_pair_that_names_another_profile_is_not_the_canarys_at_either_call() {
     let classes = lists.every();
     let request = PlaceRequest {
         decode_again: true,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let cases = [
         (&b""[..], NEXT, (1, 1)),
@@ -331,7 +331,7 @@ fn a_placement_labels_a_canarys_decode_by_the_binding_its_request_takes() {
         let lists = Lists::of(1, 3);
         let classes = lists.every();
         let sized = |tokens: &'static [u32]| {
-            let pair = lists.under(&classes, &Open);
+            let pair = lists.under(&classes);
             let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
             request.prompt.tokens = Some(tokens);
             request.decode_again = true;
@@ -388,7 +388,7 @@ fn a_named_pair_beside_a_match_is_not_its_bindings_canarys() {
     let engine = hosted(InProcess::new(spec.expect("a valid document")));
     let lists = Lists::of(3, 3);
     let classes = lists.every();
-    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)));
     request.prompt.tokens = Some(LONG);
     request.decode_again = true;
     // The name, the two labels, and the decode both calls take.

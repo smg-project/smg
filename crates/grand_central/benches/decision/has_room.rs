@@ -76,7 +76,7 @@ fn policy_of(signals: &str, rule: &str, drawn: bool) -> Engine {
     };
     let pick = if drawn { "power-of-two" } else { "best" };
     let document: PolicySpec = serde_json::from_str(&format!(
-        r#"{{"apiVersion":"{API_VERSION}",{signals}"profiles":{{"p":{{"filter":["healthy","not-overloaded"{rule},"not-tried"],"score":["least-load"],"pick":"{pick}"}}}}}}"#
+        r#"{{"apiVersion":"{API_VERSION}",{signals}"profiles":{{"p":{{"filter":["healthy","has-capacity"{rule},"not-tried"],"score":["least-load"],"pick":"{pick}"}}}}}}"#
     ))
     .expect("a policy document");
     document.validate().expect("a valid policy")

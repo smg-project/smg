@@ -62,7 +62,7 @@ pub(super) fn placed_by(
     let classes = lists.every();
     let request = PlaceRequest {
         admits,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("a placement");
     let (prefill, decode) = lists.places(&placement);
@@ -286,7 +286,7 @@ fn a_rule_whose_workers_of_the_two_lists_do_not_pair_is_answered_as_under_no_ord
         let admits = |worker: &dyn Worker| !refused.contains(&worker_id(worker));
         let request = PlaceRequest {
             admits: Some(&admits),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placed = engine.place(&request);
         placed.map(|placement| lists.places(&placement))
@@ -322,7 +322,7 @@ fn a_pairs_rule_that_takes_no_worker_of_a_list_is_answered_behind_a_decision() {
         };
         let request = PlaceRequest {
             admits: Some(&none_of_it),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let shed = Unplaced::Shed {
             reason: ShedReason::NoEndpoints,
@@ -351,7 +351,7 @@ fn a_held_pair_whose_rules_workers_are_not_ready_is_answered_by_the_decision() {
     let admits = |worker: &dyn Worker| worker_id(worker) != refused;
     let request = PlaceRequest {
         admits: Some(&admits),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let answer = engine.place(&request).err();
     let shed = Unplaced::Shed {
@@ -380,7 +380,7 @@ fn a_pairs_rule_that_panics_in_the_hold_reaches_its_caller_and_leaves_no_lease()
     };
     let request = PlaceRequest {
         admits: Some(&panics),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
     assert!(placed.is_err(), "the rule's panic reaches the caller");
@@ -424,7 +424,7 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
                 }
                 let request = PlaceRequest {
                     admits: Some(&none_of_it),
-                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
                 };
                 let placed = engine.place(&request);
                 assert!(placed.is_err(), "{workers} a list, list {list}");
@@ -499,7 +499,7 @@ fn a_held_pair_behind_a_pair_nobody_can_take_takes_its_own_turn() {
             held_around(engine, &lists, before, || {
                 let nobody = PlaceRequest {
                     admits: Some(&no_prefill),
-                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
                 };
                 assert!(engine.place(&nobody).is_err(), "nobody takes it");
             })
@@ -578,7 +578,7 @@ fn a_decision_that_panics_under_the_word_leaves_none_behind() {
             let six = held_around(engine, &lists, before, || {
                 let nobody = PlaceRequest {
                     admits: Some(&no_decode),
-                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
                 };
                 cue.store(true, atomic::Ordering::Relaxed);
                 let refused = engine.place(&nobody).err();
@@ -620,7 +620,7 @@ fn a_request_the_rule_places_is_decided_under_no_word() {
         };
         let nobody = PlaceRequest {
             admits: Some(&no_prefill),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         assert!(engine.place(&nobody).is_err(), "nobody takes it");
         place_one();
@@ -720,7 +720,7 @@ fn a_request_a_stage_places_at_an_issue_is_decided_under_no_word() {
             };
             let nobody = PlaceRequest {
                 admits: Some(&no_prefill),
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             assert!(engine.place(&nobody).is_err(), "nobody takes it");
             turns.extend(at_issue.get());
@@ -788,7 +788,7 @@ fn a_side_a_canary_of_another_picker_decides_is_said_no_word() {
     let nobody = PlaceRequest {
         admits: Some(&no_decode),
         headers: carried,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert!(engine.place(&nobody).is_err(), "nobody takes it");
     assert_eq!(budgets.lock().len(), 1, "a pick at the first decision");
@@ -812,7 +812,7 @@ fn the_hold_keeps_to_the_places_a_pairs_caller_states() {
         let placed = |_| {
             let pair = PairLists {
                 prefill_places: Some(stated),
-                ..lists.under(&classes, &Open)
+                ..lists.under(&classes)
             };
             let request = PlaceRequest {
                 admits: Some(admits),
@@ -866,7 +866,7 @@ fn a_ruled_labelled_pair_is_held_to_the_meet_of_its_labels_and_its_rule() {
         let admits = |worker: &dyn Worker| !refused.contains(&worker_id(worker));
         let request = PlaceRequest {
             admits: Some(&admits),
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let mut taken = BTreeSet::new();
         for _ in 0..8 {
@@ -935,7 +935,7 @@ fn placed_sized(
             tokens: Some(tokens),
             ..Prompt::NONE
         },
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     let placement = engine.place(&request).expect("a placement");
     let (prefill, decode) = lists.places(&placement);
@@ -997,7 +997,7 @@ fn a_pair_nobody_can_take_takes_no_turn_where_its_facts_choose_its_binding() {
                     tokens: Some(LONG),
                     ..Prompt::NONE
                 },
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
             };
             assert!(engine.place(&request).is_err(), "list {list}");
         }
@@ -1068,7 +1068,7 @@ fn a_pair_is_held_ahead_where_its_bindings_canary_takes_turns() {
         let request = PlaceRequest {
             admits: Some(&admits),
             headers: carried,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
         };
         let placement = engine.place(&request).expect("a placement");
         lists.places(&placement).0
@@ -1121,7 +1121,7 @@ fn a_side_another_binding_of_its_model_picks_by_another_picker_is_said_no_word()
             tokens: Some(LONG),
             ..Prompt::NONE
         },
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes)))
     };
     assert!(engine.place(&nobody).is_err(), "nobody takes it");
     assert_eq!(budgets.lock().len(), 1, "a pick at the first decision");

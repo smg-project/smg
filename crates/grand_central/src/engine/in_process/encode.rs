@@ -743,9 +743,7 @@ impl EncodeLists<'_> {
             // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
             // no stage of the encode profile, and is asked the pair's word.
             // The engine asks which only where a binding answers: the one
-            // the request takes, as its decision finds it. The word
-            // the lists were asked under is kept for the encoders, which
-            // are written behind the host's admission. A request the pass
+            // the request takes, as its decision finds it. A request the pass
             // may spread is read from the objects all the same: it states
             // several items, and an encoder hands a prepared input on. The
             // spread takes the encoders by their count of requests under
@@ -778,10 +776,10 @@ impl EncodeLists<'_> {
                 [&live; 2]
             };
             let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
-            stamp(prefills, decodes, pair.classes, pair.admission);
-            // The host's admission was asked between the word's read and
-            // this write: where a published state moved meanwhile, the
-            // encoders are read whole.
+            stamp(prefills, pair.classes.prefills());
+            stamp(decodes, pair.classes.decodes());
+            // A worker may have published a veto while the pair's records
+            // were written. Read the encoders whole where the word moved.
             let moved;
             let encode_live = if encode_live.stands_still(asked_under) {
                 encode_live

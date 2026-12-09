@@ -4,14 +4,12 @@ use crate::{
     stages::scorers::tests::{candidate, kept},
 };
 
-/// The five filters of `filters.rs` a set names, by bit: what the cases of the
-/// folded test walk, here and in the engine's.
+/// The three filters of `filters.rs` a set names, by bit: what the cases of
+/// the folded test walk, here and in the engine's.
 pub(crate) fn filters_of(set: u8) -> Vec<Box<dyn Filter>> {
-    let all: [fn() -> Box<dyn Filter>; 5] = [
+    let all: [fn() -> Box<dyn Filter>; 3] = [
         || Box::new(Healthy),
-        || Box::new(NotOverloaded),
         || Box::new(HasCapacity),
-        || Box::new(HasRoom),
         || Box::new(NotTried),
     ];
     (0..all.len())
@@ -47,20 +45,15 @@ fn the_filters_read_their_bits() {
         let unroutable = Candidate { health: down, ..c };
         assert!(!Healthy.keep(&facts, &unroutable, &cx));
     }
-    assert!(NotOverloaded.keep(&facts, &c, &cx));
+    assert!(HasCapacity.keep(&facts, &c, &cx));
     c.health.overloaded = true;
-    assert!(!NotOverloaded.keep(&facts, &c, &cx));
+    assert!(!HasCapacity.keep(&facts, &c, &cx));
     let lifted = Constraints {
         overload_lifted: true,
         ..cx
     };
-    assert!(NotOverloaded.keep(&facts, &c, &lifted));
-    assert!(!HasCapacity.keep(&facts, &c, &cx));
-    c.has_capacity = true;
-    assert!(HasCapacity.keep(&facts, &c, &cx));
-    assert!(!HasRoom.keep(&facts, &c, &cx));
-    c.has_room = true;
-    assert!(HasRoom.keep(&facts, &c, &cx));
+    assert!(HasCapacity.keep(&facts, &c, &lifted));
+    c.health.overloaded = false;
     let tried = [c.id];
     let retry = RequestFacts {
         tried: &tried,
@@ -72,7 +65,7 @@ fn the_filters_read_their_bits() {
         ..cx
     };
     assert!(!NotTried.keep(&facts, &c, &excluded));
-    assert!(NotTried.soft() && HasRoom.soft() && !Healthy.soft() && !HasCapacity.soft());
+    assert!(NotTried.soft() && !Healthy.soft() && !HasCapacity.soft());
 
     let pool = [c];
     let mut kept = vec![0];
@@ -88,27 +81,20 @@ fn the_filters_read_their_bits() {
 #[test]
 fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
     // One row every filter keeps, then a row each refusal takes alone:
-    // the four health bits, the overload bit, the capacity bit, the
-    // room bit, a row the request tried, one the host excluded and one
-    // the host's mask names.
-    let mut pool: Vec<Candidate> = (0..11)
-        .map(|position| Candidate {
-            has_capacity: true,
-            has_room: true,
-            ..candidate(position, 0)
-        })
-        .collect();
-    // The ready row holds the session hit: a flag of the row's word that
-    // none of these filters reads.
+    // the four health bits, the overload bit, a row the request tried, one
+    // the host excluded and one the host's mask names.
+    let mut pool: Vec<Candidate> = (0..9).map(|position| candidate(position, 0)).collect();
+    // The ready row holds the three flags of the row's word that none of
+    // these filters reads.
     pool[0].session_hit = true;
+    pool[0].ec_compatible = true;
+    pool[0].vision = true;
     pool[1].health.healthy = false;
     pool[2].health.breaker_open = true;
     pool[3].health.stalled = true;
     pool[4].health.draining = true;
     pool[5].health.overloaded = true;
-    pool[6].has_capacity = false;
-    pool[7].has_room = false;
-    let (tried, excluded, mask) = ([pool[8].id], [pool[9].id], [10u32]);
+    let (tried, excluded, mask) = ([pool[6].id], [pool[7].id], [8u32]);
     let facts = RequestFacts {
         tried: &tried,
         ..RequestFacts::default()
@@ -133,8 +119,8 @@ fn a_profiles_filters_as_one_row_test_answer_as_each_filter_asked() {
             ..lifted
         },
     ];
-    let mut refused = [0u32; 11];
-    for set in 0..32u8 {
+    let mut refused = [0u32; 9];
+    for set in 0..8u8 {
         let filters = filters_of(set);
         let tests = RowTests::of(&filters).expect("the filters of this file fold");
         for cx in &scopes {
@@ -179,7 +165,8 @@ fn a_rows_eight_flags_are_one_word() {
         overloaded: _,
     } = none;
     // `row_word` is one load only while these eight bytes sit side by
-    // side in the row, in the word's order.
+    // side in the row, in the word's order. The filters read the first
+    // five; the last three are read to keep the load whole.
     let at = offset_of!(Candidate, health);
     assert_eq!(
         [
@@ -189,8 +176,8 @@ fn a_rows_eight_flags_are_one_word() {
             at + offset_of!(Health, draining),
             at + offset_of!(Health, overloaded),
             offset_of!(Candidate, session_hit),
-            offset_of!(Candidate, has_capacity),
-            offset_of!(Candidate, has_room),
+            offset_of!(Candidate, ec_compatible),
+            offset_of!(Candidate, vision),
         ],
         array::from_fn::<usize, 8, _>(|i| at + i),
     );
@@ -225,11 +212,11 @@ fn a_rows_eight_flags_are_one_word() {
             ..Candidate::default()
         },
         Candidate {
-            has_capacity: true,
+            ec_compatible: true,
             ..Candidate::default()
         },
         Candidate {
-            has_room: true,
+            vision: true,
             ..Candidate::default()
         },
     ];

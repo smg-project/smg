@@ -3,8 +3,8 @@
 //!
 //! A cell named `encode_...` is run here ([`runs`]), by the bench's own
 //! measuring. Its host hands the engine three lists: `--workers` prefills,
-//! as many decodes, every pair open, and an eighth as many encoders, at
-//! least one, each of which takes images. A request carries [`ITEMS`]
+//! as many decodes, and an eighth as many encoders, at least one.
+//! Each encoder takes images. A request carries [`ITEMS`]
 //! images, each under a key of its own. A caller asks the engine's entry
 //! for an encode request ([`InProcess::decide_encode_at`]). The pair's
 //! decision is leased: its guard is told both dispatches and each side's
@@ -81,7 +81,7 @@ use tokio::runtime::Builder;
 
 use super::{
     end_tokens, labelled, measure, mix,
-    pair::{self, typed, Open},
+    pair::{self, typed},
     place, published, reports, ruled, signals, Cell, Host, ListOrder, Run, Shadowed, Stated, MODEL,
 };
 
@@ -249,7 +249,7 @@ impl Sides {
         let prefill_places = places(0);
         let decode_places = places(1);
         let pair = {
-            let mut pair = PairLists::of(prefill, decode, &self.classes, &Open);
+            let mut pair = PairLists::of(prefill, decode, &self.classes);
             pair.prefill_places = prefill_places;
             pair.decode_places = decode_places;
             pair

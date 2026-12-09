@@ -15,16 +15,15 @@ A *soft* filter steps aside when it would drop the last ones.
 | Name | Kind | What it reads | What it keeps |
 |---|---|---|---|
 | `healthy` | Hard | The ready, draining, breaker and stall flags, and the asking host's veto mask. | Ready workers clear of those vetoes. |
-| `not-overloaded` | Hard | The latched overload bit and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
-| `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
-| `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
+| `has-capacity` | Hard | The latched overload bit and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
 <!-- filters: end -->
 
-No filter takes a parameter under its bare name.
-`has-room` alone can be written with a rule.
+No filter of the catalog takes a parameter.
+A spec may write one filter more, `has-room`, which takes a rule and is soft.
+The stock catalog does not hold it, and refuses its bare name as an unknown filter.
 
-### `not-overloaded`
+### `has-capacity`
 
 - No policy spec names an overload threshold.
   A worker's registration states the worker's thresholds.
@@ -36,26 +35,10 @@ No filter takes a parameter under its bare name.
 
 - The binding's `overload` block switches that default on or off.
 
+- A shed named by the overload veto records `has-capacity` as its stage.
+  The `smg_policy_sheds_total` counter uses that `name` within its [64-name limit](metrics.md#refusals-by-reason-and-name).
+
 - [Overload](policy-spec.md#overload) has the rules for each host.
-
-### The host's two bits
-
-`has-capacity` and the bare `has-room` each read a bit the host sets.
-
-- The room `has-room` asks about is a free one, or the room the request holds there already.
-
-- A row the store builds reads both bits open.
-
-- For capacity, the host that asks gates it at its own commit.
-
-- On a pair's prefill side, a shed under `has-capacity` says a wait for room.
-  Where the side's own run sheds, a picker's decline aside, it is named for a prefill with an open partner that stands but for its limit.
-
-- It is named too where the pair's default takes a prefill at its limit, under a profile that lists it as a hard filter.
-
-- Behind the pair's default and its question of saturation, where no prefill at the request's places stands but for the limit, the side's stage is read with it set aside.
-
-- The limit's place on that side changes no answer there, under filters whose word on a row does not turn on how often they are asked.
 
 ### `has-room` with a rule
 
@@ -105,11 +88,10 @@ profiles:
 
 - An empty map is refused by the part it lacks.
 
-- A null under the name is refused with both forms named: a rule with `used` and `capacity_per_worker`, or the bare name, which reads the host's bit.
+- A null under the name is refused with a message that asks for `used` and `capacity_per_worker`.
   That holds whichever reader takes the document.
 
 - A profile that names the rule is asked a filter at a time.
-  The bare name still folds into the one test of a row.
 
 ## Scorers
 

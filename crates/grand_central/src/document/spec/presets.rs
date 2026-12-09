@@ -103,18 +103,16 @@ impl PolicySpec {
     }
 
     /// A pair spec: `prefill` and `decode` presets under the `pd-pair` plan,
-    /// with the capacity and room filters in front of each side.
+    /// each side with its preset's own filters.
     pub fn pair_presets(prefill: &str, decode: &str) -> Result<Self, SpecError> {
         let mut spec = Self::preset(prefill)?;
         let decode_spec = Self::preset(decode)?;
-        let mut prefill_profile = spec.profiles.remove(prefill).ok_or(SpecError::Empty)?;
-        prefill_profile.filter.insert(2, "has-capacity".into());
-        let mut decode_profile = decode_spec
+        let prefill_profile = spec.profiles.remove(prefill).ok_or(SpecError::Empty)?;
+        let decode_profile = decode_spec
             .profiles
             .get(decode)
             .cloned()
             .ok_or(SpecError::Empty)?;
-        decode_profile.filter.insert(2, "has-room".into());
         spec.profiles.clear();
         spec.profiles.insert("prefill".into(), prefill_profile);
         spec.profiles.insert("decode".into(), decode_profile);

@@ -23,14 +23,16 @@
 //! process ([`InProcess::place`]), under the engine a document builds of
 //! the row's two presets. A row's workers are worker objects in the row's
 //! state. They are lent as a pair's two lists, with the classes of the
-//! row's partner lists, each prefill's first partners on the wire that
-//! carries one runtime's request, and a host's admission that answers the
-//! row's bound and rooms. A retry states the two workers its failed attempt
-//! was sent to. Of a refusal the replay holds why and the role, as the
-//! pair placement's replay does: the engine sheds a number that reaches no
-//! worker under `target-worker`, which is the gateway's `declined`, on the
-//! side the worker was missed on, which is the role of the policy that
-//! refused. The wait at the prefill admission's bound is the prefill's.
+//! row's partner lists and each prefill's first partners on the wire that
+//! carries one runtime's request. A retry states the two workers its failed
+//! attempt was sent to. Of a refusal the replay holds why and the role, as
+//! the pair placement's replay does: the engine sheds a number that reaches
+//! no worker under `target-worker`, which is the gateway's `declined`, on
+//! the side the worker was missed on, which is the role of the policy that
+//! refused. The engine reads no bound of a host's admission, so the replay
+//! holds the prefill admission's part as a host does, behind the placement:
+//! one whose prefill holds the bound is let go unsent, and is the prefill's
+//! wait ([`AT_THE_BOUND`]).
 
 use std::sync::Arc;
 
@@ -38,8 +40,8 @@ use serde::Deserialize;
 use smg_grand_central::{
     document::{AppliedSpec, OverloadSpec, PolicySpec},
     engine::{
-        InProcess, LentList, ListCell, PairAdmission, PairLists, PairSide, PartnerClasses,
-        PlaceRequest, ShedReason, Unplaced, WorkerId, WorkerLists,
+        InProcess, LentList, ListCell, PairLists, PairSide, PartnerClasses, PlaceRequest,
+        ShedReason, Unplaced, WorkerId, WorkerLists,
     },
 };
 use smg_worker::{
@@ -47,6 +49,8 @@ use smg_worker::{
     model_card::ModelCard,
     worker::{HealthCheckConfig, WorkerStatus, WorkerType},
 };
+
+use super::pair_select::AT_THE_BOUND;
 
 /// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-named";
@@ -80,21 +84,14 @@ enum State {
     Down,
 }
 
-/// A decode's running window and the rooms of it the admission has claimed.
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct Rooms {
-    window: u32,
-    admitted: u32,
-}
-
-/// One worker of a row.
+/// One worker of a row. A decode's `rooms` on the sheet, its running window
+/// and the rooms of it the gateway's decode admission has claimed, is not
+/// read: the engine is told no room.
 #[derive(Clone, Debug, Deserialize)]
 struct Member {
     in_flight: u32,
     state: State,
     transport: Option<String>,
-    #[serde(default)]
-    rooms: Option<Rooms>,
     /// `other` or `unknown`, where it is not on the sheet's one runtime.
     #[serde(default)]
     runtime: Option<String>,
@@ -246,23 +243,6 @@ fn partners(row: &Row) -> Vec<[Vec<u32>; 2]> {
         .collect()
 }
 
-/// A row's host: the prefill admission's bound and the decodes' rooms, as
-/// the row states them.
-#[derive(Debug)]
-struct Gates<'r>(&'r Row);
-
-impl PairAdmission for Gates<'_> {
-    fn has_capacity(&self, prefill: usize) -> bool {
-        let Self(row) = self;
-        (row.prefill_bound).is_none_or(|bound| row.prefills[prefill].in_flight < bound)
-    }
-
-    fn has_room(&self, decode: usize) -> bool {
-        let Self(row) = self;
-        (row.decodes[decode].rooms).is_none_or(|rooms| rooms.admitted < rooms.window)
-    }
-}
-
 /// What this crate answers one request of a row: the pair, or why none
 /// and for which side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,23 +251,19 @@ enum Here {
     None(&'static str, Option<PairSide>),
 }
 
-/// The side the call's answer names: a shed's own, and the prefills' for
-/// the wait at the prefill admission's bound, which alone left the request
-/// no prefill.
+/// The side the call's answer names: a shed's own.
 fn side(unplaced: Unplaced) -> Option<PairSide> {
     match unplaced {
-        Unplaced::PrefillsFull => Some(PairSide::Prefill),
         Unplaced::Shed { side, .. } => side,
         _ => None,
     }
 }
 
-/// Why the gateway answers no pair, read from the call's answer: the wait
-/// at the prefill admission's bound, an overload shed, the refusal of a
-/// number that reaches no worker, and `unavailable` for every other.
+/// Why the gateway answers no pair, read from the call's answer: an
+/// overload shed, the refusal of a number that reaches no worker, and
+/// `unavailable` for every other.
 fn why(unplaced: Unplaced) -> &'static str {
     match unplaced {
-        Unplaced::PrefillsFull => "at_capacity",
         Unplaced::Shed {
             reason: ShedReason::Saturated,
             ..
@@ -318,12 +294,10 @@ fn run(row: &Row) -> Result<Vec<Here>, String> {
         paired.iter().map(|[all, first]| (&all[..], &first[..])),
     );
     let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
-    let gates = Gates(row);
     let lists = PairLists::of(
         LentList::of(&prefills, &prefill_cell),
         LentList::of(&decodes, &decode_cell),
         &classes,
-        &gates,
     );
     let headers = [(TARGET, row.target.as_str())];
     let tried: Vec<WorkerId> = row.tried.map_or_else(Vec::new, |[prefill, decode]| {
@@ -342,10 +316,13 @@ fn run(row: &Row) -> Result<Vec<Here>, String> {
         .map(|_| match engine.place(&request) {
             Ok(placement) => {
                 let decode = placement.decode.as_ref().ok_or("a pair with no decode")?;
-                Ok(Here::Pair([
-                    at(&prefills, &placement.worker)?,
-                    at(&decodes, decode)?,
-                ]))
+                let prefill = at(&prefills, &placement.worker)?;
+                let held = (row.prefill_bound)
+                    .is_some_and(|bound| row.prefills[prefill].in_flight >= bound);
+                if held {
+                    return Ok(Here::None(AT_THE_BOUND, Some(PairSide::Prefill)));
+                }
+                Ok(Here::Pair([prefill, at(&decodes, decode)?]))
             }
             Err(unplaced) => Ok(Here::None(why(unplaced), side(unplaced))),
         })

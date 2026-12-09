@@ -22,7 +22,7 @@ use crate::{
         random::Random,
     },
     stages::{
-        filters::{Healthy, NotOverloaded},
+        filters::{HasCapacity, Healthy},
         lifecycle::Lifecycle,
         pickers::{Best, CountFirst, SampledBest},
     },
@@ -1494,7 +1494,7 @@ fn kept_ring() -> Engine {
         scorer: Box::new(ConsistentHash::new(None)),
         weight: 1.0,
     };
-    let mut engine = engine_of(vec![Box::new(Asked), Box::new(NotOverloaded)], vec![scorer]);
+    let mut engine = engine_of(vec![Box::new(Asked), Box::new(HasCapacity)], vec![scorer]);
     engine.places_by_key(0);
     engine
 }

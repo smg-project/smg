@@ -556,7 +556,6 @@ fn a_controllers_pair_leaves_its_word_with_its_thread() {
             prefill: sides.published[0].lent(),
             decode: sides.published[1].lent(),
             classes: &sides.classes,
-            admission: &Open,
             prefill_places: None,
             decode_places: None,
             prefill_stalled: &[],

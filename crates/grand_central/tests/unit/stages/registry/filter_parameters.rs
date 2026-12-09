@@ -180,10 +180,8 @@ fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name
     );
 }
 
-/// A built-in's parameters are its struct's. An entry that carries
-/// `has-room` as a filter added in code, which only a document built in
-/// code can, is refused at the entry by what it is. The catalog holds
-/// the name for its bare form, and the refusal names no bare form.
+/// The room rule takes typed parameters. The validator refuses it in an
+/// added filter entry even when the parameters are valid.
 #[test]
 fn a_built_in_rules_name_under_an_added_entry_is_refused_by_what_it_is() {
     let mut built_in_code = filter_document("[healthy]");
@@ -287,6 +285,8 @@ fn a_filters_factory_runs_once_an_entry_and_never_under_a_held_name() {
     };
     for (name, held) in [
         ("healthy", StageKind::Filter),
+        // The filter that the validator builds from a spec's rule.
+        ("has-room", StageKind::Filter),
         ("least-requests", StageKind::Scorer),
         ("best", StageKind::Picker),
         ("min-free", StageKind::Filter),
