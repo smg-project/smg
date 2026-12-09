@@ -37,6 +37,7 @@ pub struct PolicySpec {
     pub signals: BTreeMap<String, SignalSpec>,   // named values of a worker's report that stages read
     pub plugins: BTreeMap<String, NamedPlugin>,  // the loaded plugins the profiles name: section 12
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
+    pub sessions: BTreeMap<String, SessionsSpec>, // the sticky rules, each under a name
     pub admissions: BTreeMap<String, Admission>, // the admissions a binding can name
     pub tenants: BTreeMap<String, TenantSpec>,   // the tenant ids a binding or canary can name
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
@@ -63,7 +64,7 @@ pub struct BindingSpec {
     pub labels: Vec<String>,                 // the labels of the view each worker must carry
     pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
     pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
-    pub sessions: Option<SessionsSpec>,      // sticky sessions
+    pub sessions: Option<String>,            // the name of a sticky rule under `sessions`
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
@@ -251,7 +252,7 @@ A pair that other canary took walks the ring where its decode is decided again u
 `override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
-A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
+A binding of either plan may name a sessions rule: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
 A host that keys a request by its own binding takes rules of two keys there, and any other host holds a model's bindings of either plan to one key.
 
 ### 3.2 Two documents
@@ -330,8 +331,8 @@ Where that plan of three sides has no document, the settings say what they said 
 A value the document holds once for every side is among the settings that do so, as a cache block size, where a pair mode's main policy names another than the pair's sides.
 The sticky override is not.
 Its rule stands on the binding of three sides, where it places the pair's two sides, each by its own session, and no item: the gateway's routers share one sticky map, which pins a key a role at a time and has no role for an encoder.
-The binding of every other request holds the rule too, where the override places its requests.
-The encode mode's own binding holds it the same way, so a gateway in that mode starts under the override.
+The binding of every other request names the override's rule too, where the override places its requests.
+The encode mode's own binding names it the same way, so a gateway in that mode starts under the override.
 
 Where the controller's check refuses the document of three sides, the pair binding stands ahead of the binding of every other request, each with the rule.
 Where the check refuses that document too, the mode's own binding stands alone, and in a pair mode a single request is then refused.

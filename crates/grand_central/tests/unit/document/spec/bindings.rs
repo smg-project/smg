@@ -87,10 +87,9 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )
         .validate()
         .err(),
-        Some(SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sweep_s",
+        Some(SpecError::BadField {
+            path: "sessions.sticky.sweep_s".into(),
+            value: "4294967295".into(),
             reason: "finite while ttl_s is",
         })
     );

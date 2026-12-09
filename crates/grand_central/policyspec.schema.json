@@ -120,7 +120,7 @@
       "type": "object",
       "properties": {
         "headers": {
-          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header\nnamed by a sessions rule or by a binding's `canary` or `match.header`\nmust be listed here. At most 256: a view names a header by its position\nin one byte.",
+          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nsessions rule or a binding's `canary` or `match.header` names must be\nlisted here. At most 256: a view names a header by its position in one\nbyte.",
           "type": "array",
           "items": {
             "type": "string",

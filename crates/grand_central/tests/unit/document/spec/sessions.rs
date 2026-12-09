@@ -69,6 +69,24 @@ fn a_rule_no_binding_names_is_checked_for_its_shape_and_pins_nothing() {
         })
     );
 
+    // Its whole shape is the rule's own: a sweep for ever under a finite
+    // idle time, a side of another word, and a header of no name's form
+    // where the rule writes no sticky header.
+    for (rule, field) in [
+        (
+            r#"{"sticky_header":"x-session-id","sweep_s":4294967295}"#,
+            "sweep_s",
+        ),
+        (
+            r#"{"sticky_header":"x-session-id","sides":["encode"]}"#,
+            "sides",
+        ),
+        (r#"{"headers":["Bad Header"]}"#, "headers[0]"),
+    ] {
+        let refused = bad_field(&spec_with_spare("spare", rule));
+        assert_eq!(refused, format!("sessions.spare.{field}"), "{rule}");
+    }
+
     let plain = spec_with_binding(r#"{"profile":"p"}"#).validate();
     let plain = plain.expect("a document with no rule");
     let spare = spec_with_spare("spare", BY_SESSION).validate();

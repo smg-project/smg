@@ -1,5 +1,6 @@
 //! Validation of a [`PolicySpec`]: the checks of the view, the index map,
-//! the signals, the plugins and each binding with its rules, and the document's four
+//! the signals, the plugins, the sessions rules and each binding with its
+//! rules, and the document's four
 //! functions that run them and build the engine: [`PolicySpec::validate`],
 //! [`PolicySpec::validate_with`], [`PolicySpec::validate_in`] and
 //! [`PolicySpec::built`]. The checks of one profile's stages are in
@@ -1879,12 +1880,18 @@ fn check_session_rules(spec: &PolicySpec, denied: &[&str]) -> Result<(), SpecErr
             });
         }
         let at = At::new(format!("sessions.{name}"));
-        if !rule.sticky_header.is_empty() {
-            check_session_headers(rule, &spec.view, denied, &at)?;
-        }
+        check_session_headers(rule, &spec.view, denied, &at)?;
         at.nonzero("ttl_s", Some(rule.ttl_s))?;
         at.nonzero("sweep_s", Some(rule.sweep_s))?;
         at.nonzero("inflight_cap", Some(rule.inflight_cap))?;
+        // A sweep for ever under a finite idle time would forget no key.
+        if rule.sweep_s == u32::MAX && rule.ttl_s != u32::MAX {
+            return Err(at.bad("sweep_s", rule.sweep_s, "finite while ttl_s is"));
+        }
+        if let Err(reason) = sides_named(rule) {
+            let named = rule.sides.as_deref().unwrap_or_default();
+            return Err(at.bad("sides", format!("{named:?}"), reason));
+        }
     }
     Ok(())
 }
@@ -1930,23 +1937,26 @@ fn check_session_headers(
     denied: &[&str],
     at: &At,
 ) -> Result<(), SpecError> {
-    check_header_name(&sessions.sticky_header, at.field("sticky_header"), denied)?;
+    // A rule may write no sticky header: a binding that names its key's
+    // sources under `routing_key` owes the rule none.
+    let sticky = Some(&sessions.sticky_header).filter(|name| !name.is_empty());
+    if let Some(sticky) = sticky {
+        check_header_name(sticky, at.field("sticky_header"), denied)?;
+    }
     for (i, header) in sessions.headers.iter().enumerate() {
         check_header_name(header, format!("{}.headers[{i}]", at.0), denied)?;
     }
     check_unique(&sessions.headers, &at.field("headers"))?;
-    if !sessions.headers.is_empty() && !sessions.headers.contains(&sessions.sticky_header) {
-        return Err(at.bad(
-            "sticky_header",
-            &sessions.sticky_header,
-            "one of the rule's `headers`",
-        ));
-    }
-    if !view.headers.contains(&sessions.sticky_header) {
-        return Err(SpecError::HeaderNotAllowed {
-            path: at.field("sticky_header"),
-            name: sessions.sticky_header.clone(),
-        });
+    if let Some(sticky) = sticky {
+        if !sessions.headers.is_empty() && !sessions.headers.contains(sticky) {
+            return Err(at.bad("sticky_header", sticky, "one of the rule's `headers`"));
+        }
+        if !view.headers.contains(sticky) {
+            return Err(SpecError::HeaderNotAllowed {
+                path: at.field("sticky_header"),
+                name: sticky.clone(),
+            });
+        }
     }
     for header in &sessions.headers {
         if !view.headers.contains(header) {
@@ -2552,10 +2562,10 @@ const BY_RULE_ON_THE_ENCODE_SIDE: &str =
     "a picker that places by the sessions rule on the encode side";
 
 /// What the build lacks where a rule's `sides` leaves out a side whose
-/// picker leaves the placement to the rule. The binding holds one rule, and
+/// picker leaves the placement to the rule. The binding names one rule, and
 /// no second one places that side.
 const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
-    "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out";
+    "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 /// The sides of a pair a sessions rule covers (`sides`): both where the
 /// document names none. The field is a pair's: the `pd-pair` plan's, and
@@ -2568,42 +2578,44 @@ fn session_sides(
     index: usize,
     plan: Plan,
 ) -> Result<SessionSides, SpecError> {
-    let Some(named) = &sessions.sides else {
-        return Ok(SessionSides::Any);
-    };
     let refused = |reason| SpecError::BadSessions {
         index,
         rule: rule.to_owned(),
         name: "sides",
         reason,
     };
-    if matches!(plan, Plan::Single) {
+    if sessions.sides.is_some() && matches!(plan, Plan::Single) {
         return Err(refused(
             "left out under the single plan: a single request has one side",
         ));
     }
+    sides_named(sessions).map_err(refused)
+}
+
+/// The sides that a rule's `sides` names, or what the list is not: a list
+/// of the two words, each once and one at least. It is the rule's own
+/// shape, whatever the plan of a binding that names the rule
+/// ([`check_session_rules`]).
+fn sides_named(sessions: &SessionsSpec) -> Result<SessionSides, &'static str> {
+    let Some(named) = &sessions.sides else {
+        return Ok(SessionSides::Any);
+    };
     let mut covered = [false; 2];
     for side in named {
         let at = match side.as_str() {
             "prefill" => 0,
             "decode" => 1,
-            _ => {
-                return Err(refused(
-                    "`prefill`, `decode` or both: a rule covers no other side",
-                ))
-            }
+            _ => return Err("`prefill`, `decode` or both: a rule covers no other side"),
         };
         if std::mem::replace(&mut covered[at], true) {
-            return Err(refused("a list that names each side once"));
+            return Err("a list that names each side once");
         }
     }
     match covered {
         [true, true] => Ok(SessionSides::Any),
         [true, false] => Ok(SessionSides::Prefill),
         [false, true] => Ok(SessionSides::Decode),
-        [false, false] => Err(refused(
-            "a list of one side at least: leave it out for both",
-        )),
+        [false, false] => Err("a list of one side at least: leave it out for both"),
     }
 }
 
@@ -2634,14 +2646,6 @@ fn session_rule(
     plan: Plan,
 ) -> Result<SessionRule, SpecError> {
     let forever = |secs: u32| secs == u32::MAX;
-    if forever(sessions.sweep_s) && !forever(sessions.ttl_s) {
-        return Err(SpecError::BadSessions {
-            index,
-            rule: rule.to_owned(),
-            name: "sweep_s",
-            reason: "finite while ttl_s is",
-        });
-    }
     Ok(SessionRule {
         assignment: sessions.assignment,
         inflight_cap: if sessions.inflight_cap == u16::MAX {

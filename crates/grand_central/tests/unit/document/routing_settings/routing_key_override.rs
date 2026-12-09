@@ -574,7 +574,7 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
 
 /// A pair may hold a side under `consistent_hashing`, which keeps a
 /// routing key's handling to itself. The override then lands as the
-/// session rule of the other side alone (`sessions.sides`), and the hash
+/// session rule of the other side alone (the rule's `sides`), and the hash
 /// side stays its own policy's.
 /// The rule is the one the binding of single requests holds, with the
 /// side named. A gateway's check takes the document, and its engine's

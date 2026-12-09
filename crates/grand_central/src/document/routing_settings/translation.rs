@@ -1154,7 +1154,7 @@ impl Bound {
     /// rule names that side and covers it alone. The other side is placed
     /// by its own profile, as the gateway's own routing places each side
     /// by its own policy. Beside a side the sticky override places, one
-    /// manual side is refused: a binding holds one rule.
+    /// manual side is refused: a binding names one rule.
     ///
     /// The sticky override's rule places the sides the override places,
     /// and never an encode side either: a single request's side, or a
@@ -1623,8 +1623,8 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 /// binding, on a pair's, and on a binding of three sides, where it places
 /// the pair's two sides and no item. A pair may hold one side under
 /// `consistent_hashing`, which keeps the key's handling to itself. The
-/// binding's rule then names the other side and covers it alone
-/// (`sessions.sides`, written where the binding is), under either plan. A
+/// binding's rule then names the other side and covers it alone (the
+/// rule's `sides`), under either plan. A
 /// pair with that policy on both sides gets no rule, and one with a
 /// `manual` side beside a side the override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {

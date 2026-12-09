@@ -1,5 +1,5 @@
 //! The cases of an encode request under a sessions rule that names the
-//! side of the pair it covers (`sessions.sides`).
+//! side of the pair it covers (the rule's `sides`).
 
 use super::*;
 use crate::{document::spec::ProfileNames, tracking::KeyRead};

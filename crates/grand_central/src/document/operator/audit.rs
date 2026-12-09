@@ -12,7 +12,8 @@
 //! A twin is the binding at the same place. It states the standing
 //! binding's fields as they stand and differs in its profiles alone. The
 //! two specs state every other block alike (`view`, `index`, `signals`,
-//! `admissions`, `plans`, `explain`), and each `plugins` entry both name:
+//! `sessions`, `admissions`, `plans`, `explain`), and each `plugins` entry
+//! both name:
 //! an audit changes nothing of the live decisions. A `plugins` entry is
 //! the one thing an audit adds beside its profiles, where a copied profile
 //! names it.

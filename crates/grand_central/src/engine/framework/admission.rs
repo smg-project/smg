@@ -485,7 +485,7 @@ pub(crate) struct LoadLimitRule {
     pub(crate) sent: Option<Arc<DispatchCredit>>,
     /// The admission's own count of the side's sends that count does not
     /// take: those of picks a sessions rule keeps from the profile
-    /// (`sessions.rule_placed: untold`). It stands under the same two
+    /// (a rule's `rule_placed: untold`). It stands under the same two
     /// settings wherever a term reads the sends, whatever the document's
     /// bindings say of such a rule. The load limit reads the two as one sum.
     pub(crate) untold: Option<Arc<DispatchCredit>>,

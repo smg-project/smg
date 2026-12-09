@@ -34,7 +34,7 @@ use crate::document::spec::routing_key::ISSUED_BYTES;
 /// ([`PlaceRequest::issued_session`](super::PlaceRequest::issued_session)).
 /// It says so on the catalog its documents are validated over
 /// ([`StageRegistry::issuing_session_ids`](crate::stages::StageRegistry::issuing_session_ids)).
-/// The engine asks the value where the request's binding says
+/// The engine asks the value where the rule of the request's binding says
 /// `issue_session_id` and no source of its key holds a value, and at no
 /// other place: it reads the request's headers as the host states them.
 /// The id is then the request's routing key: the sessions rule pins it as

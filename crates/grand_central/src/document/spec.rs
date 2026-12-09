@@ -456,8 +456,9 @@ pub struct ViewSpec {
     /// positions take on the wire. A name on the deny-list (`authorization`,
     /// `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
-    /// binding's `sessions`, `canary` or `match.header` names must be listed
-    /// here. At most 256: a view names a header by its position in one byte.
+    /// sessions rule or a binding's `canary` or `match.header` names must be
+    /// listed here. At most 256: a view names a header by its position in one
+    /// byte.
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,

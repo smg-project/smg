@@ -207,11 +207,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let other = "`prefill`, `decode` or both: a rule covers no other side";
     for (binding, sides, reason) in [
         (
-            r#""profile":"q""#,
-            r#"["prefill"]"#,
-            "left out under the single plan: a single request has one side",
-        ),
-        (
             plain.as_str(),
             "[]",
             "a list of one side at least: leave it out for both",
@@ -252,29 +247,29 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (plain.as_str(), r#"[" decode "]"#, other),
     ] {
         let refused = bound(binding, &named(sides)).validate().err();
-        let by_name = SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sides",
+        let list: Vec<String> = serde_json::from_str(sides).expect("a list");
+        let by_path = SpecError::BadField {
+            path: "sessions.sticky.sides".into(),
+            value: format!("{list:?}"),
             reason,
         };
-        assert_eq!(refused.as_ref(), Some(&by_name), "{sides}");
-        assert_eq!(by_name.field_path(), "sessions.sticky.sides");
-        assert_eq!(
-            by_name.to_string(),
-            format!(r#"binding 0: sessions rule "sticky": sides is not {reason}"#)
-        );
+        assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
-    // A refusal names its own binding: the second of two here.
-    let second = doc(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id","sides":[]}}}},"bindings":[{{"match":{{"model":"other"}},"profile":"q"}},{{{plain},"sessions":"sticky"}}]}}"#
-    ));
+    // A list under the single plan is the fault of the binding that names
+    // the rule, by its place: the second of two here.
+    let second = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+    );
     let by_name = SpecError::BadSessions {
         index: 1,
         rule: "sticky".into(),
         name: "sides",
-        reason: "a list of one side at least: leave it out for both",
+        reason: "left out under the single plan: a single request has one side",
     };
+    assert_eq!(
+        by_name.to_string(),
+        r#"binding 1: sessions rule "sticky": sides is not left out under the single plan: a single request has one side"#
+    );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
     assert_eq!(by_name.field_path(), "sessions.sticky.sides");
     // A side whose picker leaves the placement to the rule is not left
@@ -311,7 +306,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,
-        "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out",
+        "a picker that places by the sessions rule on a side the rule's `sides` leaves out",
     );
     // Such a side stands under a rule that names it, alone or beside
     // the other side, and under one that names none.

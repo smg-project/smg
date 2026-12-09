@@ -116,7 +116,7 @@ fn a_single_request_states_the_source_of_the_key_its_rule_read() {
 
 /// A pair states the key's source for each side its rule covers: both
 /// sides where the rule names none, and the one side a rule names
-/// (`sessions.sides`). The key's first request, which claims its workers,
+/// (the rule's `sides`). The key's first request, which claims its workers,
 /// states it, and so does one that follows the pins.
 #[test]
 fn a_pair_states_the_key_for_each_side_its_rule_covers() {
