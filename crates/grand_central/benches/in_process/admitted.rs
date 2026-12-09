@@ -286,7 +286,7 @@ use std::{
 };
 
 use smg_grand_central::{
-    document::{AppliedSpec, BindingAdmission, PlanName, PolicySpec},
+    document::{AppliedSpec, PlanName, PolicySpec, ProfileNames, TenantSpec},
     engine::{
         DecisionEngine, InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey,
         Unplaced, WorkerLists,
@@ -623,7 +623,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // pair's two. A binding of the plan `epd` adds one for its
         // encoders, which reads what they report: no count takes an
         // encoder's send.
-        let pools: &[&str] = if binding.profiles.is_empty() {
+        let plan = binding.plan.unwrap_or_default();
+        let pools: &[&str] = if plan == PlanName::Single {
             &[""]
         } else {
             &[r#""pool":"prefill","#, r#""pool":"decode","#]
@@ -658,7 +659,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // document writes no load limit of the encoders, but for the word that
         // asks for one.
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
-        gated = binding.profiles.contains_key("encode") && load_limited;
+        gated = plan == PlanName::Epd && load_limited;
         if gated {
             let encode = r#"{"pool":"encode","used":{"load.queued":1},"capacity_per_worker":1e9}"#;
             load_limits.push(encode.to_owned());
@@ -804,7 +805,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // and so reads `auto`: the one of the load limits, and the one of
     // limits that stand apart. Under `--hosts` its part follows the count.
     assert!(run.hosts == 0 || !run.shared, "--hosts: no run of `shared`");
-    let named = |name: &str| Some(BindingAdmission::Named(name.to_owned()));
+    let named = |name: &str| Some(name.to_owned());
     // The admission `batch` states the run's load limits, and its rate
     // limits where they stand at the cell's own binding. A run that names
     // its rate limits elsewhere and no load limit writes none.
@@ -824,21 +825,26 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.beside {
             // The cell's own model, behind a tenant that no request of the
             // run states: the model's second binding, which none takes.
+            document
+                .tenants
+                .insert("nobody".to_owned(), TenantSpec::default());
             other.matcher.tenant = Some("nobody".to_owned());
         } else {
             "another-model".clone_into(&mut other.matcher.model);
         }
-        if run.elsewhere_pair {
-            // The other model's binding is a pair's: its two sides, and no
-            // encoders.
-            other.plan = Some(PlanName::PdPair);
-            other.profiles.remove("encode");
-        }
-        for (side, live) in &mut other.profiles {
-            let copy = format!("{side}-elsewhere");
-            let profile = document.profiles[&*live].clone();
-            document.profiles.insert(copy.clone(), profile);
-            *live = copy;
+        if let Some(ProfileNames::Sides(sides)) = &mut other.profile {
+            if run.elsewhere_pair {
+                // The other model's binding is a pair's: its two sides, and no
+                // encoders.
+                other.plan = Some(PlanName::PdPair);
+                sides.remove("encode");
+            }
+            for (side, live) in sides {
+                let copy = format!("{side}-elsewhere");
+                let profile = document.profiles[&*live].clone();
+                document.profiles.insert(copy.clone(), profile);
+                *live = copy;
+            }
         }
         other.admission = named(name);
         document.bindings.insert(0, other);

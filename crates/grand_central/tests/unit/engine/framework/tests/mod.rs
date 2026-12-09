@@ -86,7 +86,6 @@ fn engine() -> Engine {
         vec![least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -113,7 +112,6 @@ fn strict_engine() -> Engine {
         vec![strict_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -129,7 +127,6 @@ fn strict_engine() -> Engine {
 fn pair_binding() -> Binding {
     Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::PdPair,
         profile: 0,
         decode_profile: Some(0),
@@ -242,7 +239,6 @@ fn probed(
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -402,7 +398,6 @@ fn session_engine_of(profile: Profile, rule: SessionRule) -> Engine {
         vec![profile],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

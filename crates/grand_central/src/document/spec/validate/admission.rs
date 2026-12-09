@@ -26,9 +26,9 @@ use super::{
 use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
-        AdmissionScheduler, BindingAdmission, BindingSpec, Bounds, Capacity, PlanName, PolicySpec,
-        ProfileSpec, QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
-        MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
+        AdmissionScheduler, BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec,
+        QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT, MAX_ADMISSIONS,
+        MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
         MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
@@ -49,12 +49,6 @@ const ON_WITH_NO_BANDS: &str =
 /// What this build lacks under a host that does not hold requests: a held
 /// request would be refused where the document says that it waits.
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
-
-/// Why a binding's reserved block that is switched on is refused: the
-/// block v1 reserved stays off, and a binding names an admission of the
-/// document's `admissions` instead.
-const RESERVED_ADMISSION_ON: &str =
-    "the block is reserved and stays off: name an admission of `admissions` instead";
 
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
@@ -114,11 +108,7 @@ const SIZES_OVER_A_CAP: &str =
 /// The words that left an admission's layout, each with what a document
 /// that still writes it is told: where the word is written now. They are
 /// refused in this order, ahead of every check of the new layout.
-const OLD_WORDS: [(&str, &str); 7] = [
-    (
-        "enabled",
-        "left out: an admission is on where a binding names it, and off where none does",
-    ),
+const OLD_WORDS: [(&str, &str); 6] = [
     ("mode", "left out: the word is written `scheduler.mode`"),
     (
         "priority",
@@ -141,12 +131,6 @@ const OLD_WORDS: [(&str, &str); 7] = [
         "left out: the list is written `scheduler.queues`, and an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`",
     ),
 ];
-
-/// What an admission that wrote `enabled: false` is told where a binding
-/// names it. The old layout held such an admission off. A binding's name
-/// now turns an admission on, so the sentence says what keeps it off.
-const OFF_UNDER_A_NAME: &str =
-    "left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off";
 
 /// What a load limit that still writes the old word of its capacity is
 /// told, and a rule of `has-room` that does.
@@ -176,7 +160,7 @@ const SECOND_ADMISSION: &str = "a second admission among a model's bindings of o
 
 /// The second word: two bindings of one admission state other labels, so
 /// they read other workers.
-const OTHER_LABELS: &str = "an admission whose bindings of one model state other `match.labels`";
+const OTHER_LABELS: &str = "an admission whose bindings of one model state other `labels`";
 
 /// The third word: the profiles of one side keep two tallies of sends.
 const OTHER_TALLY: &str =
@@ -349,10 +333,7 @@ pub(super) fn check_admissions(
 /// `single`.
 fn named_by_sided_plans_alone(spec: &PolicySpec, name: &str) -> bool {
     let mut plans = spec.bindings.iter().filter_map(|binding| {
-        let names = matches!(
-            &binding.admission,
-            Some(BindingAdmission::Named(named)) if named == name
-        );
+        let names = binding.admission.as_deref() == Some(name);
         names.then(|| binding.plan.unwrap_or_default())
     });
     let sided = |plan| matches!(plan, PlanName::PdPair | PlanName::Epd);
@@ -373,7 +354,7 @@ fn check_admission(
     sizing: Sizing,
     named: bool,
 ) -> Result<(), SpecError> {
-    check_old_words(admission, at, named)?;
+    check_old_words(admission, at)?;
     let load_limits = admission.load_limits.len();
     if load_limits > MAX_ADMISSION_LOAD_LIMITS {
         let written = format!("{load_limits} load limits");
@@ -411,13 +392,9 @@ fn check_admission(
 /// that names the word's new place. It is refused wherever it is written,
 /// at its old default too. The check stands ahead of every check of the
 /// new layout: a document in the old layout is told where its word went,
-/// never that a word of the new layout is unset. An admission that wrote
-/// `enabled: false` and that a binding names (`named`) was off, and is on
-/// once the word is out: it is told what keeps it off
-/// ([`OFF_UNDER_A_NAME`]).
-fn check_old_words(admission: &Admission, at: &At, named: bool) -> Result<(), SpecError> {
+/// never that a word of the new layout is unset.
+fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
     let written = [
-        &admission.enabled,
         &admission.mode,
         &admission.priority,
         &admission.queue_size,
@@ -427,8 +404,6 @@ fn check_old_words(admission: &Admission, at: &At, named: bool) -> Result<(), Sp
     ];
     for ((word, reason), written) in OLD_WORDS.into_iter().zip(written) {
         if let Some(Written(written)) = written {
-            let off = named && word == "enabled" && written == "false";
-            let reason = if off { OFF_UNDER_A_NAME } else { reason };
             return Err(at.bad(word, written, reason));
         }
     }
@@ -827,24 +802,17 @@ fn needs_signal_age(spec: &PolicySpec, written: &str) -> Result<(), SpecError> {
     }
 }
 
-/// A binding's `admission` under `at`, the binding's own path. The block v1
-/// reserved stays off. A name is an admission the document lists, and each
-/// load limit of that admission reads a side of the binding's plan: a load
-/// limit that names no pool reads the one side of `single`.
+/// A binding's `admission` under `at`, the binding's own path. The name is
+/// an admission the document lists, and each load limit of that admission
+/// reads a side of the binding's plan: a load limit that names no pool
+/// reads the one side of `single`.
 pub(super) fn check_binding_admission(
     binding: &BindingSpec,
     admissions: &BTreeMap<String, Admission>,
     at: &At,
 ) -> Result<(), SpecError> {
-    let name = match &binding.admission {
-        Some(BindingAdmission::Named(name)) => name,
-        Some(BindingAdmission::Reserved(block)) if block.enabled => {
-            return Err(SpecError::Reserved {
-                path: at.sub("admission").field("enabled"),
-                reason: RESERVED_ADMISSION_ON,
-            });
-        }
-        Some(BindingAdmission::Reserved(_)) | None => return Ok(()),
+    let Some(name) = &binding.admission else {
+        return Ok(());
     };
     let Some(admission) = admissions.get(name) else {
         let reason = "an admission the document lists under `admissions`";
@@ -869,11 +837,10 @@ pub(super) fn check_binding_admission(
     Ok(())
 }
 
-/// The profile a binding names for `side`: its one profile, or the side's
-/// own under `profiles`.
+/// The profile a binding names for `side`: its one profile for the side
+/// `single`, or the side's own in its map by side.
 pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
-    let one = binding.profile.as_deref().filter(|_| side == "single");
-    one.or_else(|| binding.profiles.get(side).map(String::as_str))
+    binding.profile.as_ref()?.of(side)
 }
 
 /// Whether the profiles `earlier` and `later` name for one side keep one
@@ -897,7 +864,7 @@ pub(super) fn keep_one_tally(
 /// Holds the bindings that take requests of one model to state an
 /// admission's three words alike ([`OfOneModel`]). Those of one plan name
 /// one admission among them: each names it, or names none. The bindings of
-/// one admission state the same `match.labels`, and their profiles of one
+/// one admission state the same `labels`, and their profiles of one
 /// side keep one tally of sends. An admission with no load limit keeps no
 /// order: a binding that names one counts as naming none here.
 ///
@@ -930,11 +897,8 @@ pub(super) fn check_admissions_alike(
     };
     let mut named = Vec::new();
     for (at, binding) in specs.iter().enumerate() {
-        match &binding.admission {
-            Some(BindingAdmission::Named(name)) if keeps_order(name) => {
-                named.push((at, name.as_str()));
-            }
-            _ => {}
+        if let Some(name) = binding.admission.as_ref().filter(|name| keeps_order(name)) {
+            named.push((at, name.as_str()));
         }
     }
     if named.len() < 2 {

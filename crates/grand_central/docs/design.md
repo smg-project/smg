@@ -21,7 +21,7 @@ Every part has one of three marks:
 Section 14 holds a table of the crate's parts, each with its mark and what it is missing.
 Section 15 lists the decisions that are open, each with its options, their cost and one recommendation.
 Section 16 is the order of work.
-Section 17 points to the target design of the policy spec, which is not built.
+Section 17 points to the target design of the policy spec.
 
 Paths without a crate name are under `crates/grand_central/src/`.
 
@@ -200,10 +200,10 @@ Moved to [`design-decisions.md`](design-decisions.md#15-decisions).
 
 Moved to [`design-status.md`](design-status.md#16-the-order-of-work).
 
-## 17. The target design of the policy spec **[planned]**
+## 17. The target design of the policy spec **[partly]**
 
 The next shape of the policy document stands on [`design-target-spec.md`](design-target-spec.md), and [`full-spec.md`](full-spec.md) shows that document whole, in one file.
-None of it is on main.
+Main now uses one `profile` key, holds workers to the binding's `labels` and requires each tenant a binding or canary names to be listed.
 In short:
 
 - One filter, `has-capacity`, asks whether a worker is overloaded, and it reads load limits.

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         in_process::{
             lists::PublishedList,
@@ -49,7 +49,7 @@ fn engine(admitting: bool) -> &'static InProcess {
         });
         let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
         document.admissions.insert("batch".to_owned(), admission);
-        document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+        document.bindings[0].admission = Some("batch".to_owned());
     }
     let catalog = StageRegistry::builtin().stating_priorities();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -85,7 +85,7 @@ fn banded_under(number: u64, mode: &str, queues: Value) -> AppliedSpec {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

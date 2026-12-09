@@ -176,7 +176,22 @@ async fn a_replica_started_on_a_spec_file_answers_its_document() {
 /// them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_starts_on_a_document_that_matches_by_a_tenant_and_a_band() {
-    const BY_CALLER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  named:\n    pick: random\n  raised:\n    pick: random\n  shared:\n    pick: random\nbindings:\n  - match: { tenant: acme }\n    profile: named\n  - match: { priority: { min: 100 } }\n    profile: raised\n  - profile: shared\n";
+    const BY_CALLER: &str = "apiVersion: smg.policy/v1
+profiles:
+  named:
+    pick: random
+  raised:
+    pick: random
+  shared:
+    pick: random
+tenants: { acme: {} }
+bindings:
+  - match: { tenant: acme }
+    profile: named
+  - match: { priority: { min: 100 } }
+    profile: raised
+  - profile: shared
+";
 
     let lease = tempfile::tempdir().expect("a directory");
     let mount = Mount::new(BY_CALLER);

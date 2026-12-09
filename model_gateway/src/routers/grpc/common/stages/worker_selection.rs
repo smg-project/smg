@@ -6366,7 +6366,7 @@ mod tests {
         use std::sync::mpsc;
 
         use smg_grand_central::{
-            document::{DecodePick, PolicySpec},
+            document::{DecodePick, PolicySpec, ProfileNames},
             engine::{Role, WireModes, WorkerId},
             service::{
                 client::KEEPALIVE,
@@ -7725,8 +7725,7 @@ mod tests {
             });
             let judging = serde_json::from_value(judging).expect("an admission");
             spec.admissions.insert("batch".to_owned(), judging);
-            let named = smg_grand_central::document::BindingAdmission::Named("batch".to_owned());
-            spec.bindings[0].admission = Some(named);
+            spec.bindings[0].admission = Some("batch".to_owned());
             let written = serde_json::to_string(&spec).expect("the spec's text");
             (spec, written)
         }
@@ -8015,9 +8014,11 @@ mod tests {
             let mut long = spec.bindings[0].clone();
             let sized = serde_json::json!({ "min": 8 });
             long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-            long.profiles
-                .insert("decode".to_owned(), "long-d".to_owned());
-            let canary = serde_json::json!({ "profiles": { "decode": "next-d" }, "percent": 100 });
+            let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+                panic!("a pair binding names its profiles by side");
+            };
+            sides.insert("decode".to_owned(), "long-d".to_owned());
+            let canary = serde_json::json!({ "profile": { "decode": "next-d" }, "percent": 100 });
             long.canary = Some(serde_json::from_value(canary).expect("a canary"));
             spec.bindings.insert(0, long);
             let written = serde_json::to_string(&spec).expect("the spec's text");
@@ -8101,7 +8102,7 @@ mod tests {
             let mut long = spec.bindings[0].clone();
             let sized = serde_json::json!({ "min": 8 });
             long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-            long.matcher.labels = gold;
+            long.labels = gold;
             spec.bindings.insert(0, long);
             let written = serde_json::to_string(&spec).expect("the spec's text");
             let (controller, _spec) = controller_holding(&written).await;
@@ -13727,7 +13728,7 @@ mod tests {
         let sides = |prefill: &str| {
             let profiles =
                 format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-            format!(r#""plan":"epd","profiles":{profiles}"#)
+            format!(r#""plan":"epd","profile":{profiles}"#)
         };
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
         let document = |first: &str| -> PolicySpec {
@@ -13855,13 +13856,13 @@ mod tests {
 
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
         let document = |by: &str| -> PolicySpec {
-            let canary = format!(r#"{{"profiles":{{"prefill":"next","decode":"after"}},{by}}}"#);
+            let canary = format!(r#"{{"profile":{{"prefill":"next","decode":"after"}},{by}}}"#);
             let text = format!(
                 r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-canary"]}},
                     "profiles":{{"after":{turns},"items":{turns},"later":{turns},
                                  "live":{turns},"next":{turns}}},
                     "bindings":[{{"plan":"epd","canary":{canary},
-                      "profiles":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
+                      "profile":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
             );
             serde_json::from_str(&text).expect("the spec parses")
         };

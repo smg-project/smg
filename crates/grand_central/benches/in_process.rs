@@ -307,7 +307,10 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
+    document::{
+        AppliedSpec, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ShadowSpec,
+        TenantSpec,
+    },
     engine::{
         Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
         PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
@@ -1616,7 +1619,7 @@ fn by_size() -> PolicySpec {
     let plain = serde_json::from_str(plain).expect("a profile");
     document.profiles.insert("plain".to_owned(), plain);
     let mut long = document.bindings[0].clone();
-    long.profile = Some("plain".to_owned());
+    long.profile = Some("plain".into());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1666,6 +1669,9 @@ fn sized(name: &str) -> PolicySpec {
 /// turn's.
 fn by_tenant(name: &str) -> PolicySpec {
     let mut document = preset(name);
+    document
+        .tenants
+        .insert("another".to_owned(), TenantSpec::default());
     let mut asks = document.bindings[0].clone();
     asks.matcher.tenant = Some("another".to_owned());
     document.bindings.insert(0, asks);
@@ -1716,7 +1722,7 @@ fn drawn_beside_a_ring() -> PolicySpec {
     let ring = ring.expect("the preset's profile");
     document.profiles.insert("ring".to_owned(), ring);
     let mut long = document.bindings[0].clone();
-    long.profile = Some("ring".to_owned());
+    long.profile = Some("ring".into());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1735,7 +1741,7 @@ fn drawn_beside_two_rings() -> PolicySpec {
     deep.score = serde_json::from_str(by_depth).expect("a scorer");
     document.profiles.insert("deep".to_owned(), deep);
     let mut longest = document.bindings[0].clone();
-    longest.profile = Some("deep".to_owned());
+    longest.profile = Some("deep".into());
     longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":2000000}"#).ok();
     document.bindings.insert(0, longest);
     document
@@ -1802,8 +1808,10 @@ fn behind_a_size(mut document: PolicySpec) -> PolicySpec {
     let prefill = prefill.expect("the pair's prefill profile");
     document.profiles.insert("long".to_owned(), prefill);
     let mut long = document.bindings[0].clone();
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("the binding names its profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1846,9 +1854,10 @@ fn pair_beside_a_decode_ring() -> PolicySpec {
     document.profiles.insert("ring".to_owned(), ring);
     let mut other = document.bindings[1].clone();
     "another-model".clone_into(&mut other.matcher.model);
-    other
-        .profiles
-        .insert("decode".to_owned(), "ring".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("the binding names its profiles by side");
+    };
+    sides.insert("decode".to_owned(), "ring".to_owned());
     document.bindings.insert(0, other);
     document
 }
@@ -1865,7 +1874,7 @@ fn two_beside_rotation() -> PolicySpec {
     let turns = serde_json::from_str(turns).expect("a profile");
     document.profiles.insert("turns".to_owned(), turns);
     let mut other = document.bindings[0].clone();
-    other.profile = Some("turns".to_owned());
+    other.profile = Some("turns".into());
     "another-model".clone_into(&mut other.matcher.model);
     document.bindings.insert(0, other);
     document
@@ -2923,8 +2932,11 @@ fn main() {
     let mut document = document();
     if run.shadow != Shadowed::No {
         // A copy of the profile the cell's binding names.
-        let live = document.bindings[0].profile.clone();
-        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        let live = document.bindings[0]
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one);
+        let twin = document.profiles[live.expect("a binding of one profile")].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));
         if run.shadow == Shadowed::Other {
@@ -2938,8 +2950,11 @@ fn main() {
     }
     if run.canary != 0 {
         // A copy of the profile the cell's binding names, as its canary.
-        let live = document.bindings[0].profile.clone();
-        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        let live = document.bindings[0]
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one);
+        let twin = document.profiles[live.expect("a binding of one profile")].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
         document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
@@ -2949,7 +2964,11 @@ fn main() {
         // model put ahead of it. Each other model takes a copy of it and of
         // the profile it names, ahead of the cell's.
         let own = document.bindings[usize::from(run.shadow == Shadowed::Other)].clone();
-        let live = own.profile.as_ref().expect("a binding of one profile");
+        let live = own
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one)
+            .expect("a binding of one profile");
         // The profile of the stock spec the run names, its first by name
         // where the spec states more: the other models' in the copy's place.
         let stock = run.other_profile.as_deref().map(preset);
@@ -2962,7 +2981,7 @@ fn main() {
             document.profiles.insert(name.clone(), profile.clone());
             let mut other = own.clone();
             name.clone_into(&mut other.matcher.model);
-            other.profile = Some(name);
+            other.profile = Some(ProfileNames::One(name));
             other
         });
         let others: Vec<_> = others.collect();

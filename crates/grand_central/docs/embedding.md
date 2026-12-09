@@ -663,7 +663,7 @@ The lists below take the rows in that order.
 
 - An otherwise valid frame with raw prompt text receives `Busy`.
 
-- The built-in binding matcher reads model and phase.
+- The engine checks the model against the binding's `match` and the phase against its plan.
 
 **Hashes and headers.**
 

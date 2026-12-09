@@ -114,10 +114,6 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     for (later, field) in [
         (r#"{"match":{"model":"m"},"profile":"apart"}"#, "profile"),
         (r#"{"match":{"model":"m"},"profile":"unruled"}"#, "profile"),
-        (
-            r#"{"match":{"model":"m"},"profiles":{"single":"apart"}}"#,
-            "profiles.single",
-        ),
         (r#"{"match":{"model":"*"},"profile":"apart"}"#, "profile"),
         (
             r#"{"match":{"model":"m","prompt_tokens":{"min":9}},"profile":"apart"}"#,
@@ -141,24 +137,19 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         let taken = then(&format!("{between},{later}"));
         assert_eq!(taken, Ok(()), "{between},{later}");
     }
-    // One that covers another phase, or names not every model of either,
-    // leaves requests that reach both: the later one is refused.
-    for between in [
-        r#"{"match":{"model":"m","phase":["encode"]},"profile":"first"}"#,
-        r#"{"match":{"model":"m-*"},"profile":"first"}"#,
-    ] {
-        let shared = then(&format!("{between},{of_any}"));
-        assert_eq!(shared, refused(2, "profile"), "{between}");
-    }
+    // A pattern that leaves shared models open still reaches the later binding.
+    let between = r#"{"match":{"model":"m-*"},"profile":"first"}"#;
+    let shared = then(&format!("{between},{of_any}"));
+    assert_eq!(shared, refused(2, "profile"), "{between}");
     // The refusal stands ahead of what a model's pair bindings are held
     // to: a document that states both faults is refused as not in this
     // build, and one that states the pairs' alone as not alike. The pairs'
     // fault is two overload blocks: their decode profiles may differ.
     let pairs = concat!(
         r#"{"match":{"model":"p","prompt_tokens":{"min":9}},"plan":"pd-pair","#,
-        r#""profiles":{"prefill":"second","decode":"third"}},"#,
+        r#""profile":{"prefill":"second","decode":"third"}},"#,
         r#"{"match":{"model":"p"},"plan":"pd-pair","#,
-        r#""profiles":{"prefill":"second","decode":"first"},"#,
+        r#""profile":{"prefill":"second","decode":"first"},"#,
         r#""overload":{"shed_when_all_vetoed":true}}"#
     );
     assert_eq!(then(&format!("{of_m},{pairs}")), refused(1, "profile"));
@@ -174,11 +165,6 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     ] {
         assert_eq!(then(later), Ok(()), "{later}");
     }
-    // Phases that share none.
-    let phased =
-        r#"{"match":{"model":"m","phase":["single"],"prompt_tokens":{"min":1}},"profile":"held"}"#;
-    let encode = r#"{"match":{"model":"m","phase":["encode"]},"profile":"apart"}"#;
-    assert_eq!(with(&format!("{phased},{encode}")), Ok(()));
     // The earlier binding asks nothing: no request of its model reaches
     // the later one.
     let unasked = concat!(
@@ -188,7 +174,7 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     assert_eq!(with(unasked), Ok(()));
     // A document that states no request field holds as many as it writes.
     let plain = concat!(
-        r#"{"match":{"model":"m","phase":["single"]},"profile":"held"},"#,
+        r#"{"match":{"model":"m"},"profile":"held"},"#,
         r#"{"match":{"model":"m"},"profile":"apart"}"#
     );
     assert_eq!(with(plain), Ok(()));

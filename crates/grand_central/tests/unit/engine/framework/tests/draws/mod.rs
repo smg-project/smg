@@ -1334,42 +1334,6 @@ fn a_draws_trace_names_its_best_rows_as_a_passes_trace_does() {
     );
 }
 
-/// A decode decision of a model that also pairs is decided by its own
-/// profile, and the rows a host names for it are capped by that
-/// profile's sample ([`Engine::sample_for`]). A decode worker's needs
-/// carry the pair's decode side too ([`Engine::needs_for`]), whose
-/// sample is the larger here: a list capped by them stands past the
-/// cap.
-#[test]
-fn a_decode_decision_of_a_model_that_also_pairs_is_capped_by_its_own_profile() {
-    let alone = Binding {
-        model: "mixed".into(),
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let pair = Binding {
-        model: "mixed".into(),
-        profile: 1,
-        decode_profile: Some(1),
-        ..pair_binding()
-    };
-    let engine = sampled_under(vec![alone, pair]);
-    assert_eq!(engine.needs_for("mixed", Phase::Decode).sample, 16);
-    assert_eq!(engine.sample_for("mixed", Phase::Decode), 4);
-    assert_eq!(engine.sample_for("nobody", Phase::Decode), 0);
-    let holders: Vec<crate::engine::AffinityHolder> = (0..4).map(|row| holding(row, 12)).collect();
-    let facts = RequestFacts {
-        model: "mixed",
-        phase: Phase::Decode,
-        ..naming(1, &holders)
-    };
-    let got = drawn(&engine, &facts, &pool_of(64, |_| false));
-    assert!(
-        got.trace().drew_first(),
-        "capped by its own profile, it draws"
-    );
-}
-
 /// The engine asks a draw of a pool of [`DRAW_FROM`] rows or more,
 /// whatever the sample: under a sample of four a pool of nine to
 /// fifteen rows, more than twice the sample, is still read whole.

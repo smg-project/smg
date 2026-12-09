@@ -796,12 +796,13 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.
    The binding of each single place states no sessions rule and names no shadow, no canary, no label and no admission that is on.
    No single decision of the document reads who holds a prompt: under a binding that says `override: allowed`, that counts every profile.
-   The call states what a match reads of a plain request with no request built: its model, its phase, its tenant, its priority band and its prompt's size.
+   The call states the model, phase, tenant, priority band and prompt size without building the request.
    The binding those facts find names the profile that draws the place.
    Where the draw is not asked, the decision runs whole over the same facts, under the same binding.
    A request no binding takes is built and declined as before.
 4. **The binding.**
-   The first binding in document order that takes the request gives the plan and the profile: its model pattern and phase match, and every fact of the request that its `match` states holds.
+   A request passes over bindings whose plans have no profile for its phase.
+   The first remaining binding whose `match` fields all hold gives the plan and the profile.
    No match is a refusal, `PolicyDeclined`, naming `binding`.
 
 5. **Short answers for a routing key.**

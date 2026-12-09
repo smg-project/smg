@@ -318,7 +318,8 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
             "quiet": { "pick": "random" }
           },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": { "sticky_header": "x-session-id", "ttl_s": 600 } },
             { "match": { "model": "*" }, "profile": "quiet" }
           ]

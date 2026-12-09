@@ -187,7 +187,7 @@ A limit is one entry of an admission's `rate_limits` list.
   A binding with [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) names another admission, and two admissions are two budgets.
 
 - **An admission with no load limit keeps no order.**
-  A binding that names it does not count for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
+  A binding that names it does not count for the hold's rule of one admission, and its bindings may differ in `labels` and in their tallies of sends.
   Two may stand over one model, and one budget may span different workers.
 
 The validator refuses these, each by its path:

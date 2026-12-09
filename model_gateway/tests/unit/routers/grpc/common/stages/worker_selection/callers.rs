@@ -322,7 +322,7 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let limits = serde_json::json!([
         { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }

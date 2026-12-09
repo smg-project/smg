@@ -10,7 +10,7 @@ use std::{
 
 use prost::Message as _;
 use smg_grand_central::{
-    document::{BindingSpec, PolicySpec, SpecError},
+    document::{BindingSpec, PolicySpec, ProfileNames, SpecError},
     engine::{Role, WireModes},
     policies::{bucket, power_of_two::PowerOfTwoMetric},
     service::{
@@ -199,7 +199,7 @@ fn by_model() -> Result<PolicySpec, SpecError> {
         // ahead of the one that matches every model.
         let mut binding = BindingSpec::default();
         COUNTED.clone_into(&mut binding.matcher.model);
-        binding.profile = Some(name.clone());
+        binding.profile = Some(ProfileNames::One(name.clone()));
         document.bindings.insert(0, binding);
         document.profiles.insert(name, profile);
     }

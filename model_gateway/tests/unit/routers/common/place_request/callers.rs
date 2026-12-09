@@ -119,7 +119,9 @@ fn numbered(
     );
     let mut document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     document.generation = generation;
-    if !by_callers {
+    if by_callers {
+        document.tenants.entry(OWN_TENANT.to_owned()).or_default();
+    } else {
         document.bindings = document.bindings.split_off(2);
     }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
@@ -178,7 +180,12 @@ fn reading(matcher: &str, highest: Class) -> Callers {
 /// What [`Callers`] reads off the spec that `text` writes, with every
 /// tenant's highest class at `highest`.
 fn read_off(text: &str, highest: Class) -> Callers {
-    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let mut document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    for binding in &document.bindings {
+        if let Some(tenant) = &binding.matcher.tenant {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
+    }
     let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
     let callers = Callers::default();
     callers.read_spec(&spec);

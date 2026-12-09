@@ -2,7 +2,7 @@
 //! side of the pair it covers (`sessions.sides`).
 
 use super::*;
-use crate::tracking::KeyRead;
+use crate::{document::spec::ProfileNames, tracking::KeyRead};
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
@@ -83,8 +83,10 @@ fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_take
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("decode".to_owned(), "ruled".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "ruled".to_owned());
     document.bindings.insert(0, long);
     let engine = hosted(engine_of(&document));
     let three = Three::of([3, 3, 2], |_, _| false);

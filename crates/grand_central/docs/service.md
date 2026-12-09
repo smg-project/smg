@@ -809,7 +809,6 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
-  It refuses an audit whose shadow it would load and never run, as it refuses such a spec below.
 
 - One reader takes the pushes.
   If it ends, the gateway logs one error and runs the spec in force until it starts again.
@@ -824,13 +823,10 @@ The `client` feature turns on `follower` and `controller` together.
   A push of another size lets go of every such tree, token and string, and each model starts from an empty tree.
   A spec of the size in force moves nothing.
 
-- A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, would be loaded and never run.
-  The gateway refuses that push in the words its start refuses such a spec by.
-
 - Behind a refused push the gateway's own engine keeps the spec it ran, and the service decides under the new one, until it pushes a spec the gateway takes.
   The service logs the refusal, and its spec read call lists it.
 
-- A pushed spec with a binding that lists labels (`match.labels`) is taken: the gateway holds labels.
+- The gateway accepts `labels` on a binding in a pushed spec.
 
 - Under such a spec the service holds a request the gateway asks it for to the labels.
   The gateway's own engine holds one it decides itself.
@@ -1001,7 +997,7 @@ The call takes no principal.
 - A `pd-pair` or an `epd` binding's canary decides a pair there too, at the pair's first frame: under `epd`, the encode request's.
   The lease keeps whether the canary took the pair, and the decode call that names the lease follows it, whatever that call's frame states.
 
-- An `epd` canary's profile for the encode side (`canary.profiles.encode`) places each item of a request the canary takes there too.
+- An `epd` canary's profile for the encode side (`canary.profile.encode`) places each item of a request the canary takes there too.
   One frame's answer names the pair and each item's encoder, and the canary takes both or neither.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.

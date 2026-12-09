@@ -14,8 +14,7 @@ use smg_worker::{
 
 use crate::{
     document::spec::{
-        Admission, AdmissionMode, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override,
-        PolicySpec,
+        Admission, AdmissionMode, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec,
     },
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
@@ -78,7 +77,7 @@ fn holding(
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -128,7 +127,7 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 

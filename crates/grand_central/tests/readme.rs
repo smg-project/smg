@@ -33,8 +33,8 @@
 //!   stock catalog refuses it at the admission's name;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
-//!   the validator's words: the guarantees page shows two, the policy
-//!   spec's page four and the page of rate limits by tenant one;
+//!   the validator's words. The guarantees page shows two and the policy
+//!   spec's page shows four.
 //! - the three stage tables of the stages' page and of the page of
 //!   reference tables, each between its `begin` and `end` marks, name the
 //!   catalog's filters, scorers and pickers: every name, no other, in the
@@ -281,10 +281,8 @@ const REFERENCE_COMMANDS: usize = 1;
 /// client.
 const SERVICE_COMMANDS: usize = 5;
 
-/// The documents the pages show refused: two stand on the guarantees page,
-/// four on the policy spec's page and one on the page of rate limits by
-/// tenant, an admission of the old layout that wrote `enabled: false`.
-const REFUSALS: usize = 7;
+/// The guarantees page shows two refused documents and the policy spec's page shows four.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that

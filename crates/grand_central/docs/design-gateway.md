@@ -736,10 +736,8 @@ The shed word reaches no request today.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
-That table says the gateway asks a single request at the `single` phase alone.
-So the check refuses a shadow profile on a single request's binding whose match leaves the `single` phase out: the gateway would load it and never run it.
-A push of such a document is refused in a start's words.
-The gateway's own engine keeps the document it ran, and the controller decides under the new one, until it pushes a document the gateway takes.
+If the gateway refuses a push, its engine keeps the document it ran.
+The controller decides under the new one until it pushes a document the gateway takes.
 The controller logs the refusal, and its spec read call, `GetPolicySpec`, lists it ([what each call does](service.md#what-each-call-does)).
 
 Three things a label's document cannot do are met behind a push's apply.

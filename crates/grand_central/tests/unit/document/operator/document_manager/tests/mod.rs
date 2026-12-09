@@ -820,7 +820,9 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let store = Arc::new(MemoryStore::new());
     let on_file = Arc::new(stages);
     let generations = DocumentManager::new(store, on_file, Vec::new());
-    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      tenants: [acme]\n";
+    let canary: &[u8] = b"apiVersion: smg.policy/v1\ntenants: {acme: {}}\nprofiles:\n  \
+        p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  \
+        - profile: p\n    canary:\n      profile: q\n      tenants: [acme]\n";
     let refused = generations
         .dry_run("", canary, Format::Yaml)
         .expect("no guard")

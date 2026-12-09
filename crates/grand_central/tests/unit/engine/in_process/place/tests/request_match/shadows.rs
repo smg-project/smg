@@ -152,11 +152,13 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_by_its_own_word() {
         document.profiles.insert(name.to_owned(), plain);
     }
     let aware = document.bindings[0].clone();
-    let held = aware.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = aware.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(aware);
-    document.bindings[1].profile = Some("plain".to_owned());
+    document.bindings[1].profile = Some("plain".into());
     for binding in &mut document.bindings {
         binding.shadow = Some(ShadowSpec::Profile("twin".to_owned()));
     }
@@ -338,7 +340,9 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_from_its_profiles_ow
     document.generation = 1;
     let mut document = keyed_by_block(document);
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut indexed = document.profiles[&held].clone();
     for stage in &mut indexed.score {
         if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
@@ -351,7 +355,7 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_from_its_profiles_ow
     document.profiles.insert("plain".to_owned(), plain);
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
-    document.bindings[0].profile = Some("indexed".to_owned());
+    document.bindings[0].profile = Some("indexed".into());
     document.bindings.push(rest);
     document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();

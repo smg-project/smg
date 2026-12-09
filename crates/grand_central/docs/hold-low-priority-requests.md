@@ -76,10 +76,8 @@ An admission that no binding names is off: it checks and counts nothing.
 This spec writes only the words that it needs: [Load limits](#load-limits) lists a load limit's other words, and [Admissions](policy-spec.md#admissions) shows the block with every word.
 
 A spec from an earlier release may write words that left this block: it is refused at the first of them, one word at a time.
-[The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
+[The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) says where each went.
 An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: { max: -1 }`, as the queue above does.
-An admission was on then only where it wrote `enabled: true`, and is on now wherever a binding names it.
-To keep one off, take its name out of each binding: a spec that left `enabled` out meets no refusal for it.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
@@ -488,7 +486,7 @@ Some rules of a load limit:
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is in no sum, and an overloaded worker still counts.
 - A load limit that reads a `load.` name counts a worker only under a fresh report, and one that reads a signal only under a fresh value of that signal.
 - A load limit that reads `sent.` terms alone counts every such worker, with or without a report.
-- Where the admission's bindings list worker labels in `match.labels`, a load limit counts only the workers of its side that carry them.
+- Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its side that carry them.
 - A load limit that counts no worker has no room: this happens under stale reports, and where no worker can be picked.
 - The exception: where no worker is registered for the load limit to count, healthy or not, no request is held.
   Each is answered at once, as any request that no worker can take: 503 `no_available_workers`, or on some routes 404 `model_not_found` where the model has no worker at all.
@@ -541,7 +539,7 @@ admissions:
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
     admission: low_band
 ```
 

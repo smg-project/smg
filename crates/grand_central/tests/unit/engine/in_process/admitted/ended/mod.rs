@@ -21,9 +21,7 @@ use super::{
     request, side, stock,
 };
 use crate::{
-    document::spec::{
-        Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec, ScoreSpec, ScoreStage,
-    },
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec, ScoreSpec, ScoreStage},
     engine::{
         decision::Target,
         in_process::{
@@ -161,7 +159,7 @@ fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

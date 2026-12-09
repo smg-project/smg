@@ -15,7 +15,7 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::{Bounds, Override},
+    document::spec::{Bounds, Override, ProfileNames},
     engine::in_process::document::SingleFirst,
 };
 
@@ -47,7 +47,7 @@ fn cold_prompts_document(generation: u64, estimates: bool) -> PolicySpec {
             min: Some(512),
             max: None,
         });
-        cold.matcher.labels = vec!["tier=gold".to_owned()];
+        cold.labels = vec!["tier=gold".to_owned()];
         document.bindings.insert(0, cold);
     }
     document
@@ -196,7 +196,7 @@ fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
             min: Some(512),
             max: None,
         });
-        cold.matcher.labels = vec!["tier=gold".to_owned()];
+        cold.labels = vec!["tier=gold".to_owned()];
         document.bindings.insert(0, cold);
         let catalog = StageRegistry::builtin()
             .asking_by_placing_calls()
@@ -370,8 +370,10 @@ fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
         min: Some(512),
         max: None,
     });
-    cold.profiles
-        .insert("decode".to_owned(), "decode-cold".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "decode-cold".to_owned());
     document.bindings.insert(0, cold);
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

@@ -628,17 +628,18 @@ const GOLD: &str = "auth:gold";
 /// `tier=talk`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_the_request() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier"],
                     "labels":["tier=gold","tier=talk","tier=rest"]}},
+            "tenants":{{"{GOLD}":{{}}}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","tenant":"{GOLD}","labels":["tier=gold"]}},{sides}}},
-                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}},
-                           "labels":["tier=talk"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","tenant":"{GOLD}"}},"labels":["tier=gold"],{sides}}},
+                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
+                  "labels":["tier=talk"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -784,16 +785,16 @@ where
 /// `tier=long`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_band_and_size() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","priority":{{"min":1}},"labels":["tier=high"]}},{sides}}},
-                {{"match":{{"model":"*","prompt_tokens":{{"min":256}},
-                           "labels":["tier=long"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","priority":{{"min":1}}}},"labels":["tier=high"],{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":256}}}},
+                  "labels":["tier=long"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -966,7 +967,11 @@ const CANARIED: &str = "auth:canaried";
 /// canary by `tenants` too, which takes the pairs of [`CANARIED`].
 fn shadowed_by_side(canaried: bool) -> PolicySpec {
     let canary = canaried.then(|| json!({ "tenants": [CANARIED] }));
-    serde_json::from_value(shadowed_pair(false, canary)).expect("a policy spec")
+    let mut spec = shadowed_pair(false, canary);
+    if canaried {
+        spec["tenants"][CANARIED] = json!({});
+    }
+    serde_json::from_value(spec).expect("a policy spec")
 }
 
 /// A gateway of the pair mode under a controller that holds `document`,

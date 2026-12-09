@@ -43,7 +43,7 @@ pub(crate) fn encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
           ]
         }}"#
     );
@@ -477,7 +477,7 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "profile": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
               "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
           ]
         }"#;

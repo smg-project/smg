@@ -145,7 +145,7 @@ fn beside(preset: &str, other: &str) -> PolicySpec {
     let profile = lent.profiles.into_values().next().expect("its profile");
     document.profiles.insert("beside".to_owned(), profile);
     let mut binding = document.bindings[0].clone();
-    binding.profile = Some("beside".to_owned());
+    binding.profile = Some("beside".into());
     "another-model".clone_into(&mut binding.matcher.model);
     document.bindings.insert(0, binding);
     document

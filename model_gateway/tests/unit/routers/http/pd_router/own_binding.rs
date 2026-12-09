@@ -51,7 +51,7 @@ pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
 /// by the header `x-talk`, and every other pair by `x-chat`. Each binding
 /// decodes by the hash ring over its key, and takes its prefills in turn.
 pub(super) fn keyed_by_binding() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"ring"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier","x-talk","x-chat"]}},
@@ -185,7 +185,7 @@ async fn estimating_router(named: bool) -> (PDRouter, Said, Arc<KvIndex>, [Strin
         stages.scorer(word, says).expect("a free name");
     }
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"second"}}"#)
     };
     let takes_a_name = if named {
         r#","override":"allowed""#

@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, RoutingKeySpec,
-    SpecError, ViewSpec, API_VERSION,
+    BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, ProfileNames,
+    RoutingKeySpec, SpecError, ViewSpec, API_VERSION,
 };
 use crate::policies;
 
@@ -52,8 +52,8 @@ fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
 }
 
 impl PolicySpec {
-    /// A spec of one preset profile bound to every model and phase under the
-    /// `single` plan.
+    /// A spec of one preset profile bound to every model under the `single`
+    /// plan.
     pub fn preset(name: &str) -> Result<Self, SpecError> {
         let profile = match name {
             "random" => policies::random::profile(),
@@ -93,7 +93,7 @@ impl PolicySpec {
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
-                profile: Some(name.to_string()),
+                profile: Some(ProfileNames::One(name.to_string())),
                 routing_key: preset_routing_key(name),
                 sessions,
                 ..BindingSpec::default()
@@ -118,12 +118,12 @@ impl PolicySpec {
         spec.profiles.clear();
         spec.profiles.insert("prefill".into(), prefill_profile);
         spec.profiles.insert("decode".into(), decode_profile);
-        let mut profiles = BTreeMap::new();
-        profiles.insert("prefill".to_string(), "prefill".to_string());
-        profiles.insert("decode".to_string(), "decode".to_string());
+        let mut sides = BTreeMap::new();
+        sides.insert("prefill".to_string(), "prefill".to_string());
+        sides.insert("decode".to_string(), "decode".to_string());
         spec.bindings = vec![BindingSpec {
             plan: Some(PlanName::PdPair),
-            profiles,
+            profile: Some(ProfileNames::Sides(sides)),
             // One request, one key: the sides' session sources are the one
             // header, and the hash ring's side adds its client sources.
             routing_key: [prefill, decode]
@@ -147,9 +147,9 @@ impl PolicySpec {
         spec.profiles.insert("encode".into(), encode_profile);
         let binding = spec.bindings.first_mut().ok_or(SpecError::Empty)?;
         binding.plan = Some(PlanName::Epd);
-        binding
-            .profiles
-            .insert("encode".to_string(), "encode".to_string());
+        if let Some(ProfileNames::Sides(sides)) = &mut binding.profile {
+            sides.insert("encode".to_string(), "encode".to_string());
+        }
         Ok(spec)
     }
 }

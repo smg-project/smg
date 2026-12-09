@@ -63,26 +63,6 @@ bindings:
     profile: rest
 "#;
 
-/// A spec with that hash ring that a start refuses behind the spec's own
-/// check: the first binding's shadow would load and never run.
-const WARNED_AND_REFUSED: &str = r#"apiVersion: smg.policy/v1
-generation: 1
-profiles:
-  ring:
-    filter: [healthy]
-    score: [consistent-hash]
-    pick: best
-  rest:
-    filter: [healthy]
-    pick: round-robin
-bindings:
-  - match: { model: "*", phase: [prefill] }
-    profile: ring
-    shadow: rest
-  - match: { model: "*" }
-    profile: rest
-"#;
-
 /// The binary's whole answer to `args`.
 fn run(args: &[&str]) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_smg")).args(args).output()
@@ -194,7 +174,6 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
 /// at the view's default depth, and of a hash ring that no request can key.
 /// The check starts no engine, and says the same two warnings behind its
 /// pass, each one `WARNING:` row. A start of the same line logs each once.
-/// A spec with that ring that the start refuses says its refusal alone.
 #[test]
 fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     const OF_DEPTH: &str = "a binding's match or an admission's load limit reads a request's \
@@ -241,17 +220,6 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
         let times = logged.lines().filter(|row| row.contains(words)).count();
         assert_eq!(times, 1, "{words}: {logged}");
     }
-
-    let refused = file_of(WARNED_AND_REFUSED).expect("a spec file");
-    let refused = refused.path().to_str().expect("a UTF-8 path");
-    let mut check = line(refused, &["--host", "127.0.0.1", "--port", &port]);
-    check.push("--check-policy-spec");
-    let checked = run(&check).expect("the binary runs");
-    let said = text(&checked.stderr);
-    assert_eq!(checked.status.code(), Some(1), "{said}");
-    assert_eq!(text(&checked.stdout), "");
-    assert!(is_the_starts_refusal(&said), "{said}");
-    assert!(said.contains("shadow"), "the shadow's refusal: {said}");
 }
 
 #[test]

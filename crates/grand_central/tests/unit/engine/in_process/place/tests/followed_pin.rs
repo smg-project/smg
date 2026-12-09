@@ -430,7 +430,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let filters = ["healthy", "not-overloaded", "not-tried"];
     document["profiles"]["gold"] = serde_json::json!({"filter": filters, "pick": "round-robin"});
     let gold = serde_json::json!({
-        "match": {"model": "gold-*", "labels": ["tier=gold"]},
+        "match": {"model": "gold-*"}, "labels": ["tier=gold"],
         "profile": "gold",
     });
     let bindings = document["bindings"].as_array_mut();

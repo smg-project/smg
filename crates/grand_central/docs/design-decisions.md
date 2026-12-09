@@ -153,7 +153,6 @@ The costs of (b):
 - The document comes by the controller's push.
   The controller sends it on the session, and the gateway puts each push it takes in force on its own engine.
   A pushed block size moves the page of the trees the gateway lends that engine.
-  A push with a shadow outside the `single` phase is refused as a start refuses it (section 11).
 
 - Gateways and controller must be built with the same stages.
 
@@ -258,7 +257,7 @@ Under `enforce` it runs in a host that says it holds requests: such a host that 
 The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
 On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
 
-A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
+A `pd-pair` binding names its canary's profiles by side (`canary.profile`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
 An encode request's pair is decided by the pair's own decision.
 Each item's encoder is decided by the profile the canary names for the encode side, for a request the canary takes, and by the binding's own encode profile for every other and under a canary that names none.

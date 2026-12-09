@@ -115,7 +115,7 @@ fn pair(signals: &str, prefill: &str, decode: &str) -> String {
             "signals":{{{signals}}},
             "profiles":{{"prefill":{prefill},"decode":{decode}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                          "profiles":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
+                          "profile":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
     )
 }
 

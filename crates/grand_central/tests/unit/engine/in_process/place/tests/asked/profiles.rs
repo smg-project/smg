@@ -8,7 +8,7 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::{Bounds, Override},
+    document::spec::{Bounds, Override, ProfileNames},
     service::protocol::frame_ranges::MAX_NAMED_PROFILE,
 };
 
@@ -146,7 +146,7 @@ fn later_pair(number: u64, allowed: bool) -> PolicySpec {
             }},
             "bindings": [{{
                 "plan": "pd-pair",
-                "profiles": {{ "prefill": "first", "decode": "first" }}{word}
+                "profile": {{ "prefill": "first", "decode": "first" }}{word}
             }}]
         }}"#
     );
@@ -226,7 +226,7 @@ fn rings_allowed(own: &str) -> PolicySpec {
         document.profiles.extend(other.profiles);
     }
     let binding = &mut document.bindings[0];
-    binding.profile = Some(own.to_owned());
+    binding.profile = Some(own.into());
     binding.profile_override = Override::Allowed;
     document
 }
@@ -305,7 +305,7 @@ async fn the_frame_of_a_request_that_names_its_profile_states_the_deciding_docum
 fn two_rings_allowed(long: &str, short: &str) -> PolicySpec {
     let mut document = rings_allowed(short);
     let mut first = document.bindings[0].clone();
-    first.profile = Some(long.to_owned());
+    first.profile = Some(long.into());
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(32),
         max: None,
@@ -402,7 +402,7 @@ fn named_by_size(own: &str) -> InProcess {
         document.profiles.insert(name.to_owned(), profile);
     }
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
-    document.bindings[0].profiles = sides.into();
+    document.bindings[0].profile = Some(ProfileNames::Sides(sides.into()));
     let mut rest = document.bindings[0].clone();
     let key = rest.routing_key.as_mut().expect("the ring's key");
     key.sources.retain(|source| !source.target);

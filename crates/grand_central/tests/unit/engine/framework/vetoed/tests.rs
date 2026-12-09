@@ -175,7 +175,6 @@ fn pairs_side_shed(
         vec![prefill_side, decode_side],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -318,7 +317,6 @@ fn pair_engine_shadowed(
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -411,7 +409,6 @@ fn counted_among(
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -591,7 +588,6 @@ fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -809,7 +805,6 @@ fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

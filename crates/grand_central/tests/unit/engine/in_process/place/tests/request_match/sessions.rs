@@ -210,6 +210,7 @@ fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-talk"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "tenants":{"acme":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"turns",
            "sessions":{"sticky_header":"x-talk"}},
@@ -369,7 +370,7 @@ fn a_labelled_bindings_session_is_pinned_among_the_workers_that_carry_its_labels
         "view":{"headers":["x-talk"],"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"turns","sessions":{"sticky_header":"x-talk"}},
           {"match":{"model":"*"},"profile":"turns","sessions":{"sticky_header":"x-talk"}}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");

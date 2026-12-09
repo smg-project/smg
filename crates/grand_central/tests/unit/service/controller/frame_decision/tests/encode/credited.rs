@@ -41,7 +41,7 @@ fn crediting_encode_plan() -> AppliedSpec {
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
           ]
         }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");

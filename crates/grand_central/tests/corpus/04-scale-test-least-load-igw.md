@@ -31,9 +31,9 @@ profiles:
     score: [least-load]
     pick: best
 bindings:
-  - match: { model: "*", phase: [encode, prefill, decode] }
+  - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
   - match: { model: "*" }
     profile: least_load
 ```

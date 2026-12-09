@@ -19,9 +19,9 @@ use super::super::{
     InProcess,
 };
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec, ShadowSpec, PRESETS},
+    document::spec::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        decision::{Decision, ShadowKind, ShedReason, Target},
+        decision::{Decision, ShedReason, Target},
         decision_engine::{DecideOutcome, Decides, DecisionRefused, Request, RequestMaker},
         demands::{DemandFacts, Demands},
         framework::pair_classes::PartnerClasses,
@@ -242,9 +242,9 @@ fn a_phase_its_plan_pairs_no_side_of_stands_alone_at_both_entries() {
 /// decode to pair with and is decided over no worker, and a decode sent
 /// on its own is refused, as the classic router asks no decode alone.
 /// A single and an encode request are sides of no pair under this
-/// plan: over one list each stands alone, and the binding, which names
-/// no profile for it, declines it. Over no list each is decided over no
-/// worker, and an encode request that hands two is refused.
+/// plan. Over one list each passes over the binding and is declined. Over
+/// no list each is decided over no worker, and an encode request that
+/// hands two is refused.
 ///
 /// Under the `epd` plan every phase but the single is a side. Over one
 /// list and over none, an encode request is refused as a decode is, a
@@ -298,41 +298,6 @@ fn both_entries_answer_every_phase_over_every_shape_of_lists_alike() {
         let answers = both(&engine, &asks, now);
         assert_eq!(answers, (declined.clone(), declined.clone()), "{phase:?}");
     }
-}
-
-/// The decode phase's own lookup says whether a decode stands alone. A
-/// binding of one profile listed ahead of the pair's for the decode
-/// phase decides a decode asked alone over one list, at both entries.
-/// The prefill lookup still resolves to the pair: a prefill over one
-/// list is its pair's first side, over no worker, and over the pair's
-/// two lists the pair is decided. The classic router has no such
-/// request: it asks no decode alone.
-#[test]
-fn a_binding_of_one_profile_ahead_of_the_pairs_decides_a_decode_alone() {
-    let mut document =
-        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
-    let mut ahead = document.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.plan = None;
-    ahead.profiles.clear();
-    ahead.profile = Some("decode".into());
-    document.bindings.insert(0, ahead);
-    let (leasing, bare) = (Paired::under(&document), Paired::under(&document));
-    let none = Answer::Shed(ShedReason::NoEndpoints, "none");
-    let now = Instant::now();
-    let ask = |phase, lists| alike(&bare, &leasing, phase, lists, now);
-    let alone = ask(Phase::Decode, 1);
-    assert!(
-        matches!(&alone, Answer::Picked(targets) if targets.iter().all(|at| at.1.is_none())),
-        "one worker of the one list: {alone:?}"
-    );
-    assert_eq!(ask(Phase::Decode, 0), none, "no list, no worker");
-    assert_eq!(ask(Phase::Prefill, 1), none, "its pair's first side");
-    let pair = ask(Phase::Prefill, 2);
-    assert!(
-        matches!(&pair, Answer::Picked(targets) if targets.iter().all(|at| at.1.is_some())),
-        "the pair, under the pair binding: {pair:?}"
-    );
 }
 
 /// A prefill that stands alone is held to the input alone: its
@@ -392,76 +357,4 @@ fn a_prefill_that_stands_alone_is_held_to_the_input_alone() {
             );
         }
     }
-}
-
-/// A binding matches by phase, and a request that stands alone runs the
-/// shadow of ITS binding. Here the binding of the prefill phase names a
-/// shadow and the binding behind it names none: a prefill's shadow
-/// decides and is counted under the first binding, before a single
-/// request of the same list and after it, and a single's runs none.
-#[test]
-fn a_request_that_stands_alone_runs_the_shadow_of_its_own_phases_binding() {
-    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-    let twin = document
-        .profiles
-        .values()
-        .next()
-        .expect("a profile")
-        .clone();
-    document.profiles.insert("twin".into(), twin);
-    let mut rest = document.bindings[0].clone();
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
-    document.bindings[0].matcher.phase = vec![Phase::Prefill];
-    rest.matcher.phase = Vec::new();
-    document.bindings.push(rest);
-    let engine = engine_of(&document);
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    // A shadow that decided is counted under one of three kinds, and
-    // one that was skipped under the fourth.
-    let kinds = |binding: u32| engine.shadow_kinds(binding);
-    let counted = |binding: u32| -> u64 {
-        let [agreed, target, outcome, _] = kinds(binding);
-        agreed + target + outcome
-    };
-    let skipped = || [0, 1].map(|binding| kinds(binding)[ShadowKind::Skipped.index()]);
-    let now = Instant::now();
-    let ask = |phase: Phase, seed: u64| {
-        let asks = Asks::of(stating(phase, seed), Some(&members));
-        let decided = engine.decide_under(GatewayId::LOCAL, &asks, now);
-        assert!(decided.is_ok(), "{phase:?}: {decided:?}");
-    };
-    ask(Phase::Prefill, 1);
-    assert_eq!((counted(0), counted(1)), (1, 0), "the prefill's binding");
-    ask(Phase::Single, 2);
-    assert_eq!((counted(0), counted(1)), (1, 0), "a single names no shadow");
-    ask(Phase::Prefill, 3);
-    assert_eq!((counted(0), counted(1)), (2, 0), "behind a single too");
-    // On a second list a single comes first, and takes its whole
-    // decision: a plain one is placed by one pick ahead of its making
-    // and asks the list no word. The list then keeps a single's word,
-    // and a prefill behind it still runs its own binding's shadow.
-    let whole = |phase: Phase, seed: u64, members: &PublishedList| {
-        let lists = WorkerLists::Single(members.lent());
-        let hands = Hands::of(stating(phase, seed), lists);
-        let decided = engine.decide_under(GatewayId::LOCAL, &hands, now);
-        assert!(decided.is_ok(), "{phase:?}: {decided:?}");
-    };
-    let second = PublishedList::new(pool(4));
-    whole(Phase::Single, 5, &second);
-    assert_eq!((counted(0), counted(1)), (2, 0), "a single first");
-    whole(Phase::Prefill, 6, &second);
-    assert_eq!((counted(0), counted(1)), (3, 0), "a prefill behind it");
-    // The entry that issues no lease answers the same binding's word,
-    // of a shadow that decided, and counts none.
-    let word = |phase: Phase| {
-        let asks = Asks::of(stating(phase, 4), Some(&members));
-        let decided = engine.decide_without_lease(&asks, now);
-        let said = decided.expect("a decision").1?;
-        Some((said.binding, said.kind != ShadowKind::Skipped))
-    };
-    let words = (word(Phase::Prefill), word(Phase::Single));
-    assert_eq!(words, (Some((0, true)), None));
-    assert_eq!((counted(0), counted(1)), (3, 0), "the caller counts it");
-    assert_eq!(skipped(), [0, 0], "each shadow that was due decided");
 }

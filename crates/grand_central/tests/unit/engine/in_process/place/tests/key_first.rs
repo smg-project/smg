@@ -257,13 +257,13 @@ fn a_document_whose_table_alone_takes_a_word_has_a_key_asked_first() {
     };
     let mut labelled = under_rule("round_robin", Assignment::Delegate);
     labelled.view.labels = gold();
-    labelled.bindings[0].matcher.labels = gold();
+    labelled.bindings[0].labels = gold();
     let first = first_holding(&labelled);
     assert_eq!(first, SingleFirst::Decision, "labels under the rule");
     let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
     let mut labelled = ruled_ahead(plain);
     labelled.view.labels = gold();
-    labelled.bindings[1].matcher.labels = gold();
+    labelled.bindings[1].labels = gold();
     let first = first_holding(&labelled);
     assert_eq!(first, SingleFirst::Decision, "labels beside the rule");
 }

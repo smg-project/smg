@@ -93,9 +93,12 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     read_from(&mut held, AffinitySource::Merged);
     assert_eq!(applied(&held).block_hashes_read(Text, 4), 128);
     // A generation reads as deep as the deepest of its profiles.
-    let two = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},"q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},"bindings":[{"match":{"model":"a*"},"profiles":{"single":"p"}},{"match":{"model":"*"},"profiles":{"single":"q"}}]}"#,
-    );
+    let two = doc(r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{
+              "p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},
+              "q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},
+            "bindings":[{"match":{"model":"a*"},"profile":"p"},
+                {"match":{"model":"*"},"profile":"q"}]}"#);
     assert_eq!(applied(&two).block_hashes_read(Token, 0), 32);
     // Under a view's boundaries a prefix key is read at the deepest one
     // a request reaches, so the generation reads as deep as that one,
@@ -1321,9 +1324,10 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     for (plan, sides, phases) in plans {
         let keyed = doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profiles":{sides},
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},
+                 "plan":"{plan}","profile":{sides},
                  "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
-                {{"match":{{"model":"code/*"}},"plan":"{plan}","profiles":{sides},
+                {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
                  "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
         ));
         let refused = AppliedSpec::validate(&keyed).err();
@@ -1715,55 +1719,6 @@ fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
     }
     let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
     assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
-}
-
-/// A shadow that one profile names stands outside the single phase where
-/// its binding's phase list is not empty and leaves `single` out. A host
-/// that asks a lone request at the `single` phase alone would load it and
-/// never run it, and [`PolicySpec::shadows_run`] refuses it for that host
-/// by the shadow's path. The crate's own check takes the document: the
-/// engine asks such a shadow at whichever phase a lone request is asked
-/// in. A shadow under no phase list, one under a list that holds `single`
-/// and a pair's shadows by side are no refusal.
-#[test]
-fn a_shadow_outside_the_single_phase_is_refused_for_a_host_of_single_alone() {
-    use crate::{
-        document::{ShadowSpec, SpecError},
-        engine::view::Phase,
-    };
-
-    // One model's single binding with a shadow, ahead of a pair's binding.
-    let pairs = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = pairs.expect("the presets of a pair");
-    let random = PolicySpec::preset("random").expect("a preset of this build");
-    document.profiles.extend(random.profiles);
-    let mut single = PolicySpec::preset("round_robin").expect("a preset of this build");
-    document.profiles.append(&mut single.profiles);
-    let mut ahead = single.bindings.pop().expect("the single binding");
-    ahead.matcher.model = "one-model".to_owned();
-    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
-    document.bindings.insert(0, ahead);
-    assert_eq!(document.shadows_run(), Ok(()), "under no phase list");
-    document.bindings[0].matcher.phase = vec![Phase::Single, Phase::Decode];
-    assert_eq!(document.shadows_run(), Ok(()), "a list that holds `single`");
-    let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
-    let pair = document.bindings.last_mut().expect("the pair's binding");
-    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
-    assert_eq!(document.shadows_run(), Ok(()), "a pair's shadows by side");
-
-    document.bindings[0].matcher.phase = vec![Phase::Decode];
-    AppliedSpec::validate(&document).expect("the crate's check takes the document");
-    let refused = document
-        .shadows_run()
-        .expect_err("outside the single phase");
-    let path = "bindings[0].shadow".to_owned();
-    let what = "a shadow outside the single phase";
-    assert_eq!(refused, SpecError::NotInBuild { path, what });
-    let said = "bindings[0].shadow: a shadow outside the single phase is not in this build";
-    assert_eq!(refused.to_string(), said);
-
-    document.bindings[0].shadow = None;
-    assert_eq!(document.shadows_run(), Ok(()), "no shadow by one profile");
 }
 
 /// The view's boundaries that lie past the blocks a request is hashed to,

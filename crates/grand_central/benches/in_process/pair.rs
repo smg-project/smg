@@ -106,7 +106,7 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced, ShadowSpec},
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
@@ -834,13 +834,16 @@ pub(super) fn returned() -> String {
 /// side's shadow: a pair's cell's, and an encode request's, whose pair is
 /// shadowed so at its first decision. The encode side takes none.
 pub(super) fn shadow_each_side(document: &mut PolicySpec) {
-    let sides = document.bindings[0].profiles.clone();
+    let sides = document.bindings[0]
+        .profile
+        .iter()
+        .flat_map(ProfileNames::sides);
     let mut shadows = BTreeMap::new();
-    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+    for (side, live) in sides.filter(|(side, _)| *side != "encode") {
         let twin = format!("{side}-twin");
-        let profile = document.profiles[&live].clone();
+        let profile = document.profiles[live].clone();
         document.profiles.insert(twin.clone(), profile);
-        shadows.insert(side, twin);
+        shadows.insert(side.to_owned(), twin);
     }
     document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
 }
@@ -924,14 +927,18 @@ pub(super) fn runs(run: &Run) -> bool {
         // A copy of each side's profile, as the binding's canary by side,
         // for `--canary N` in a hundred of the cell's pairs.
         let mut twins = Vec::new();
-        for (side, live) in document.bindings[0].profiles.clone() {
+        let sides = document.bindings[0]
+            .profile
+            .iter()
+            .flat_map(ProfileNames::sides);
+        for (side, live) in sides {
             let twin = format!("twin-{side}");
-            let profile = document.profiles[&live].clone();
+            let profile = document.profiles[live].clone();
             document.profiles.insert(twin.clone(), profile);
             twins.push(format!(r#""{side}":"{twin}""#));
         }
         let (sides, percent) = (twins.join(","), run.canary);
-        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        let canary = format!(r#"{{"profile":{{{sides}}},"percent":{percent}}}"#);
         document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.refused == Refused::Overload {

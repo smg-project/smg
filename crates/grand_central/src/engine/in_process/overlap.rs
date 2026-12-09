@@ -4358,9 +4358,7 @@ pub(super) fn deepest_held(
 /// side's own profile, which the list's table read with its other words of
 /// the document ([`Table::side_reader`]): under a profile that reads sent
 /// prefixes alone the record speaks for every worker of the list, whatever
-/// the index holds for it ([`Table::recorded`]). The table's word of a
-/// single decision's reader is not asked: it is another profile's where a
-/// binding of the phase is listed ahead of the pair's. The caller hands the
+/// the index holds for it ([`Table::recorded`]). The caller hands the
 /// column to the side it was filled for and to no other.
 ///
 /// The parameters are [`decide`]'s, and `phase` is the phase the list is

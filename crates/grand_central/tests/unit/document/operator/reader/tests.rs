@@ -440,8 +440,8 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         // A key with nothing under it inside a list's item is a key's.
         (
-            document("{pick: random}", "bindings:\n- profiles:\n"),
-            format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
+            document("{pick: random}", "bindings:\n- labels:\n"),
+            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY}"),
         ),
         // No cure where neither text, a list nor a map stands.
         (

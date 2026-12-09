@@ -265,7 +265,7 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":{"max":0},"size":4,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
-            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "profile":{"encode":"p","prefill":"p","decode":"p"},
             "shadow":{"prefill":"twin","decode":"twin"},"admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let config = RouterConfig::default();

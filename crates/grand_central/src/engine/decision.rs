@@ -1611,7 +1611,7 @@ pub(crate) const ADMITS: &str = "admits";
 pub(crate) const BUDGET: &str = "budget";
 
 /// What a request is shed under where its binding holds its workers to
-/// labels (`match.labels`) and none of the workers its host lets it take
+/// its `labels` and none of the workers its host lets it take
 /// carries them: with no endpoint, as under a route's rule that takes no
 /// worker ([`ADMITS`]). A worker that registers with the labels answers
 /// the next request.

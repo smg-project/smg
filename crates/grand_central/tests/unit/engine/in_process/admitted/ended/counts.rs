@@ -3,6 +3,7 @@
 //! it reads, and what a load limit stated anew begins with.
 
 use super::*;
+use crate::document::spec::ProfileNames;
 
 /// A push under another report delay of a load limit's count, under no time
 /// limit: the count that stood goes on, and the count built for the next
@@ -617,7 +618,10 @@ fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
     let mut document = admitting(presets, number, load_limits);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
-    for (side, live) in &mut other.profiles {
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("expected profiles by side");
+    };
+    for (side, live) in sides {
         let copy = format!("{side}-of-model-b");
         let profile = document.profiles[&*live].clone();
         document.profiles.insert(copy.clone(), profile);
@@ -625,7 +629,7 @@ fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
     }
     let batch = document.admissions["batch"].clone();
     document.admissions.insert("other".to_owned(), batch);
-    other.admission = Some(BindingAdmission::Named("other".to_owned()));
+    other.admission = Some("other".to_owned());
     document.bindings.insert(0, other);
     for (name, delay_ms) in ["prefill", "prefill-of-model-b"].into_iter().zip(delays) {
         let profile = document.profiles.get_mut(name);
@@ -815,7 +819,7 @@ fn a_load_limit_under_an_admission_of_another_name_is_stated_anew() {
     let mut next = beside_stood(counting(2, None, Some(60_000)));
     let batch = next.admissions.remove("batch").expect("the admission");
     next.admissions.insert("other".to_owned(), batch);
-    next.bindings[0].admission = Some(BindingAdmission::Named("other".to_owned()));
+    next.bindings[0].admission = Some("other".to_owned());
     let next = applied(&next);
     engine.apply(next).expect("a number above the standing one");
     asked(engine, &members);

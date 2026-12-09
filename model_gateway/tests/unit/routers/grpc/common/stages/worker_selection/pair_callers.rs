@@ -82,7 +82,7 @@ impl Scorer for SaysProfile {
 /// scheduler is on, and every tenant's highest class is `system`.
 fn pair_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"decode"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"decode"}}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -118,6 +118,7 @@ fn pair_stage_under(
     let stages = table(stages);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"{OWN_TENANT}":{{}}}},
             "profiles":{{"own":{{"score":["own"],"pick":"best"}},
                          "high":{{"score":["high"],"pick":"best"}},
                          "rest":{{"score":["rest"],"pick":"best"}},
@@ -240,8 +241,8 @@ async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
 async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
     let bindings = format!(
         r#"{{"match":{{"model":"*"}},
-            "plan":"pd-pair","profiles":{{"prefill":"rest","decode":"decode"}},
-            "canary":{{"profiles":{{"prefill":"own","decode":"high"}},
+            "plan":"pd-pair","profile":{{"prefill":"rest","decode":"decode"}},
+            "canary":{{"profile":{{"prefill":"own","decode":"high"}},
                        "tenants":["{OWN_TENANT}"]}}}}"#
     );
     let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
@@ -280,10 +281,10 @@ async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
 async fn a_canarys_pair_beside_two_decode_profiles_is_decided_by_its_own_binding() {
     let bindings = format!(
         r#"{{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
-            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"high"}},
-            "canary":{{"profiles":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
+            "plan":"pd-pair","profile":{{"prefill":"decode","decode":"high"}},
+            "canary":{{"profile":{{"decode":"own"}},"tenants":["{OWN_TENANT}"]}}}},
            {{"match":{{"model":"*"}},
-            "plan":"pd-pair","profiles":{{"prefill":"decode","decode":"rest"}}}}"#
+            "plan":"pd-pair","profile":{{"prefill":"decode","decode":"rest"}}}}"#
     );
     let own = |stages: StageRegistry| RouterConfig::default().stage_table(Some(stages));
     let (stage, registry, said) = pair_stage_under(own, &bindings);
@@ -394,15 +395,15 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         }
     }
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=gold"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "second":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","prompt_tokens":{{"min":8}},
-                           "labels":["tier=gold"]}},{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},
+                  "labels":["tier=gold"],{sides}}},
                 {{"match":{{"model":"*"}},{sides}}}]}}"#
     );
     host(&stage, &text);
@@ -451,7 +452,7 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
                     "second":{"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
         "bindings":[{"match":{"model":"*"},
-            "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
+            "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
             "sessions":{"sticky_header":"x-talk","inflight_cap":65535},
             "shadow":{"prefill":"twin","decode":"twin"}}]}"#;
     host(&stage, text);
@@ -498,7 +499,7 @@ fn shadowed_by_size_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<Worker
     let sides = |named: bool| {
         let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"second"}}{shadow}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"second"}}{shadow}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -633,8 +634,8 @@ fn canaried_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |canary: &str| {
         format!(
-            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"own"}},
-               "canary":{{"profiles":{{"decode":"{canary}"}},"percent":100}}"#
+            r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"own"}},
+               "canary":{{"profile":{{"decode":"{canary}"}},"percent":100}}"#
         )
     };
     let text = format!(
@@ -687,9 +688,9 @@ fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
-                  "profiles":{{"prefill":"first","decode":"ring"}},{rule}}},
+                  "profile":{{"prefill":"first","decode":"ring"}},{rule}}},
                 {{"match":{{"model":"*"}},"plan":"pd-pair",
-                  "profiles":{{"prefill":"first","decode":"second"}},{rule}}}]}}"#
+                  "profile":{{"prefill":"first","decode":"second"}},{rule}}}]}}"#
     );
     host(&stage, &text);
     (stage, registry)
@@ -754,7 +755,7 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |header: &str| {
         format!(
-            r#""plan":"pd-pair","profiles":{{"prefill":"first","decode":"ring"}},
+            r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"ring"}},
                "routing_key":{{"sources":[{{"header":"{header}"}}]}}"#
         )
     };
@@ -823,7 +824,7 @@ fn estimating_stage() -> (
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"second"}}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,

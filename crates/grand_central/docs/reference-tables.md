@@ -120,7 +120,7 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 429 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. |
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
-| 501 | `no_policy_plan_for_model` | No binding matches the request, or the first that matches has a plan that does not cover it. |
+| 501 | `no_policy_plan_for_model` | No binding takes the request: none matches it, or each that matches is passed over. A pair's request is refused too where a `single` binding matches it first. |
 | 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
@@ -129,6 +129,9 @@ The gateway's own request queue answers 429 `admission_queue_full` and 503 `admi
 Over gRPC, with a spec or without, the gateway answers 503 `selection_queue_timeout` to a request that gets no worker within `--queue-timeout-secs` of the request queue's permit.
 Time on a ticket between two asks does not count.
 The overload refusal's 503 carries `worker_overload_protection_shed`.
+
+To keep a pair's request from the 501, a spec writes its `pd-pair` and `epd` bindings first.
+Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
 
 [How a decision works](how-a-decision-works.md#the-three-outcomes) has the gateway's answers to the other refusals.
 
@@ -140,9 +143,9 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 
 | Name | When |
 |---|---|
-| `binding` | No binding matches the request, or the first that matches has a plan that does not cover it. |
+| `binding` | No binding takes the request, or a pair's request meets a binding of the `single` plan first. |
 | `profile-override` | The request names a profile that its binding cannot use. |
-| `binding-labels` | The binding asks for labels in `match.labels`, and no worker that could serve the request has them. |
+| `binding-labels` | No worker that could serve the request carries all of the binding's `labels`. |
 | `target-worker` | The request names a worker by number, and that worker cannot serve it. |
 | `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |

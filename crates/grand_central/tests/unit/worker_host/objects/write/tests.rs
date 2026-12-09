@@ -795,7 +795,9 @@ fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
     catalog
         .scorer("heard", move || Box::new(Heard(Arc::clone(&heard))))
         .expect("a free name");
-    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["heard"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p"}}]}"#;
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"score":["heard"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy document");
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation");
     store.apply(spec).expect("above the unbound start");

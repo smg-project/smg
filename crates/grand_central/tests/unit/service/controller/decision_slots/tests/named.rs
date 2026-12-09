@@ -8,7 +8,7 @@ use super::{
     sides_of, Bed, Step, GATEWAY, MODEL,
 };
 use crate::{
-    document::spec::{AppliedSpec, Bounds, Override, PolicySpec},
+    document::spec::{AppliedSpec, Bounds, Override, PolicySpec, ProfileNames},
     engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::Controller,
@@ -300,7 +300,7 @@ fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
         document.profiles.insert(name.to_owned(), profile);
     }
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
-    document.bindings[0].profiles = sides.into();
+    document.bindings[0].profile = Some(ProfileNames::Sides(sides.into()));
     if by_size {
         let mut rest = document.bindings[0].clone();
         let key = rest.routing_key.as_mut().expect("the ring's key");

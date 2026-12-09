@@ -17,8 +17,8 @@ fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
               "generation": 1,
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "p", "decode": "p" }} }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "p", "decode": "p" }} }},
                 {{ "profile": "p" }}
               ]
             }}"#
@@ -384,58 +384,6 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// The decode phase's own lookup says whether a decode frame that names
-/// no lease stands alone. Under the pair plan it is a pair's side with
-/// no lease to decide behind: `Busy` with no reason, counted with the
-/// sides. With a binding of one profile listed ahead of the pair's for
-/// the decode phase, the same frame is decided alone over the decodes
-/// and filed a single's lease, and the model's prefill frame is still
-/// its pair's one request.
-#[tokio::test]
-async fn a_binding_of_one_profile_ahead_of_the_pairs_decides_a_decode_frame_alone() {
-    let ahead = |alone: &str| {
-        let document = format!(
-            r#"{{
-                  "apiVersion": "smg.policy/v1",
-                  "generation": 1,
-                  "profiles": {{ "p": {{ "pick": "random" }} }},
-                  "bindings": [
-                    {alone}
-                    {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                      "profiles": {{ "prefill": "p", "decode": "p" }} }},
-                    {{ "profile": "p" }}
-                  ]
-                }}"#
-        );
-        let document: PolicySpec =
-            serde_json::from_str(&document).expect("a document of this build");
-        applied(&document)
-    };
-    let decode = phased(frame(1, 1), proto::Phase::Decode);
-    let mut paired = bed(Some(ahead("")), true, (2, 8), []);
-    assert_eq!(busy(&paired.ask(decode.clone()).await), Reason::Unspecified);
-    assert_eq!(paired.counts.pair_sides.load(Ordering::Relaxed), 1);
-
-    let alone = r#"{ "match": { "phase": ["decode"] }, "profile": "p" },"#;
-    let mut bed = bed(Some(ahead(alone)), true, (2, 8), []);
-    let (prefill, decoder) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
-    let answer = bed.ask(decode).await;
-    assert_eq!(picked(&answer), decoder);
-    let id = |count: u64| 1 << 32 | count;
-    assert_eq!(sides_of(&answer), [(id(1), proto::Side::Single, 0)]);
-    assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
-    // The prefill lookup resolves to the pair still: both sides run
-    // under the pair binding, whatever binding the decode phase names
-    // first.
-    let answer = bed.ask(phased(frame(2, 2), proto::Phase::Prefill)).await;
-    let pair = [
-        (id(2), proto::Side::Prefill, 0),
-        (id(2), proto::Side::Decode, 0),
-    ];
-    assert_eq!(sides_of(&answer), pair);
-    assert_eq!(booked(&bed, [prefill, decoder]), [1, 2]);
-}
-
 /// A prefill frame, and a decode frame that names no lease, of a model
 /// that no binding matches stand alone too: the document pairs the
 /// sides of another model, and no plan pairs a side of this one. The
@@ -450,8 +398,8 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
           "generation": 1,
           "profiles": { "p": { "pick": "random" } },
           "bindings": [
-            { "match": { "model": "model-of-another", "phase": ["prefill", "decode"] },
-              "plan": "pd-pair", "profiles": { "prefill": "p", "decode": "p" } },
+            { "match": { "model": "model-of-another" },
+              "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" } },
             { "match": { "model": "model-of-another" }, "profile": "p" }
           ]
         }"#;
@@ -569,8 +517,8 @@ fn ruled_pair_plan_under(
               "view": {{ "headers": ["x-session-id"] }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "p", "decode": "p" }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "p", "decode": "p" }},
                   "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
                 {{ "profile": "p" }}
               ]

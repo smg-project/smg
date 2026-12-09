@@ -17,6 +17,7 @@ mod digests;
 mod fields;
 mod listed;
 mod pickers;
+mod plan_forms;
 mod shadows;
 mod stages;
 mod views;
@@ -186,11 +187,20 @@ fn spec_with_pick(pick: &str) -> PolicySpec {
     ))
 }
 
-/// Two profiles and an allow-listed header, for the binding tests.
+/// Two profiles, an allow-listed header and the tenants named by the bindings.
 pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
-    doc(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"p":{{"pick":"best"}},"q":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
-    ))
+    let mut spec = doc(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+            "profiles":{{"p":{{"pick":"best"}},"q":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
+    ));
+    for binding in &spec.bindings {
+        let matched = binding.matcher.tenant.iter();
+        let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for id in matched.chain(canary).filter(|id| !id.is_empty()) {
+            spec.tenants.entry(id.clone()).or_default();
+        }
+    }
+    spec
 }
 
 pub(in crate::document) fn spec_with_view(view: &str) -> PolicySpec {
@@ -312,7 +322,8 @@ fn the_needs_are_read_per_binding_and_per_phase() {
             "decode": { "filter": ["healthy", "has-room"], "score": ["session-affinity"], "pick": "best" }
           },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;
@@ -328,12 +339,10 @@ fn the_needs_are_read_per_binding_and_per_phase() {
     assert_eq!(engine.needs(), loads.or(headers));
     assert_eq!(engine.needs_for("pd/x", Phase::Prefill), loads);
     assert_eq!(engine.needs_for("pd/x", Phase::Decode), headers);
-    // The pair binding covers neither phase; the catch-all's profile
-    // reads nothing.
+    // The catch-all takes single requests and other models. Its profile reads nothing.
     assert_eq!(engine.needs_for("pd/x", Phase::Single), Needs::default());
     assert_eq!(engine.needs_for("other", Phase::Prefill), Needs::default());
-    // Per phase: the pair binding and the catch-all, whose empty phase
-    // list covers every phase.
+    // The single plan covers every phase.
     assert_eq!(engine.needs_for_phase(Phase::Prefill), loads);
     assert_eq!(engine.needs_for_phase(Phase::Decode), headers);
     assert_eq!(engine.needs_for_phase(Phase::Single), Needs::default());
@@ -350,7 +359,8 @@ fn the_needs_are_read_per_binding_and_per_phase() {
             "decode": { "filter": ["healthy", "has-room"], "pick": "round-robin" }
           },
           "bindings": [
-            { "match": { "model": "*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;
@@ -359,60 +369,6 @@ fn the_needs_are_read_per_binding_and_per_phase() {
     assert_eq!(engine.needs_for_phase(Phase::Decode), Needs::default());
     assert_eq!(engine.needs_for_phase(Phase::Single), loads);
     assert_eq!(engine.needs_for_phase(Phase::Encode), loads);
-
-    // A decode-phase binding before the pair binding decides the decode
-    // requests that come alone; a pair's decode side is decided by the
-    // binding its prefill lookup resolves to, with that pair's decode
-    // profile. The decode needs carry both. The pair's decode profile
-    // is not the first profile in name order, the order the engine
-    // holds them in: a decode slot that read the first profile would
-    // find the decode-only one and lose the pair's needs.
-    let text = r#"{
-          "apiVersion": "smg.policy/v1",
-          "profiles": {
-            "decode-only": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
-            "prefill": { "filter": ["healthy"], "pick": "round-robin" },
-            "pair-decode": { "filter": ["healthy"], "score": ["session-affinity"], "pick": "best" },
-            "default": { "filter": ["healthy"], "pick": "round-robin" }
-          },
-          "bindings": [
-            { "match": { "model": "*", "phase": ["decode"] }, "profile": "decode-only" },
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "pair-decode" } },
-            { "match": { "model": "*" }, "profile": "default" }
-          ]
-        }"#;
-    let engine = doc(text).validate().expect("validates");
-    assert_eq!(engine.needs_for("pd/x", Phase::Decode), loads.or(headers));
-    assert_eq!(engine.needs_for("other", Phase::Decode), loads);
-    assert_eq!(engine.needs_for("pd/x", Phase::Prefill), Needs::default());
-    assert_eq!(engine.needs_for_phase(Phase::Decode), loads.or(headers));
-    assert_eq!(engine.needs_for_phase(Phase::Prefill), Needs::default());
-
-    // An encode-phase binding before an `epd` binding decides the
-    // encode items that come alone. The encode side of an encode
-    // request decided in one call is decided by the binding its
-    // prefill lookup resolves to, with that pair's encode profile. The
-    // encode needs carry both, for the model and for the phase.
-    let text = r#"{
-          "apiVersion": "smg.policy/v1",
-          "profiles": {
-            "encode-only": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
-            "side": { "filter": ["healthy"], "pick": "round-robin" },
-            "pair-encode": { "filter": ["healthy"], "score": ["session-affinity"], "pick": "best" },
-            "default": { "filter": ["healthy"], "pick": "round-robin" }
-          },
-          "bindings": [
-            { "match": { "model": "*", "phase": ["encode"] }, "profile": "encode-only" },
-            { "match": { "model": "epd/*" }, "plan": "epd", "profiles": { "encode": "pair-encode", "prefill": "side", "decode": "side" } },
-            { "match": { "model": "*" }, "profile": "default" }
-          ]
-        }"#;
-    let engine = doc(text).validate().expect("validates");
-    assert_eq!(engine.needs_for("epd/x", Phase::Encode), loads.or(headers));
-    assert_eq!(engine.needs_for("other", Phase::Encode), loads);
-    assert_eq!(engine.needs_for("epd/x", Phase::Prefill), Needs::default());
-    assert_eq!(engine.needs_for_phase(Phase::Encode), loads.or(headers));
-    assert_eq!(engine.needs_for_phase(Phase::Prefill), Needs::default());
 }
 
 /// The needs rows are what a host must feed: a host that feeds, for a
@@ -450,31 +406,22 @@ fn the_needs_rows_feed_what_every_decision_reads() {
     };
     let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
 
-    // A decode-phase binding before a pair binding, and a catch-all that
-    // reads nothing: the pair's decode profile is a row of the pair's
-    // glob, and the catch-all writes none.
+    // The pair writes a decode row for its model glob. The catch-all writes none.
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "profiles": {
-            "decode-only": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
             "prefill": { "filter": ["healthy"], "pick": "round-robin" },
             "pair-decode": { "filter": ["healthy"], "score": ["session-affinity"], "pick": "best" },
             "default": { "filter": ["healthy"], "pick": "round-robin" }
           },
           "bindings": [
-            { "match": { "model": "*", "phase": ["decode"] }, "profile": "decode-only" },
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "pair-decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "pair-decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;
     let engine = doc(text).validate().expect("validates");
-    assert_eq!(
-        engine.needs_rows(),
-        [
-            ("*", Phase::Decode, loads),
-            ("pd/*", Phase::Decode, headers)
-        ]
-    );
+    assert_eq!(engine.needs_rows(), [("pd/*", Phase::Decode, headers)]);
     for model in ["pd/x", "other"] {
         for phase in phases {
             assert_eq!(
@@ -485,9 +432,8 @@ fn the_needs_rows_feed_what_every_decision_reads() {
         }
     }
 
-    // Two bindings of one glob write one row a phase. The first decides
-    // the single phase and reads the headers there: the union feeds the
-    // loads over its word, and never under it.
+    // The first binding reads headers in every phase. Each row for the model also
+    // includes the second binding's loads.
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "profiles": {
@@ -495,7 +441,7 @@ fn the_needs_rows_feed_what_every_decision_reads() {
             "loaded": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
           },
           "bindings": [
-            { "match": { "model": "m", "phase": ["single"] }, "profile": "keyed" },
+            { "match": { "model": "m" }, "profile": "keyed" },
             { "match": { "model": "m" }, "profile": "loaded" }
           ]
         }"#;
@@ -503,10 +449,7 @@ fn the_needs_rows_feed_what_every_decision_reads() {
     assert_eq!(engine.needs_for("m", Phase::Single), headers);
     assert_eq!(
         engine.needs_rows(),
-        phases.map(|phase| match phase {
-            Phase::Single => ("m", phase, headers.or(loads)),
-            _ => ("m", phase, loads),
-        })
+        phases.map(|phase| ("m", phase, headers.or(loads)))
     );
 }
 
@@ -521,7 +464,8 @@ fn a_document_round_trips_and_names_its_mistakes() {
             "decode": { "filter": ["healthy", "has-room"], "score": ["least-requests"], "pick": "best" }
           },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;
@@ -628,8 +572,8 @@ fn a_kind_with_no_value_reads_as_left_out() {
 }
 
 /// A key written twice in one of the document's maps is refused by name
-/// where it is read: the profiles, the index, the tenants and a binding's
-/// profiles. A JSON document ran the last of the two before.
+/// where it is read. This includes profile definitions, index keys,
+/// tenant ids and the sides of a binding's profile map.
 #[test]
 fn a_map_key_written_twice_is_refused_by_name() {
     let documents = [
@@ -646,8 +590,10 @@ fn a_map_key_written_twice_is_refused_by_name() {
             "a*",
         ),
         (
-            r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p","single":"p"}}]}"#,
-            "single",
+            r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"}},
+                "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                  "profile":{"prefill":"p","prefill":"p","decode":"p"}}]}"#,
+            "prefill",
         ),
     ];
     for (document, key) in documents {
@@ -658,12 +604,16 @@ fn a_map_key_written_twice_is_refused_by_name() {
         );
     }
     // Each key once reads as before.
-    let read = doc(
-        r#"{"apiVersion":"smg.policy/v1","index":{"a*":{}},"profiles":{"p":{"pick":"random"},"q":{"pick":"round-robin"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p"}}]}"#,
-    );
+    let read = doc(r#"{"apiVersion":"smg.policy/v1","index":{"a*":{}},
+            "profiles":{"p":{"pick":"random"},"q":{"pick":"round-robin"}},
+            "bindings":[{"plan":"pd-pair","profile":{"prefill":"p","decode":"q"}}]}"#);
     assert_eq!(read.profiles.len(), 2);
     assert_eq!(read.index.len(), 1);
-    assert_eq!(read.bindings[0].profiles["single"], "p");
+    let names = read.bindings[0]
+        .profile
+        .as_ref()
+        .expect("the pair's profiles");
+    assert_eq!(names.of("prefill"), Some("p"));
 }
 
 /// The YAML form of the four maps is refused in the same words: its
@@ -685,8 +635,10 @@ fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
             "a*",
         ),
         (
-            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
-            "single",
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  \
+                - match: {model: \"*\"}\n    plan: pd-pair\n    \
+                profile: {prefill: p, prefill: p, decode: p}\n",
+            "prefill",
         ),
     ];
     for (document, key) in documents {
@@ -716,7 +668,10 @@ fn the_pair_presets_put_the_admission_filters_in_front_of_each_side() {
 #[test]
 fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
     let mut spec = PolicySpec::pair_presets("least_load", "least_load").expect("pair");
-    spec.bindings[0].profiles.remove("decode");
+    let Some(ProfileNames::Sides(sides)) = &mut spec.bindings[0].profile else {
+        panic!("the pair names its sides");
+    };
+    sides.remove("decode");
     assert_eq!(
         spec.validate().err(),
         Some(SpecError::SideUnnamed {
@@ -735,9 +690,10 @@ fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
         })
     );
     let mut encode_under_pair = PolicySpec::pair_presets("least_load", "least_load").expect("pair");
-    encode_under_pair.bindings[0]
-        .profiles
-        .insert("encode".into(), "prefill".into());
+    let Some(ProfileNames::Sides(sides)) = &mut encode_under_pair.bindings[0].profile else {
+        panic!("the pair names its sides");
+    };
+    sides.insert("encode".into(), "prefill".into());
     assert_eq!(
         encode_under_pair.validate().err(),
         Some(SpecError::SideNotInPlan {
@@ -747,9 +703,10 @@ fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
         })
     );
     let mut odd_side = PolicySpec::pair_presets("least_load", "least_load").expect("pair");
-    odd_side.bindings[0]
-        .profiles
-        .insert("tail".into(), "prefill".into());
+    let Some(ProfileNames::Sides(sides)) = &mut odd_side.bindings[0].profile else {
+        panic!("the pair names its sides");
+    };
+    sides.insert("tail".into(), "prefill".into());
     assert_eq!(
         odd_side.validate().err(),
         Some(SpecError::UnknownSide {
@@ -757,23 +714,17 @@ fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
             side: "tail".into()
         })
     );
-    // A side under the single plan was read and ignored before; it is
-    // refused now.
-    let under_single = spec_with_binding(r#"{"profile":"p","profiles":{"decode":"q"}}"#);
-    assert_eq!(
-        under_single.validate().err(),
-        Some(SpecError::SideNotInPlan {
-            index: 0,
-            plan: "single",
-            side: "decode".into()
-        })
-    );
-    let twice = spec_with_binding(r#"{"profile":"p","profiles":{"single":"q"}}"#);
-    assert_eq!(
-        twice.validate().err(),
-        Some(SpecError::ProfileTwice { index: 0 })
-    );
-    let via_single_side = spec_with_binding(r#"{"profiles":{"single":"q"}}"#);
+    for sides in [r#"{"decode":"q"}"#, r#"{"single":"q"}"#] {
+        let under_single = spec_with_binding(&format!(r#"{{"profile":{sides}}}"#));
+        assert_eq!(
+            under_single.validate().err(),
+            Some(SpecError::ProfileUnderPlan {
+                index: 0,
+                plan: "single"
+            })
+        );
+    }
+    let single = spec_with_binding(r#"{"profile":"q"}"#);
     let mut two_profiles_no_bindings = spec_with_binding(r#"{"profile":"p"}"#);
     two_profiles_no_bindings.bindings.clear();
     assert_eq!(
@@ -794,9 +745,7 @@ fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
     );
     two_profiles_no_bindings.profiles.remove("q");
     assert!(two_profiles_no_bindings.validate().is_ok());
-    let engine = via_single_side
-        .validate()
-        .expect("the single side names the profile");
+    let engine = single.validate().expect("the binding names one profile");
     assert_eq!(
         engine
             .profile_for("m", Phase::Single)
@@ -875,12 +824,11 @@ fn the_document_s_bounded_load_reaches_the_consistent_hash_scorer() {
 
 /// The `epd` plan binds its three sides: the encode phase resolves to
 /// the encode profile, the pair phases to theirs, and a single request
-/// to none; a side left unnamed or a phase list leaving one out is
-/// refused by name.
+/// to none. A side left unnamed is refused by name.
 #[test]
 fn the_epd_plan_binds_its_three_sides() {
     let epd =
-        spec_with_binding(r#"{"plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"p"}}"#);
+        spec_with_binding(r#"{"plan":"epd","profile":{"encode":"q","prefill":"p","decode":"p"}}"#);
     let engine = epd.validate().expect("the epd plan is in this build");
     let binding = engine.binding("m", Phase::Encode).expect("bound");
     assert_eq!(binding.plan, Plan::Epd { encode: 1 });
@@ -903,21 +851,10 @@ fn the_epd_plan_binds_its_three_sides() {
         engine.binding("m", Phase::Prefill).map(|b| b.plan),
         Some(Plan::Epd { .. })
     ));
-    let no_encode = spec_with_binding(r#"{"plan":"epd","profiles":{"prefill":"p","decode":"p"}}"#);
+    let no_encode = spec_with_binding(r#"{"plan":"epd","profile":{"prefill":"p","decode":"p"}}"#);
     assert_eq!(
         no_encode.validate().err(),
         Some(SpecError::SideUnnamed {
-            index: 0,
-            plan: "epd",
-            side: "encode"
-        })
-    );
-    let two_phases = spec_with_binding(
-        r#"{"match":{"phase":["prefill","decode"]},"plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"p"}}"#,
-    );
-    assert_eq!(
-        two_phases.validate().err(),
-        Some(SpecError::PlanPhases {
             index: 0,
             plan: "epd",
             side: "encode"
@@ -1107,25 +1044,6 @@ fn a_model_glob_is_a_single_leading_or_trailing_star() {
     }
 }
 
-#[test]
-fn a_pair_binding_names_both_phases_or_none() {
-    let spec = spec_with_binding(
-        r#"{"match":{"phase":["prefill"]},"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}}"#,
-    );
-    assert_eq!(
-        spec.validate().err(),
-        Some(SpecError::PlanPhases {
-            index: 0,
-            plan: "pd-pair",
-            side: "decode"
-        })
-    );
-    let both = spec_with_binding(
-        r#"{"match":{"phase":["prefill","decode"]},"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}}"#,
-    );
-    assert!(both.validate().is_ok());
-}
-
 /// A catalog's judge is the validator's first question
 /// ([`StageRegistry::judged_by`]). Its refusal is answered in its own
 /// words, ahead of every check of the document's content: of a document
@@ -1293,6 +1211,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 7,
+          "tenants": { "acme": {} },
           "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128 },
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
@@ -1316,13 +1235,17 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"], "tenant": "acme", "priority": { "max": -1 }, "header": { "name": "x-tenant-tier", "values": ["gold"] }, "prompt_tokens": { "min": 1, "max": 4096 }, "labels": ["large"] },
-              "plan": "pd-pair", "profiles": { "prefill": "least_load", "decode": "least_load" } },
+            { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
+                         "header": { "name": "x-tenant-tier", "values": ["gold"] },
+                         "prompt_tokens": { "min": 1, "max": 4096 } },
+              "labels": ["large"], "plan": "pd-pair",
+              "profile": { "prefill": "least_load", "decode": "least_load" } },
             { "match": { "model": "*" }, "profile": "cache_aware", "shadow": "spare",
               "canary": { "profile": "least_load", "percent": 5 }, "override": "allowed",
               "overload": { "enabled": true, "shed_when_all_vetoed": false },
-              "sessions": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false },
-              "admission": { "enabled": false } }
+              "sessions": { "sticky_header": "x-session-id", "headers": ["x-session-id"],
+                            "ttl_s": 600, "sweep_s": 120, "assignment": "delegate",
+                            "inflight_cap": 2, "issue_session_id": false } }
           ]
         }"#;
     let spec = doc(text);

@@ -3,7 +3,8 @@ use serde_json::json;
 use super::{translation::label_refused, *};
 use crate::{
     document::spec::{
-        AppliedSpec, BindingSpec, IndexSpec, OverloadSpec, PlanName, Recovery, PRESETS,
+        AppliedSpec, BindingSpec, IndexSpec, OverloadSpec, PlanName, ProfileNames, Recovery,
+        PRESETS,
     },
     engine::{
         framework::{InTheWay, Place, Plan},
@@ -489,10 +490,10 @@ fn with_encode_side(mut both: PolicySpec) -> PolicySpec {
     both.profiles.insert("encode".to_string(), ring);
     let sides = both.bindings.first_mut().expect("the pair's binding");
     sides.plan = Some(PlanName::Epd);
-    sides
-        .profiles
-        .insert("encode".to_string(), "encode".to_string());
-    sides.matcher.phase.insert(0, Phase::Encode);
+    let Some(ProfileNames::Sides(names)) = &mut sides.profile else {
+        panic!("the pair names its sides");
+    };
+    names.insert("encode".to_string(), "encode".to_string());
     both
 }
 
@@ -525,9 +526,6 @@ fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsErr
 /// the two phases of a pair, and behind it the binding and the profile
 /// of `single`, the main policy's regular document.
 fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
-    for binding in &mut pairs.bindings {
-        binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-    }
     pairs.profiles.extend(single.profiles);
     pairs.bindings.extend(single.bindings);
     pairs
@@ -1041,15 +1039,18 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         serde_json::to_value(&document.bindings).expect("a written form"),
         json!([
             {
-                "match": { "model": "*", "phase": ["encode", "prefill", "decode"] },
+                "match": { "model": "*" },
                 "plan": "epd",
-                "profiles": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
+                "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*", "phase": [] }, "profile": "round_robin" },
+            { "match": { "model": "*" }, "profile": "round_robin" },
         ]),
     );
     let applied = validated(&document).expect("the controller takes the document");
-    assert_ne!(applied.engine().place_for("", Phase::Single), Place::NoSide);
+    assert_ne!(
+        applied.engine().place_for("", Phase::Single),
+        Place::Unbound
+    );
 
     // A prefix ring keeps the depth its key ends at. Where the main
     // policy names a size that depth does not end on, blocks of 512
@@ -1067,10 +1068,10 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     // the single family: a prefix ring the view carries no block for
     // (its depth past the blocks a request carries, or a boundary under
     // one block). The mode's own document stands there too, the
-    // controller takes it, and a single request has no side under it. A
-    // ring under one block is no such policy: the settings name the size
-    // it counts in, unless a boundary would then count more blocks than a
-    // request carries.
+    // controller takes it, and no binding takes a single request under
+    // it. A ring under one block is no such policy: the settings name the
+    // size it counts in, unless a boundary would then count more blocks
+    // than a request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
         (15, vec![], false),
@@ -1145,7 +1146,7 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             .policy_document()
             .expect("the settings' document");
         let applied = validated(&said).unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
-        let unplaced = applied.engine().place_for("", Phase::Single) == Place::NoSide;
+        let unplaced = applied.engine().place_for("", Phase::Single) == Place::Unbound;
         assert_eq!((said == own, unplaced), (alone, alone), "{named}");
     }
 

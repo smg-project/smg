@@ -15,7 +15,6 @@ use crate::{
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
-        view::Phase,
     },
     stages::registry::StageRegistry,
     store::MemoryStore,
@@ -59,11 +58,7 @@ fn each_warned(said: &str) -> [usize; 2] {
 /// put in force is warned of as the first is, and so is one a store
 /// applies: a store's engine takes it by the same call.
 ///
-/// Each arm of the rule has its row. A binding of the encode phase alone
-/// counts: under one profile its request stands alone, keyed by the
-/// binding's own sources. So does a pair's side, and a ring that a shadow
-/// or a canary alone names: a shadow by name and by side, a canary by its
-/// `profile` and by its `profiles`.
+/// The warning includes a pair's side and a ring named only by a shadow or canary.
 ///
 /// Other documents get none. The presets name their sources as they
 /// stand, a pair of them too. A ring with `prefix_tokens` keys a request
@@ -106,9 +101,6 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
         applied.expect("a number above the standing one");
     });
     assert_eq!(warned(&said), 1, "a document a store applies: {said}");
-    let mut encodes = keyless();
-    encodes.bindings[0].matcher.phase = vec![Phase::Encode];
-    assert_eq!(warned(&started(encodes)), 1, "a lone encode request");
     let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("two presets");
     let mut sided = pair("consistent_hashing");
     assert_eq!(warned(&started(sided.clone())), 0, "a pair's own sources");
@@ -123,9 +115,8 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
         document
     };
     let under = |side: &str| BTreeMap::from([(side.to_owned(), "ring".to_owned())]);
-    let canary = |profile: &str, profiles| CanarySpec {
-        profile: profile.to_owned(),
-        profiles,
+    let canary = |profile: &str| CanarySpec {
+        profile: profile.into(),
         percent: Some(10),
         tenants: Vec::new(),
         header: None,
@@ -137,15 +128,8 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     shadowed.bindings[0].shadow = Some(ShadowSpec::Sides(under("prefill")));
     assert_eq!(warned(&started(shadowed)), 1, "the ring of a side's shadow");
     let mut drawn = ringed(preset("round_robin"));
-    drawn.bindings[0].canary = Some(canary("ring", BTreeMap::new()));
+    drawn.bindings[0].canary = Some(canary("ring"));
     assert_eq!(warned(&started(drawn)), 1, "a canary's ring");
-    let mut drawn = ringed(preset("round_robin"));
-    drawn.bindings[0].canary = Some(canary("", under("single")));
-    assert_eq!(
-        warned(&started(drawn)),
-        1,
-        "the ring a canary's profiles name"
-    );
 
     for stock in ["consistent_hashing", "prefix_hash", "round_robin"] {
         assert_eq!(warned(&started(preset(stock))), 0, "{stock} as it stands");

@@ -177,7 +177,6 @@ fn hand_built_ring(weight: f32) -> Engine {
 fn single(sessions: Option<SessionRule>) -> Binding {
     Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
