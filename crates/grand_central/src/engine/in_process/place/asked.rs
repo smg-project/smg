@@ -103,6 +103,7 @@ use crate::{
             encode::EncodeLists,
             lists::LentList,
             pair::PairLists,
+            series::ByHost,
             tickets::{self, Again},
             InProcess, Loaded, WorkerLists,
         },
@@ -652,6 +653,22 @@ fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> 
     }
 }
 
+/// Why the host's own engine places a request that got no answer for
+/// `cause` ([`ByHost`]): `None` is a request the call asks of no
+/// controller by its own rule. Each cause is named: one the link gains
+/// does not build here until it has a reason of its own.
+fn by_host(cause: Option<&DecisionUnavailable>) -> ByHost {
+    match cause {
+        None => ByHost::NotAsked,
+        Some(DecisionUnavailable::Ended) => ByHost::NoSession,
+        Some(DecisionUnavailable::Late) => ByHost::Late,
+        Some(DecisionUnavailable::Busy(_)) => ByHost::Busy,
+        Some(DecisionUnavailable::NoCredit) => ByHost::NoCredit,
+        Some(DecisionUnavailable::InFlight) => ByHost::InFlight,
+        Some(DecisionUnavailable::Unsent(_)) => ByHost::Unsent,
+    }
+}
+
 /// The profile a frame's request names, as the frame's maker is handed it
 /// ([`frame`]).
 #[derive(Clone, Copy)]
@@ -771,6 +788,9 @@ fn decided_counted<'a, G: Generation>(
 ///
 /// No controller passed a shed or a queue that is given up: the engine is
 /// asked of such a request as it stands.
+///
+/// A placement the engine makes here is counted under `why`
+/// ([`ByHost`]): the answer was past its deadline, or no target held.
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -779,22 +799,25 @@ fn decided_behind<'a, G: Generation>(
     request: &PlaceRequest<'a>,
     named: &[u8],
     counted: Option<Ticket>,
-    picks: bool,
+    (picks, why): (bool, ByHost),
 ) -> Result<Placement<'a>, Unplaced> {
     let engines = |stated: Ticket| tickets::engines(stated.id);
-    if picks && !request.ticket.is_some_and(engines) {
+    let answer = if picks && !request.ticket.is_some_and(engines) {
         let judged = PlaceRequest {
             ticket: None,
             asked_again: true,
             passed: true,
             ..*request
         };
-        return decided_itself(engine, link, objects, &judged, named);
-    }
-    match counted {
-        Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
-        None => decided_itself(engine, link, objects, request, named),
-    }
+        decided_itself(engine, link, objects, &judged, named)
+    } else {
+        match counted {
+            Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
+            None => decided_itself(engine, link, objects, request, named),
+        }
+    };
+    engine.placed_by_host.count(why, &answer);
+    answer
 }
 
 /// The frame `request` is asked by over `link`, with the block hashes left
@@ -1601,6 +1624,7 @@ impl<G: Generation> Asked<'_, G> {
                     ..*request
                 };
                 let again = asks_again(cause.as_ref(), asks);
+                let why = by_host(cause.as_ref());
                 if let Some(stated) = request.ticket {
                     // Its controller may still hold the ticket the request
                     // states: the request keeps it, and asks again.
@@ -1616,9 +1640,10 @@ impl<G: Generation> Asked<'_, G> {
                     // number of that mint.
                     if let Some(minted) = engine.asked_decided(stated) {
                         let tells = !matches!(cause, Some(DecisionUnavailable::Ended));
-                        return decided_counted(
-                            engine, link, objects, request, &named, minted, tells,
-                        );
+                        let answer =
+                            decided_counted(engine, link, objects, request, &named, minted, tells);
+                        engine.placed_by_host.count(why, &answer);
+                        return answer;
                     }
                 } else if let Some(again) = again.filter(|_| engine.holds_own()) {
                     // Only a controller places a request of a band this
@@ -1632,13 +1657,17 @@ impl<G: Generation> Asked<'_, G> {
                         return Err(held);
                     }
                 }
-                return match cause {
+                let answer = match cause {
                     // The link said no session stood for the ask: nothing
                     // is told of the request, and its link is read no
                     // second time.
                     Some(DecisionUnavailable::Ended) => own(engine, request, &named),
                     _ => decided_itself(engine, link, objects, request, &named),
                 };
+                // The host's engine placed the request, or refused it: a
+                // placement is counted by why, and nothing else is.
+                engine.placed_by_host.count(why, &answer);
+                return answer;
             }
         };
         // A rate limit under `count-only` that had no room for the request
@@ -1677,7 +1706,8 @@ impl<G: Generation> Asked<'_, G> {
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
             *gave_up = Some(GivenUp::PastDeadline);
-            return decided_behind(engine, link, objects, request, &named, counted, true);
+            let late = (true, ByHost::PastDeadline);
+            return decided_behind(engine, link, objects, request, &named, counted, late);
         }
         let no_item = |taken| (taken, Encoders::default());
         let pick = picked(held.decision());
@@ -1740,14 +1770,16 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted, picks);
+            let unheld = (picks, ByHost::NoTargetHeld);
+            return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
             // The pick held no target at the place its own read found a
             // line above: no target of it was taken.
             *gave_up = Some(GivenUp::NoTargetHeld);
-            return decided_behind(engine, link, objects, request, &named, counted, true);
+            let unheld = (true, ByHost::NoTargetHeld);
+            return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         placement.encoders = encoders;
         // The items of an encode request go out from here, ahead of its

@@ -342,6 +342,11 @@ pub struct InProcess {
     /// put out, by the number of each one's lease ([`put_out::Listings`]):
     /// a listing ends where its request's placement ends.
     listings: put_out::Listings,
+    /// The requests the host's asked call handed to this engine and that it
+    /// placed, by why ([`series::PlacedByHost`]). The engine's own, for its
+    /// life. A request placed by its controller's answer reads none of it.
+    #[cfg(feature = "follower")]
+    placed_by_host: series::PlacedByHost,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -1251,6 +1256,8 @@ impl InProcess {
             loads: task::Loads::default(),
             members: membership::Handed::default(),
             lists: HandedLists::default(),
+            #[cfg(feature = "follower")]
+            placed_by_host: series::PlacedByHost::default(),
             sheds: sheds::Sheds::new(),
         }
     }
