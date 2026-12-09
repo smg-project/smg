@@ -58,6 +58,8 @@ use tonic::{
 };
 use tracing::info;
 
+#[cfg(feature = "discovery")]
+use super::workers::membership::ReplicaMembershipWriter;
 use super::{
     config::{self, Scope},
     decide::{self, Streams},
@@ -134,6 +136,10 @@ const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing 
 /// does not lead and is not synced with a leader's log: a standby behind
 /// its leader, and a replica that follows none.
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
+
+/// The refusal of a call that writes by a replica that does not lead
+/// ([`Shared::writes_under`]).
+const DOES_NOT_LEAD: &str = "this replica does not lead";
 
 /// A standby's refusal of an operators' snapshot whose take a term's start
 /// landed under: its header would name a term the rows were not all read
@@ -553,6 +559,87 @@ impl Shared {
     /// term the fence shows.
     pub(crate) fn led(&self, now: Instant) -> Result<u64, NotLed> {
         self.lead.led(now)
+    }
+
+    /// The term a call that writes is admitted under at `now`: the one
+    /// this replica leads, once its store leads it ([`Self::led`]). A
+    /// replica that does not lead refuses `FAILED_PRECONDITION`
+    /// ([`not_led`]). [`Service::leading`] is this read, and says which
+    /// calls it guards.
+    fn writes_under(&self, now: Instant) -> Result<u64, Status> {
+        self.led(now)
+            .map_err(|refused| not_led(refused, Code::FailedPrecondition, DOES_NOT_LEAD))
+    }
+
+    /// `RegisterWorker` by `by`, through the membership door. The door
+    /// reads the term it writes under here, at its own instant
+    /// ([`Self::writes_under`]): no caller pairs the two.
+    pub(crate) fn register_worker(
+        &self,
+        by: &Principal,
+        request: &proto::RegisterWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.register(by, leading, request)
+    }
+
+    /// `PatchWorker` by `by`, through the membership door, under the term
+    /// of [`Self::register_worker`].
+    pub(crate) fn patch_worker(
+        &self,
+        by: &Principal,
+        request: &proto::PatchWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.patch(by, leading, request)
+    }
+
+    /// `DeregisterWorker` by `by`, through the membership door, under the
+    /// term of [`Self::register_worker`].
+    pub(crate) fn deregister_worker(
+        &self,
+        by: &Principal,
+        request: &proto::DeregisterWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.deregister(by, leading, request)
+    }
+
+    /// The writer of the replica's own discovery: the membership door
+    /// under the replica's own principal. Each of its writes is admitted
+    /// as a control call's is, under the term this replica's store leads,
+    /// read at that write ([`Self::writes_under`]).
+    #[cfg(feature = "discovery")]
+    pub(crate) fn replica_writer(self: &Arc<Self>) -> ReplicaMembershipWriter {
+        let own = Arc::clone(self);
+        ReplicaMembershipWriter::new(
+            Arc::clone(&self.door),
+            Principal::replica(&self.controller_id),
+            move || own.writes_under(Instant::now()),
+        )
+    }
+
+    /// The gateways that answered a pushed document, as `GetPolicySpec`
+    /// lists them ([`Gateways::answers`]): each row in the wire's form.
+    /// The rows are copied under the presence table's lock, which no
+    /// session holds across a wait.
+    pub(crate) fn spec_acks(&self) -> Vec<proto::GatewayAckRow> {
+        let answers = self.gateways.answers();
+        answers.into_iter().map(wire::ack_row).collect()
+    }
+
+    /// The regime frames of `models` at `now`: one pass over the replica's
+    /// worker objects ([`watch_regime::read`]), under the spec's
+    /// `generation`. The load monitor's snapshot is taken off its channel
+    /// as a deciding thread takes it, and held for the one pass.
+    pub(crate) fn regimes(
+        &self,
+        models: &[String],
+        generation: u64,
+        now: Instant,
+    ) -> Vec<proto::Regime> {
+        let loads = Arc::clone(&self.loads.borrow());
+        watch_regime::read(&self.objects, &loads, models, generation, now)
     }
 
     /// A receiver of the election's sights of the lease
@@ -1162,7 +1249,7 @@ impl Service {
     /// replica that leads through [`Service::followed`].
     /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::FailedPrecondition, "this replica does not lead")
+        self.shared.writes_under(now)
     }
 
     /// What a watch of the rows opens under at `now`, and what the
@@ -1400,10 +1487,8 @@ impl GrandCentral for Service {
         request: Request<proto::RegisterWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::RegisterWorker, &request)?;
-        self.shared
-            .door
-            .register(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let registered = self.shared.register_worker(by, request.get_ref());
+        registered.map(Response::new)
     }
 
     async fn patch_worker(
@@ -1411,10 +1496,8 @@ impl GrandCentral for Service {
         request: Request<proto::PatchWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::PatchWorker, &request)?;
-        self.shared
-            .door
-            .patch(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let patched = self.shared.patch_worker(by, request.get_ref());
+        patched.map(Response::new)
     }
 
     async fn deregister_worker(
@@ -1422,10 +1505,8 @@ impl GrandCentral for Service {
         request: Request<proto::DeregisterWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::DeregisterWorker, &request)?;
-        self.shared
-            .door
-            .deregister(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let removed = self.shared.deregister_worker(by, request.get_ref());
+        removed.map(Response::new)
     }
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
@@ -1628,10 +1709,7 @@ impl GrandCentral for Service {
         self.admit(Call::GetPolicySpec, &request)?;
         let wanted = request.get_ref().generation;
         let mut document = generations.read(wanted).await.map_err(unanswered)?;
-        // The rows are copied under the presence table's lock, which no
-        // session holds across a wait.
-        let answers = self.shared.gateways.answers();
-        document.acks = answers.into_iter().map(wire::ack_row).collect();
+        document.acks = self.shared.spec_acks();
         Ok(Response::new(document))
     }
 

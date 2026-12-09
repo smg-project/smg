@@ -436,11 +436,8 @@ impl Stream for Regimes {
                 this.ended = true;
                 return Poll::Ready(Some(Err(Status::aborted(LOST))));
             }
-            // The load monitor's snapshot is taken off its channel as a
-            // deciding thread takes it, and held for the one pass.
-            let loads = Arc::clone(&this.shared.loads.borrow());
             let generation = this.shared.generations.generation();
-            let frames = read(&this.shared.objects, &loads, &this.models, generation, now);
+            let frames = this.shared.regimes(&this.models, generation, now);
             this.frames = frames.into_iter();
         }
     }
