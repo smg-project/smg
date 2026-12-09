@@ -410,7 +410,6 @@ fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
 fn a_read_beside_a_turn_reads_one_budget() {
     // Told a count ahead of the two threads: no read meets the wait.
     let limit = following(60_000, 6);
-    let (whole, half) = (1.0, 0.5);
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -420,8 +419,13 @@ fn a_read_beside_a_turn_reads_one_budget() {
             stop.store(true, Relaxed);
         });
         scope.spawn(|| {
-            let of = |share: f64| bits(&numbered(60_000, 6, share).budget)[1];
-            let (whole, half) = (of(whole), of(half));
+            // The numbers that a twin limit's own turn leaves at each count.
+            let of = |hosts: u32| {
+                let twin = following(60_000, 6);
+                twin.turn(hosts, 0);
+                bits(&twin.budget)[1]
+            };
+            let (whole, half) = (of(1), of(2));
             // One read at the least: the writer may end ahead of the first.
             loop {
                 let read = limit.locked(|| bits(&limit.budget)[1]);
