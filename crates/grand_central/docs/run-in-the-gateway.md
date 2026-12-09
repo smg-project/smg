@@ -156,9 +156,14 @@ A spec that a start would refuse prints its `Error:` line alone.
 ## Edit the file while the gateway runs
 
 A gateway that runs alone watches its spec file, and an edit takes force with no restart.
-The gateway looks at the file once a second, and reads it once it has stood still for one look.
-So an edit takes force about two seconds after the file is written, and a file caught half written is not read.
+The file system tells the gateway when the file changes, and the gateway reads the file once it has stood still for a second.
+So an edit takes force about a second after the file is written, and a file caught half written is not read.
 A file that a mounted volume swaps, such as a ConfigMap's, is read at the swap.
+
+The gateway also looks at the file every 30 seconds, for a file system that tells nothing: there an edit takes force within about half a minute.
+A file that is mounted alone into a container tells nothing either: mount its directory instead.
+Nor does a link whose target changes in another directory.
+Where the gateway cannot watch the file's directory it says so in one warning, and looks at the file once a second.
 
 The start says that the file is watched, and each edit that takes force is one log line:
 
