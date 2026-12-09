@@ -28,7 +28,7 @@ use crate::{
     mcp_utils::DEFAULT_MAX_ITERATIONS,
     openai_bridge::FormatRegistry,
     tenant::{TenantKey, TenantRequestMeta},
-    test_support::{counting_alloc, http_client, text_of, StubWorker, StubWorkers},
+    test_support::{counting_alloc, text_of, StubWorker, StubWorkers},
 };
 
 #[test]
@@ -566,7 +566,6 @@ async fn relay_to(model_url: &str, mcp_url: &str, stream: bool) -> (RouterContex
     let router = RouterContext {
         mcp_orchestrator: Arc::new(orchestrator),
         mcp_format_registry: FormatRegistry::new(),
-        http_client: http_client(),
         workers: Arc::new(StubWorkers::default()),
         request_timeout: Duration::from_secs(30),
     };

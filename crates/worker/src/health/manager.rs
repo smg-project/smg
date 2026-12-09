@@ -116,7 +116,7 @@ async fn fan_out(
 
             async move {
                 let client = match try_http_client(worker.as_ref()) {
-                    Ok(client) => client.clone(),
+                    Ok(client) => client,
                     Err(reason) => {
                         return WorkerResponse {
                             url,

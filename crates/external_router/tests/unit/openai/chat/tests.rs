@@ -237,9 +237,6 @@ async fn the_serialized_request_is_not_copied_a_second_time_for_the_attempts() {
     let url = format!("http://{}", refused.addr());
     let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
     let provider_registry = ProviderRegistry::new();
-    let shared_components = Arc::new(SharedComponents {
-        client: http_client(),
-    });
     let retry_config = RetryConfig {
         max_retries: 0,
         initial_backoff_ms: 0,
@@ -250,7 +247,6 @@ async fn the_serialized_request_is_not_copied_a_second_time_for_the_attempts() {
     let deps = ChatRouterContext {
         workers: &workers,
         provider_registry: &provider_registry,
-        shared_components: &shared_components,
         retry_config: &retry_config,
     };
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
@@ -278,9 +274,6 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let url = format!("http://{}", refused.addr());
     let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
     let provider_registry = ProviderRegistry::new();
-    let shared_components = Arc::new(SharedComponents {
-        client: http_client(),
-    });
     let retry_config = RetryConfig {
         max_retries: 0,
         initial_backoff_ms: 0,
@@ -291,7 +284,6 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let deps = ChatRouterContext {
         workers: &workers,
         provider_registry: &provider_registry,
-        shared_components: &shared_components,
         retry_config: &retry_config,
     };
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));

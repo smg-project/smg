@@ -18,7 +18,10 @@ use super::{
     removal::WORKER_REMOVAL_WORKFLOW,
 };
 use crate::{
-    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    connection::{
+        backend_tls::PoolTlsPolicyGuard,
+        http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
+    },
     identity::basic::{ConnectionMode, Worker},
     inference_pool::is_inference_pool_spec,
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
@@ -176,6 +179,10 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     /// acquired (transient, never serialized).
     #[serde(skip, default)]
     pub pool_tls_policy_guard: Option<PoolTlsPolicyGuard>,
+    /// Hot-reloadable cache-backed HTTP client slot for `http2` (transient;
+    /// set by connection detection when probing through the host's cache).
+    #[serde(skip, default)]
+    pub http_client_slot: Option<Arc<LazyHttpClient>>,
     pub detected_runtime_type: Option<String>,
     /// What the worker's engine reports about itself, as labels. The metadata
     /// read writes it. For a worker whose engine reports nothing ahead of its
@@ -215,6 +222,7 @@ impl<H: WorkflowHost> Clone for WorkerRegistrationWorkflowData<H> {
             http_request_base_url: self.http_request_base_url.clone(),
             expected_pool_tls_digest: self.expected_pool_tls_digest,
             pool_tls_policy_guard: self.pool_tls_policy_guard.clone(),
+            http_client_slot: self.http_client_slot.clone(),
             detected_runtime_type: self.detected_runtime_type.clone(),
             discovered_labels: self.discovered_labels.clone(),
             dp_info: self.dp_info.clone(),
@@ -249,6 +257,7 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
             http_request_base_url: None,
             expected_pool_tls_digest: None,
             pool_tls_policy_guard: None,
+            http_client_slot: None,
             detected_runtime_type: None,
             discovered_labels: HashMap::new(),
             dp_info: None,
@@ -306,6 +315,10 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Option<String>,
         Option<PoolTlsPolicyGuard>,
     )> {
+        if let Some(slot) = &self.http_client_slot {
+            let guard = self.check_pool_tls_guard(step_id)?;
+            return Ok((slot.client(), self.http_request_base_url.clone(), guard));
+        }
         if let Some(client) = &self.http_client_handle {
             let guard = self.check_pool_tls_guard(step_id)?;
             return Ok((
@@ -343,6 +356,62 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
     /// from the host's cache when a deserialize dropped the transient handle.
     pub fn http_client(&self, step_id: &str) -> WorkflowResult<Arc<reqwest::Client>> {
         self.http_target(step_id).map(|(client, _)| client)
+    }
+
+    /// The worker-directed HTTP client slot, optional SNI-origin dial base URL,
+    /// and optional live `InferencePool` TLS policy guard for the registered
+    /// worker: uses the hot-reloadable cache slot when present, wraps an
+    /// explicit `http_client_handle` override as-is, or re-resolves via
+    /// `registration_client` (preserving per-pool `BackendTLSPolicy`
+    /// fail-closed checks and SNI origins) when a deserialize dropped both
+    /// transient fields.
+    pub fn http_slot_target_with_guard(
+        &self,
+        step_id: &str,
+    ) -> WorkflowResult<(
+        Arc<LazyHttpClient>,
+        Option<String>,
+        Option<PoolTlsPolicyGuard>,
+    )> {
+        if let Some(slot) = &self.http_client_slot {
+            let guard = self.check_pool_tls_guard(step_id)?;
+            return Ok((Arc::clone(slot), self.http_request_base_url.clone(), guard));
+        }
+        if let Some(client) = &self.http_client_handle {
+            let guard = self.check_pool_tls_guard(step_id)?;
+            return Ok((
+                Arc::new(LazyHttpClient::ready(Arc::clone(client))),
+                self.http_request_base_url.clone(),
+                guard,
+            ));
+        }
+        let host = require_host(self.host.as_ref())?;
+        let target = registration_client(
+            host.as_ref(),
+            &self.config,
+            self.http2.unwrap_or(false),
+            self.expected_pool_tls_digest,
+        )
+        .map_err(|message| WorkflowError::StepFailed {
+            step_id: StepId::new(step_id),
+            message,
+        })?;
+        Ok((target.slot, target.request_base_url, target.policy_guard))
+    }
+
+    /// The worker-directed HTTP client slot and optional SNI-origin dial base
+    /// URL for the registered worker.
+    pub fn http_slot_target(
+        &self,
+        step_id: &str,
+    ) -> WorkflowResult<(Arc<LazyHttpClient>, Option<String>)> {
+        self.http_slot_target_with_guard(step_id)
+            .map(|(slot, base, _)| (slot, base))
+    }
+
+    /// The worker-directed HTTP client slot for the registered worker.
+    pub fn http_client_slot(&self, step_id: &str) -> WorkflowResult<Arc<LazyHttpClient>> {
+        self.http_slot_target(step_id).map(|(slot, _)| slot)
     }
 }
 

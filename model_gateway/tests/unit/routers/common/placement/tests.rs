@@ -1960,7 +1960,7 @@ impl Worker for VetoLiftsAfterARead {
     fn resilience(&self) -> &ResolvedResilience {
         self.worker.resilience()
     }
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.worker.http_client()
     }
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {

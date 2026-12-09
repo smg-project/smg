@@ -75,6 +75,7 @@ use crate::{
         error_body_text, read_response_body_limited, ReadBodyResult, ERROR_BODY_TOO_LARGE,
         MAX_ERROR_RESPONSE_SIZE,
     },
+    worker::ExternalWorker,
 };
 
 /// Apply all transformations to event data in-place (rewrite + transform)
@@ -708,7 +709,7 @@ struct CompletedEventPayload<'a> {
 /// Simple pass-through streaming without MCP interception
 pub(super) async fn handle_simple_streaming_passthrough(
     client: &reqwest::Client,
-    worker: &Arc<dyn crate::worker::ExternalWorker>,
+    worker: &Arc<dyn ExternalWorker>,
     headers: Option<&HeaderMap>,
     req: StreamingRequest,
 ) -> Response {
@@ -1265,8 +1266,7 @@ async fn relay_upstream_stream(
 
 /// Handle streaming WITH MCP tool call interception and execution
 pub(super) fn handle_streaming_with_tool_interception(
-    client: &reqwest::Client,
-    worker_api_key: Option<String>,
+    worker: Arc<dyn ExternalWorker>,
     headers: Option<&HeaderMap>,
     req: StreamingRequest,
     orchestrator: &Arc<McpOrchestrator>,
@@ -1283,7 +1283,6 @@ pub(super) fn handle_streaming_with_tool_interception(
     let url = req.url;
     let storage = req.storage;
 
-    let client_clone = client.clone();
     let url_clone = url.clone();
     let headers_opt = headers.cloned();
     let orchestrator_clone = Arc::clone(orchestrator);
@@ -1326,8 +1325,7 @@ pub(super) fn handle_streaming_with_tool_interception(
             mcp_format_registry: Some(&format_registry),
         };
         let provider = ApiProvider::from_url(&url_clone);
-        let auth_header =
-            provider.extract_auth_header(headers_opt.as_ref(), worker_api_key.as_ref());
+        let auth_header = provider.extract_auth_header(headers_opt.as_ref(), worker.api_key());
 
         // The read-ahead's bound is logged once a request.
         let mut read_ahead_full_logged = false;
@@ -1345,8 +1343,10 @@ pub(super) fn handle_streaming_with_tool_interception(
             })
         };
         let (handler, end) = 'turns: loop {
-            // Make streaming request
-            let mut request_builder = client_clone.post(&url_clone).json(&current_payload);
+            // Re-fetch on each upstream turn so TLS rotations that land while
+            // a tool runs take effect on the next POST.
+            let client = worker.http_client();
+            let mut request_builder = client.post(&url_clone).json(&current_payload);
             request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
             request_builder = request_builder.header("Accept", "text/event-stream");
 
@@ -1726,7 +1726,6 @@ pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
         _ => None,
     };
 
-    let client = ctx.components.client().clone();
     let req = match ctx.into_streaming_context() {
         Ok(r) => r,
         Err(msg) => {
@@ -1735,12 +1734,12 @@ pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
     };
 
     let Some((mcp_servers, mcp_orchestrator, mcp_format_registry)) = mcp_routing else {
+        let client = worker.http_client();
         return handle_simple_streaming_passthrough(&client, &worker, headers.as_ref(), req).await;
     };
 
     handle_streaming_with_tool_interception(
-        &client,
-        worker.api_key().cloned(),
+        worker,
         headers.as_ref(),
         req,
         &mcp_orchestrator,

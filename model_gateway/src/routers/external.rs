@@ -97,7 +97,7 @@ impl ExternalWorker for GatewayWorker {
         self.0.record_outcome(status_code);
     }
 
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.0.http_client()
     }
 
@@ -159,7 +159,7 @@ impl ExternalWorker for PlacedWorker {
         self.worker.record_outcome(status_code);
     }
 
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.worker.http_client()
     }
 
@@ -227,7 +227,6 @@ impl WorkerSource for GatewayWorkers {
 /// Everything an external router may use, drawn from the app context.
 pub fn external_context(ctx: &AppContext) -> ExternalContext {
     ExternalContext {
-        client: ctx.client.clone(),
         request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
         retry: ctx.router_config.effective_retry_config(),
         workers: GatewayWorkers::source(ctx.worker_registry.clone()),

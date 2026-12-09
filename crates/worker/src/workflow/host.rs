@@ -13,7 +13,7 @@ use crate::{
     connection::{
         backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
         engine::EngineConnector,
-        http_client::WorkerHttpClientCache,
+        http_client::{LazyHttpClient, WorkerHttpClientCache},
     },
     inference_pool::{
         is_https_inference_pool_spec, is_inference_pool_spec, InferencePoolKey,
@@ -74,12 +74,13 @@ pub trait WorkflowHost: Send + Sync + 'static {
     }
 }
 
-/// Resolved HTTP client, optional SNI-origin dial base URL, and optional live
-/// `InferencePool` TLS policy guard for a worker registration and its
-/// subsequent health/admin/metrics requests.
+/// Resolved HTTP client, hot-reloadable slot, optional SNI-origin dial base
+/// URL, and optional live `InferencePool` TLS policy guard for a worker
+/// registration and its subsequent health/admin/metrics requests.
 #[derive(Debug)]
 pub(crate) struct RegistrationHttpTarget {
     pub(crate) client: Arc<reqwest::Client>,
+    pub(crate) slot: Arc<LazyHttpClient>,
     pub(crate) request_base_url: Option<String>,
     pub(crate) policy_guard: Option<PoolTlsPolicyGuard>,
 }
@@ -236,8 +237,10 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                     }
                 }
                 let client = cache.get_or_build_with_tls(&spec.http_pool, http2, &policy)?;
+                let slot = Arc::new(LazyHttpClient::ready(Arc::clone(&client)));
                 Ok(RegistrationHttpTarget {
                     client,
+                    slot,
                     request_base_url: None,
                     policy_guard: None,
                 })
@@ -250,17 +253,21 @@ pub(crate) fn registration_client<H: WorkflowHost>(
 
     if is_inference_pool_spec(spec) {
         let policy_guard = check_plaintext_inference_pool(host, spec)?;
-        let client = cache.get(&spec.http_pool, http2)?;
+        let slot = Arc::new(cache.slot(&spec.http_pool, http2)?);
+        let client = slot.client();
         return Ok(RegistrationHttpTarget {
             client,
+            slot,
             request_base_url: None,
             policy_guard,
         });
     }
 
-    let client = cache.get(&spec.http_pool, http2)?;
+    let slot = Arc::new(cache.slot(&spec.http_pool, http2)?);
+    let client = slot.client();
     Ok(RegistrationHttpTarget {
         client,
+        slot,
         request_base_url: None,
         policy_guard: None,
     })
@@ -279,17 +286,21 @@ fn build_ip_tls_target(
         let addr = SocketAddr::new(ip, port);
         let client =
             cache.get_or_build_with_tls_for_addrs(&spec.http_pool, http2, policy, &[addr])?;
+        let slot = Arc::new(LazyHttpClient::ready(Arc::clone(&client)));
         let base_path = parsed.path().trim_end_matches('/');
         let request_base_url = Some(format!("{origin}{base_path}"));
         Ok(RegistrationHttpTarget {
             client,
+            slot,
             request_base_url,
             policy_guard: None,
         })
     } else {
         let client = cache.get_or_build_with_tls(&spec.http_pool, http2, policy)?;
+        let slot = Arc::new(LazyHttpClient::ready(Arc::clone(&client)));
         Ok(RegistrationHttpTarget {
             client,
+            slot,
             request_base_url: None,
             policy_guard: None,
         })

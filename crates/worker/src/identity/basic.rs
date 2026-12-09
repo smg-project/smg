@@ -720,7 +720,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     ///
     /// A [`BasicWorker`]'s, where no fallback client builds at all
     /// ([`LazyHttpClient::client`]).
-    fn http_client(&self) -> &reqwest::Client;
+    fn http_client(&self) -> Arc<reqwest::Client>;
 
     /// Strong handle to the worker's HTTP client, if one was materialized.
     /// Must not force a deferred client into existence; cache-fed workers
@@ -967,8 +967,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     async fn flush_cache(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
+                let client = admin_http_client(self, "flush_cache")?;
                 admin_http_post(
-                    admin_http_client(self, "flush_cache")?,
+                    &client,
                     format!("{}/flush_cache", self.http_base_url()),
                     self.api_key(),
                     None,
@@ -1000,8 +1001,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                         format!("failed to serialize profile options: {e}"),
                     )
                 })?;
+                let client = admin_http_client(self, "start_profile")?;
                 admin_http_post(
-                    admin_http_client(self, "start_profile")?,
+                    &client,
                     format!("{}/start_profile", self.http_base_url()),
                     self.api_key(),
                     Some(body),
@@ -1027,8 +1029,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     async fn stop_profile(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
+                let client = admin_http_client(self, "stop_profile")?;
                 admin_http_post(
-                    admin_http_client(self, "stop_profile")?,
+                    &client,
                     format!("{}/stop_profile", self.http_base_url()),
                     self.api_key(),
                     None,
@@ -1063,7 +1066,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 /// Any other implementation is asked by the trait, as before. One that
 /// forwards its accessor to a [`BasicWorker`] whose slot built no client
 /// still panics there.
-pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
+pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Client>, &str> {
     let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
         .then(|| worker.as_any().downcast_ref::<BasicWorker>())
         .flatten();
@@ -1096,10 +1099,10 @@ pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyG
 
 /// The client of an HTTP worker's admin post, or the post's failure where
 /// the host built no client for the worker.
-fn admin_http_client<'a, W: Worker + ?Sized>(
-    worker: &'a W,
+fn admin_http_client<W: Worker + ?Sized>(
+    worker: &W,
     operation: &str,
-) -> WorkerResult<&'a reqwest::Client> {
+) -> WorkerResult<Arc<reqwest::Client>> {
     try_http_client(worker).map_err(|cause| failed(worker.url(), operation, cause.to_string()))
 }
 
@@ -2172,7 +2175,7 @@ impl Worker for BasicWorker {
         &self.resilience
     }
 
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.http_client.client()
     }
 

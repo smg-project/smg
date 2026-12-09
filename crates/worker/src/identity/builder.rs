@@ -76,8 +76,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     engine_connector: Option<Arc<dyn EngineConnector>>,
     /// The type that names the default; no value is held.
     default_connector: PhantomData<fn() -> D>,
-    /// Pre-built worker-directed HTTP client (if not set, a default is created).
-    http_client: Option<Arc<reqwest::Client>>,
+    /// Pre-built or cache-backed worker-directed HTTP client slot (if not set,
+    /// a deferred fallback slot is created).
+    http_client: Option<Arc<LazyHttpClient>>,
     /// Optional live `InferencePool` TLS policy guard invalidating `http_client`
     /// on rotation or removal.
     http_client_policy_guard: Option<PoolTlsPolicyGuard>,
@@ -169,7 +170,18 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
-            builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
+            // Preserve the live slot (including cache-backed TLS hot-reload and
+            // any attached `InferencePool` policy guard) without forcing a
+            // deferred never-HTTP slot.
+            if previous.http_client.is_initialized() {
+                builder = builder.http_client_slot(Arc::clone(&previous.http_client));
+            } else {
+                builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
+            }
+        } else if let Some(client) = worker.http_client_handle_if_initialized() {
+            // Non-BasicWorker implementations adopt an already-initialized
+            // client without forcing a deferred slot.
+            builder = builder.http_client(client);
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
@@ -177,10 +189,6 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         }
         if let Some(timeout) = metadata.zmq_request_timeout {
             builder = builder.zmq_request_timeout(timeout);
-        }
-        // A never-HTTP worker keeps a deferred client slot.
-        if let Some(client) = worker.http_client_handle_if_initialized() {
-            builder = builder.http_client(client);
         }
         builder
     }
@@ -339,7 +347,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set a pre-built worker-directed HTTP client. The strong handle keeps
     /// the client's shared cache entry alive for the worker's lifetime.
     pub fn http_client(mut self, client: Arc<reqwest::Client>) -> Self {
-        self.http_client = Some(client);
+        self.http_client = Some(Arc::new(LazyHttpClient::ready(client)));
+        self
+    }
+
+    /// Set a worker-directed HTTP client slot directly (for example a
+    /// cache-backed hot-reloadable slot from
+    /// [`crate::connection::http_client::WorkerHttpClientCache::slot`]).
+    pub fn http_client_slot(mut self, slot: Arc<LazyHttpClient>) -> Self {
+        self.http_client = Some(slot);
         self
     }
 
@@ -523,12 +539,18 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                     WorkerStatus::Pending
                 });
 
-        let http_client = Arc::new(match (self.http_client, self.http_client_policy_guard) {
-            (Some(client), Some(guard)) => LazyHttpClient::ready_with_policy_guard(client, guard),
-            (Some(client), None) => LazyHttpClient::ready(client),
-            (None, Some(guard)) => LazyHttpClient::deferred_with_policy_guard(guard),
-            (None, None) => LazyHttpClient::deferred(),
-        });
+        let http_client = match (self.http_client, self.http_client_policy_guard) {
+            (Some(slot), Some(guard)) => match Arc::try_unwrap(slot) {
+                Ok(mut owned) => {
+                    owned.set_policy_guard(guard);
+                    Arc::new(owned)
+                }
+                Err(shared) => Arc::new(shared.with_policy_guard(guard)),
+            },
+            (Some(slot), None) => slot,
+            (None, Some(guard)) => Arc::new(LazyHttpClient::deferred_with_policy_guard(guard)),
+            (None, None) => Arc::new(LazyHttpClient::deferred()),
+        };
 
         let resilience = self.resilience.unwrap_or_default();
 
@@ -741,7 +763,7 @@ mod tests {
         let clone = worker.clone();
         let client = worker.http_client();
         assert!(!worker.http_client.cell_is_empty());
-        assert!(std::ptr::eq(client, clone.http_client()));
+        assert!(Arc::ptr_eq(&client, &clone.http_client()));
     }
 
     #[test]

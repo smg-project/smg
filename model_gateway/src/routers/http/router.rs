@@ -359,12 +359,12 @@ impl Router {
         )
     )]
     #[inline]
-    fn outbound_for<'w>(
+    fn outbound_for(
         &self,
-        worker: &'w dyn Worker,
+        worker: &dyn Worker,
         route: &str,
         scope: Option<&InferencePoolScope>,
-    ) -> Result<Outbound<'w>, Response> {
+    ) -> Result<Outbound, Response> {
         #[cfg(feature = "gateway-api")]
         {
             use crate::routers::inference_pool::outbound;
@@ -7027,7 +7027,7 @@ mod tests {
         fn resilience(&self) -> &ResolvedResilience {
             self.inner.resilience()
         }
-        fn http_client(&self) -> &reqwest::Client {
+        fn http_client(&self) -> Arc<reqwest::Client> {
             self.inner.http_client()
         }
         fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {

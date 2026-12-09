@@ -1699,8 +1699,8 @@ impl<G: Generation> Objects<G> {
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
             let http2 = clients.upstream_http2() && answers_http2(row);
-            match clients.get(&HttpPoolConfig::default(), http2) {
-                Ok(client) => worker = worker.http_client(client).http2(http2),
+            match clients.slot(&HttpPoolConfig::default(), http2) {
+                Ok(slot) => worker = worker.http_client_slot(Arc::new(slot)).http2(http2),
                 Err(reason) if found_clients.is_some() => warn!(
                     worker = ?row.id,
                     reason,

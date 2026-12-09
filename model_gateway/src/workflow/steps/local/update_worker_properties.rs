@@ -294,16 +294,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
             }
 
-            // Adopt the old worker's client only if it was materialized: a
-            // never-HTTP worker (ZMQ) keeps a deferred slot instead of having
-            // a client it will never use built for the replacement.
-            if let Some(client) = worker.http_client_handle_if_initialized() {
-                builder = builder.http_client(client);
-            }
+            // `BasicWorkerBuilder::carrying` already preserves the live HTTP
+            // client slot (including hot-reloadable cache slots), request base
+            // URL, and policy guard; fail closed if the pool's BackendTLSPolicy
+            // rotated or disappeared before committing this rebuild.
             if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
-                if let Some(base_url) = previous.http_request_base_url() {
-                    builder = builder.http_request_base_url(base_url.to_string());
-                }
                 if let Some(guard) = previous.http_client_policy_guard() {
                     if !guard.is_current() {
                         if refresh {
@@ -322,10 +317,8 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                             ),
                         });
                     }
-                    builder = builder.http_client_policy_guard(guard.clone());
                 }
             }
-
             if let Some(ref api_key) = updated_api_key {
                 builder = builder.api_key(api_key.clone());
             }

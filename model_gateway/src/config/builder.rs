@@ -12,7 +12,9 @@ use super::{
     MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
     PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
     ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
+    WorkerTlsCaSource,
 };
+use crate::worker_tls_reload::combine_client_identity_pem;
 
 /// A policy document's bytes from its opened source, where `stated` is the
 /// size the file's metadata states. A file over the controller's bound on
@@ -1134,29 +1136,36 @@ impl RouterConfigBuilder {
             self.client_key_path.as_deref(),
             "--client-cert-path and --client-key-path",
         )?;
+        let mut tls_sources = self
+            .config
+            .worker_tls_source_paths
+            .take()
+            .map(|b| *b)
+            .unwrap_or_default();
         if let Some((cert_path, key_path)) = pair {
             let cert = read_file(cert_path, "client certificate")?;
             let key = read_file(key_path, "client key")?;
 
             // Combine cert and key into single PEM for reqwest::Identity
-            // When using rustls, certificate must come first, then key
-            // Ensure proper PEM formatting with newlines
-            let mut combined = cert;
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(&key);
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-
-            self.config.client_identity = Some(combined);
-            self.config.client_key_path = Some(key_path.to_string());
+            // (when using rustls, certificate must come first, then key).
+            self.config.client_identity = Some(combine_client_identity_pem(cert, &key));
+            tls_sources.client_cert_path = Some(cert_path.to_string());
+            tls_sources.client_key_path = Some(key_path.to_string());
         }
 
         for path in &self.ca_cert_paths {
             let cert = read_file(path, "CA certificate")?;
+            tls_sources
+                .ca_certs
+                .push(WorkerTlsCaSource::new(path.clone(), &cert));
             self.config.ca_certificates.push(cert);
+        }
+
+        if tls_sources.client_cert_path.is_some()
+            || tls_sources.client_key_path.is_some()
+            || !tls_sources.ca_certs.is_empty()
+        {
+            self.config.worker_tls_source_paths = Some(Box::new(tls_sources));
         }
 
         Ok(self)

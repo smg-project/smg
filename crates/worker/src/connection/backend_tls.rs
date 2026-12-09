@@ -519,7 +519,7 @@ fn build_root_store(policy: &BackendTlsPolicyConfig) -> Result<RootCertStore, Ba
 /// Reject malformed PEM framing (nested or unclosed `-----BEGIN ...-----`
 /// blocks) that `rustls-pki-types` would otherwise silently recover from by
 /// replacing the open section.
-fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
     let text = std::str::from_utf8(pem).map_err(|_| "PEM bundle is not valid UTF-8")?;
     let mut open_label: Option<&str> = None;
     // Split on both CR and LF to match RFC 7468 and `rustls-pki-types` PEM
@@ -570,7 +570,7 @@ fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
 /// - required serialNumber, signature, issuer, validity, subject, SPKI tags;
 /// - strictly ordered, non-duplicate optional `[1]`/`[2]` (v2/v3 only) and
 ///   `[3]` extensions SEQUENCE (v3 only).
-fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
+pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
     let (cert_body, trailing) = expect_der_tag(cert_der, 0x30)?;
     if !trailing.is_empty() {
         return Err(());
@@ -629,7 +629,7 @@ fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
     Ok(extensions_der)
 }
 
-fn parse_client_identity(
+pub(crate) fn parse_client_identity(
     pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), BackendTlsError> {
     // Never include raw PEM parser error text in returned diagnostics because

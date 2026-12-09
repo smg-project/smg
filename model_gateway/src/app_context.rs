@@ -109,7 +109,14 @@ impl std::error::Error for AppContextBuildError {}
 /// through. The type builds on every target. On one that is neither Linux
 /// nor macOS the validator refuses a controller's address, so no gateway
 /// there holds a follower.
-pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
+pub(crate) struct ListFollower {
+    keeper: parking_lot::Mutex<Option<LinkKeeper>>,
+    /// HTTP client cache for Grand Central followed workers (CA roots only,
+    /// no client identity), retained inside the follower so
+    /// `--secrets-auto-reload` rotates its CA bundle alongside
+    /// `AppContext::worker_client_cache` without enlarging `AppContext`.
+    http_client_cache: Option<Arc<WorkerHttpClientCache>>,
+}
 
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
@@ -121,7 +128,7 @@ impl ListFollower {
     /// is followed while the requests in flight end. A second call finds
     /// nothing to stop.
     pub(crate) async fn stop(&self) {
-        let Some(keeper) = self.0.lock().take() else {
+        let Some(keeper) = self.keeper.lock().take() else {
             return;
         };
         keeper.stop().await;
@@ -132,8 +139,13 @@ impl ListFollower {
     /// readiness waits for. A follower that left its controller answers no,
     /// as one that went with its context does: the gateway is stopping.
     pub(crate) fn has_first_snapshot(&self) -> bool {
-        let keeper = self.0.lock();
+        let keeper = self.keeper.lock();
         keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
+    }
+
+    /// HTTP client cache used by workers followed from this controller.
+    pub(crate) fn http_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.http_client_cache.clone()
     }
 }
 
@@ -226,6 +238,27 @@ pub struct AppContext {
     pub webrtc_stun_server: Option<String>,
 }
 
+impl AppContext {
+    /// Current shared HTTP client for gateway-initiated probes (`/v1/models`,
+    /// worker classification). Preserves an explicitly supplied
+    /// [`AppContextBuilder::client`] (pinned in `worker_client_cache`);
+    /// otherwise follows `worker_client_cache` TLS hot reloads via its lazy
+    /// default slot, falling back to the static startup `client`.
+    pub(crate) fn current_client(&self) -> Arc<Client> {
+        self.worker_client_cache
+            .default_slot()
+            .map_or_else(|_| Arc::new(self.client.clone()), |slot| slot.client())
+    }
+
+    /// HTTP client cache for Grand Central followed workers (CA roots only,
+    /// no client identity), when this gateway follows a controller.
+    pub(crate) fn followed_worker_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+    }
+}
+
 impl std::fmt::Debug for AppContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppContext")
@@ -289,6 +322,8 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
 
 pub struct AppContextBuilder {
     client: Option<Client>,
+    uses_custom_client: bool,
+    default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
@@ -505,6 +540,8 @@ impl AppContextBuilder {
     fn new_with_connector(connector: Option<Arc<dyn EngineConnector>>) -> Self {
         Self {
             client: None,
+            uses_custom_client: false,
+            default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
             rate_limit_manager: None,
@@ -535,6 +572,7 @@ impl AppContextBuilder {
 
     pub fn client(mut self, client: Client) -> Self {
         self.client = Some(client);
+        self.uses_custom_client = true;
         self
     }
 
@@ -738,21 +776,37 @@ impl AppContextBuilder {
             router_config.clone(),
         ));
 
+        let client = self
+            .client
+            .ok_or(AppContextBuildError::MissingField("client"))?;
         let worker_client_cache = Arc::new(WorkerHttpClientCache::new(
             router_config.worker_http_client_settings(),
         ));
+        if self.uses_custom_client {
+            worker_client_cache.pin_default_client(Arc::new(client.clone()));
+        } else if let Some(timeout_secs) = self.default_request_timeout_secs {
+            if timeout_secs != router_config.request_timeout_secs {
+                worker_client_cache.set_default_request_timeout_secs(timeout_secs);
+            }
+        }
         let registration_settings = router_config.registration_settings();
         let gateway_auth = AuthConfig::with_tenant_keys(
             router_config.api_key.clone(),
             &router_config.tenant_api_keys,
         );
 
-        let rl = rl_adapter::build_rl_state(&worker_registry, &worker_client_cache, &router_config);
+        // When following a Grand Central controller, gRPC/ZMQ RL control calls
+        // must use the CA-only follower cache so no gateway client certificate
+        // is presented to followed workers (including after TLS rotations).
+        let rl_client_cache = self
+            .worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+            .unwrap_or_else(|| Arc::clone(&worker_client_cache));
+        let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
         Ok(AppContext {
             gateway_auth,
-            client: self
-                .client
-                .ok_or(AppContextBuildError::MissingField("client"))?,
+            client,
             router_config,
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
@@ -973,6 +1027,7 @@ impl AppContextBuilder {
         let client = build_client(make_builder, tls_required, "HTTP client")?;
 
         self.client = Some(client);
+        self.default_request_timeout_secs = Some(timeout_secs);
         Ok(self)
     }
 
@@ -1500,13 +1555,14 @@ impl AppContextBuilder {
             // cache of this gateway's settings, less its client certificate.
             // Its breaker takes the settings a registered worker's takes: the
             // registration settings' own, the off switch inside them.
+            let followed_cache = Arc::new(WorkerHttpClientCache::new(
+                config.followed_worker_http_client_settings(),
+            ));
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
-                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
-                    config.followed_worker_http_client_settings(),
-                )));
+                .with_http_clients(Arc::clone(&followed_cache));
             let objects = Arc::new(objects);
             // A root file the dial could not use refuses the start here,
             // ahead of the first dial.
@@ -1541,7 +1597,10 @@ impl AppContextBuilder {
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 policies.put_pushed(engine, &workers, document, spec)
             });
-            let follower = ListFollower(parking_lot::Mutex::new(Some(keeper)));
+            let follower = ListFollower {
+                keeper: parking_lot::Mutex::new(Some(keeper)),
+                http_client_cache: Some(followed_cache),
+            };
             self.worker_follower = Some(Arc::new(follower));
         }
         Ok(self)
@@ -3586,7 +3645,10 @@ pub(crate) mod testing {
                 after_event: impl Fn() + Send + Sync + 'static,
             ) -> Self {
                 let keeper = LinkKeeper::start(settings, store, objects, after_event);
-                Self(parking_lot::Mutex::new(Some(keeper)))
+                Self {
+                    keeper: parking_lot::Mutex::new(Some(keeper)),
+                    http_client_cache: None,
+                }
             }
         }
     }

@@ -126,10 +126,14 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        health::{liveness_response, spawn_readiness_maintainer, start_probe_listener, ProbeState},
+        health::{
+            liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
+            ProbeState,
+        },
     },
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
+    worker_tls_reload::{start_worker_tls_auto_reload, WorkerTlsReloader},
     workflow::{
         job_queue::{JobQueue, JobQueueConfig},
         worker_events::spawn_worker_event_reactions,
@@ -2068,33 +2072,91 @@ fn supervise_discovery(
     abort
 }
 
-/// The observability the gateway serves beside its routes, started once the
-/// router and the app context are built (the storage hooks, policy files and
-/// store connections are behind us; the mesh TLS material, the apps and the
-/// listener addresses can still fail the start after this, with these
-/// listeners bound) and before the admin and HTTP listeners: the O(1)
-/// readiness state the probes read (maintained from
-/// WorkerRegistry events plus a short checkpoint for what no event carries,
-/// served by `/readiness` on the main listener and on the optional
-/// probe listener); the metrics listener (the recorder exists since the top of
-/// start-up, the port binds only now, eagerly, so a conflict or a bad address
-/// fails the start before the HTTP listener) with the Tokio runtime observer
-/// on it (event-loop canary and sampler; `startup` runs on the main runtime,
-/// so the observer lands on, and measures, the runtime that serves requests);
-/// the sweeper of unstored background responses whose polling window ended
-/// with no gateway there to retire them (swept now whatever this gateway's
-/// background setting, an earlier one may have had it on, then once per window
-/// while background mode is on); and the optional isolated probe listener
-/// (`--health-check-port`: /liveness, /readiness, /health on a dedicated
-/// single-worker runtime on its own OS thread, so probes cannot be starved by
-/// the request runtime; the same routes stay on the main listener). The
-/// maintainer's and the sweeper's join handles detach on drop; the tasks run
-/// on. Returns the probe state the app and the probe listener share.
+/// Releases the dedicated probe listener, metrics server, and readiness
+/// maintainer if `startup_with` fails after [`start_observability_guarded`]
+/// binds them; disarmed once all listeners are bound so probes stay answerable
+/// through normal shutdown drain.
+pub(crate) struct ObservabilityGuard {
+    probe: Option<health::ProbeListenerHandle>,
+    metrics: Option<tokio::task::JoinHandle<()>>,
+    readiness_maintainer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ObservabilityGuard {
+    fn disarm(&mut self) {
+        self.probe = None;
+        self.metrics = None;
+        self.readiness_maintainer = None;
+    }
+
+    /// Shut down observability listeners and wait until their tasks/threads
+    /// exit so their bound sockets are closed before returning a startup error
+    /// (even on a `current_thread` Tokio runtime).
+    pub(crate) async fn shutdown(&mut self) {
+        if let Some(handle) = self.readiness_maintainer.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.metrics.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(mut probe) = self.probe.take() {
+            probe.shutdown().await;
+        }
+    }
+}
+
+impl Drop for ObservabilityGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.readiness_maintainer.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.metrics.take() {
+            handle.abort();
+        }
+        if let Some(probe) = self.probe.take() {
+            probe.request_shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
 async fn start_observability(
     config: &ServerConfig,
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
+    let (probe_state, mut guard) =
+        start_observability_guarded(config, app_context, metrics_handle).await?;
+    guard.disarm();
+    Ok(probe_state)
+}
+
+/// The observability the gateway serves beside its routes, started once the
+/// router and the app context are built (the storage hooks, policy files and
+/// store connections are behind us) and before `ControlPlaneAuthState::try_init`
+/// and the admin/HTTP listeners: the O(1) readiness state the probes read
+/// (maintained from `WorkerRegistry` events plus a short checkpoint for what
+/// no event carries, served by `/readiness` on the main listener and on the
+/// optional probe listener); the metrics listener (the recorder exists since
+/// the top of start-up, the port binds only now, eagerly, so a conflict or a
+/// bad address fails the start before the HTTP listener) with the Tokio
+/// runtime observer on it (event-loop canary and sampler; `startup` runs on
+/// the main runtime, so the observer lands on, and measures, the runtime that
+/// serves requests); and the optional isolated probe listener
+/// (`--health-check-port`: `/liveness`, `/readiness`, `/health` on a dedicated
+/// single-worker runtime on its own OS thread, so probes cannot be starved by
+/// the request runtime; the same routes stay on the main listener). Returns
+/// the probe state together with an [`ObservabilityGuard`] that shuts down and
+/// awaits listener termination if a later startup step fails (the
+/// unstored-response sweeper is spawned only after startup completes so a
+/// failed start cannot leak it).
+pub(crate) async fn start_observability_guarded(
+    config: &ServerConfig,
+    app_context: &Arc<AppContext>,
+    metrics_handle: Option<PrometheusHandle>,
+) -> Result<(Arc<ProbeState>, ObservabilityGuard), Box<dyn std::error::Error>> {
     // Under a controller the state holds the follower of its worker list:
     // readiness waits for the first snapshot. It holds the policy registry
     // too, for the pairing mode in force.
@@ -2103,7 +2165,7 @@ async fn start_observability(
         app_context.worker_follower.as_ref(),
         Some(&app_context.policy_registry),
     );
-    let _readiness_maintainer = spawn_readiness_maintainer(
+    let readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
         app_context.tokenizer_registry.clone(),
@@ -2117,33 +2179,51 @@ async fn start_observability(
         config.router_config.idle_connection_timeout_secs,
     );
 
+    let mut guard = ObservabilityGuard {
+        probe: None,
+        metrics: None,
+        readiness_maintainer: Some(readiness_maintainer),
+    };
+
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
-        let (_metrics_addr, _server_handle) = metrics_server::start_metrics_server(
+        match metrics_server::start_metrics_server(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
             side_timeouts,
         )
-        .await?;
-        runtime_metrics::spawn_observer();
+        .await
+        {
+            Ok((_metrics_addr, server_handle)) => {
+                guard.metrics = Some(server_handle);
+                runtime_metrics::spawn_observer();
+            }
+            Err(err) => {
+                guard.shutdown().await;
+                return Err(err.into());
+            }
+        }
     }
 
-    let _unstored_sweeper = spawn_unstored_sweeper(
-        app_context.response_storage.clone(),
-        config.router_config.max_background_responses > 0,
-    );
-
     if let Some(probe_port) = config.router_config.health_check_port {
-        let probe_addr = start_probe_listener(
+        match start_probe_listener_with_handle(
             &config.router_config.host,
             probe_port,
             probe_state.clone(),
             side_timeouts,
-        )?;
-        info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
+        ) {
+            Ok((probe_addr, probe_handle)) => {
+                guard.probe = Some(probe_handle);
+                info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
+            }
+            Err(err) => {
+                guard.shutdown().await;
+                return Err(err.into());
+            }
+        }
     }
-    Ok(probe_state)
+    Ok((probe_state, guard))
 }
 
 /// Worker discovery and mesh-router discovery, two independent lifetimes:
@@ -2356,7 +2436,7 @@ async fn start_workflow_engines(
 async fn prepare_mesh_server(
     mesh_server: Option<MeshServer>,
     mesh_server_config: Option<&MeshServerConfig>,
-) -> Result<Option<PreparedMeshServer>, Box<dyn std::error::Error>> {
+) -> Result<Option<PreparedMeshServer>, String> {
     let Some((mesh_server, mesh_server_config)) = mesh_server.zip(mesh_server_config) else {
         return Ok(None);
     };
@@ -2462,7 +2542,7 @@ fn listen_on(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListene
 fn bind_listeners(
     addr: std::net::SocketAddr,
     admin_addr: Option<std::net::SocketAddr>,
-) -> Result<BoundListeners, Box<dyn std::error::Error>> {
+) -> Result<BoundListeners, String> {
     // The admin listener binds now, before the HTTP listener, as the mesh
     // listener did in `startup` before this call: a port another process
     // holds fails the start here, before anything serves.
@@ -2761,6 +2841,35 @@ pub async fn startup_with(
     config: ServerConfig,
     extensions: Extensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    Box::pin(startup_with_inner(config, extensions, None, true)).await
+}
+
+/// Test entry point for [`startup_with`] that accepts a pre-built local
+/// `PrometheusHandle` and skips installing the process-global tracing
+/// subscriber so unit tests can exercise the full startup error path
+/// (including metrics + probe port cleanup) without mutating global metrics
+/// or poisoning `#[traced_test]` tests.
+#[cfg(test)]
+pub(crate) async fn startup_with_metrics_handle(
+    config: ServerConfig,
+    extensions: Extensions,
+    metrics_handle: Option<PrometheusHandle>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Box::pin(startup_with_inner(
+        config,
+        extensions,
+        metrics_handle,
+        false,
+    ))
+    .await
+}
+
+async fn startup_with_inner(
+    config: ServerConfig,
+    extensions: Extensions,
+    prebuilt_metrics_handle: Option<PrometheusHandle>,
+    init_logging: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     install_crypto_provider();
 
     // Defense in depth: the CLI and Python bindings both validate via
@@ -2817,7 +2926,7 @@ pub async fn startup_with(
         )?;
     }
 
-    let _log_guard = if LOGGING_INITIALIZED.swap(true, Ordering::SeqCst) {
+    let _log_guard = if !init_logging || LOGGING_INITIALIZED.swap(true, Ordering::SeqCst) {
         None
     } else {
         Some(logging::init_logging(
@@ -2892,7 +3001,7 @@ pub async fn startup_with(
     if let Some(path) = &config.router_config.server_key_path {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--tls-key-path");
     }
-    if let Some(path) = &config.router_config.client_key_path {
+    if let Some(path) = config.router_config.client_key_path() {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--client-key-path");
     }
     if let Some(mtls) = config
@@ -2926,20 +3035,23 @@ pub async fn startup_with(
     // can still fail (storage hooks, policy files, store connections) has
     // happened, right before the probe and HTTP listeners: nothing binds
     // before a fatal configuration error.
-    let metrics_handle = config.prometheus_config.as_ref().map(|prometheus_config| {
-        let handle = metrics::start_prometheus(prometheus_config.clone());
-        // This start hands the handle to its own metrics listener and to
-        // nothing else, and that listener's scrape appends the per-worker
-        // store's text to the exporter's: the histogram families record in
-        // the store's fixed cells, from the first series on.
-        if worker_series::keep_histograms() {
-            debug!("Histogram families record in the per-worker series store's cells");
-        } else {
-            warn!("Histogram families stay with the exporter: one registered there first");
-        }
-        metrics::init_startup_series();
-        handle
-    });
+    let metrics_handle = match prebuilt_metrics_handle {
+        Some(handle) => Some(handle),
+        None => config.prometheus_config.as_ref().map(|prometheus_config| {
+            let handle = metrics::start_prometheus(prometheus_config.clone());
+            // This start hands the handle to its own metrics listener and to
+            // nothing else, and that listener's scrape appends the per-worker
+            // store's text to the exporter's: the histogram families record in
+            // the store's fixed cells, from the first series on.
+            if worker_series::keep_histograms() {
+                debug!("Histogram families record in the per-worker series store's cells");
+            } else {
+                warn!("Histogram families stay with the exporter: one registered there first");
+            }
+            metrics::init_startup_series();
+            handle
+        }),
+    };
 
     // The JPEG decoder report and the TurboJPEG policy come after the
     // recorder: the report sets its gauges (`smg_mm_turbojpeg_available`,
@@ -3099,10 +3211,30 @@ pub async fn startup_with(
     // The readiness state, the metrics listener, the sweeper and the probe
     // listener: the router and the app context are built (the storage hooks,
     // policy files and store connections are behind us), so the listeners
-    // among them bind now, before the admin and HTTP listeners; the mesh TLS
-    // material, the apps and the listener addresses can still fail the start
-    // after this point, with these two bound.
-    let probe_state = start_observability(&config, &app_context, metrics_handle).await?;
+    // among them bind now, before `ControlPlaneAuthState::try_init` (which may
+    // wait on OIDC/JWKS network fetches) and before the admin and HTTP
+    // listeners. `observability_guard` releases the metrics and probe sockets
+    // if any later startup step (such as `--secrets-auto-reload` watcher setup
+    // or listener bind) fails, and is disarmed once all listeners are bound.
+    let (probe_state, mut observability_guard) =
+        start_observability_guarded(&config, &app_context, metrics_handle).await?;
+
+    // Every fallible step until `bind_listeners` awaits `observability_guard.shutdown()`
+    // before returning so metrics and probe ports are closed before `startup_with`
+    // returns `Err` (including on a `current_thread` runtime). All guarded calls
+    // return concrete `Send` errors so `err` stays concrete across `.await`
+    // (preserving downcasting / `Error::source` chains and `startup_with: Send`).
+    macro_rules! try_guarded {
+        ($expr:expr) => {
+            match $expr {
+                Ok(val) => val,
+                Err(err) => {
+                    observability_guard.shutdown().await;
+                    return Err(err.into());
+                }
+            }
+        };
+    }
 
     // Initialize control plane authentication if configured
     let control_plane_auth_state =
@@ -3140,18 +3272,33 @@ pub async fn startup_with(
     // Background watchers and discovery tasks cancelled automatically when
     // `startup_with` returns (normal shutdown or any early startup error).
     let mut discovery_tasks = DiscoveryTasks::default();
-    // `--secrets-auto-reload`: the key files and server TLS files watched, a
-    // change reloading them without a restart; a directory that cannot be
-    // watched refuses the start. The sources record says which it is, and
-    // names the settings whose files are watched.
+    // `--secrets-auto-reload`: the key files, server TLS files, and worker TLS
+    // files watched, a change reloading them without a restart; a directory
+    // that cannot be watched refuses the start (shutting down
+    // `observability_guard` and releasing the metrics/probe sockets before
+    // returning).
     let secrets_auto_reload = if config.secrets_auto_reload {
+        let worker_tls_reloader = WorkerTlsReloader::from_router_config(
+            &config.router_config,
+            Arc::clone(&app_context.worker_client_cache),
+            app_context.followed_worker_client_cache(),
+        )
+        .map(Arc::new);
         let mut watched_names: Vec<&str> = Vec::new();
         if let Some(reloader) = &secrets {
-            discovery_tasks.push(start_auto_reload(Arc::clone(reloader))?.abort_handle());
+            discovery_tasks
+                .push(try_guarded!(start_auto_reload(Arc::clone(reloader))).abort_handle());
             watched_names.extend(reloader.files().names());
         }
         if let Some(reloader) = &tls_reloader {
-            discovery_tasks.push(tls::start_auto_reload(Arc::clone(reloader))?.abort_handle());
+            discovery_tasks
+                .push(try_guarded!(tls::start_auto_reload(Arc::clone(reloader))).abort_handle());
+            watched_names.extend(reloader.files().names());
+        }
+        if let Some(reloader) = &worker_tls_reloader {
+            discovery_tasks.push(
+                try_guarded!(start_worker_tls_auto_reload(Arc::clone(reloader))).abort_handle(),
+            );
             watched_names.extend(reloader.files().names());
         }
         if watched_names.is_empty() {
@@ -3220,19 +3367,17 @@ pub async fn startup_with(
     // Read from the router configuration, the copy `validate` above checked
     // (port, host, distinct ports), whichever way the caller built it.
     let admin_addr = match config.router_config.admin_port {
-        Some(admin_port) => Some(
-            bind_socket_addr(
-                config
-                    .router_config
-                    .admin_host
-                    .as_deref()
-                    .unwrap_or(&config.router_config.host),
-                admin_port,
-            )
-            .map_err(|e| {
-                format!("Invalid admin listener address (--admin-host, --admin-port): {e}")
-            })?,
-        ),
+        Some(admin_port) => Some(try_guarded!(bind_socket_addr(
+            config
+                .router_config
+                .admin_host
+                .as_deref()
+                .unwrap_or(&config.router_config.host),
+            admin_port,
+        )
+        .map_err(|e| {
+            format!("Invalid admin listener address (--admin-host, --admin-port): {e}")
+        }))),
         None => None,
     };
 
@@ -3252,7 +3397,7 @@ pub async fn startup_with(
     // authentication, so a start without it says they are off.
     posture::log_gated_routes(control_plane_auth_state.is_some(), GATED_ROUTES);
 
-    let apps = build_apps(
+    let apps = try_guarded!(build_apps(
         app_state,
         serving_auth_config,
         admin_auth_config,
@@ -3261,11 +3406,14 @@ pub async fn startup_with(
         request_id_headers,
         config.router_config.cors_allowed_origins.clone(),
         admin_addr.is_some(),
-    )?;
+    ));
 
     // One bind-host rule for every listener: IPv6 with or without brackets.
-    let addr = bind_socket_addr(&config.router_config.host, config.router_config.port)
-        .map_err(|e| format!("Invalid address: {e}"))?;
+    let addr = try_guarded!(bind_socket_addr(
+        &config.router_config.host,
+        config.router_config.port
+    )
+    .map_err(|e| format!("Invalid address: {e}")));
     let budget = ShutdownBudget::from_grace_secs(
         config.shutdown_grace_period_secs,
         config.shutdown_settle_secs,
@@ -3277,30 +3425,42 @@ pub async fn startup_with(
     // `InferencePool` backends route through the allow-listed data-plane view
     // while `InferencePool` Pod discovery reconciles pool-scoped workers.
     #[cfg(feature = "gateway-api")]
-    let (gateway_api_shutdown, gateway_api_runtime) = GatewayApiRuntime::start_if_enabled(
-        &config.router_config,
-        addr.ip(),
-        drain_timeout,
-        [
-            config.prometheus_config.as_ref().map(|p| p.port),
-            config
-                .mesh_server_config
-                .as_ref()
-                .map(|m| m.bind_addr.port()),
-        ]
-        .into_iter()
-        .flatten(),
-        Some(InferencePoolIntegration {
-            data: apps.data.clone(),
-            host: (!under_controller).then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
-            pool_backend_tls: Arc::clone(&app_context.pool_backend_tls),
-        }),
-    )
-    .await?;
+    let (gateway_api_shutdown, gateway_api_runtime) = try_guarded!(
+        GatewayApiRuntime::start_if_enabled(
+            &config.router_config,
+            addr.ip(),
+            drain_timeout,
+            [
+                config.prometheus_config.as_ref().map(|p| p.port),
+                config
+                    .mesh_server_config
+                    .as_ref()
+                    .map(|m| m.bind_addr.port()),
+            ]
+            .into_iter()
+            .flatten(),
+            Some(InferencePoolIntegration {
+                data: apps.data.clone(),
+                host: (!under_controller)
+                    .then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
+                pool_backend_tls: Arc::clone(&app_context.pool_backend_tls),
+            }),
+        )
+        .await
+    );
     // The mesh listener binds and the mesh server prepares now, eagerly,
     // before the admin and HTTP listeners bind (see `prepare_mesh_server`).
-    let mesh_server = prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await?;
-    let listeners = bind_listeners(addr, admin_addr)?;
+    let mesh_server =
+        try_guarded!(prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await);
+    let listeners = try_guarded!(bind_listeners(addr, admin_addr));
+    // Every fallible startup step is behind us; disarm the guard so the
+    // dedicated probe and metrics listeners stay alive through shutdown drain,
+    // and start the unstored-response sweeper now that startup cannot fail.
+    observability_guard.disarm();
+    let _unstored_sweeper = spawn_unstored_sweeper(
+        app_context.response_storage.clone(),
+        config.router_config.max_background_responses > 0,
+    );
 
     // The mesh server serves once every listener is bound: a member that
     // joined the cluster and vanished with a failed bind is the partial start

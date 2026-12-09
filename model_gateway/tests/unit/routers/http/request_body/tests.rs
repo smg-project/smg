@@ -715,7 +715,7 @@ impl Worker for CustomPrepare {
     fn resilience(&self) -> &ResolvedResilience {
         self.0.resilience()
     }
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.0.http_client()
     }
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
