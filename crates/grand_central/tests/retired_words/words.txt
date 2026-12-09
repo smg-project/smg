@@ -1,0 +1,259 @@
+# The words that the policy spec retires.
+#
+# Each leaves the spec's layout in a change of its own. The check beside this list
+# (`tests/retired_words.rs`) reads the repository against it: code, comments and pages alike. Its head says
+# where it runs.
+#
+# One row a word:
+#
+#     <state> | <the word> | <what a spec writes in its place, once the word is retired>
+#
+# and under it the forms in which a row of text holds the word, one a row, each indented by four spaces.
+#
+# A state is one of two:
+#
+#     standing   the spec's reader still takes the word, and files still hold it: the check lists their rows
+#     retired    the word has left the spec: no file may hold it, and the check fails at each row that does
+#
+# The change that takes a word out of the spec's reader removes every row that holds it and marks it
+# `retired` here. The check fails on a `standing` word that no file holds any more, so a word that has gone
+# cannot come back unseen.
+#
+# A form is plain text, found anywhere in a row.
+#
+#     a space   stands for no space or for several spaces and tabs, so `"old": "x"` finds `"old":"x"` too
+#     a brace   stands for that brace written once or twice, so `old: { key` finds `old: {{ key` too: a text
+#               that source code hands to `format!` writes each brace twice
+#     []        stands for an index of any text, so `rules[].old` finds `rules[0].old` and `rules[N].old` too
+#     \w        stands for one letter, digit or underscore: a name starts there, and no block
+#     \*        stands for any text of the row, or for none, so `rule: {\*old:` finds the key `old` wherever the
+#               row holds it behind that brace
+#     \b        at a form's start or end: no letter, digit or underscore stands there
+#
+# A form may be held to one folder, where the same text names another thing elsewhere. It then stands in the
+# files under that folder alone:
+#
+#     <form> | <folder from the repository's root, with its closing slash>
+#
+# A form names the word where no parser reads it: in a path, in prose, in a comment or in a one-row example.
+# A spec that a page or a case holds whole is read by the spec's reader, which refuses the word once it is
+# retired. A bench's spec is read only when the bench runs, and the crate's tests run none: the change that
+# retires a word reads the benches too.
+#
+# A form is plain text and reads no structure. An edge, an index or a folder keeps it off the word's own
+# replacement (`old\b` does not find `old_percent`) and off another key or name that is written the same way.
+# Where it still finds its word in a text that stays, a keep row under the word names that text and says why
+# it stays. It is indented by four spaces, as a form is:
+#
+#     keep | <path from the repository's root> | <the text that stays, as its row holds it> | <why>
+#
+# The check passes over a form of that word that starts inside that text, in that file. What else the row
+# holds is still found: another word, and the same word outside the text. The check fails on a keep row that
+# keeps no form, so no keep row outlives its text. Where the texts that stay are too many to name, no form
+# stands: the word's rows are swept by hand, and a comment at the word says so.
+#
+# The page of the full spec is allowed for one section alone, the one that names what changed against main.
+# The rest of that page is the layout that stays: the check reads it as it reads every file, and fails on
+# each word that a form finds there, `standing` or `retired`.
+#
+# A public name of the crate that serves a retired word alone goes with the word, and stands under it as a
+# form. The change that retires a word adds each such name that this list does not hold yet.
+#
+# A word with no form is kept by the spec's reader alone.
+#
+# A file that must name retired words is allowed so, and the check passes over it:
+#
+#     allow | <path from the repository's root> | <why>
+
+allow | crates/grand_central/tests/retired_words/words.txt | this list
+allow | crates/grand_central/tests/retired_words.rs | the check's own cases write rows of the layout that the words leave
+allow | crates/grand_central/docs/design-target-spec.md | the target design says what each word of main's layout becomes
+allow | crates/grand_central/docs/full-spec.md | the full spec's table of changes names each word that main's layout holds
+
+# ---- a binding ----
+
+# The top-level block of profiles stays, and one row of it may name a profile after a role, as
+# `profiles: { encode: { pick: random } }` does. So a one-row form asks for a name behind the role: a
+# binding's map and a canary's write a profile's name there, and the block writes the profile itself. A
+# case may hold a spec's block of profiles on a variable, as `with_canary.profiles` does: the canary's path
+# starts at a word's edge.
+standing | `profiles`, of a binding and of a canary | `profile`, one key: a name, or a map of role to profile name
+    bindings[].profiles\b
+    \bcanary.profiles
+    canary: { profiles:
+    "profiles": { "prefill": "
+    "profiles": { "decode": "
+    "profiles": { "encode": "
+    \bprofiles: { prefill: \w
+    \bprofiles: { decode: \w
+    \bprofiles: { encode: \w
+
+# A one-row `match` map names the key behind its other keys, as `match: { model: "m", phase: [single] }`
+# does: the form finds the key wherever the row holds it behind the map's opening brace. It finds a model's id
+# that holds a key's name too, as `model: "phase:v1"` does: a keep row then names that `match` map.
+standing | `match.phase` | nothing: a request passes over a binding whose plan cannot serve it
+    match.phase
+    match: {\*phase:
+    "match": {\*"phase":
+    \bshadows_run\b
+    asking_singles_at_the_single_phase
+
+# No form reads braces. So the two one-row forms cannot tell the key of the map from a binding's own `labels`
+# behind the map's end, as in `{ match: { model: "m" }, labels: [zone] }`: they find both. The binding's own
+# key is the layout that stays, and a row that writes it so takes a keep row here.
+standing | `match.labels` | `labels`, a key of the binding: labels choose workers, not requests
+    match.labels
+    match: {\*labels:
+    "match": {\*"labels":
+
+standing | `admission: { enabled: false }` | nothing: the key takes an admission's name alone
+    admission: { enabled: false }
+    "admission": { "enabled": false }
+    admission.enabled
+    \bAdmissionSpec\b
+
+standing | `sessions`, a block of a binding | `sessions`, a top-level block of named rules, and a binding names one
+    bindings[].sessions.assignment
+    bindings[].sessions.headers
+    bindings[].sessions.inflight_cap
+    bindings[].sessions.issue_session_id
+    bindings[].sessions.recovery
+    bindings[].sessions.rule_placed
+    bindings[].sessions.sides
+    bindings[].sessions.sticky_header
+    bindings[].sessions.sweep_s
+    bindings[].sessions.ttl_s
+
+standing | `routing_key`, of a binding | `view.routing_key`: the spec states one routing key, for every binding
+    bindings[].routing_key\b
+
+# The pages and the comments call what `shed_when_all_vetoed` says "the shed word".
+standing | `overload`, a block of a binding | `refuse_when_all_overloaded`, on the filter `has-capacity`
+    bindings[].overload\b
+    overload.enabled
+    shed_when_all_vetoed
+    \bshed word
+    "overload": { "enabled"
+    \boverload: { enabled
+    \bOverloadSpec\b
+    \bOverloadSwitch\b
+    OverloadWord
+    \bShedWordDiffers\b
+    \boverload_switch\b
+    \boverload_words\b
+    \bshed_word\b
+
+# ---- the filters that ask whether a worker is too busy ----
+
+standing | `not-overloaded` | `has-capacity`, whose two numbers stay built in
+    not-overloaded
+    NotOverloaded
+
+# The two public names are held by their edges. The crate's own names that start the same way, as the judge
+# of a written rule (`HasRoomRule`), are no public names: the change that retires the word says which stay.
+standing | `has-room` | `has-capacity`, with `limits` of its own
+    has-room
+    \bHasRoom\b
+    \bHasRoomParams\b
+
+# ---- a load limit ----
+
+# A page writes the list as a path, `load_limits[]`, and the map as `load_limits.prefill[]`. Code may index a
+# role's limits the same way, as `load_limits[0]`, and that stays: the bare path is held to the pages.
+standing | `load_limits`, a list | `load_limits`, a map by role: a role's limits stand under the role's name
+    "load_limits": [
+    load_limits[{
+    load_limits[] | crates/grand_central/docs/
+
+# A recorded sheet of the classic cases names each row's pool as `"pool": "prefill"`, which stays. So the
+# JSON forms are held to the benches, whose specs no reader reads: a case's spec is read by the spec's reader.
+standing | `pool` | the key of the map `load_limits`: `single`, `prefill`, `decode` or `encode`
+    load_limits[].pool\b
+    \bpool: single\b
+    \bpool: prefill\b
+    \bpool: decode\b
+    \bpool: encode\b
+    "pool": "single" | crates/grand_central/benches/
+    "pool": "prefill" | crates/grand_central/benches/
+    "pool": "decode" | crates/grand_central/benches/
+    "pool": "encode" | crates/grand_central/benches/
+
+standing | `used` | `metrics`, a list: each a `name` and a `multiplier`
+    load_limits[].used\b
+    "used": { "load.
+    "used": { "sent.
+    "used": { "signal.
+    "used": { "request.
+    \bused: { load.
+    \bused: { sent.
+    \bused: { signal.
+    \bused: { request.
+
+standing | `capacity_per_worker` | `limit`
+    capacity_per_worker
+
+# The controller's report of a regime holds a field `headroom` of its own, which stays, and a page names it
+# in prose as it names this key: `headroom`. So a form finds the key's own cell of a table, which no page gives
+# the report's field, and the bare name in prose is swept by hand.
+standing | `headroom` | `headroom_percent`, from 0 to under 100
+    load_limits[].headroom\b
+    "headroom":
+    `headroom:
+    `headroom` |
+
+standing | `reopen` | `reopen_at_percent`
+    load_limits[].reopen\b
+    "reopen":
+    `reopen`
+    `reopen:
+
+# ---- a rate limit ----
+
+standing | `by` | nothing: every limit is each tenant's own budget
+    rate_limits[].by\b
+    "by": "tenant"
+    "by": "admission"
+    \bby: tenant\b
+    \bby: admission\b
+    \bRateLimitBy\b
+
+standing | `cached_tokens_per_minute` and `uncached_tokens_per_minute` | nothing: the amounts of requests, of tokens and of output tokens stay
+    cached_tokens_per_minute
+
+# ---- a rate limit and the scheduler ----
+
+# The gateway holds an enum `AdmissionMode` of its own, which stays: the bare name is held to the crate. So
+# is `count-only` in prose: outside the crate the same words also say that a classic policy only counts, which
+# stays. The value `enforce` in backticks is held to the crate with it. The gateway's rows of prose that name
+# this mode are swept by hand.
+#
+# The operator's door has a method `enforce`, which stays: a keep row names each text of the crate that writes
+# the method in backticks.
+standing | `mode`, of a rate limit and of the scheduler | nothing: what is written is enforced
+    rate_limits[].mode\b
+    scheduler.mode\b
+    "mode": "enforce"
+    \bmode: enforce\b
+    \bmode: count-only\b
+    "count-only"
+    `count-only`
+    `enforce` | crates/grand_central/
+    count-only | crates/grand_central/
+    Count-only | crates/grand_central/
+    \bAdmissionMode\b | crates/grand_central/
+    AdmissionMode::CountOnly
+    AdmissionMode::Enforce
+    keep | crates/grand_central/docs/extending.md | the operator door's `apply`, `enforce` | the operator door's method, not the mode
+    keep | crates/grand_central/docs/guarantees.md | so does `enforce` once its `expected_digest` guard | the operator door's method, not the mode
+    keep | crates/grand_central/src/document/operator/document_manager.rs | [`enforce`](Self::enforce) | a link to the document manager's method, not the mode
+
+# ---- a queue of the scheduler ----
+
+# A queue's range in prose and in a one-row example, as `priority: { max: -1 }`, reads as a binding's
+# `match.priority` does, which stays a range: no form finds it, and its rows are swept by hand.
+standing | `priority` of a queue, a range of `min` and `max` | `priority`, one value
+    queues[].priority.min
+    queues[].priority.max
+
+standing | `reserved_share` | `limit_percent`, on the queue that is limited
+    reserved_share

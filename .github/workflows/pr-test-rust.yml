@@ -238,6 +238,22 @@ jobs:
         with:
           cache-key: go-ffi
 
+      # The words that the policy spec retired: one test program of the Grand
+      # Central crate reads every file of the repository against the crate's
+      # list of them (crates/grand_central/tests/retired_words.rs). The crate's
+      # shard runs it only for a pull request that changes one of that shard's
+      # paths, and a retired word can come back through any path. So it runs
+      # here for every pull request: this job has the toolchain and no path
+      # filter. The program uses the standard library alone, so rustc builds
+      # the one file by itself, with no cargo, no crate and no dependency.
+      - name: Check the retired words of the policy spec
+        run: |
+          source "$HOME/.cargo/env"
+          CARGO_MANIFEST_DIR="$PWD/crates/grand_central" \
+            rustc --edition 2021 --test crates/grand_central/tests/retired_words.rs \
+            -o "$RUNNER_TEMP/retired_words"
+          "$RUNNER_TEMP/retired_words"
+
       - name: Build Go FFI library
         run: |
           source "$HOME/.cargo/env"
