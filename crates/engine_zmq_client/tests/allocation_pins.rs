@@ -4,7 +4,9 @@
 //! than moving a bench inside its noise. A separate executable, so it can
 //! declare the counting allocator the pin needs. `ZMQ_DECODE_COUNTED=<n>`
 //! runs the decode `n` times and exits, for a counter-based reading
-//! (`perf stat`).
+//! (`perf stat`); `ZMQ_STEP_COUNTED=<n>` and `ZMQ_ADD_COUNTED=<n>` do the
+//! same for a plain step's decode and the add-request's encode on the wire
+//! `ZMQ_COUNTED_WIRE` names.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
@@ -108,15 +110,88 @@ fn decoding_one_output_with_inline_logprobs_allocates_this_much() {
 /// reading of the instructions per decode (the difference of two counts).
 #[test]
 fn counted_decodes() {
-    let Some(count) = std::env::var("ZMQ_DECODE_COUNTED")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    else {
+    let Some(count) = counted("ZMQ_DECODE_COUNTED") else {
         return;
     };
     let frames = one_token_five_candidates();
     for _ in 0..count {
         black_box(decode_engine_core_outputs(black_box(&frames)).expect("decode"));
+    }
+}
+
+/// The count a counted mode's variable holds, when it is set to one.
+fn counted(variable: &str) -> Option<u64> {
+    std::env::var(variable)
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+/// The wire of the counted step and add, `vllm` by default.
+fn counted_wire() -> String {
+    std::env::var("ZMQ_COUNTED_WIRE").unwrap_or_else(|_| "vllm".to_string())
+}
+
+/// `ZMQ_STEP_COUNTED=<n>`: the decode of one step of `ZMQ_STEP_OUTPUTS` plain
+/// outputs (one by default) `n` times on the wire `ZMQ_COUNTED_WIRE` names,
+/// from the frames the step pins below decode. TensorRT-LLM reads the slim
+/// frames of SGLang, with the same decoder.
+#[test]
+fn counted_steps() {
+    let Some(count) = counted("ZMQ_STEP_COUNTED") else {
+        return;
+    };
+    let outputs = std::env::var("ZMQ_STEP_OUTPUTS").map_or(1, |value| {
+        value
+            .parse()
+            .expect("ZMQ_STEP_OUTPUTS: a number of outputs")
+    });
+    match counted_wire().as_str() {
+        "vllm" => count_decodes::<VllmProtocol>(count, &plain_step(outputs), &Default::default()),
+        "tokenspeed" => count_decodes::<TokenSpeedProtocol>(
+            count,
+            &slim_steps(outputs, "").1,
+            &Default::default(),
+        ),
+        "trtllm" => count_decodes::<TrtllmProtocol>(count, &slim_steps(outputs, "").0, &()),
+        "sglang" => count_decodes::<SglangProtocol>(
+            count,
+            &slim_steps(outputs, "").0,
+            &SglangLayout::default(),
+        ),
+        other => panic!("ZMQ_COUNTED_WIRE={other}: vllm, tokenspeed, trtllm or sglang"),
+    }
+}
+
+/// `ZMQ_ADD_COUNTED=<n>`: the encode of the add-request the encode pin below
+/// holds (8,192 token ids) `n` times on the wire `ZMQ_COUNTED_WIRE` names,
+/// SGLang's in its default layout.
+#[test]
+fn counted_adds() {
+    let Some(count) = counted("ZMQ_ADD_COUNTED") else {
+        return;
+    };
+    match counted_wire().as_str() {
+        "vllm" => count_encodes::<VllmProtocol>(count, &vllm_add(), &Default::default()),
+        "tokenspeed" => {
+            count_encodes::<TokenSpeedProtocol>(count, &tokenspeed_add(), &Default::default());
+        }
+        "trtllm" => count_encodes::<TrtllmProtocol>(count, &trtllm_add(), &()),
+        "sglang" => count_encodes::<SglangProtocol>(count, &sglang_add(), &SglangLayout::default()),
+        other => panic!("ZMQ_COUNTED_WIRE={other}: vllm, tokenspeed, trtllm or sglang"),
+    }
+}
+
+/// One step's decode `count` times on wire `P`.
+fn count_decodes<P: EngineProtocol>(count: u64, frames: &[Bytes], layout: &P::Layout) {
+    for _ in 0..count {
+        black_box(P::decode_batch(black_box(frames), black_box(layout)).expect("decode"));
+    }
+}
+
+/// One add-request's encode `count` times on wire `P`.
+fn count_encodes<P: EngineProtocol>(count: u64, request: &P::Request, layout: &P::Layout) {
+    for _ in 0..count {
+        black_box(P::encode_add(black_box(request), black_box(layout)).expect("encode"));
     }
 }
 
@@ -303,6 +378,40 @@ fn prompt_ids() -> Vec<u32> {
 /// A request id of the length the gateway mints.
 const PINNED_REQUEST_ID: &str = "req-0123456789abcdef0123456789abcdef012345";
 
+/// The pinned add-request of each wire: the pinned id and prompt.
+fn vllm_add() -> EngineCoreRequest {
+    EngineCoreRequest {
+        request_id: PINNED_REQUEST_ID.to_string(),
+        prompt_token_ids: Some(prompt_ids()),
+        sampling_params: Some(Default::default()),
+        ..Default::default()
+    }
+}
+
+fn tokenspeed_add() -> TokenSpeedGenerate {
+    TokenSpeedGenerate {
+        rid: PINNED_REQUEST_ID.to_string(),
+        input_ids: prompt_ids(),
+        ..Default::default()
+    }
+}
+
+fn trtllm_add() -> TrtllmGenerateReqInput {
+    TrtllmGenerateReqInput {
+        rid: PINNED_REQUEST_ID.to_string(),
+        input_ids: prompt_ids(),
+        ..Default::default()
+    }
+}
+
+fn sglang_add() -> SglangRequest {
+    SglangRequest::Generate(SglangGenerate {
+        rid: PINNED_REQUEST_ID.to_string(),
+        input_ids: prompt_ids(),
+        ..Default::default()
+    })
+}
+
 /// One warm encode, then the counted one: the payload, the allocation calls
 /// and the bytes requested by one add-request encode on wire `P`.
 fn encode_allocations<P: EngineProtocol>(
@@ -330,22 +439,13 @@ fn encode_allocations<P: EngineProtocol>(
 #[test]
 fn encoding_an_add_request_allocates_once_on_every_wire() {
     let mut rows = Vec::new();
-    let request = EngineCoreRequest {
-        request_id: PINNED_REQUEST_ID.to_string(),
-        prompt_token_ids: Some(prompt_ids()),
-        sampling_params: Some(Default::default()),
-        ..Default::default()
-    };
+    let request = vllm_add();
     let (payload, allocations, bytes) =
         encode_allocations::<VllmProtocol>(&request, &Default::default());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("vllm", payload.len(), allocations, bytes));
 
-    let request = SglangRequest::Generate(SglangGenerate {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    });
+    let request = sglang_add();
     for tensor_aux_frames in [true, false] {
         let layout = SglangLayout { tensor_aux_frames };
         let (payload, allocations, bytes) = encode_allocations::<SglangProtocol>(&request, &layout);
@@ -358,21 +458,13 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
         rows.push((wire, payload.len(), allocations, bytes));
     }
 
-    let request = TokenSpeedGenerate {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    };
+    let request = tokenspeed_add();
     let (payload, allocations, bytes) =
         encode_allocations::<TokenSpeedProtocol>(&request, &Default::default());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("tokenspeed", payload.len(), allocations, bytes));
 
-    let request = TrtllmGenerateReqInput {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    };
+    let request = trtllm_add();
     let (payload, allocations, bytes) = encode_allocations::<TrtllmProtocol>(&request, &());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("trtllm", payload.len(), allocations, bytes));
