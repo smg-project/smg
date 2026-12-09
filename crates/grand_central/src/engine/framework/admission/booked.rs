@@ -2,7 +2,9 @@
 //!
 //! **Which admission keeps a booking** ([`Hold::keeps`]): one under
 //! `enforce`, and one under `count-only` whose document states a `share`
-//! under 1, so that its count reads what `enforce` would hold. Under
+//! under 1, or whose part follows the count of hosts (`share: auto` in a
+//! host that states its count), so that its count reads what `enforce`
+//! would hold. Under
 //! `count-only` at the whole share a part is judged by the booking's own
 //! rule with nothing booked ([`LoadLimits::fits`]): requests that arrive
 //! together are each judged against the same room.
@@ -485,7 +487,11 @@ pub(crate) struct Hold {
     /// `count-only` it counts what it would hold.
     pub(crate) enforce: bool,
     /// The part of a load limit's room this host may use (`share`): the whole
-    /// of it for a host that reads no share.
+    /// of it for a host that reads no share, and under `share: auto` for
+    /// a host that states no count of hosts. Under `share: auto` in a
+    /// host that states its count the word here is zero
+    /// ([`Self::FOLLOWS`]): the part in force is the load limits' own
+    /// ([`LoadLimits::own_bound`]).
     pub(crate) share: f64,
     /// The longest a ticket waits, in milliseconds (a queue's `timeout_ms`):
     /// the word of every band that no entry names.
@@ -501,8 +507,28 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    /// The `share` of a hold whose part follows the count of hosts that
+    /// decide alone (`share: auto`): no number of its own, and the part
+    /// of its load limits until a host states a count. A document's
+    /// number is above zero, so no number that a document writes reads
+    /// as this word.
+    ///
+    /// Such a hold keeps a booking from its start, as a hold under a
+    /// share below 1 does ([`Self::keeps`]): the count may move at any
+    /// time, and the host's own side is read off the booked parts. At a
+    /// count of one its room is the whole share's, and its requests that
+    /// arrive together are judged with each other's parts.
+    pub(crate) const FOLLOWS: f64 = 0.0;
+
+    /// Whether the hold's part follows the count of hosts
+    /// ([`Self::FOLLOWS`]).
+    pub(crate) fn follows(&self) -> bool {
+        self.share == Self::FOLLOWS
+    }
+
     /// Whether a part that passes stays booked until its send: under
-    /// `enforce`, and under `count-only` at a `share` under 1. Such an
+    /// `enforce`, and under `count-only` at a `share` under 1, or at one
+    /// that follows the count of hosts ([`Self::FOLLOWS`]). Such an
     /// admission's document hears the words of its leases that end a
     /// booking, and a send of the document reads its pick's word of one.
     /// Under `count-only` at the whole share a part is judged with
@@ -511,7 +537,9 @@ impl Hold {
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }
+}
 
+impl LoadLimits {
     /// What this host's own parts may add to a load limit under a `share`
     /// below 1, beside what its workers hold: the one statement of the
     /// share's bound. `room` is the ceiling less what the workers hold,
@@ -522,17 +550,29 @@ impl Hold {
     /// stand on the right, so with none of them the bound is the share of
     /// the room.
     ///
+    /// The word in force is read once for the bound: the hold's own
+    /// number, or where the hold follows the count of hosts that count,
+    /// as the engine's upkeep stated it last ([`super::Admitted::turn`]):
+    /// above 1 from two hosts on, where no share is. Under a count the
+    /// bound is the same one, over the count itself. So a room that the
+    /// count divides whole gives that whole number: times a rounded part
+    /// of one it may fall just under it, and hold a part that stands
+    /// inside the host's share. At one host, and at a share of 1, the
+    /// bound is the room.
+    ///
     /// A booking holds the host's parts beside the one judged to it
     /// ([`LoadLimits::book`]). The look for a request to put out lacks by
     /// it too.
     #[inline(always)]
     pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
-        let share = self.share;
-        share * room - (1.0 - share) * sent
+        let share = f64::from_bits(self.share.load(Relaxed));
+        if share > 1.0 {
+            (room - (share - 1.0) * sent) / share
+        } else {
+            share * room - (1.0 - share) * sent
+        }
     }
-}
 
-impl LoadLimits {
     /// What the admission's document says of the requests it holds.
     pub(crate) const fn hold(&self) -> &Hold {
         &self.hold
@@ -977,7 +1017,7 @@ impl LoadLimits {
                 let with = if among { others } else { others + asked };
                 if shared {
                     // Two tests. The host's parts beside the one judged
-                    // stand inside its share ([`Hold::own_bound`]), and
+                    // stand inside its share ([`Self::own_bound`]), and
                     // the room holds the part beside them. So a part
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
@@ -985,7 +1025,7 @@ impl LoadLimits {
                     // what the workers hold.
                     let mine = if among { others - asked } else { others };
                     let room = ceiling - held;
-                    mine <= self.hold.own_bound(room, sent) && with <= room
+                    mine <= self.own_bound(room, sent) && with <= room
                 } else {
                     // The whole share: the first test follows from the
                     // second, which stands here as it stood. No part is

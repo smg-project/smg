@@ -113,7 +113,7 @@ pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, Pa
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
-pub(crate) use series::render_spec;
+pub(crate) use series::{render_hosts, render_spec};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would

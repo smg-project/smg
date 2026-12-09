@@ -2290,6 +2290,10 @@ struct Run {
     /// Whether the cell's admission states a `share` under 1, under
     /// `count-only`.
     shared: bool,
+    /// The count of hosts that the run's host states to its engines ahead
+    /// of the run (`--hosts`): each admission of the run then follows it,
+    /// by a `share` left out. Zero where the run states none.
+    hosts: u32,
     /// Whether a binding of another model names the cell's admission, and
     /// the cell's own names none.
     elsewhere: bool,
@@ -2438,6 +2442,7 @@ fn run() -> Run {
         enforced: false,
         ticketed: admitted::Ticketed::No,
         shared: false,
+        hosts: 0,
         elsewhere: false,
         elsewhere_encoders: false,
         elsewhere_pair: false,
@@ -2532,6 +2537,7 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--hosts" => run.hosts = number() as u32,
             "--key-body" => run.key_body = number() != 0,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
@@ -2972,6 +2978,7 @@ fn main() {
     admitted::named(&run, &mut document);
     let spec = admitted::applied(&run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    admitted::counted(&run, engine);
     behind(engine);
     stores(&run, engine);
     assert!(matches!(run.engines, 1 | 2), "one engine or two");
@@ -2983,7 +2990,9 @@ fn main() {
     );
     let beside = (run.engines == 2).then(|| -> &'static InProcess {
         let spec = admitted::applied(&run, validated, &document);
-        Box::leak(Box::new(InProcess::new(spec)))
+        let beside: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        admitted::counted(&run, beside);
+        beside
     });
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

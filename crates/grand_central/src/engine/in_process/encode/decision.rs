@@ -361,8 +361,9 @@ fn declined_ahead(
 /// gates. No count takes an encoder's send, so the request adds no part
 /// to it.
 ///
-/// An admission that keeps a booking, one under `enforce` or at a `share`
-/// under 1, is not judged by that call: the judge answers its load limits, and
+/// An admission that keeps a booking, one under `enforce`, at a `share`
+/// under 1 or at one that follows the count of hosts, is not judged by
+/// that call: the judge answers its load limits, and
 /// the request takes the pair's step. At the entry that issues a lease
 /// ([`Entry::Leased`]) it takes that step by its own road
 /// ([`admitted::leased`](super::super::admitted::leased)): it books on the load limits

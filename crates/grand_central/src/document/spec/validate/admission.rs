@@ -12,9 +12,10 @@
 //! engine runs none: one that is on is refused there by name, behind every
 //! check of shape. That engine counts a limit of one that is on, in every
 //! host that runs it. Without it the limit is refused at its `rate_limits`.
-//! Every build refuses a limit in `enforce` whose amount times `share` is
-//! under 1, at its `mode`, and seconds of burst outside 1 to 60, at that
-//! word.
+//! Every build refuses a limit in `enforce` whose amount times a `share`
+//! written as a number is under 1, at its `mode`, and seconds of burst
+//! outside 1 to 60, at that word. A `share` that is a number is a part of
+//! one, above 0 and at most 1. No host refuses `auto`, written or left out.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -71,11 +72,15 @@ const UNCACHED_ELSEWHERE: &str =
 const LIMIT_ON: &str = "a rate limit of an admission that a binding names";
 
 /// What no build runs: a limit in `enforce` with an amount that the
-/// admission's `share` brings under 1. Its budget in this host holds less
+/// admission's `share`, written as a number, brings under 1. Its budget
+/// in this host holds less
 /// than one request, or than one token: a request has room there on a
 /// full counter alone, and each one behind it waits more than a minute of
 /// refill.
 const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `share` is under 1";
+
+/// What an admission's `share` is held to: a number, or the one word.
+const SHARE_FORM: &str = "a number above 0, at most 1, or `auto`";
 
 /// What this build lacks under a host that states no request's tenant: a
 /// limit by tenant would count nobody there.
@@ -307,17 +312,21 @@ pub(super) fn check_admissions(
             let path = format!("{}.scheduler.queues[{index}].order", at.0);
             deferred.note(path, TENANT_FAIR_WITH_NO_TENANT);
         }
+        let follows = admission.share_is_auto();
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
         // token, has room for a request on a full counter alone, and keeps
         // each one behind it out for more than a minute of refill: the
-        // spec stays refused.
+        // spec stays refused. The check reads a number alone: under `auto`
+        // no count is known here, and a part that falls under one request
+        // as the count grows passes one request on each full counter.
         let under_one = |amount: Option<u32>| {
             amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
         };
         let starved = |limit: &AdmissionRateLimit| {
             let amounts = limit.amounts();
-            limit.mode == AdmissionMode::Enforce
+            !follows
+                && limit.mode == AdmissionMode::Enforce
                 && amounts.iter().any(|(_, amount)| under_one(*amount))
         };
         if let Some(index) = admission.rate_limits.iter().position(starved) {
@@ -376,8 +385,14 @@ fn check_admission(
         // No load limit, no hold: a scheduler would say nothing.
         return Err(at.bad("scheduler", "written", SCHEDULER_WITH_NO_LOAD_LIMIT));
     }
-    if !(admission.share > 0.0 && admission.share <= 1.0) {
-        return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
+    // A number at `share` is a part of one. The read of the key took no
+    // word but `auto` beside a number, and no written 0.
+    let part_of_one = |share: f64| share > 0.0 && share <= 1.0;
+    if admission
+        .share_stated()
+        .is_some_and(|share| !part_of_one(share))
+    {
+        return Err(at.bad("share", admission.share, SHARE_FORM));
     }
     check_limits(&admission.rate_limits, at)?;
     if named && load_limits == 0 && admission.rate_limits.is_empty() {

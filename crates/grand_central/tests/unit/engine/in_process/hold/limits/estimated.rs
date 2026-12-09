@@ -8,6 +8,7 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    num::NonZeroU32,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
@@ -16,12 +17,14 @@ use super::{
     *,
 };
 use crate::{
+    document::spec::AppliedSpec,
     engine::{
         decision::LimitAmount,
         framework::admission::{booked::tests::charged as kept_words, AdmissionResult},
         in_process::single::tests::lending,
         Demands, Prompt, PromptEntry, TokenKey,
     },
+    stages::registry::StageRegistry,
     tracking::{
         lease::{Outcome, ReleaseReason, TransportClass},
         Placement,
@@ -320,6 +323,58 @@ fn a_request_that_passes_the_look_is_refused_inside_its_decision() {
     stand(engine, f64::from(PROMPT), 0.0);
     assert_eq!(charged(engine), 1, "no limit passed the second request");
     drop(placed);
+}
+
+/// Until a first count of hosts a limit under `share: auto` keeps every
+/// request out, whatever it asks. Such a request still takes its
+/// estimate, so its refusal reads what it truly asks of each kind. A
+/// worker holds the first prompt whole: its request asks nothing of the
+/// uncached budget and is told one second, though its whole body is over
+/// that budget's amount. Nobody holds the second prompt: its whole body is
+/// uncached, and no retry helps. With a count the first one passes.
+#[test]
+fn a_request_kept_out_until_a_first_count_takes_its_estimate() {
+    let stating_hosts = |number: u64, limits: Option<Value>| {
+        let mut document = stock("cache_aware");
+        if let Some(limits) = limits {
+            document = limiting(document, limits);
+        }
+        document.generation = number;
+        let catalog = StageRegistry::builtin()
+            .stating_priorities()
+            .holding_requests()
+            .stating_hosts();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        applied.expect("the document validates")
+    };
+    // No admission yet: the prompt's first request is sent, and its worker
+    // holds the prompt from there on.
+    let (engine, _tree) = lending(stating_hosts(1, None));
+    let engine: &'static InProcess = Box::leak(Box::new(engine));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (seen, other) = (prompt(0), prompt(1_000_000));
+    let (held, fresh) = (Entry::of(&seen), Entry::of(&other));
+    let first = engine.place(&stating(0, None, &members, &held));
+    let mut first = first.expect("no limit yet");
+    first.sent(Side::Single);
+
+    // 1,000 uncached tokens a minute: under a quarter of one body.
+    let limited = stating_hosts(2, Some(by_kind(1_000)));
+    engine.apply(limited).expect("a later generation");
+    assert!(engine.awaits_hosts());
+    let named = held.asked();
+    let (secs, amount) = refused(engine, &stating(0, None, &members, &held));
+    assert_eq!((secs, amount), (1, Some(LimitAmount::UncachedTokens)));
+    assert!(held.asked() > named, "it took its estimate");
+    let (secs, _) = refused(engine, &stating(0, None, &members, &fresh));
+    assert_eq!(secs, 0, "a whole body over the uncached amount");
+
+    engine.set_hosts(NonZeroU32::MIN);
+    engine.admitted_swept(Instant::now());
+    let placed = engine.place(&stating(0, None, &members, &held));
+    drop(placed.expect("its holder's part is charged as cached"));
+    drop(first);
 }
 
 /// A cached budget's refusal stands ahead of the hold: the request takes no

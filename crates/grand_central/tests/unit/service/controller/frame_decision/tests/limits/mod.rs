@@ -357,8 +357,9 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
 /// The catalog a controller serves takes an admission's rate limits, alone and
 /// beside a load limit under either mode. It takes the admission's `enforce`,
 /// limits and all: a controller holds requests, for the gateways that say
-/// they do. It refuses a limit in `enforce` whose amount times `share` is
-/// under 1 as a gateway's does, by the limit's path: the document is one
+/// they do. It refuses a limit in `enforce` whose amount times a `share`
+/// written as a number is under 1 as a gateway's does, by the limit's
+/// path: the document is one
 /// for the fleet, and each gateway would refuse it.
 #[test]
 fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {

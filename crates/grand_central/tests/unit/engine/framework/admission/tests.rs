@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod charged;
+mod follows;
 mod limited;
 mod measure;
 mod reserved;
@@ -536,7 +537,7 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         "one bound under a share"
     );
     assert_eq!(
-        stands("self.hold.own_bound(room, sent)"),
+        stands("self.own_bound(room, sent)"),
         2,
         "the booking and the look"
     );

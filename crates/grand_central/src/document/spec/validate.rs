@@ -2864,8 +2864,8 @@ impl PolicySpec {
         #[cfg(feature = "in-process")]
         let admitted = {
             let sent = |settings| build.count_sent(settings);
-            let shared = catalog.reads_share();
-            load_limits::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
+            let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
+            load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
         #[cfg(feature = "in-process")]
         if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {

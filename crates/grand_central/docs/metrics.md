@@ -187,9 +187,10 @@ This is the family an embedded gateway publishes, with its labels and their valu
 - The fleet's count is the sum over the replicas' endpoints.
 
 **The engine's own families.**
-The page ends with the families of a spec's admissions and, last under any spec, the refusals by reason and name.
+The page ends with the families of a spec's admissions, the refusals by reason and name and, last under any spec, `smg_policy_hosts`.
 The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
-[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them.
+[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them, and [The spec's generation](#the-specs-generation) has the gauge.
+The controller states no count of hosts, so that gauge reads 0 on its page.
 
 ## Plugin stats
 
@@ -242,6 +243,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
+| — | `smg_policy_hosts` | New with the engine: the count of hosts that an admission's `share: auto` divides by. See [The spec's generation](#the-specs-generation). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -407,6 +409,10 @@ The engine writes them as text at each scrape, with the admissions' families (`I
   A gateway alone runs its spec file under the number the file states, and a spec built from a worker's `policy` label under the next number.
 
 - A spec file that states no `generation` runs under 0, so the gauge reads 0 for a running spec.
+
+- `smg_policy_hosts` is the count of hosts that the host last stated to its engine, and 0 while it has stated none.
+  An admission's `share: auto` divides by it.
+  An SMG gateway states none in this build, so the gauge reads 0 there.
 
 - `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
   `applied` counts each spec it put in force, the spec of its start among them.

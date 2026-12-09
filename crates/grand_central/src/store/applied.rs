@@ -258,8 +258,9 @@ impl Applied {
     /// page, less the two of the spec ([`InProcess::render_admissions`]):
     /// a controller's recorder writes those two names, of the spec its
     /// source keeps. They are the families of the admissions that are on
-    /// in the document in force, whichever document this value holds, and
-    /// the sheds the engine answered.
+    /// in the document in force, whichever document this value holds, the
+    /// sheds the engine answered, and the count of hosts that the engine
+    /// was told last ([`InProcess::render_hosts`]).
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
@@ -267,6 +268,7 @@ impl Applied {
     )]
     pub(crate) fn render_series(&self, out: &mut String) {
         self.engine.render_admissions(out);
+        self.engine.render_hosts(out);
     }
 }
 

@@ -451,10 +451,11 @@ It counts each limit's whole amount, once for every gateway, and reads no `share
 A gateway under it still counts what it decides alone, by its `share`.
 
 Under `count-only` at a `share` of 1 a judged request keeps no part of a load limit booked: its part reaches the load limit at its send.
+The same holds under `auto` in a host that states no count of hosts.
 So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
+At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its part booked until its send, as under `enforce`.
 Requests that arrive together are then judged with each other's parts.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
@@ -465,6 +466,20 @@ So a request that asks more than one gateway's part still gets its turn.
 
 Gateways whose shares sum to 1 can still exceed the room, by one request each.
 A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
+
+`share: auto` gives a host one part of as many as there are hosts that decide alone under the spec.
+It is the default: a `share` left out reads `auto`.
+The host states that count to the engine, and again as it moves.
+Each limit's part follows at the engine's next upkeep, and a counter keeps what it spent.
+
+In a host that states its count, the part is nothing until a first count is stated.
+A rate limit then has room for no request: where it refuses one, the retry hint is one second.
+A load limit then has room for one request at a time, where the room holds it.
+
+A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
+A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
+An SMG gateway states no count in this build, so it is one host alone, under its own spec and under one that a controller pushes.
+The standalone service takes the word and judges at the whole share, as it does under a number, and says no such line.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
@@ -516,7 +531,7 @@ A value shown is the default or an example, and an empty value has no default:
 ```text
 admissions:                          # at most 16
   batch:                             # an example name
-    share: 1                         # the part of the room and of the budgets one host may use
+    share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
       - by: tenant                   # tenant | admission
         requests_per_minute:         # unset = no budget
@@ -556,7 +571,7 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | The load limits, at most 4. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
-| `share` | A host's part of a load limit's room and of a rate limit's budget: above 0, at most 1. Under 1, a `count-only` pass stays booked until its send. | `1` |
+| `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` terms leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
@@ -818,7 +833,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - A scheduler's `mode: enforce`, under a host that does not hold requests.
 
-- A limit's `mode: enforce`, where an amount times the `share` is under 1.
+- A limit's `mode: enforce`, where an amount times a `share` written as a number is under 1.
 
 - A load limit of the `encode` pool whose `used` names a `sent.` term.
   No count takes an encoder's send.
@@ -3009,7 +3024,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times `share` is under 1. | A larger amount, or `count-only`. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `tenants` | An entry, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 

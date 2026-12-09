@@ -12,7 +12,8 @@
 //! admission in an SMG gateway, in the standalone service and in a host
 //! that links the library. An admission that
 //! keeps a booking, under `enforce` or under `count-only` at a `share`
-//! under 1, has its answer from the step that holds requests
+//! under 1 or one that follows the count of hosts, has its answer from
+//! the step that holds requests
 //! ([`super::hold`]). At an entry that issues no lease a pair under
 //! `count-only` takes that step in its judge, and its booking ends there
 //! ([`pair_unleased`]). Under `count-only` at the whole share the judge runs
@@ -151,13 +152,18 @@
 //! [`Engine::admit`]: crate::engine::Engine::admit
 
 use std::{
-    sync::{atomic::Ordering::Relaxed, Arc},
+    num::NonZeroU32,
+    sync::{
+        atomic::Ordering::{Acquire, Relaxed, Release},
+        Arc,
+    },
     time::Instant,
 };
 
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
+    document::InForce,
     hold,
     made::{first_ask, Made},
     pair::PairLists,
@@ -171,7 +177,7 @@ use crate::engine::{
         admission::{
             AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
         },
-        limits::{self, Charged, Held, Limit, NoRoom},
+        limits::{self, Charged, Held, Limit, Look, NoRoom},
     },
     view::{Phase, RequestFacts, WireModes},
 };
@@ -1148,12 +1154,20 @@ impl Owed<'_> {
 /// its estimate.
 ///
 /// **The look.** An estimate costs the naming of the prompt. So the
-/// limits that enforce are looked at first ([`limits::lacks_ahead`]).
+/// limits that enforce are looked at first ([`limits::look_ahead`]).
 /// Where an amount that needs no estimate keeps the request out, it takes
 /// none and is judged here as with no estimate, its whole body as
 /// uncached: that judge counts the refusal, and its shed names the amount
 /// and the hint as ever. A list where no limit enforces refuses nobody,
 /// and is not looked at.
+///
+/// A limit that awaits its first count of hosts keeps every request out,
+/// whatever it asks, and the look says so ([`Look::Awaits`]): it tells
+/// nothing of an estimate there. Such a request takes its estimate, and
+/// its refusal reads what it truly asks of each input kind. Judged with
+/// its whole body as uncached, a prompt that a worker holds would be told
+/// that no retry helps wherever that body is over the uncached amount,
+/// though it passes once a count stands.
 ///
 /// **The word made again.** A ticket's turn takes the cached part that its
 /// ticket kept of the request's first charge
@@ -1231,7 +1245,8 @@ pub(super) fn charge_looking<'d>(
         }
     }
     let now_micros = own.clock.micros(now);
-    if enforces && limits::lacks_ahead(list, tenant, body_tokens, now_micros) {
+    let look = || limits::look_ahead(list, tenant, body_tokens, now_micros);
+    if enforces && look() == Look::KeptOut {
         // An amount that needs no estimate keeps the request out: it is
         // judged as with no estimate, and that judge counts it.
         // A host's own request: no asker's word stands for it.
@@ -1721,10 +1736,98 @@ impl InProcess {
     /// ready leave the sums, and so does a worker no standing list names.
     /// The limits' part follows it: each limit drops the counters that
     /// have filled again, and says once why it passed a request uncounted.
+    ///
+    /// Ahead of the two, the amounts of the admissions that follow the
+    /// count of hosts are stated anew where that count moved since
+    /// ([`Self::set_hosts`]): the tickets' pass behind this one reads
+    /// the room as the turn left it.
     pub(super) fn admitted_swept(&self, now: Instant) {
-        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+        let document = self.in_force();
+        self.follow_hosts(&document, now);
+        if let Some(admitted) = document.spec.engine().admitted() {
             admitted.swept(&self.clock, now);
         }
+    }
+
+    /// Tells the engine how many hosts decide alone under one spec, the
+    /// caller among them: the count that an admission's `share: auto`
+    /// divides by. A host that says the word on its catalog
+    /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts))
+    /// calls it once ahead of its first request, and again at each
+    /// change of the count, from any thread.
+    ///
+    /// The call is one store. The engine's own task states the amounts
+    /// of the document in force anew at its next upkeep
+    /// ([`DecisionEngine::sweep`](crate::engine::DecisionEngine::sweep)),
+    /// as a pushed spec's amounts apply: the part of each admission whose
+    /// `share` is `auto` is 1 over the count, of a load limit's room and of
+    /// a rate limit's budget alike. A rate limit's counters keep what
+    /// was spent and are settled at that instant. A larger part opens
+    /// room at once. Under a smaller one nothing placed is taken back:
+    /// the host places nothing more on a load limit until its own side
+    /// has fallen, and a counter over its new bucket refuses until the
+    /// refill has paid. No request reads the count: a request's road
+    /// reads the amounts as the upkeep left them. So a count stated
+    /// ahead of the task's first poll stands for the first request, as
+    /// a registry handed ahead of the spawn does ([`Self::run`]).
+    ///
+    /// The count is the engine's, and no document's: a document put in
+    /// force behind the call stands at it from its first request on
+    /// ([`Self::apply`]). Until the upkeep behind a first count the
+    /// engine reads `auto` as a share of 0 ([`Self::awaits_hosts`]): a
+    /// rate limit of such an admission keeps each request out with a
+    /// retry hint of one second, and a load limit passes one request
+    /// where its room holds it. A document none of whose admissions has
+    /// a `share` of `auto` reads no count. Neither does a host that does
+    /// not say the word: it is one host alone, and `auto` is the whole
+    /// there.
+    ///
+    /// A scrape reads the count stated last (`smg_policy_hosts`,
+    /// [`Self::render_series`]).
+    pub fn set_hosts(&self, hosts: NonZeroU32) {
+        self.hosts.store(hosts.get(), Release);
+    }
+
+    /// Whether the engine reads a `share: auto` as a share of 0 for
+    /// want of a count: an admission of the document in force that a
+    /// binding names has a `share` of `auto`, written or left out, in a
+    /// host that says it states the count of hosts
+    /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)),
+    /// and the amounts of that document stand at no count of hosts yet. A
+    /// count that the host states ([`Self::set_hosts`]) is put in force
+    /// at the engine's next upkeep, so the answer turns `false` at that
+    /// pass, a second behind the first count at the most, and not at
+    /// the call. A document put in force later stands at the count
+    /// from its start ([`Self::apply`]). It is `false` under a document
+    /// none of whose live admissions has such a share, whatever was
+    /// stated, and in a host that does not say the word: that host is
+    /// one host alone.
+    ///
+    /// Such an admission hands out nothing of its part meanwhile. A
+    /// host asks it ahead of its first request, as a gateway's
+    /// readiness does: a host that turns ready on `false` sends no
+    /// request into the wait. It takes no lock.
+    #[must_use]
+    pub fn awaits_hosts(&self) -> bool {
+        let document = self.in_force();
+        let admitted = document.spec.engine().admitted();
+        admitted.is_some_and(|admitted| admitted.awaits_hosts())
+    }
+
+    /// States the amounts of `document`'s admissions that follow the
+    /// count of hosts anew, where the count stated last is not the one
+    /// they stand at ([`Admitted::turn`]). A document none of whose
+    /// admissions follows it pays one test.
+    pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
+        }
+    }
+
+    /// The count of hosts as the engine's host stated it last, and zero
+    /// while it stated none: the one row of `smg_policy_hosts`.
+    pub(super) fn hosts_stated(&self) -> u32 {
+        self.hosts.load(Relaxed)
     }
 }
 

@@ -1,8 +1,9 @@
 //! The retry hint of a request that a rate limit refused.
 //!
 //! A limit keeps two budgets, one of requests and one of tokens: an amount
-//! a minute times its admission's share, filled again evenly through the
-//! minute. A request that a limit in `enforce` refuses is shed under
+//! a minute times its admission's share, or over the count of hosts that
+//! the share follows, filled again evenly through the minute. A request
+//! that a limit in `enforce` refuses is shed under
 //! [`ADMISSION_LIMIT`](crate::engine::decision::ADMISSION_LIMIT) with a
 //! hint: the seconds until every budget that refused it has room for it,
 //! from 1 up to 65535. Zero says that no retry helps: the request asks
@@ -39,8 +40,9 @@ pub(crate) struct Lack {
     pub(crate) asked: f64,
     /// What was spent of the budget, behind its refill.
     pub(crate) spent: f64,
-    /// The whole budget: the amount a minute times the share. Infinite
-    /// where the limit states no such amount.
+    /// The whole budget: the amount a minute times the share, or over the
+    /// count of hosts that the share follows. Infinite where the limit
+    /// states no such amount.
     pub(crate) budget: f64,
     /// What the budget's bucket holds at the most: the whole budget, or
     /// the part of it that the limit's seconds of burst fill.
@@ -113,6 +115,12 @@ impl Lack {
     /// holds. A request that asks more than the amount its limit states
     /// is never taken, whatever the bucket holds.
     ///
+    /// A bucket that is no number holds nothing and is never full: the
+    /// budget of a limit whose share follows a count that no host stated
+    /// yet. Every compare with it says no, so no request fits it and none
+    /// has room, and what it lacks is no number either: that reads as
+    /// one second, the least a wait says. A count ends it, and no refill.
+    ///
     /// Inline for the same reason as [`Self::room`].
     #[inline(always)]
     pub(crate) fn wait(self) -> Wait {
@@ -128,8 +136,14 @@ impl Lack {
             return Wait::None;
         }
         let secs = (missing * MINUTE_SECS / self.budget).ceil();
-        // The cast keeps a whole number inside the two ends the clamp names.
-        Wait::Secs(secs.clamp(1.0, MOST_SECS) as u16)
+        // No number reads as the lower end: `max` answers its other side.
+        #[expect(
+            clippy::manual_clamp,
+            reason = "a `clamp` answers no number for no number, and a wait is one second at least"
+        )]
+        let secs = secs.max(1.0).min(MOST_SECS);
+        // The cast keeps a whole number inside the two ends named above.
+        Wait::Secs(secs as u16)
     }
 }
 

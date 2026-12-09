@@ -440,6 +440,9 @@ pub struct StageRegistry {
     /// Whether the host states each request's priority band
     /// ([`Self::stating_priorities`]).
     states_priorities: bool,
+    /// Whether the host states the count of hosts that decide alone under
+    /// one spec ([`Self::stating_hosts`]).
+    states_hosts: bool,
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
@@ -579,6 +582,7 @@ impl StageRegistry {
             loaded: Vec::new(),
             states_tenants: false,
             states_priorities: false,
+            states_hosts: false,
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
@@ -666,6 +670,37 @@ impl StageRegistry {
     /// Whether the host states each request's priority band.
     pub(crate) fn states_priorities(&self) -> bool {
         self.states_priorities
+    }
+
+    /// The catalog of a host that states the count of hosts that decide
+    /// alone under one spec, itself among them. The host owes one thing
+    /// for the word: it tells its engine that count ahead of its first
+    /// request, and again at each change of it (`InProcess::set_hosts`,
+    /// in a build with the `in-process` feature).
+    ///
+    /// The word tells a host that waits for its first count from one
+    /// that is alone. Over this catalog an admission that is on and has
+    /// a `share` of `auto`, written or left out, follows the count: its
+    /// part of a load limit's room and of a rate limit's budget is 1
+    /// over the count that the host states, and nothing until it states
+    /// one. Over any other catalog that reads a share the host is one
+    /// host alone: such an admission takes the whole, and the engine
+    /// says so in one line at the document's start. A `share` that is a
+    /// number asks nothing of the word.
+    ///
+    /// The standalone controller reads no admission's `share`: it takes
+    /// `auto` as it takes a number, over whatever catalog it is handed,
+    /// and judges at the whole.
+    #[must_use]
+    pub fn stating_hosts(mut self) -> Self {
+        self.states_hosts = true;
+        self
+    }
+
+    /// Whether the host states the count of hosts that decide alone.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn states_hosts(&self) -> bool {
+        self.states_hosts
     }
 
     /// The catalog of a host that lends its hash ring to every request a
@@ -1598,6 +1633,7 @@ impl fmt::Debug for StageRegistry {
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
+            .field("states_hosts", &self.states_hosts)
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)

@@ -713,6 +713,34 @@ fn a_fraction_of_a_limits_seconds_of_burst_is_refused_at_the_words_path() {
     );
 }
 
+/// An admission's `share` takes a number above 0, at most 1, or the word
+/// `auto`. Another word is refused where the document is read, and so is
+/// a written 0, which would read as the word: in both forms, at the key's
+/// own path, and by what the key takes.
+#[test]
+fn a_share_that_is_no_part_and_no_auto_is_refused_at_the_keys_path() {
+    let takes = "expected a number above 0, at most 1, or the word `auto`";
+    for (share, read) in [("\"half\"", "string \"half\""), ("0", "integer `0`")] {
+        let refused = format!("admissions.held.share: invalid value: {read}, {takes}");
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n\
+             admissions:\n  held:\n    share: {share}\n    rate_limits:\n      \
+             - {{requests_per_minute: 600}}\n"
+        );
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"admissions":{{"held":{{"share":{share},"rate_limits":[{{"requests_per_minute":600}}]}}}}}}"#
+        );
+        assert_eq!(
+            refusal(Format::Yaml, yaml.as_bytes()),
+            format!("not a policy spec in yaml: {refused}")
+        );
+        assert_eq!(
+            refusal(Format::Json, json.as_bytes()),
+            format!("not a policy spec in json: {refused}")
+        );
+    }
+}
+
 /// One document in both forms, with `number` the weight of its one
 /// scorer: what the YAML form reads, which the JSON form reads too.
 fn weighted(number: &str) -> PolicySpec {

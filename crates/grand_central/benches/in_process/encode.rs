@@ -490,6 +490,7 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    super::admitted::counted(run, engine);
     behind(engine);
     // Every prefill pairs with every decode and names the one encode class.
     let partners: Vec<u32> = (0..decodes.len() as u32).collect();

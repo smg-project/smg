@@ -1352,11 +1352,19 @@
       "type": "object",
       "properties": {
         "share": {
-          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: above 0, at most 1\n(default 1).",
-          "type": "number",
-          "format": "double",
-          "exclusiveMinimum": 0,
-          "maximum": 1
+          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: a number above 0,\nat most 1, or `auto`, the default. Under `auto` the part is 1 over\nthe count of hosts that decide alone under the spec, as each host\nstates it to its engine. A host that states a count hands out\nnothing of its part until its first. A host that states none is\none host alone, and its part is the whole.",
+          "anyOf": [
+            {
+              "type": "number",
+              "format": "double",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "string",
+              "const": "auto"
+            }
+          ]
         },
         "rate_limits": {
           "description": "The rate limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out.",

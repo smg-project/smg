@@ -70,6 +70,34 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
     matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
 }
 
+/// How a host reads an admission's `share`, by its catalog's two words
+/// of it ([`StageRegistry`](crate::stages::StageRegistry)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostShare {
+    /// The host reads none: it counts for every gateway at once. Each
+    /// hold is built at the whole share, and each limit's budget with the
+    /// limit's whole amount, whatever the document states.
+    Unread,
+    /// The host reads it and states no count of hosts: it is one host
+    /// alone. A number is its part, and `auto` is the whole.
+    Alone,
+    /// The host reads it and states its count of hosts: a number is its
+    /// part, and under `auto` the part follows the count.
+    Counted,
+}
+
+impl HostShare {
+    /// The word of a host that reads a share or none (`reads`), and that
+    /// states its count of hosts or none (`states`).
+    pub(super) const fn of(reads: bool, states: bool) -> Self {
+        match (reads, states) {
+            (false, _) => Self::Unread,
+            (true, false) => Self::Alone,
+            (true, true) => Self::Counted,
+        }
+    }
+}
+
 /// What the engine keeps of the admissions `spec` turns on, each with the
 /// bindings that name it: `None` where it turns none on. An admission that
 /// no binding names does nothing. One that states load limits is turned on with
@@ -80,10 +108,7 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// count, as a `least-cost` with such a term does. A load limit that names a
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
-/// `reads_share` is the host's word of an admission's `share`: for a
-/// host that reads none each hold is built at the whole share, and each
-/// limit's budget with the limit's whole amount, whatever the document
-/// states. Such a host counts for every gateway at once.
+/// `host` is how the host reads an admission's `share` ([`HostShare`]).
 ///
 /// # Errors
 ///
@@ -94,7 +119,7 @@ pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     mut sent: impl FnMut(SentSettings) -> Arc<DispatchCredit>,
-    reads_share: bool,
+    host: HostShare,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let max_age = spec.view.max_report_age_ms;
@@ -215,10 +240,26 @@ pub(super) fn admitted_of(
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
+        // The part that this host builds the admission at. A number is
+        // the host's part. Under `auto`, written or left out, a host that
+        // states its count of hosts follows it: the engine states the
+        // admission's amounts at that count, and hands out nothing of
+        // them until the first. A limit is then built at the whole: it
+        // states the amounts that a count divides. A host that states no
+        // count is one host alone, and its part is the whole: the engine
+        // says so at the document's start. A host that counts for every
+        // gateway at once reads no share, and builds at the whole
+        // whatever the document states.
+        let stated = admission.share_stated();
+        let follows = stated.is_none() && host == HostShare::Counted;
+        if stated.is_none() && host == HostShare::Alone {
+            admitted.stand_alone();
+        }
+        let share = match host {
+            HostShare::Unread => 1.0,
+            HostShare::Alone | HostShare::Counted => stated.unwrap_or(1.0),
+        };
         if !admission.rate_limits.is_empty() {
-            // A host that counts for every gateway at once reads no share:
-            // each budget there is the limit's whole amount.
-            let share = if reads_share { admission.share } else { 1.0 };
             let built = |limit: &AdmissionRateLimit| {
                 let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
                 let kinds = kinds.map(|(_, amount)| amount);
@@ -226,6 +267,7 @@ pub(super) fn admitted_of(
                 let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
                 let limit = limit.with_kinds(kinds, share).bursting(seconds);
+                let limit = if follows { limit.following() } else { limit };
                 limit.enforcing(enforces)
             };
             admitted.limit(
@@ -238,7 +280,7 @@ pub(super) fn admitted_of(
         // states no scheduler. An admission with no load limit states no
         // scheduler, and builds no hold.
         if let (true, Some(scheduler)) = (load_limited, &admission.scheduler) {
-            let share = if reads_share { admission.share } else { 1.0 };
+            let share = if follows { Hold::FOLLOWS } else { share };
             let (bands, hold) = hold_of(scheduler, share);
             admitted.admit(name, bands, rules, hold, places());
         }

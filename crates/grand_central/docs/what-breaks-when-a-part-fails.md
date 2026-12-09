@@ -64,7 +64,7 @@ This table says what each section of this page means for such a gateway:
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and 1 by default: each gateway then hands out a whole budget.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
 - So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.

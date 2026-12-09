@@ -262,17 +262,34 @@
 //! request a minute: every request behind a budget's first is shed under
 //! the limits' name. The count beside the run under `enforce` sets a
 //! refused request against a passed one.
+//!
+//! `--hosts N`: the run's host says that it states the count of hosts,
+//! states `N` to each engine ahead of the run, and runs one upkeep behind
+//! the word ([`counted`]). Each admission of the run leaves `share` out,
+//! which reads `auto`: the run's requests read a part of 1 over `N`. A
+//! run without the switch states no count: its host is one host alone, and
+//! each admission that leaves `share` out is built at the whole. Beside
+//! `--admission held` the
+//! hold stays in `count-only`, and its requests book their part as under
+//! `shared`: at `--hosts 1` the count beside the same run without the
+//! switch is what a host that states its count pays beside one that stands
+//! alone. Beside `--limit` each limit reads its budget in force,
+//! and the count beside the same run without the switch is that read. A
+//! run that names an admission or a limit takes the switch, and no run of
+//! the two words of `shared`: their admission writes a number.
 
 use std::{
     borrow::Cow,
+    num::NonZeroU32,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
 };
 
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PlanName, PolicySpec},
     engine::{
-        InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey, Unplaced,
-        WorkerLists,
+        DecisionEngine, InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey,
+        Unplaced, WorkerLists,
     },
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
@@ -591,6 +608,7 @@ pub(super) fn refuses(run: &Run) -> bool {
 /// keeps the admission of the load limits where the run asks for one.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
+        assert_eq!(run.hosts, 0, "--hosts: beside --admission or --limit");
         return;
     }
     // The cell's own binding stands behind the other models' and the one a
@@ -782,6 +800,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(limits);
         }
     }
+    // Each admission of the run leaves `share` out but under `shared`,
+    // and so reads `auto`: the one of the load limits, and the one of
+    // limits that stand apart. Under `--hosts` its part follows the count.
+    assert!(run.hosts == 0 || !run.shared, "--hosts: no run of `shared`");
     let named = |name: &str| Some(BindingAdmission::Named(name.to_owned()));
     // The admission `batch` states the run's load limits, and its rate
     // limits where they stand at the cell's own binding. A run that names
@@ -859,8 +881,25 @@ pub(super) fn applied(
         catalog
     };
     let catalog = catalog.stating_tenants();
+    let catalog = if run.hosts == 0 {
+        catalog
+    } else {
+        catalog.stating_hosts()
+    };
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("stock stages over one pool or a pair's two: no other cell takes an admission")
+}
+
+/// Under `--hosts`: states the run's count of hosts to `engine`, as a host
+/// does ahead of its first request, and runs the engine's upkeep once
+/// behind the word. So the run's first request reads the part of 1 over
+/// that count, whether a thread turns the engine's task or none does. Any
+/// other run states no count.
+pub(super) fn counted(run: &Run, engine: &InProcess) {
+    if let Some(hosts) = NonZeroU32::new(run.hosts) {
+        engine.set_hosts(hosts);
+        engine.sweep(Instant::now());
+    }
 }
 
 /// Under `--admission elsewhere-asked`: the other model's own list of the
@@ -1125,7 +1164,11 @@ pub(super) fn word(run: &Run) -> String {
         0 => String::new(),
         sizes => format!(" sizes={sizes}"),
     };
+    let hosts = match run.hosts {
+        0 => String::new(),
+        hosts => format!(" hosts={hosts}"),
+    };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}"
+        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}"
     )
 }

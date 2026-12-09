@@ -81,6 +81,7 @@ No flag is new.
 | 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
+| 41 | `share: auto`, the default: a host's budget is one part of the amount, of as many as the hosts that it counts, or the whole where it states no count. | Yes. Until a first count a limit has room for no request: where it refuses one, the hint is one second. |
 
 ## Room and budget
 
@@ -196,7 +197,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, under a host that states no tenant, as `match.tenant` is refused there today. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times a `share` written as a number is under 1. |
 | `admissions.NAME.rate_limits[N].burst_s` | 0, or a number over 60. A fraction is refused at the same path, where the document is read. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit: it holds requests for one. |
@@ -580,10 +581,19 @@ Gateways with no controller each count alone.
 Set `share` to one over their number, or together they hand out that many budgets.
 Set so, each can still pass one request of up to the limit's amount on a full counter.
 
+**Under `share: auto`**, the default, a host's budget is one part of the amount, of as many as the hosts it states.
+A changed count sets each budget anew at the engine's upkeep, and a counter keeps what it spent.
+A larger part gives room at once; under a smaller one a counter over its bucket has no room until the refill has paid.
+Until a first count, a limit has room for no request under its first amount: where it refuses one, the hint is one second.
+A request that asks more than the limit states keeps the hint zero.
+
+A host that states no count is one host alone, and its budget is the whole amount.
+An SMG gateway is such a host in this build.
+
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
 Each budget is the limit's whole amount: the controller's count reads no `share`.
-Its validator still refuses `enforce` where an amount times `share` is under 1, a limit that it could count whole.
+Its validator still refuses `enforce` where an amount times a `share` written as a number is under 1, a limit that it could count whole.
 Each gateway under it would refuse that spec, and keep the one before it.
 
 **A good end trues the controller's count up**, by the counts that its `Completed` frame states.

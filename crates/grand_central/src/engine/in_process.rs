@@ -109,7 +109,7 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -299,6 +299,12 @@ pub struct InProcess {
     /// telling's lock, behind the telling of the document in force. The
     /// engine's own, for its life: the word is never taken back.
     asks: AtomicBool,
+    /// How many hosts decide alone under one spec, as the engine's host
+    /// stated it last ([`Self::set_hosts`]): zero until it states one.
+    /// The engine's own, and no document's: each document put in force
+    /// stands at it from its first request on ([`Self::apply`]), and the
+    /// upkeep follows a count that moved. No request reads it.
+    hosts: AtomicU32,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -1237,6 +1243,7 @@ impl InProcess {
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
+            hosts: AtomicU32::new(0),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),

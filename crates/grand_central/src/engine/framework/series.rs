@@ -17,10 +17,11 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the admissions' and the tenants' families writes none of them. Two
+//! the admissions' and the tenants' families writes none of them. Three
 //! writers stand under every document: [`render_spec`] writes the spec's
-//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
-//! is nothing until the first shed is counted.
+//! two, [`render_hosts`] the count of hosts that the engine's host
+//! stated, and [`Engine::render_sheds`] the sheds an engine answered,
+//! which is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
@@ -129,6 +130,15 @@ const SPEC_APPLIES: Family = Family {
     name: "smg_policy_spec_apply_total",
     kind: "counter",
     help: "Policy spec documents handed to the engine, by result (applied, rejected).",
+};
+/// The count of hosts that decide alone under one spec, as the engine's
+/// host stated it last: what an admission's `share: auto` divides by in
+/// this program. Zero while the host stated none.
+const HOSTS: Family = Family {
+    name: "smg_policy_hosts",
+    kind: "gauge",
+    help:
+        "Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).",
 };
 /// The sheds an engine answered, by `reason` and `name`: why the request
 /// was shed ([`shed_reason`]), and the stage or the check that stopped its
@@ -269,6 +279,16 @@ pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mu
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
     let _ = writeln!(out, "{name}{{result=\"applied\"}} {applied}");
     let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
+}
+
+/// Appends the family of the count of hosts to `out` ([`HOSTS`]): its two
+/// head lines and its one row, `hosts`, a zero too. The count is its
+/// caller's: the engine over worker lists keeps the one its host stated
+/// last.
+pub(crate) fn render_hosts(hosts: u32, out: &mut String) {
+    let Family { name, kind, help } = HOSTS;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {hosts}");
 }
 
 /// A load limit's use over its ceiling. A load limit that counts no worker
