@@ -530,10 +530,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         harness
             .apply("round_robin")
             .expect("a preset of this build applies");
-        let least = OverloadThresholds {
-            kv_usage_permille: Some(1),
-            ..OverloadThresholds::default()
-        };
+        let mut least = OverloadThresholds::default();
+        least.kv_usage_permille = Some(1);
         harness
             .patch_overload(busy, least)
             .await
@@ -811,9 +809,10 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         // and excluded again it returns to that failover.
         let away = |run: &str, n: u64| {
             let mut ask = keyed(nth(run, n), sticky);
-            ask.constraints = Some(proto::Constraints {
-                excluded: vec![sent.id],
-                ..Default::default()
+            ask.constraints = Some({
+                let mut constraints = proto::Constraints::default();
+                constraints.excluded = vec![sent.id];
+                constraints
             });
             ask
         };
@@ -1128,8 +1127,10 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         let value = session_of("conversation-7", MODEL);
         let mut plain = nth("plain", 0);
         let facts = plain.facts.as_mut().expect("the ask states facts");
-        facts.session_key = Some(Identity {
-            form: Some(Form::Plain("conversation-7".to_owned())),
+        facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Plain("conversation-7".to_owned()));
+            identity
         });
         let (by_text, text_session) = sessioned(&mut harness, plain)
             .await
@@ -1647,12 +1648,20 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         // each request's life on its session. No leader issued such a
         // request's lease, so its reports name no lease on file and write
         // nothing: each holds the class its transport read.
+        // An engine that answers, or refuses, is waited for with room for a
+        // loaded host. A hung one is waited out under one dial's bound.
         let live = engines[0];
-        let class = harness.send(live).await.expect("a live engine is sent");
+        let class = harness
+            .send(live, ROOM)
+            .await
+            .expect("a live engine is sent");
         assert_eq!(class, Class::Ok, "a live engine answers to the end");
-        let class = harness.send(dead).await.expect("a dead engine is sent");
+        let class = harness
+            .send(dead, ROOM)
+            .await
+            .expect("a dead engine is sent");
         assert_eq!(class, Class::ConnectFailed, "a dead engine connects none");
-        let class = tokio::time::timeout(ROOM, harness.send(hung))
+        let class = tokio::time::timeout(ROOM, harness.send(hung, DIAL_TIMEOUT))
             .await
             .expect("a hung engine's send ends at the dial bound")
             .expect("a hung engine is sent");
@@ -1663,10 +1672,11 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         // same session, leaves the file behind every report before it.
         harness
             .client()
-            .released(Released {
-                what: Some(released::What::LeaseId(u64::MAX)),
-                reason: released::Reason::ClientGone.into(),
-                ..Released::default()
+            .released({
+                let mut built = Released::default();
+                built.what = Some(released::What::LeaseId(u64::MAX));
+                built.reason = released::Reason::ClientGone.into();
+                built
             })
             .await
             .expect("a release is reported");
@@ -1733,11 +1743,13 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
                         Answer::Busy(_) => None,
                     };
                     if let Some(lease_id) = lease {
-                        client.dispatched(Dispatched {
-                            lease_id,
-                            target_index: 0,
-                            side: Side::Single.into(),
-                            since_decision_micros: 0,
+                        client.dispatched({
+                            let mut dispatched = Dispatched::default();
+                            dispatched.lease_id = lease_id;
+                            dispatched.target_index = 0;
+                            dispatched.side = Side::Single.into();
+                            dispatched.since_decision_micros = 0;
+                            dispatched
                         })?;
                     }
                     Ok((client, lease))

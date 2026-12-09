@@ -19,15 +19,28 @@ use smg_grand_central::{
         controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
         proto::{grand_central_client::GrandCentralClient, RegimeRequest},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    stages::StageRegistry,
+    store::{
+        EncodeHandoff, EncodeOffer, HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow,
+    },
     worker_host::{Members, Objects},
 };
+use smg_worker::metrics::handles;
 use tokio::{runtime, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, Request};
 
-use super::{filled, model, threads::RUNTIME, Fleet, Shape};
+use super::{filled, model, threads::RUNTIME, Fleet, Road, Shape};
 
 const PRESET: &str = "least_load";
+/// The document of a row of hashed prompts: the preset that reads sent
+/// prefixes.
+const HASHED_PRESET: &str = "cache_aware";
+/// The budget of tokens a minute that a limited row's admission states: no
+/// run spends it, so no request of the row is refused.
+const BUDGET: u32 = u32::MAX;
+/// The tokens a worker's sends may hold under a row's load limit: no run
+/// reaches it, so no request of the row is held.
+const ROOM: u32 = u32::MAX;
 
 /// The pair plan of the pair count cell: the plan of the engine's own
 /// pair cells (`pair_classes`), least load on each side.
@@ -160,6 +173,33 @@ fn bands(members: u32) -> Vec<u32> {
     band_of
 }
 
+/// The health policy of a member of the bench: its probes off. A member's
+/// host resolves nowhere, so every probe of it fails, and a member that
+/// fails the policy's count of probes in a row is taken for unhealthy. A
+/// run longer than that patience found its fleet empty: the row's plan
+/// keeps healthy members alone, and a decision that found none ended the
+/// run. A member with its probes off is asked none and stays ready.
+fn unprobed() -> HealthPolicy {
+    HealthPolicy {
+        probes: false,
+        ..HealthPolicy::default()
+    }
+}
+
+/// What a member of an encode plan's row says of an item's handoff: an
+/// encoder pushes its output and a prefill takes it, over one connector. A
+/// decode says nothing, and neither does a member of any other row.
+fn offer(road: Road, role: Role) -> EncodeOffer {
+    let mut said = EncodeOffer::default();
+    if road.encodes() && matches!(role, Role::Encode | Role::Prefill) {
+        said.handoff = EncodeHandoff::Push;
+        said.producer = role == Role::Encode;
+        said.consumer = role == Role::Prefill;
+        said.connector = Some("bench".to_owned());
+    }
+    said
+}
+
 /// The shape's fleet: ready members under the row's preset as generation
 /// 1, written through `objects`, the controller's holder of its worker
 /// objects. No report is written for them ([`READS_LOADS`]):
@@ -169,7 +209,10 @@ fn bands(members: u32) -> Vec<u32> {
 /// A shared fleet is one set of members that serve every model; fleets of
 /// their own are the same count a model, over members that serve it
 /// alone. A pair plan's row holds that many members a side, under the pair
-/// cell's plan.
+/// cell's plan. An encode plan's row holds that many encoders too, under
+/// the row's preset on each of its three sides: an encoder pushes an item's
+/// output and a prefill takes it, over one connector ([`offer`]), and every
+/// member of the row names one runtime.
 ///
 /// The fill pays each member's HTTP client too. A worker object builds its
 /// client at its first use. Left to the load monitor's first poll, on the
@@ -183,7 +226,13 @@ fn bands(members: u32) -> Vec<u32> {
 /// A worker's accessor panics where no client builds at all. The fill takes
 /// the first such panic and asks no further member. The monitor's read of
 /// such a worker brings no report, and the row runs on.
-fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
+///
+/// No member is probed ([`unprobed`]): each is ready by the connect signal
+/// the fill gives it, for a run of any length.
+///
+/// `catalog` is the controller's own, which a row under a load limit is
+/// validated over ([`sending`]).
+fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
         Fleet::Shared => vec![(String::new(), models)],
@@ -193,7 +242,13 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             .map(|(fleet, model)| (format!("{fleet}-"), vec![model]))
             .collect(),
     };
-    let sides: &[(Role, &str)] = if shape.road.pair() {
+    let sides: &[(Role, &str)] = if shape.road.encodes() {
+        &[
+            (Role::Prefill, "prefill"),
+            (Role::Decode, "decode"),
+            (Role::Encode, "encode"),
+        ]
+    } else if shape.road.pair() {
         &[(Role::Prefill, "prefill"), (Role::Decode, "decode")]
     } else {
         &[(Role::Single, "worker")]
@@ -210,14 +265,25 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             .flat_map(|&(role, name)| (0..shape.members).map(move |index| (role, name, index)));
         for (role, name, index) in rows {
             let key = format!("http://{name}-{fleet}{index}.fleet:8000");
+            // An encoder hands an item to a prefill of its own runtime, so
+            // an encode plan's row names one for every member. A member of
+            // any other row names none, as it did.
+            let engine_kind = if shape.road.encodes() {
+                "bench".to_owned()
+            } else {
+                String::new()
+            };
             let facts = WorkerFacts {
                 key: key.clone(),
                 engine: key,
+                engine_kind,
                 incarnation: 1,
                 role,
                 models: models.clone(),
                 dp_size: 1,
                 max_running: Some(ceiling),
+                health: unprobed(),
+                encode: offer(shape.road, role),
                 ..WorkerFacts::default()
             };
             let written = objects.upsert(store, facts, Registrant::Control);
@@ -226,16 +292,21 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             objects.connect_row(store, id, revision);
         }
     }
-    let mut document = if shape.road.pair() {
+    let mut document = if shape.road.encodes() {
+        PolicySpec::epd_presets(PRESET, PRESET, PRESET).expect("presets of this build")
+    } else if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
-        PolicySpec::preset(PRESET).expect("a preset of this build")
+        let hashed = shape.road.hashed();
+        let preset = if hashed { HASHED_PRESET } else { PRESET };
+        PolicySpec::preset(preset).expect("a preset of this build")
     };
     document.generation = 1;
     if let Ok(sample) = env::var("DECIDE_STREAM_EXPLAIN_SAMPLE") {
         document.explain.sample = sample.parse().expect("an unsigned sampling rate");
     }
-    if let (false, Ok(shadow)) = (shape.road.pair(), env::var("DECIDE_STREAM_SHADOW")) {
+    let plain = shape.road == Road::Single;
+    if let (true, Ok(shadow)) = (plain, env::var("DECIDE_STREAM_SHADOW")) {
         let twin = document.profiles[PRESET].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));
@@ -248,16 +319,25 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             document.bindings[0].shadow = named;
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    if shape.road.limited() {
+        document = limited(&document);
+    }
+    // A row under a load limit is validated as the service validates a
+    // document it is handed, over the controller's own catalog: an
+    // admission under `enforce` asks a host that holds requests.
+    let spec = match shape.road.sent() {
+        Some(term) => AppliedSpec::validate_in(&sending(&document, term), catalog, &[]),
+        None => AppliedSpec::validate(&document),
+    };
+    let spec = spec.expect("the document validates");
     store.apply(spec).expect("above the unbound start");
-    store.publish_now();
     // The first model's members of each side, read off the holder's cut.
     let (first, on_file) = (model(0), objects.checkpoint(store).rows);
     for &(role, _) in sides {
         let serves = |row: &&WorkerRow| row.facts.role == role && row.facts.models.contains(&first);
         let ids: Vec<_> = on_file.iter().filter(serves).map(|row| row.id).collect();
         assert_eq!(ids.len(), shape.members as usize, "the {role:?} members");
-        filled::filled(store, &ids, &first);
+        filled::filled(&ids, &first);
     }
     // Asked for the build alone: the monitor's first poll finds the client.
     for member in objects.registry().get_all() {
@@ -270,8 +350,48 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     }
 }
 
+/// `document` under a limit of tokens: its first binding names an admission
+/// that is on, with one limit of [`BUDGET`] tokens a minute for the
+/// admission, in `enforce`. The admission states no load limit, so it holds no
+/// request: every decision of the row is charged and placed.
+fn limited(document: &PolicySpec) -> PolicySpec {
+    let mut written = serde_json::to_value(document).expect("the document serializes");
+    let limit = serde_json::json!({
+        "by": "admission",
+        "tokens_per_minute": BUDGET,
+        "mode": "enforce",
+    });
+    written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
+    written["bindings"][0]["admission"] = "batch".into();
+    serde_json::from_value(written).expect("a well-formed document")
+}
+
+/// `document` under a load limit: its first binding names an admission
+/// that holds every band under zero in one queue, in `enforce`. Its one
+/// load limit reads `term` on the `single` side against [`ROOM`] a worker,
+/// which no run reaches: every request of the row is booked at its filing
+/// and placed, and none takes a ticket.
+fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
+    let mut written = serde_json::to_value(document).expect("the document serializes");
+    let load_limit = serde_json::json!({ "used": { term: 1 }, "capacity_per_worker": ROOM });
+    let scheduler = serde_json::json!({
+        "mode": "enforce",
+        "retry_after_s": { "min": 1, "max": 2 },
+        "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+    });
+    written["admissions"] =
+        serde_json::json!({ "batch": { "load_limits": [load_limit], "scheduler": scheduler } });
+    written["bindings"][0]["admission"] = "batch".into();
+    serde_json::from_value(written).expect("a well-formed document")
+}
+
 /// Serves a controller over the shape's fleet; returns once it leads.
 pub(super) fn serve(shape: Shape) -> Served {
+    // The stock process's word at its start: it installs no recorder of the
+    // process, and a worker object keeps the handle of its gauge. A row
+    // counted without it builds a key at each lease, which that process
+    // does not.
+    handles::recorder_installed();
     let (ready, bound) = std_mpsc::channel();
     let thread = thread::Builder::new()
         .name("controller".to_owned())
@@ -295,7 +415,8 @@ pub(super) fn serve(shape: Shape) -> Served {
                         .expect("a listener of the configuration");
                 }
                 let store = controller.store();
-                fill(&store, &controller.workers(), shape);
+                let catalog = controller.stage_registry();
+                fill(&store, &controller.workers(), catalog, shape);
                 let addresses = controller.addresses();
                 let addr = addresses
                     .of(Scope::Gateway)

@@ -11,7 +11,6 @@ use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
-    error,
     grpc::{
         common::stages::PipelineStage,
         context::{PreparationOutput, RequestContext},
@@ -66,13 +65,6 @@ impl MessagePreparationStage {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
             .map_err(|e| *e)?;
-        // Which parser reads this message: the request's X-SMG-Parser header
-        // when it carries one, else the gateway's --parser flag (see
-        // `regular::symphony`). Decided once here; the constraint below and
-        // request building read the same choice.
-        let parser = symphony::choice(ctx.components.parser, ctx.input.headers.as_ref())
-            .map_err(|why| error::bad_request("invalid_parser_header", why))?;
-        ctx.state.parser = Some(parser);
 
         // Step 1: The response spec, built here because its chat tools (the
         // custom tools, converted once) are what the template renders,
@@ -109,35 +101,47 @@ impl MessagePreparationStage {
         ctx.state.provider = Some(provider);
 
         // Step 2: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) = match message_utils::process_messages(
-            request,
-            &*tokenizer,
-            tools_for_template,
-            media.placeholders(),
-            media_order,
-            provider,
-        ) {
-            Ok(msgs) => msgs,
-            Err(e) => {
-                // As in the chat preparation: one WARN and the mark only for
-                // a refusal typed as the request's own; every other failure
-                // keeps ERROR and stays unmarked, the one that is the
-                // template's own whatever the request holds answered in the
-                // server's class.
-                let refused = e.is_refusal();
-                if refused {
-                    warn!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
-                } else {
-                    error!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
+        let (mut processed_messages, prompt_encoding, forced_calls) =
+            match message_utils::process_messages_with_kept_calls(
+                request,
+                &*tokenizer,
+                tools_for_template,
+                media.placeholders(),
+                media_order,
+                provider,
+                // The askers of the chat preparation, by the same rule: the
+                // table that reads the model, asked once at most and only
+                // where the turns or the tools need it.
+                &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+            ) {
+                Ok(msgs) => msgs,
+                Err(e) => {
+                    // As in the chat preparation: one WARN and the mark only for
+                    // a refusal typed as the request's own; every other failure
+                    // keeps ERROR and stays unmarked, the one that is the
+                    // template's own whatever the request holds answered in the
+                    // server's class.
+                    let refused = e.is_refusal();
+                    if refused {
+                        warn!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
+                    } else {
+                        error!(function = "MessagePreparationStage::execute", error = %e, "Failed to process messages");
+                    }
+                    let answer = e.answer();
+                    return Err(if refused {
+                        utils::reported(answer)
+                    } else {
+                        answer
+                    });
                 }
-                let answer = e.answer();
-                return Err(if refused {
-                    utils::reported(answer)
-                } else {
-                    answer
-                });
-            }
-        };
+            };
 
         // Steps 3 and 4: the prompt tokenized the way its renderer said to,
         // the media anchors checked, the media processed or kept as
@@ -149,7 +153,7 @@ impl MessagePreparationStage {
         } = prepare_rendered_prompt(
             ctx,
             &tokenizer,
-            &processed_messages.text,
+            &mut processed_messages.text,
             prompt_encoding,
             media.media,
             self.wire_pools,
@@ -183,6 +187,9 @@ impl MessagePreparationStage {
                 has_tools: spec.has_tools,
             },
             &filtered_tools,
+            // The template rendered this very list, so what its prepared set
+            // keeps for its forced calls is the constraint's to read.
+            forced_calls.as_deref(),
             &processed_messages.text,
             utils::messages_reasoning_starts_in_prefill_for(
                 request,

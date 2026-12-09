@@ -9,8 +9,8 @@ use super::{found::facts, membership_writer::RowRevision, object::row_status};
 use crate::{
     engine::{demands::DemandFacts, view::WireModes},
     store::{
-        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, Overload, Reachability,
-        Registrant, Signals, WorkerFacts, WorkerRow,
+        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, HttpVersion, Overload,
+        Reachability, Registrant, Signals, WorkerFacts, WorkerRow,
     },
 };
 
@@ -18,12 +18,29 @@ use crate::{
 /// holder keeps one beside each object, and the two together state the row
 /// ([`Objects::row_of`](super::Objects::row_of)).
 ///
-/// Of the 24 facts a row states it holds 17 as stated and one bit of an
-/// eighteenth, the engine, and nothing the object holds whole: the key,
-/// the role, the models, the labels, the cache block size and the
-/// bootstrap port are the object's, and so is the status.
+/// Of the 26 facts a row states it holds 20 as stated and one bit of a
+/// twenty-first, the engine. Of the facts the object holds whole it keeps
+/// one, the models: the key, the role, the labels, the cache block size
+/// and the bootstrap port are the object's alone, and so is the status.
 ///
-/// Eight facts stand twice, in a narrower form on the object and stated
+/// The models stand twice because the object's can move behind its row:
+/// a gateway's refresh of a worker's cards sets them on the object and
+/// writes no row. The lists a worker stands in stay as its registration
+/// wrote them there, so what the store decides of the row before goes by
+/// the models that row stated: whether a key's session pins follow to
+/// its next life, and which models a change takes its worker off
+/// ([`Self::row_before`]). A read of a row states the object's
+/// ([`Self::row`]). The rule every writer decides a registration by reads
+/// that one: whether a key's next life takes its standing row's status
+/// goes by the cards the object serves now.
+///
+/// The labels can move behind the row too. The worker's KV engine id in
+/// force stands among them, and a health loop sets it on the object
+/// ahead of the row's write (`Objects::tell_engine_id`). The store
+/// decides nothing by a label of the row before, so the labels stand
+/// once, on the object.
+///
+/// Nine facts stand twice, in a narrower form on the object and stated
 /// here; of the engine one bit stands here. The rank and the width share
 /// a line:
 ///
@@ -36,12 +53,15 @@ use crate::{
 /// | `health` | its checks in whole seconds, off where its host cannot dial the worker | a part of a second, and the policy of a row built with its checks off |
 /// | `overload` | the thresholds its host's monitor judges by, the row's own over the host's defaults, its own alone for an external row or while the host's document switches the defaults off, or none | which of them the row stated |
 /// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
+/// | `http_version` | the version its host dials it by: HTTP/2 where the row states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 ///
-/// Ten are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Four of them have a
+/// Eleven are not carried to the object: the incarnation, and the facts a
+/// decision or a collector reads of the row alone. Five of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
 /// it derives its pairing facts at its build, it reads its admission
-/// window off a label, and its cards state context windows of their own.
+/// window off a label, its cards state context windows of their own
+/// beside a label that says how it processes media by reference, and a
+/// label says whether it takes images.
 /// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact
@@ -91,6 +111,14 @@ pub(crate) struct RowRemainder {
     pub signals: Signals,
     /// What the worker states for a request's hard demands.
     pub demand_facts: DemandFacts,
+    /// The HTTP version the worker answered its registration.
+    pub http_version: HttpVersion,
+    /// The number the row's controller told of its runtime and transport,
+    /// on a followed row; `0` on every other.
+    pub wire_number: u32,
+    /// The models as the row stated them, in its order: one id each, and
+    /// no card.
+    pub models: Box<[String]>,
 }
 
 impl RowRemainder {
@@ -113,7 +141,7 @@ impl RowRemainder {
             role: _,
             wire_modes,
             engine_kind,
-            models: _,
+            models,
             dp_rank,
             dp_size,
             labels: _,
@@ -131,6 +159,8 @@ impl RowRemainder {
             overload,
             drain_settle_secs,
             demand_facts,
+            http_version,
+            wire_number,
         } = facts;
         Self {
             standing: RowRevision {
@@ -157,6 +187,9 @@ impl RowRemainder {
             reachable_from: *reachable_from,
             signals: *signals,
             demand_facts: *demand_facts,
+            http_version: *http_version,
+            wire_number: *wire_number,
+            models: models.as_slice().into(),
         }
     }
 
@@ -191,6 +224,10 @@ impl RowRemainder {
             reachable_from,
             signals,
             demand_facts,
+            http_version,
+            wire_number,
+            // A read of a row states the models its object serves now.
+            models: _,
         } = self;
         let held = facts(worker, None);
         WorkerRow {
@@ -226,12 +263,29 @@ impl RowRemainder {
                 overload: *overload,
                 drain_settle_secs: *drain_settle_secs,
                 demand_facts: *demand_facts,
+                http_version: *http_version,
+                wire_number: *wire_number,
             },
             status: row_status(worker.status()),
             revision: standing.revision,
             admitted_at: *admitted_at,
             maker: maker.clone(),
         }
+    }
+
+    /// The row before a write over `worker`'s row, as the holder hands it
+    /// to the store: [`Self::row`] with the models the row stated in the
+    /// place of the ones the object serves now.
+    ///
+    /// Two readers, two questions. A read of a row asks what the worker
+    /// is now, and takes [`Self::row`]. A write over a row asks the store
+    /// what the change does to the row that stood, and the store answers
+    /// by what that row stated: the lists a worker stands in are written
+    /// from its registration, and a refresh of its cards moves none.
+    pub(super) fn row_before(&self, worker: &dyn Worker) -> WorkerRow {
+        let mut row = self.row(worker);
+        row.facts.models = self.models.to_vec();
+        row
     }
 }
 

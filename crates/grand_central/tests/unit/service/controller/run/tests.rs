@@ -16,8 +16,8 @@ use crate::{
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
-            membership::tests::Logged, spec_store::SpecStore, Config, ConfigError, Controller,
-            ElectionConfig, Error, LeasePlace, Scope, SpecRejected, StoreRefused,
+            spec_store::SpecStore, workers::membership::tests::Logged, Config, ConfigError,
+            Controller, ElectionConfig, Error, LeasePlace, Scope, SpecRejected, StoreRefused,
         },
         elector::ElectionSettings,
     },
@@ -88,6 +88,20 @@ fn the_discovery_flags_reach_the_configuration() {
         configured,
         config(&disaggregated).expect("another set of roles")
     );
+    // The gateway's three startup timing flags: each one stated makes
+    // another configuration, and a gateway's default stated makes the same.
+    for (flag, default) in [
+        ("--worker-startup-timeout-secs", "1800"),
+        ("--worker-startup-delay", "0"),
+        ("--worker-startup-check-interval", "30"),
+    ] {
+        let timed = [&args[..], &[flag, "7"]].concat();
+        let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured, other, "{flag}");
+        let stock = [&args[..], &[flag, default]].concat();
+        let same = config(&stock).expect("the default, stated");
+        assert_eq!(configured, same, "{flag}");
+    }
     assert!(config(&[]).expect("the defaults").discovery.is_none());
     assert!(matches!(
         config(&["--discovery-provider", "file"]),
@@ -322,6 +336,83 @@ fn the_load_poll_interval_is_the_gateways_default_and_refuses_zero() {
     assert_eq!(two.load_poll_interval, Duration::from_secs(2));
     let zero = config(&["--load-monitor-interval", "0"]).expect("parsed");
     assert_eq!(zero.validate(), Err(ConfigError::ZeroLoadPollInterval));
+}
+
+/// `--load-monitor-interval-ms` is the gateway's flag by name, floor and
+/// rule. Typed, it is the interval, from 100 up, and the seconds are not
+/// read for it: both typed, the milliseconds win. A zero of the seconds is
+/// refused beside them all the same, as the gateway refuses it, so the two
+/// programs take and refuse the same lines. A count of zero and one under
+/// 100 are refused where the command line is read, by the flag's name
+/// beside the value, typed after an equals sign or as the next word, and
+/// so is a negative number and one that is no number. A configuration a
+/// host states for itself is held to the same bound.
+#[test]
+fn the_load_poll_interval_in_milliseconds_is_the_interval_where_typed() {
+    let millis = "--load-monitor-interval-ms";
+    let least = config(&[millis, "100"]).expect("parsed");
+    assert_eq!(least.load_poll_interval, Duration::from_millis(100));
+    assert_eq!(least.validate(), Ok(()));
+    let quarter = config(&[millis, "250"]).expect("parsed");
+    assert_eq!(quarter.load_poll_interval, Duration::from_millis(250));
+    // Both typed, in either order: the milliseconds are the interval.
+    for both in [
+        ["--load-monitor-interval", "5", millis, "250"],
+        [millis, "250", "--load-monitor-interval", "5"],
+    ] {
+        let both = config(&both).expect("parsed");
+        assert_eq!(both.load_poll_interval, Duration::from_millis(250));
+        assert_eq!(both.validate(), Ok(()));
+    }
+    // A zero of the seconds beside the milliseconds: refused by the
+    // sentence that refuses it alone.
+    let zero_seconds = config(&["--load-monitor-interval", "0", millis, "250"]);
+    assert_eq!(zero_seconds, Err(ConfigError::ZeroLoadPollInterval));
+
+    // What the parser says of the flag typed with `value`, after an equals
+    // sign and as the next word.
+    let refusal = |value: &str| {
+        let joined = format!("{millis}={value}");
+        [vec![joined.as_str()], vec![millis, value]].map(|typed| {
+            let mut argv = vec!["smg-grand-central", "--controller-id", "c"];
+            argv.extend(SOURCE);
+            argv.extend(typed);
+            let refused = Cli::try_parse_from(argv).expect_err("a value out of bounds");
+            refused.to_string()
+        })
+    };
+    let named = |value: &str| format!("invalid value '{value}' for '{millis} <");
+    let zero = ConfigError::ZeroLoadPollInterval.to_string();
+    for said in refusal("0") {
+        assert!(said.contains(&named("0")) && said.contains(&zero), "{said}");
+    }
+    let under = ConfigError::LoadPollIntervalUnderLeast(Duration::from_millis(99)).to_string();
+    assert_eq!(
+        under,
+        "the load poll interval of 99ms is under 100ms, the least a worker is polled at"
+    );
+    for said in refusal("99") {
+        assert!(
+            said.contains(&named("99")) && said.contains(&under),
+            "{said}"
+        );
+    }
+    for said in refusal("soon") {
+        assert!(said.contains(&named("soon")), "{said}");
+    }
+    assert!(refuses(&[millis, "-1"]));
+    assert!(refuses(&["--load-monitor-interval-ms=-1"]));
+
+    // A configuration a host states for itself is held to the same bound:
+    // a part of a second from the least up, and whole seconds as before.
+    let mut stated = config(&[]).expect("parsed");
+    stated.load_poll_interval = Duration::from_millis(99);
+    let short = ConfigError::LoadPollIntervalUnderLeast(Duration::from_millis(99));
+    assert_eq!(stated.validate(), Err(short));
+    for taken in [100, 500, 2_500] {
+        stated.load_poll_interval = Duration::from_millis(taken);
+        assert_eq!(stated.validate(), Ok(()), "{taken} ms");
+    }
 }
 
 /// The two overload flags are the gateway's by name and default, and by
@@ -612,13 +703,46 @@ async fn the_bound_controller_holds_the_stages_the_run_is_handed() {
     stages.filter("any", || Box::new(Any)).expect("a free name");
     let dir = tempfile::tempdir().expect("a temp dir");
     let source = SpecSource::Store(dir.path().to_owned());
-    let controller = bind(config, stages, &[], source).await.expect("binds");
+    let controller = bind(config, stages, None, &[], source)
+        .await
+        .expect("binds");
     assert!(controller
         .stage_registry()
         .filters()
         .any(|name| name == "any"));
     // The stock build holds no such stage.
     assert!(StageRegistry::builtin().filters().all(|name| name != "any"));
+}
+
+/// The connector the run is handed is the one the bound controller's
+/// worker objects dial through, and its discovery's registrations with
+/// them ([`super::run_dialing`]). A run that is handed none dials through
+/// the engine clients' own, as before.
+#[cfg(feature = "discovery")]
+#[tokio::test]
+async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::connection::engine::EngineConnector;
+
+    // A connector of the host's own: an allocation that is not the bind's.
+    let handed: Arc<dyn EngineConnector> = Arc::new(GrpcConnector);
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let source = SpecSource::Store(dir.path().to_owned());
+    let dials = Some(Arc::clone(&handed));
+    let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
+    let held = bound.expect("binds").workers();
+    let connector = held.connector().expect("the handed connector");
+    assert!(Arc::ptr_eq(connector, &handed));
+
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let source = SpecSource::Store(dir.path().to_owned());
+    let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
+    let held = bound.expect("binds").workers();
+    let connector = held.connector().expect("the stock bind's connector");
+    assert!(!Arc::ptr_eq(connector, &handed));
+    assert_eq!(format!("{connector:?}"), "GrpcConnector");
 }
 
 /// A spec file's document names the stages the run is handed: a stage
@@ -633,7 +757,7 @@ async fn a_spec_file_names_the_stages_the_run_is_handed() {
     std::fs::write(&path, document).expect("the file");
     let start = |stages: StageRegistry| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
 
     let mut stages = StageRegistry::builtin();
@@ -696,7 +820,7 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
         stages
             .scorer("level", move || Box::new(Level(needs)))
             .expect("a free name");
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
     let profile = |score: &str| {
         format!("apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{score}]\n    pick: best\n")
@@ -720,56 +844,39 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 }
 
 /// The controller's file of leases keeps each side's own session
-/// verdict of a pair. So its own start takes a spec file that binds a
-/// sessions rule under the pair plan, as it takes the same file with
-/// no rule.
+/// verdict of a pair, and each side's own word of what its rule placed.
+/// So its own start takes a spec file that binds a sessions rule under
+/// the pair plan, one that keeps what it places from the profile among
+/// them, as it takes the same file with no rule.
 #[tokio::test]
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
     let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
     let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let untold = format!("{rule}      rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let stages = StageRegistry::builtin();
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
-    for document in [pair.to_string(), format!("{pair}{rule}")] {
+    for document in [
+        pair.to_string(),
+        format!("{pair}{rule}"),
+        format!("{pair}{untold}"),
+    ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
         assert_eq!(controller.store().snapshot().spec().generation(), 1);
     }
 }
 
-/// The controller tells a lease's words off its file, which keeps no
-/// word of a pair's side. So its own start refuses a spec file whose
-/// sessions rule keeps what it places from the profile, under the pair
-/// plan, by that field's name: a refusal the stages that need the
-/// lifecycle's calls no longer share.
-#[tokio::test]
-async fn a_spec_file_whose_rule_keeps_a_pairs_side_from_its_profile_refuses_the_start() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let path = dir.path().join("policy.yaml");
-    let document = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
-    std::fs::write(&path, document).expect("the file");
-    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-    let source = SpecSource::File(path.clone());
-    match bind(config, StageRegistry::builtin(), &[], source).await {
-        Err(Error::SpecFile {
-            source: SpecRejected::Invalid(SpecError::BadSessions { index, name, .. }),
-            ..
-        }) => assert_eq!((index, name), (0, "rule_placed")),
-        Err(other) => panic!("the start was refused as {other}"),
-        Ok(_) => panic!("a file of leases keeps no word of a pair's side"),
-    }
-}
-
 /// A spec file starts under each source of prefix affinity, and one that
 /// names none states the need of sent prefixes, as `merged` does. The need
 /// is the spec's word: a served decision that is named its rows under a
-/// tree index reads no record of sent prefixes, and its controller lends
-/// no tree.
+/// tree index reads no record of sent prefixes. It reads the tree its
+/// controller keeps and lends.
 #[tokio::test]
 async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -783,6 +890,7 @@ async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::File(path.clone()),
         )
@@ -816,6 +924,7 @@ async fn a_listener_named_as_told_is_one_the_flags_mount() {
             bind(
                 config,
                 StageRegistry::builtin(),
+                None,
                 &cli.identity_as_told,
                 cli.spec_source().expect("the flags name a store"),
             )
@@ -842,6 +951,42 @@ async fn a_listener_named_as_told_is_one_the_flags_mount() {
 fn the_command_line_refuses_what_it_cannot_read() {
     assert!(refuses(&["--gateway-listen", "nowhere"]));
     assert!(refuses(&["--log-level", "loud"]));
+}
+
+/// What a start sets once says the recorder's word: a worker's gauge builds
+/// its key ahead of it and keeps its handle behind it. The word is the
+/// process's, so the case runs itself again as a process of its own, and no
+/// other case of this binary runs behind the word.
+#[test]
+fn what_a_start_sets_once_says_the_recorders_word() {
+    use std::{env, process::Command};
+
+    use smg_worker::metrics::handles::keep_handles;
+
+    const NAME: &str =
+        "service::controller::run::tests::what_a_start_sets_once_says_the_recorders_word";
+    const ALONE: &str = "SMG_GRAND_CENTRAL_START_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let this = env::current_exe().expect("this executable");
+        let child = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the start's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        // One case ran there: a name that runs none passes too.
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    assert!(!keep_handles(), "a gauge builds its key ahead of the start");
+    super::set_once(&parse(&[]));
+    assert!(keep_handles(), "the start says the recorder's word");
 }
 
 /// A blocking call that has not returned does not hold the run's end:
@@ -913,7 +1058,7 @@ fn a_refused_start_ends_the_run_with_a_call_still_blocked() {
 
     let (ended, end) = mpsc::channel();
     thread::spawn(move || {
-        let _ = ended.send(super::run_with(cli, stages));
+        let _ = ended.send(super::run_with(cli, stages, None));
     });
     let waited = end.recv_timeout(Duration::from_secs(5));
     drop(release);
@@ -1059,7 +1204,7 @@ fn a_command_line_past_the_parser_with_no_spec_source_is_refused() {
         .finish();
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let code = tracing::subscriber::with_default(subscriber, || {
-        super::run_with(cli, StageRegistry::builtin())
+        super::run_with(cli, StageRegistry::builtin(), None)
     });
     assert_eq!(code, ExitCode::FAILURE);
     let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
@@ -1123,6 +1268,7 @@ async fn a_spec_store_starts_on_its_newest_generation() {
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::Store(path),
         )
@@ -1183,7 +1329,7 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     std::fs::write(&file, &differs).expect("the file");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, StageRegistry::builtin(), &[], source)
+        bind(config, StageRegistry::builtin(), None, &[], source)
     };
 
     match start(SpecSource::Store(store.clone())).await {
@@ -1214,6 +1360,99 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     }
 }
 
+/// A start takes a plan of several sides beside a match on a fact of the
+/// request. A controller finds a pair's binding by the request it decides,
+/// and an encode request's, as a host that links the library does: a spec
+/// store whose newest generation is such a document starts, and so does a
+/// spec file that holds one. A pair's binding may state a sessions rule
+/// too, match by a tenant or by a priority band, or name a canary: the
+/// service states both of every request, a pair's too, and hands a decode
+/// decided again its pair's first decision. An `epd` binding stands there
+/// as a pair's does, with a canary too. A binding of one profile beside
+/// the pair may name a target source in its key: a frame's number is read
+/// off the binding its own facts find. It stands beside a match by the
+/// estimated uncached tokens too, where no estimate chooses its binding.
+/// What every host refuses there ends the start on the refusal's words, by
+/// its own path: a target source that a request's estimate could choose
+/// where its whole prompt finds a binding that names none.
+#[tokio::test]
+async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
+    let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
+    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
+    let epd = "plan: epd\n    profiles:\n      encode: r\n      prefill: p\n      decode: q\n";
+    let paired = format!("{head}{long}    {pair}  - {pair}");
+    let start = |source: SpecSource| {
+        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+        bind(config, StageRegistry::builtin(), None, &[], source)
+    };
+
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).expect("the directory");
+    std::fs::write(store.join("00000000000000000004.yaml"), &paired).expect("the file");
+    let started = start(SpecSource::Store(store)).await;
+    assert!(started.is_ok(), "the store: {:?}", started.err());
+    let file = dir.path().join("spec.yaml");
+    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let (tenant, band) = (
+        "      tenant: acme\n",
+        "      priority:\n        min: 100\n",
+    );
+    let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
+    // A binding of one profile, keyed with a target source.
+    let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    // Two bindings of one profile, the first of which matches by the
+    // estimated uncached tokens.
+    let estimated =
+        "  - match:\n      uncached_tokens:\n        min: 1\n    profile: p\n  - profile: q\n";
+    for served in [
+        // No estimate chooses the keyed binding: it answers for its model.
+        format!("{head}{named}{estimated}"),
+        paired,
+        format!("{head}{long}    {pair}  - {pair}{named}"),
+        format!("{head}{long}    {pair}{rule}  - {pair}"),
+        format!("{head}{long}{tenant}    {pair}  - {pair}"),
+        format!("{head}{long}{band}    {pair}  - {pair}"),
+        format!("{head}{long}    {pair}{canary}  - {pair}"),
+        format!("{head}{long}    {epd}  - {epd}"),
+        format!("{head}{long}{tenant}    {epd}  - {epd}"),
+        format!("{head}{long}    {epd}{canary}  - {epd}"),
+        format!("{head}{long}    {epd}  - {epd}{canary}"),
+        format!("{head}  - {pair}"),
+        format!("{head}{long}    profile: p\n  - profile: q\n"),
+    ] {
+        std::fs::write(&file, &served).expect("the file");
+        let started = start(SpecSource::File(file.clone())).await;
+        assert!(started.is_ok(), "{served}: {:?}", started.err());
+    }
+
+    // The second of those two, keyed with a target source: the estimate
+    // gives it requests whose whole prompts find the first, which names
+    // none. The source stays refused there.
+    let keyed = "    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
+    let path = "bindings[1].routing_key.sources[1].target";
+    let what = "a target source chosen by a request's estimated uncached tokens";
+    let refused = format!("{head}{estimated}{keyed}");
+    std::fs::write(&file, &refused).expect("the file");
+    match start(SpecSource::File(file.clone())).await {
+        Err(
+            ended @ Error::SpecFile {
+                source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
+                ..
+            },
+        ) => assert_eq!(
+            ended.to_string(),
+            format!(
+                "the spec file {}: {path}: {what} is not in this build",
+                file.display()
+            )
+        ),
+        Err(other) => panic!("{path}: the file was refused as {other}"),
+        Ok(_) => panic!("{path}: the file's document does not run"),
+    }
+}
+
 /// Beside a lease another replica can take, a spec store refuses the
 /// start by name: a standby follows a file's generations alone.
 #[tokio::test]
@@ -1229,7 +1468,7 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
     assert!(matches!(config.election.lease, LeasePlace::File(_)));
 
     let source = SpecSource::Store(store.clone());
-    match bind(config, StageRegistry::builtin(), &[], source).await {
+    match bind(config, StageRegistry::builtin(), None, &[], source).await {
         Err(refused @ Error::SpecStore {
             source: StoreRefused::BesideASharedLease,
             ..
@@ -1268,6 +1507,7 @@ async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone(
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::File(file.clone()),
         )

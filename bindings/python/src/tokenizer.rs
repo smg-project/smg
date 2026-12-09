@@ -609,7 +609,7 @@ fn download(model_id: &str) -> Result<String, Failure> {
     absolute(&dir)
 }
 
-/// The checkpoint fields serving's Harmony rule reads off a worker's model
+/// The checkpoint fields serving reads off a worker's model
 /// card, from the `config.json` beside the tokenizer: its architectures and
 /// its model type. A source that is no path (a model name) has none.
 fn read_card(path: &Path) -> (Vec<String>, Option<String>) {
@@ -720,7 +720,7 @@ fn fingerprint(
 // ---------------------------------------------------------------------------
 
 /// What chat rendering reads beyond the tokenizer: the model id requests
-/// render under, and the checkpoint's card for serving's Harmony rule.
+/// render under, and the checkpoint's card.
 struct Chat {
     model: Option<String>,
     architectures: Vec<String>,
@@ -837,7 +837,7 @@ fn refuse_media(messages: &[ChatMessage]) -> Result<(), Failure> {
 /// provider profile's rewrites, the deprecated fields, the `tool_choice`
 /// default; validate), the gRPC router's refusal of output other than text,
 /// this binding's own refusals of what a tokenizer cannot reproduce (a model
-/// serving renders with Harmony, media content), then the chat preparation
+/// of the `gpt_oss` table, media content), then the chat preparation
 /// stage's: the tools `tool_choice` renders, and the rendering.
 fn prepare(
     tokenizer: &dyn TokenizerTrait,
@@ -860,8 +860,7 @@ fn prepare(
         &request.model,
     ) {
         return Err(Failure::Input(format!(
-            "SMG renders gpt-oss models with Harmony, not the chat template, so this tokenizer \
-             cannot render requests for them (model {})",
+            "this tokenizer does not render requests for gpt-oss models yet (model {})",
             request.model
         )));
     }

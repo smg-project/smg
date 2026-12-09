@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use llm_multimodal::{
-    ImageDetail, ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
+    audio::DecodedAudio, vision::processors::Qwen2VLProcessor, AudioSource, ImageDetail,
+    ImageSource, ModelRegistry, Tokenizer, VideoSamplingInfo, VideoSource,
 };
 
 use super::*;
@@ -145,6 +146,94 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     });
 }
 
+/// A request dropped while its task queues behind a busy pool withdraws its
+/// work: at the drop the closure and what it owns are freed, and once the
+/// pool has drained every task has recorded its wait and none ran its work.
+#[test]
+fn a_dropped_request_withdraws_its_queued_pool_work() {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        },
+        task::Poll,
+    };
+
+    use tokio::sync::oneshot;
+
+    const PAYLOAD: usize = 65_536;
+    /// Bytes a queued closure owns, taken off the count when they are freed.
+    struct Held(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len(), Ordering::SeqCst);
+        }
+    }
+
+    for requests in [8_usize, 64, 512] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            // The pool's one thread is held, so every task below queues.
+            let (taken_tx, taken_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = taken_tx.send(());
+                let _ = release_rx.recv();
+            });
+            taken_rx.await.expect("the hold took the thread");
+
+            for _ in 0..requests {
+                held.fetch_add(PAYLOAD, Ordering::SeqCst);
+                let payload = Held(vec![7_u8; PAYLOAD], Arc::clone(&held));
+                let ran = Arc::clone(&ran);
+                let recorded = Arc::clone(&recorded);
+                let mut request = Box::pin(on_pool_recording(
+                    move || {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        payload.0.len()
+                    },
+                    move |_waited| {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                    },
+                ));
+                // Polled once, so its task is queued behind the hold, then dropped.
+                std::future::poll_fn(|cx| {
+                    let _ = request.as_mut().poll(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                drop(request);
+            }
+            assert_eq!(
+                held.load(Ordering::SeqCst),
+                0,
+                "{requests} dropped requests still hold their work"
+            );
+
+            release_tx.send(()).expect("the hold is waiting");
+            hold.await.expect("the hold ran");
+            // One thread and a queue in order: this task runs behind every one above.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the marker ran");
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "withdrawn work ran");
+        assert_eq!(
+            recorded.load(Ordering::SeqCst),
+            requests,
+            "a withdrawn task records its wait all the same"
+        );
+    }
+}
+
 /// The production wiring: `on_pool` records the wait as the `pool_queue`
 /// stage of the model's histogram. The record happens on the pool thread,
 /// so the test reads the binary's one process-wide recorder
@@ -174,9 +263,9 @@ fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     );
 }
 
-/// A processor whose RGB path is refused its output; its frame path
-/// must not run.
-struct RefusedRgb;
+/// A processor whose RGB path refuses the clip with the error it holds; its
+/// frame path must not run.
+struct RefusedRgb(fn() -> TransformError);
 
 impl VisionPreProcessor for RefusedRgb {
     fn default_mean(&self) -> [f64; 3] {
@@ -209,8 +298,29 @@ impl VisionPreProcessor for RefusedRgb {
         _: &[llm_multimodal::RgbFrameRef<'_>],
         _: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        Err(TransformError::ReserveRefused("no room".to_string()))
+        Err((self.0)())
     }
+}
+
+/// What the Qwen frame plan answers for a one-pixel frame under a pixel floor
+/// (2^28) that sizes it past the allocation limit of the image decoder.
+fn qwen_frame_plan_refusal() -> TransformError {
+    let config =
+        PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+            .unwrap();
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video =
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]);
+    let clip = VideoClip::new_rgb(video, Bytes::new(), VideoSource::InlineBytes, String::new());
+    let frames = clip.rgb_video().unwrap().frame_refs().unwrap();
+    Qwen2VLProcessor::from_preprocessor_config(&config)
+        .preprocess_video_rgb(&frames, &video_clip_options(&clip))
+        .expect_err("the plan refuses the frame")
 }
 
 #[test]
@@ -228,12 +338,149 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    let error = preprocess_clip(&RefusedRgb, &video).expect_err("refused");
+    // Its output refused, a shape its plan refuses, and the refusal of the
+    // Qwen frame plan: each is answered from the RGB path, with no copy of
+    // the frames and no second pass.
+    for (processor, text) in [
+        (
+            RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
+            "no room",
+        ),
+        (
+            RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
+            "no plan",
+        ),
+        (
+            RefusedRgb(qwen_frame_plan_refusal),
+            "a 1x1 frame resizes to 16408x16408 with a float tensor of 3230669568 bytes, above the 536870912 bytes the image decoder admits for one decoded image",
+        ),
+    ] {
+        let error = preprocess_clip(&processor, &video).expect_err("refused");
+
+        assert_eq!(
+            error.to_string(),
+            format!("Video preprocessing failed: Shape error: {text}")
+        );
+    }
+}
+
+/// A processor with neither video path of its own: both trait defaults.
+struct NoVideoPath;
+
+impl VisionPreProcessor for NoVideoPath {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "no-video"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+}
+
+#[test]
+fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
+    let frame = llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset: 0,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from_static(&[0; 3]), vec![frame]),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    );
+
+    let error = preprocess_clip(&NoVideoPath, &video).expect_err("refused");
 
     assert_eq!(
         error.to_string(),
-        "Video preprocessing failed: Shape error: no room"
+        "Video preprocessing failed: Shape error: no-video does not support video preprocessing"
     );
+}
+
+/// A processor whose outputs carry the source index of each frame: it refuses
+/// a clip handed no sampling and keeps the indices it was handed.
+struct NeedsSampling(std::sync::Mutex<Vec<usize>>);
+
+impl VisionPreProcessor for NeedsSampling {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "needs-sampling"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Err(TransformError::ShapeError("images".to_string()))
+    }
+    fn preprocess_video_rgb_sampled(
+        &self,
+        frames: &[llm_multimodal::RgbFrameRef<'_>],
+        _: &VideoClipOptions,
+        sampling: Option<&VideoSamplingInfo>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let sampling =
+            sampling.ok_or_else(|| TransformError::ShapeError("no sampling".to_string()))?;
+        self.0
+            .lock()
+            .expect("indices")
+            .clone_from(&sampling.frame_indices);
+        Ok(PreprocessedEncoderInputs::new(
+            ndarray::Array2::<f32>::zeros((frames.len(), 1)),
+            vec![1; frames.len()],
+            vec![(1, 1); frames.len()],
+        ))
+    }
+}
+
+#[test]
+fn a_clip_hands_the_sampling_its_decoder_reported_to_the_processor() {
+    let frame = |offset| llm_multimodal::types::DecodedRgbFrame {
+        width: 1,
+        height: 1,
+        offset,
+        len: 3,
+    };
+    let video = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(
+            Bytes::from_static(&[0; 6]),
+            vec![frame(0), frame(3)],
+        ),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "video-hash".to_string(),
+    )
+    .with_sampling(Some(VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: vec![0, 15],
+    }));
+
+    let processor = NeedsSampling(std::sync::Mutex::new(Vec::new()));
+
+    preprocess_clip(&processor, &video).expect("answered");
+
+    assert_eq!(*processor.0.lock().expect("indices"), vec![0, 15]);
 }
 
 #[test]
@@ -409,6 +656,53 @@ fn video_sampling_reads_the_processors_config() {
     }
 }
 
+/// A rate the request states outside the range a part's own rate is held to
+/// is read by [`FrameSampling::UpTo`] alone, whose loader holds a rate to no
+/// range; under every other placement it is no rate, and the rate of the
+/// start or of the family stands, as for a request that states none.
+#[test]
+fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
+    let registry = ModelRegistry::new();
+    let mut budgeted = 0;
+    for name in registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let read = |start, request| video_sampling(spec, &config, None, start, request, None);
+        let (unstated, placement) = read(None, None);
+        let budget_rule = matches!(placement, FrameSampling::UpTo { .. });
+        budgeted += usize::from(budget_rule);
+        for wide in [0.1, 0.19, 5.1, 10.0] {
+            for start in [None, Some(4.0)] {
+                let expected = if budget_rule {
+                    Some(wide)
+                } else {
+                    start.or(unstated)
+                };
+                assert_eq!(
+                    read(start, Some(wide)).0,
+                    expected,
+                    "{name}: {wide} {start:?}"
+                );
+            }
+        }
+        // Both ends of the range are a rate under every placement.
+        for edge in [0.2, 5.0] {
+            assert_eq!(read(Some(4.0), Some(edge)).0, Some(edge), "{name}: {edge}");
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
+
 /// A count of frames the request states lowers the frame budget in force (the
 /// engine start's, else the family's own) for every family sampled as
 /// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
@@ -444,6 +738,13 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             continue;
         };
         budgeted += 1;
+        // The rate handed to the clips is the loader's under this placement:
+        // a default of the family's own would bound every clip by it.
+        assert_eq!(
+            video_sampling(spec, &config, None, None, None, None).0,
+            None,
+            "{name}"
+        );
 
         // (the start's budget, the request's count, the budget in force)
         for (start, request, budget) in [
@@ -687,6 +988,64 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
 
     assert!(!intermediate("MiniMax-M3", "minimax_m3_vl").language_model_reads_grids());
     assert!(intermediate("Qwen2-VL-7B-Instruct", "qwen2_vl").language_model_reads_grids());
+}
+
+/// Assembly reads an audio clip for its hash alone: a clip the batch alone
+/// holds reaches the intermediate with no upload and no samples, its hash,
+/// source and sample rate kept; a clip held elsewhere too stays whole.
+#[test]
+fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
+    let registry = ModelRegistry::new();
+    let config = serde_json::json!({ "model_type": "qwen2_vl" });
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: "Qwen2-VL-7B-Instruct",
+            tokenizer: &NoTokenizer,
+            config: &config,
+        })
+        .expect("the family's spec");
+    let clip = |hash: &str| {
+        Arc::new(AudioClip::new(
+            Bytes::from(vec![7u8; 44]),
+            DecodedAudio {
+                samples: vec![0.25; 160],
+                sample_rate: 16000,
+            },
+            AudioSource::InlineBytes,
+            hash.to_string(),
+        ))
+    };
+    let shared = clip("shared");
+    let part = PreparedMultimodalPart {
+        preprocessed: PreprocessedEncoderInputs::new(
+            ndarray::Array2::<f32>::zeros((2, 1)),
+            vec![1, 1],
+            vec![(1, 1), (1, 1)],
+        ),
+        media: MediaBatch::Audios(vec![clip("alone"), Arc::clone(&shared)]),
+        prompt_replacements: Vec::new(),
+        search_token_id: None,
+        placeholder_token_id: None,
+        field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
+        keep_on_cpu_keys: Vec::new(),
+        encoder_input_key: None,
+    };
+
+    let intermediate =
+        intermediate_of(vec![part], vec![Vec::new()], spec).expect("one audio batch");
+
+    let MediaBatch::Audios(clips) = &intermediate.batches()[0].media else {
+        panic!("the batch stays an audio batch");
+    };
+    let alone = &clips[0];
+    assert!(alone.raw_bytes.is_empty());
+    assert!(alone.decoded.samples.is_empty());
+    assert_eq!(alone.decoded.sample_rate, 16000);
+    assert_eq!(alone.hash, "alone");
+    assert!(matches!(alone.source, AudioSource::InlineBytes));
+    assert!(Arc::ptr_eq(&clips[1], &shared));
+    assert_eq!(shared.raw_bytes.len(), 44);
+    assert_eq!(shared.decoded.samples.len(), 160);
 }
 
 #[test]
@@ -1042,6 +1401,99 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
     assert!(error.to_string().contains("anchors must be unique"));
 }
 
+/// Every anchor expands the next replacement of its own modality; an anchor
+/// past its replacements and an anchor two modalities share are refused, the
+/// shared one naming its first holder.
+#[test]
+fn three_anchors_expand_apart_and_an_extra_or_shared_one_is_refused() {
+    let replacement = |modality, tokens| PromptReplacement {
+        modality,
+        placeholder_token: String::new(),
+        tokens,
+        feature_ranges: None,
+        structural_prefix: 0,
+    };
+    let images = vec![
+        replacement(Modality::Image, vec![110, 111]),
+        replacement(Modality::Image, vec![120]),
+    ];
+    let videos = vec![replacement(Modality::Video, vec![210])];
+    let audios = vec![replacement(Modality::Audio, vec![310, 311, 312])];
+    let expansions = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(300),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+
+    let result = expand_tokens_for_modalities(&[300, 1, 100, 200, 2, 100], &expansions).unwrap();
+    assert_eq!(
+        result.token_ids,
+        vec![310, 311, 312, 1, 110, 111, 210, 2, 120]
+    );
+    let ordinals: Vec<Vec<(usize, usize)>> = result
+        .bindings
+        .iter()
+        .map(|bindings| {
+            bindings
+                .iter()
+                .map(|binding| (binding.item_index, binding.prompt_ordinal))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        ordinals,
+        vec![vec![(0, 1), (1, 3)], vec![(0, 2)], vec![(0, 0)]]
+    );
+
+    let extra =
+        expand_tokens_for_modalities(&[300, 1, 100, 300, 200, 100], &expansions).unwrap_err();
+    assert_eq!(
+        extra.to_string(),
+        "Extra prompt anchor for audio at input token offset 3: expected 1 anchors"
+    );
+
+    let shared = [
+        ModalityExpansion {
+            modality: Modality::Image,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &images,
+        },
+        ModalityExpansion {
+            modality: Modality::Video,
+            search_token_id: Some(200),
+            placeholder_token_id: None,
+            replacements: &videos,
+        },
+        ModalityExpansion {
+            modality: Modality::Audio,
+            search_token_id: Some(100),
+            placeholder_token_id: None,
+            replacements: &audios,
+        },
+    ];
+    let error = expand_tokens_for_modalities(&[100], &shared).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Prompt anchor token ID 100 is shared by image and audio; anchors must be unique"
+    );
+}
+
 #[test]
 fn test_expand_tokens_rejects_negative_replacement_token() {
     let replacements = vec![PromptReplacement {
@@ -1132,7 +1584,9 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
 /// A count of frames the request states reaches the clips the gateway's own
 /// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
 /// the one-second clip of eight frames comes back as the two frames the
-/// request asks for, where the family's own budget keeps all eight.
+/// request asks for, where the family's own budget keeps all eight. A rate
+/// the request states bounds them as the engine's loader counts, and clips
+/// of different frames share no hash.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -1201,18 +1655,43 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
             transparency: TransparencyPolicy::KeepAlpha,
             encoder_budget: None,
         };
-        // (the count the request states, the frames of the clip fetched)
-        for (count, frames) in [(None, 8), (NonZeroU16::new(2), 2)] {
+        // (the rate and the count the request states, the frames of the clip
+        // fetched): the clip is one second long, so a rate of 5 gives five of
+        // its eight frames, as the engine's loader takes the smaller of its
+        // count and `floor(duration x rate)`. A rate of 2 is the rate a clip
+        // is sampled at when none is stated. The loader holds a rate to no
+        // range: 0.1 gives no whole frame, so the one frame at least, and 7.5
+        // gives seven, both outside the range a part's own rate is held to.
+        let mut identities = HashMap::new();
+        for (rate, count, frames) in [
+            (None, None, 8),
+            (Some(0.1), None, 1),
+            (Some(7.5), None, 7),
+            (None, NonZeroU16::new(2), 2),
+            (Some(5.0), None, 5),
+            (Some(5.0), NonZeroU16::new(2), 2),
+            (Some(2.0), None, 2),
+        ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
+                detail: None,
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,
             }])
-            .with_request_words(|| (None, count), || (None, None));
+            .with_request_words(|| (rate, count), || (None, None));
 
             let fetched = fetch_media(plan, &ctx).await.unwrap();
-            assert_eq!(fetched.counts().video_frames, frames, "{name}: {count:?}");
+            assert_eq!(
+                fetched.counts().video_frames,
+                frames,
+                "{name}: {rate:?} {count:?}"
+            );
+            // Clips of different frames never share the identity the caches
+            // and the engine key off.
+            if let Some(seen) = identities.insert(fetched.videos[0].hash.clone(), frames) {
+                assert_eq!(seen, frames, "{name}: {rate:?} {count:?} shares a hash");
+            }
         }
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");

@@ -89,4 +89,5 @@ def test_the_controller_is_built_and_pushed_as_the_router_is(workflow, router, c
     for key in ("push", "platforms", "context"):
         assert of_the_controller["with"][key] == of_the_router["with"][key], key
     router_built = "steps." + of_the_router["id"] + ".outcome == 'success'"
-    assert of_the_controller["if"] == "${{ !cancelled() && " + router_built + " }}"
+    backfill = " && !inputs.gateway_release_tag" if workflow == "release-docker.yml" else ""
+    assert of_the_controller["if"] == "${{ !cancelled() && " + router_built + backfill + " }}"

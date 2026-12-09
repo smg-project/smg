@@ -22,13 +22,14 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{completed, dispatched, released, told},
-    a_completed, a_dispatched, a_released, counted, issued, issued_on, keyed, open, worker, A, KEY,
+    super::{dispatched, released, told},
+    a_completed, a_dispatched, a_released, completed, counted, issued, issued_on, keyed, open,
+    worker, A, IDLES, KEY,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        decision::{Pair, Target, Targets},
+        decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
         sticky_sessions::{Claim, SessionVerdict},
         view::{Candidate, RequestFacts, Session, WorkerId},
@@ -56,6 +57,9 @@ enum Word {
     Members(Vec<WorkerId>),
     /// One member's join.
     Joined(WorkerId),
+    /// A lease's issue, as the store's own word tells one: of a lease a
+    /// late dispatch files again.
+    Issued(u64),
     /// A side's dispatch: the lease and the worker the side went to.
     Dispatched(u64, WorkerId),
     /// A side's completion.
@@ -91,6 +95,10 @@ impl Notes {
 }
 
 impl Lifecycle for Notes {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        self.note(Word::Issued(lease.id.0));
+    }
+
     fn on_dispatched(&self, lease: &Lease, target: &Target, _: Side, _: u32) {
         self.note(Word::Dispatched(lease.id.0, target.id));
     }
@@ -113,6 +121,7 @@ impl Lifecycle for Notes {
 
     fn hears(&self) -> EventSet {
         EventSet::of([
+            EventKind::Issued,
             EventKind::Dispatched,
             EventKind::Completed,
             EventKind::Released,
@@ -237,6 +246,7 @@ impl Bed {
             state: LeaseState::ISSUED,
             tokens: 0,
             target_index: 0,
+            untold: false,
         };
         let lease = Lease {
             id: LeaseId(id),
@@ -372,6 +382,40 @@ fn a_singles_lease_of_an_earlier_document_is_told_to_the_stage_kept_and_to_none_
     assert!(lease_words(&bed.moved, replaced).is_empty());
 }
 
+/// A lease its dispatch deadline ended under one document, which a late
+/// dispatch files again under the next. The stage the standing document
+/// kept heard its release, and hears the issue again, the dispatch and the
+/// end. The stage that document replaced heard the release and hears no
+/// more. A stage built new never saw the first issue, and hears nothing of
+/// the lease: no issue, no dispatch, no end.
+#[test]
+fn a_lease_filed_again_under_a_later_document_is_told_to_the_stage_kept_and_to_none_built_new() {
+    let bed = Bed::new();
+    let served = worker(&bed.store, "http://a:8000");
+    // The store holds the controller's word before its sweep tells an
+    // end: a hand opened gives it.
+    let _ = open(&bed.store, A);
+    let end = bed.now + Duration::from_secs(6);
+    bed.applied_twice(|bed| {
+        issued(&bed.store, 1, 1, bed.now);
+        assert_eq!(MemoryStore::expire(&bed.store, end).len(), 1);
+    });
+    let late = end + Duration::from_secs(30);
+    let hand = open(&bed.store, A);
+    dispatched(&bed.store, &hand, &a_dispatched(1), late).expect("the frame reads");
+    bed.completed(1, proto::Side::Single, served);
+    let (kept, replaced, built) = kept_replaced_built(&bed);
+    let words = [
+        Word::Released(1, Side::Single),
+        Word::Issued(1),
+        Word::Dispatched(1, WorkerId(7)),
+        Word::Completed(1),
+    ];
+    assert_eq!(lease_words(&bed.kept, kept), words);
+    assert_eq!(lease_words(&bed.moved, replaced), words[..1]);
+    assert!(lease_words(&bed.moved, built).is_empty());
+}
+
 /// A keyed lease of an earlier document is told to the stage kept and to
 /// the session table. The table is the store's engine's, one for every
 /// document, so the claim the lease names was made in it: the claim stands
@@ -392,7 +436,7 @@ fn a_keyed_lease_of_an_earlier_document_is_told_to_the_stage_kept_and_to_the_ses
         // document.
         let made = bed.store.with_snapshot(|world| {
             let table = world.spec().engine().sessions();
-            table.claim(KEY, [WorkerId(0); 2], WorkerId(7), 0)
+            table.claim(KEY, [WorkerId(0); 2], WorkerId(7), 0, &IDLES)
         });
         assert_eq!(made, Claim::Made(WorkerId(7)));
         keyed(&bed.store, 1, 7, claimed, bed.now);

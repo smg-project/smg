@@ -56,6 +56,11 @@ def _err(exc):
 async def run_uninterruptible(executor, fn, *args):
     """Run blocking work on an executor, retaining ownership across repeated cancellation."""
     work = asyncio.get_running_loop().run_in_executor(executor, fn, *args)
+    return await _await_owner(work)
+
+
+async def _await_owner(work):
+    """Observe cancellation only after the underlying owner finishes."""
     cancelled = False
     while not work.done():
         try:
@@ -620,6 +625,24 @@ def _encoder_item_cache_budget_bytes(encoder):
     return budget
 
 
+def _distinct_host_tensor_bytes(tensors):
+    """Count each live CPU tensor once when a request can retain it past eviction."""
+    unique = {id(t): t for t in tensors if t is not None and t.device.type == "cpu"}
+    return sum(t.nbytes for t in unique.values())
+
+
+def native_host_cache_bytes(encoder):
+    """Report per-rank native CPU cache capacities to the launcher."""
+    prefix = 0
+    if getattr(encoder, "transfer_backend", None) == "zmq_to_scheduler" and getattr(
+        getattr(encoder, "server_args", None), "enable_prefix_mm_cache", False
+    ):
+        prefix = encoder.mm_cache.max_size
+    global_cache = getattr(encoder, "mm_global_cache", None)
+    pinned = getattr(global_cache, "total_pool_size_bytes", 0)
+    return (prefix + pinned) * _resolve_encoder_tp_size(encoder)
+
+
 class PerItemEmbeddingCache:
     """Thread-safe LRU cache keyed by per-item preprocessed image features."""
 
@@ -864,13 +887,35 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
 
     target_device = miss_embedding.device
     evictions = 0
+    reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+    cache_for_insert = cache
+    if reserve_cpu is not None and cache is not None and hit_count:
+        # ID hits pinned by NativeEntry already have an owner reservation.
+        pinned_ids = {id(t) for t in pinned_embs or ()}
+        hit_bytes = _distinct_host_tensor_bytes(t for t in cached_items if id(t) not in pinned_ids)
+        if hit_bytes:
+            try:
+                # Keep the charge through assembly even after a later put evicts the hit.
+                _cache_hits_memory = reserve_cpu(hit_bytes)
+            except MemoryError:
+                # Serve from the resident cache and avoid evicting its currently used entries.
+                cache_for_insert = None
     for slice_tensor, item_idx in zip(
         torch.split(miss_embedding, [token_counts[i] for i in miss_indices], dim=0),
         miss_indices,
     ):
-        if cache is not None and 0 < slice_tensor.nbytes <= cache.max_bytes:
-            evictions += cache.put(keys[item_idx], slice_tensor.detach().cpu().clone().contiguous())
         cached_items[item_idx] = slice_tensor
+        if cache_for_insert is not None and 0 < slice_tensor.nbytes <= cache_for_insert.max_bytes:
+            try:
+                # The new host copy can coexist with a full resident cache until put evicts.
+                copy_memory = reserve_cpu(slice_tensor.nbytes) if reserve_cpu is not None else None
+            except MemoryError:
+                continue
+            host_copy = slice_tensor.detach().to(
+                device="cpu", copy=True, memory_format=torch.contiguous_format
+            )
+            evictions += cache_for_insert.put(keys[item_idx], host_copy)
+            del host_copy, copy_memory
 
     _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions)
 
@@ -950,6 +995,8 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
         tp_size=tp_size,
         item_cache_enabled=budget_bytes > 0,
     )
+    if tp_size > 1 and encoder.rank != 0:
+        _release_follower_inputs(encoder)
     if hasattr(encoder, "cache_namespace"):
         encoder.cache_namespace = (
             "sha256:"
@@ -957,6 +1004,29 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
                 ((encoder.cache_namespace or "") + "\0smg-rust\0" + processor_contract).encode()
             ).hexdigest()
         )
+
+
+def _release_follower_inputs(encoder):
+    """Drop inline pixels after a follower finishes using its last received request."""
+    batch_encode, encode_request = encoder.batch_encode, encoder.encode_request
+
+    async def finish_batch(requests, *args, **kwargs):
+        try:
+            return await batch_encode(requests, *args, **kwargs)
+        finally:
+            for request in requests:
+                if isinstance(request, dict):
+                    request.pop("mm_items", None)
+
+    async def finish_one(request, *args, **kwargs):
+        try:
+            return await encode_request(request, *args, **kwargs)
+        finally:
+            if isinstance(request, dict):
+                request.pop("mm_items", None)
+
+    encoder.batch_encode = finish_batch
+    encoder.encode_request = finish_one
 
 
 def launch_managed_rank(server_args, schedule_path, dist_init_method, rank):
@@ -1028,7 +1098,7 @@ class OwnedBatchSubmitter:
 
         pending = PendingRequest(request, asyncio.get_running_loop())
         self.scheduler.pending_queue.put_nowait(pending)
-        return await asyncio.shield(pending.future)
+        return await _await_owner(pending.future)
 
 
 class Rejected(Exception):
@@ -1062,6 +1132,7 @@ class NativeEntry:
     receivers: int | None = None
     destinations: set = field(default_factory=set)
     cleanup: asyncio.Task | None = None
+    staging_memory: object | None = None
 
     @contextmanager
     def retain(self, *, cancelling=False):
@@ -1081,14 +1152,44 @@ class NativeEntry:
 class NativeEncoder:
     """Owns native GPU batches, HTTP receiver calls, and explicit release receipts."""
 
-    def __init__(self, config, backend):
-        """Initialize entry/waiter registries for one managed encoder runtime."""
+    def __init__(self, config, backend, reserve_cpu=None):
+        """Initialize ownership and byte admission for one managed encoder runtime."""
         self.config, self.backend = config, backend
+        self.reserve_cpu = reserve_cpu
         self.entries = {}
         self.waiters = {}
         self.abandoned = {}
         self.closed = False
         self.submitter = OwnedBatchSubmitter(backend.scheduler)
+        if reserve_cpu is not None:
+            encoder = backend.encoder
+            encoder._smg_reserve_cpu_bytes = reserve_cpu
+            if encoder.transfer_backend == "zmq_to_scheduler":
+                encoder._stage_embedding_batch = self._owned_cpu_staging(
+                    encoder._stage_embedding_batch
+                )
+
+    def _owned_cpu_staging(self, stage_batch):
+        """Give each ZMQ send its own contiguous storage and retain its byte reservation."""
+        import torch
+
+        def stage(embeddings):
+            for item in embeddings:
+                entry = self.entries.get(item.req_id)
+                if entry is None or entry.staging_memory is None:
+                    continue
+                tensor = item.embedding
+                if (
+                    len(embeddings) > 1
+                    or not tensor.is_contiguous()
+                    or tensor.untyped_storage().nbytes() > tensor.nbytes
+                ):
+                    tensor = item.embedding = tensor.clone(memory_format=torch.contiguous_format)
+                # TensorWrapper's memoryview keeps the tensor alive until ZMQ releases it.
+                tensor._smg_staging_memory = entry.staging_memory
+            return stage_batch(embeddings)
+
+        return stage
 
     def _wake_waiters(self, rid, reason):
         """Resolve all pending early-arrival receiver waiters for ``rid`` with ``reason``."""
@@ -1313,6 +1414,23 @@ class NativeEncoder:
             with entry.retain(cancelling=True):
                 await self.backend.encoder.abandon_request(rid)
 
+    def _reserve_cpu_staging(self, modality, tokens, artifact):
+        """Account for host staging output; Mooncake's GPU allocation stays native."""
+        encoder = self.backend.encoder
+        if self.reserve_cpu is None:
+            return None
+        pinned = artifact.get("pinned_embeddings", ()) if isinstance(artifact, dict) else ()
+        # A pinned host cache hit can outlive eviction of its entry.
+        host_bytes = _distinct_host_tensor_bytes(pinned)
+        if encoder.transfer_backend != "mooncake":
+            size = tokens * encoder._embedding_dims[modality] * encoder._element_size
+            # One fused tensor per TP rank plus an independently held rank-zero slice.
+            host_bytes += size * (_resolve_encoder_tp_size(encoder) + 1)
+        try:
+            return self.reserve_cpu(host_bytes) if host_bytes else None
+        except (MemoryError, OverflowError) as exc:
+            raise Rejected(grpc.StatusCode.RESOURCE_EXHAUSTED, str(exc)) from exc
+
     async def execute(self, command, artifact):
         """Run one Rust-dispatched encode command through SGLang's encoder pipeline and await delivery."""
         from sglang.srt.disaggregation.encoder.runtime import execute_encode_pipeline
@@ -1396,16 +1514,12 @@ class NativeEncoder:
         self.entries[rid] = entry
         self._wake_waiters(rid, "registered")
         error = None
+        resource_exhausted = False
         try:
             tokens = command["embedding_tokens"]
             require(type(tokens) is int and tokens > 0, "invalid embedding token count")
-            size = (
-                tokens
-                * self.backend.encoder._embedding_dims[modality]
-                * self.backend.encoder._element_size
-            )
-            require(size <= self.config["max_staging_bytes_per_request"], "staging budget exceeded")
             require(type(item_count) is int and item_count > 0, "invalid native item count")
+            entry.staging_memory = self._reserve_cpu_staging(modality, tokens, artifact_v2)
             first_item = (
                 {ARTIFACT_V2_KEY: artifact_v2}
                 if isinstance(artifact_v2, dict)
@@ -1421,9 +1535,13 @@ class NativeEncoder:
             send_sockets = getattr(self.backend, "send_sockets", None)
             pipeline_kwargs = {"send_sockets": send_sockets} if send_sockets is not None else {}
             with entry.retain():
-                await execute_encode_pipeline(
-                    self.backend.encoder, self.submitter, native, **pipeline_kwargs
-                )
+                try:
+                    await execute_encode_pipeline(
+                        self.backend.encoder, self.submitter, native, **pipeline_kwargs
+                    )
+                finally:
+                    # A native scheduler may retain its last PendingRequest while idle.
+                    native.pop("mm_items", None)
             if self.backend.encoder.transfer_backend == "mooncake":
                 try:
                     await self._receiver_control(
@@ -1440,8 +1558,14 @@ class NativeEncoder:
                     ) from exc
             require(not entry.abort_requested, "native operation cancelled")
         except (Exception, asyncio.CancelledError) as exc:
+            resource_exhausted = (
+                isinstance(exc, Rejected) and exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+            )
             error = _err(exc)
-        return await self._finish(entry, error)
+        receipt = await self._finish(entry, error)
+        if resource_exhausted and receipt["released"]:
+            receipt["resource_exhausted"] = True
+        return receipt
 
     async def _finish(self, entry, error):
         """Drain active facade users, release native staged memory, and emit a release receipt."""
@@ -1483,6 +1607,7 @@ class NativeEncoder:
                 if any(resident):
                     cache_resident = resident
         entry.sends.clear()
+        entry.staging_memory = None
         del self.entries[rid]
         receipt = {"released": True, "error": error}
         if cache_resident is not None:
@@ -1562,12 +1687,12 @@ async def _start_http_facade(owner, config):
     return runner
 
 
-async def serve_native(config, backend):
+async def serve_native(config, backend, reserve_cpu=None):
     """Run Python HTTP receiver facade and Rust execute/cancel IPC loop together."""
     import zmq
     import zmq.asyncio
 
-    owner = NativeEncoder(config, backend)
+    owner = NativeEncoder(config, backend, reserve_cpu)
     runner = await _start_http_facade(owner, config) if config.get("http_listen") else None
     context = zmq.asyncio.Context()
     commands, events = context.socket(zmq.PULL), context.socket(zmq.PUSH)
@@ -1643,19 +1768,16 @@ async def serve_native(config, backend):
                 ),
                 timeout=remaining(),
             )
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True), timeout=remaining()
-            )
+            if tasks:
+                await asyncio.wait_for(
+                    asyncio.shield(asyncio.gather(*tasks, return_exceptions=True)),
+                    timeout=remaining(),
+                )
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
-            for task in list(tasks):
+            for task in tasks:
                 task.cancel()
             if tasks:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*tasks, return_exceptions=True), timeout=0.5
-                    )
-                except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
-                    pass
+                await asyncio.wait(tasks, timeout=0.5)
         finally:
             if runner is not None:
                 try:

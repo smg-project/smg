@@ -204,7 +204,7 @@ impl Bed {
                 .with_host_local_unchecked()
                 .with_overload_thresholds(defaults),
         );
-        let store = MemoryStore::with_publish_window(Duration::ZERO);
+        let store = MemoryStore::new();
         // Each row's key and the rank it states.
         let keys: Vec<(String, u16)> = match laid {
             Laid::Ranks if ranks > 1 => (0..ranks)
@@ -230,7 +230,6 @@ impl Bed {
             let stored = objects.read_row(id).ok_or("no row behind its write")?;
             objects.connect_row(&store, id, stored.revision);
         }
-        store.publish_now();
         let mut workers = Vec::with_capacity(keys.len());
         for (key, _) in &keys {
             let object = objects.registry().get_by_url(key);

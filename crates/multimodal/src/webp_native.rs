@@ -193,7 +193,7 @@ pub fn decode_webp(bytes: &[u8]) -> Option<DynamicImage> {
     let (wu, hu) = (w as usize, h as usize);
     let channels = if alpha { 4 } else { 3 };
     let nbytes = decoded_buffer_len(wu, hu, channels)?;
-    let mut buf = buffer_pool::take(nbytes);
+    let mut buf = buffer_pool::take_kept(nbytes);
     let stride = c_int::try_from(wu.checked_mul(channels)?).ok()?;
     let decode = if alpha {
         lib.decode_rgba
@@ -323,5 +323,45 @@ mod tests {
             Some(other) => panic!("unexpected image type {other:?}"),
             None => assert!(!webp_available()),
         }
+    }
+
+    /// A short frame (under the pool's lowest class) takes a kept buffer of
+    /// that class, so the next frame of the thread decodes into the buffer the
+    /// first one handed back; where the library is absent the decode returns
+    /// `None` and there is no buffer to keep.
+    #[test]
+    fn a_short_frame_takes_the_returned_buffer_again() {
+        use image::{codecs::webp::WebPEncoder, ImageEncoder, Rgb};
+
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let rgb = RgbImage::from_fn(64, 64, |x, y| Rgb([x as u8, y as u8, (x ^ y) as u8]));
+            let mut encoded = Vec::new();
+            WebPEncoder::new_lossless(&mut encoded)
+                .write_image(rgb.as_raw(), 64, 64, image::ExtendedColorType::Rgb8)
+                .expect("encode");
+            let Some(first) = decode_webp(&encoded) else {
+                assert!(
+                    !webp_available(),
+                    "the library is present but declined a lossless file"
+                );
+                return;
+            };
+            assert!(first.as_bytes() == rgb.as_raw().as_slice());
+            let address = first.as_bytes().as_ptr();
+            buffer_pool::recycle_image(first);
+            assert_eq!(
+                MINE.held(),
+                buffer_pool::SMALLEST,
+                "the short frame took a buffer of the lowest class"
+            );
+            let second = decode_webp(&encoded).expect("decoded again");
+            assert_eq!(
+                second.as_bytes().as_ptr(),
+                address,
+                "the second frame took the buffer the first one handed back"
+            );
+            assert!(second.as_bytes() == rgb.as_raw().as_slice());
+        });
     }
 }

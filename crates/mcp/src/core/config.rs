@@ -607,6 +607,14 @@ impl McpConfig {
         (self.pool.call_timeout > 0).then(|| Duration::from_secs(self.pool.call_timeout))
     }
 
+    /// The bound of one attempt of a server's recovery cycle: the call bound
+    /// and no less than its default, also where the call bound is disabled.
+    /// A cycle runs on a task no call owns, so an attempt that never answers
+    /// has to end by itself.
+    pub(crate) fn reconnect_attempt_timeout(&self) -> Duration {
+        Duration::from_secs(self.pool.call_timeout.max(default_call_timeout()))
+    }
+
     /// Load configuration from a YAML file
     pub async fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = tokio::fs::read_to_string(path).await?;

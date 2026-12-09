@@ -29,6 +29,7 @@ use crate::{
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
             pd_failure::{PdSide, SidePhase},
+            placement::{self, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
         },
@@ -40,8 +41,8 @@ use crate::{
                     decode_silence_response, dispatch_prefill_within,
                     first_prefill_response_within, is_prefill_silence, owe_decode_end,
                     pd_start_failure_response, prefill_silence_response, retire_pd_side,
-                    tell_prefill_failure, PdSides, PrefillBound, PrefillWait, Retirement,
-                    SideDispatch, StreamResult,
+                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillWait,
+                    Retirement, SideDispatch, StreamResult,
                 },
                 MovedDecode, RequestAgain, WorkerSelectionStage,
             },
@@ -83,7 +84,7 @@ fn apply_prefill_media_identity(
     handed_off: bool,
     relay_kv_params: bool,
     solicited: bool,
-    identity: Option<&vllm::MediaIdentity>,
+    identity: Option<vllm::MediaIdentity>,
 ) {
     if !handed_off || !relay_kv_params || !decode_request.has_vllm_media_refs() {
         return;
@@ -133,10 +134,10 @@ fn identity_serves_a_stripped_side(identity: &vllm::MediaIdentity) -> bool {
 /// is never sent with media its prefix cache cannot tell apart.
 fn apply_refs_media_identity(
     decode_request: &mut ProtoGenerateRequest,
-    prefill_media_identity: Option<&vllm::MediaIdentity>,
+    prefill_media_identity: Option<vllm::MediaIdentity>,
 ) -> Result<(), Response> {
     let applied = prefill_media_identity.is_some_and(|identity| {
-        identity_serves_a_stripped_side(identity) && decode_request.apply_media_identity(identity)
+        identity_serves_a_stripped_side(&identity) && decode_request.apply_media_identity(identity)
     });
     if !applied {
         error!(
@@ -256,7 +257,8 @@ fn is_decode_side_silence(status: &tonic::Status) -> bool {
 /// room is aborted once the handoff it may be in the middle of has produced
 /// a first item, or the deferral's cap passes) and the silence verdict takes
 /// its place. Without a bound or a worker to charge, the call is awaited as
-/// it is. No reprieve: unlike a prefill side queued on a busy worker, a
+/// it is. A round whose timer was polled late is void (see [`void_round`]).
+/// No reprieve: unlike a prefill side queued on a busy worker, a
 /// decode side was admitted to a room before its dispatch, so nothing of the
 /// worker's other sides stands between it and its first token.
 async fn dispatch_decode_within(
@@ -270,33 +272,41 @@ async fn dispatch_decode_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return dispatch.await;
     };
-    match tokio::time::timeout_at(bound.deadline.into(), &mut dispatch).await {
-        Ok(result) => result,
-        Err(_) => {
-            retire_pd_side(
-                PdSide::Decode,
-                connection,
-                Arc::clone(&worker),
-                dispatch,
-                Retirement::HandoffSilent,
-            );
-            Err(decode_side_silent(
-                &worker,
-                connection,
-                &request_id,
-                prompt_tokens,
-                bound.bound,
-                "dispatch",
-            ))
+    let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut dispatch).await {
+            return result;
         }
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id)
+        else {
+            break;
+        };
+        deadline = later;
     }
+    retire_pd_side(
+        PdSide::Decode,
+        connection,
+        Arc::clone(&worker),
+        dispatch,
+        Retirement::HandoffSilent,
+    );
+    Err(decode_side_silent(
+        &worker,
+        connection,
+        &request_id,
+        prompt_tokens,
+        bound.bound,
+        "dispatch",
+    ))
 }
 
 /// Wait for a sequential decode side's first item within what is left of its
 /// bound, and say what it was. The item stays on the stream for its reader;
 /// past the bound, the silence verdict (the caller drops the side, whose
-/// abort is deferred past the handoff). Without a bound nothing is pulled
-/// ahead and the side counts as answered, as its dispatch did.
+/// abort is deferred past the handoff). A round whose timer was polled late
+/// is void (see [`void_round`]). Without a bound nothing is pulled ahead
+/// and the side counts as answered, as its dispatch did.
 async fn first_decode_response_within(
     stream: &mut ProtoStream,
     bound: Option<DecodeBound>,
@@ -308,17 +318,25 @@ async fn first_decode_response_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return Ok(FirstItem::Response);
     };
-    match stream.first_response_within(bound.deadline).await {
-        Ok(first) => Ok(first),
-        Err(_) => Err(decode_side_silent(
-            worker,
-            connection,
-            request_id,
-            prompt_tokens,
-            bound.bound,
-            "first_response",
-        )),
+    let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
+    loop {
+        if let Ok(first) = stream.first_response_within(deadline).await {
+            return Ok(first);
+        }
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) else {
+            break;
+        };
+        deadline = later;
     }
+    Err(decode_side_silent(
+        worker,
+        connection,
+        request_id,
+        prompt_tokens,
+        bound.bound,
+        "first_response",
+    ))
 }
 
 /// The attempt's answer for a decode side that failed to start or fell
@@ -737,13 +755,18 @@ impl SequentialPlan {
         let mut decode_request = match self.decode_form {
             SequentialPdDecodeForm::Full => proto_request.clone(),
             SequentialPdDecodeForm::TextPlusHashes => proto_request.clone_without_mm(),
-            // The references stay on the stripped side until the prefill
-            // side's media identity replaces them (`relay_to_decode`): the
-            // identity's expanded ids and hashes are what the side is
-            // stripped down to, so they must land before the strip.
-            SequentialPdDecodeForm::RefsThenIdentity | SequentialPdDecodeForm::IdentityOnly => {
-                proto_request.clone_without_mm_pixels()
+            // The stripped side never sends its references: the prefill
+            // side's media identity replaces them before the side goes out
+            // (`relay_to_decode`), or the request fails, so the clone leaves
+            // them out instead of copying them (an inline `data:` URL's bytes
+            // included).
+            SequentialPdDecodeForm::RefsThenIdentity => {
+                proto_request.clone_without_mm_pixels_or_media_refs()
             }
+            // The references stay on this side: they are its fallback when
+            // the prefill side returns no identity, and the decode worker
+            // reprocesses them.
+            SequentialPdDecodeForm::IdentityOnly => proto_request.clone_without_mm_pixels(),
         };
         if let ProtoGenerateRequest::Vllm(request) = &mut decode_request {
             request.ec_transfer_params_json = None;
@@ -780,7 +803,7 @@ pub(crate) struct PrefillHarvest {
     stream: ProtoStream,
     kv_params: Option<String>,
     media_identity: Option<vllm::MediaIdentity>,
-    input_logprobs: Option<ProtoInputLogProbs>,
+    input_logprobs: Option<ProtoInputLogProbs<'static>>,
     cached_tokens: PrefillCachedTokens,
     started: Instant,
     done: Instant,
@@ -789,11 +812,14 @@ pub(crate) struct PrefillHarvest {
 /// What the sequential dispatch of one request holds for its decode, which
 /// goes out behind its prefill. The decode's load guard was made ahead of
 /// its send ([`LoadGuards::behind_prefill`]), so the dispatch owes it two
-/// things once the prefill has answered: the decode asked again
-/// ([`WorkerSelectionStage::decode_again`]), which may move the request to
-/// another decode, and the send said on the decode the request goes to. A
-/// decode the classic policies picked is owed neither, and its dispatch
-/// holds nothing for it.
+/// things once the prefill has answered: the decode asked again, which may
+/// move the request to another decode, and the send said on the decode the
+/// request goes to. The decode of a pair, the pair stage's or the encode
+/// stage's, is asked of the gateway's controller where the gateway stands
+/// under one ([`decode_asked_again`]), and else of the gateway's own engine
+/// ([`WorkerSelectionStage::decode_again`]): the stage says which
+/// ([`WorkerSelectionStage::decode_decider`]). A decode the classic policies
+/// picked is owed neither, and its dispatch holds nothing for it.
 ///
 /// A batch's dispatch is handed the same for its decode guards, which were
 /// made ahead of their send too: it asks no decode again, and says the send
@@ -858,17 +884,9 @@ pub(crate) async fn execute_sequential_pd(
     // requests don't pollute success metrics; captured here before use of mode.
     let kv_connector_label = plan.mode.metrics_label();
     let (prefill_request, mut decode_request) = plan.requests(proto_request, workers);
-    let sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
+    let mut sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
 
-    let PrefillHarvest {
-        stream: prefill_stream,
-        kv_params,
-        media_identity,
-        input_logprobs: prefill_input_logprobs,
-        cached_tokens: prefill_cached_tokens,
-        started: prefill_start,
-        done: prefill_done,
-    } = sequential_prefill_side(
+    let harvest = sequential_prefill_side(
         &sides,
         Box::pin({
             let mut client = prefill_client.clone();
@@ -898,22 +916,47 @@ pub(crate) async fn execute_sequential_pd(
             moved: slot,
         } = behind;
         if let Some(first) = workers.decode() {
-            let request = RequestAgain {
+            // The request stated again, but for its token ids: each road
+            // below reads them off the decode's request where it holds it.
+            let again = RequestAgain {
                 model_id,
                 routing,
                 headers,
-                tokens: decode_request.token_ids(),
+                tokens: &[],
                 wire,
                 tried,
                 ledger,
                 claimed: held.claimed(),
             };
-            let mut moved = None;
-            held.map_decode(|ahead| {
-                let (decode, guard) = stage.decode_again(&request, first, ahead);
-                moved = decode;
-                guard
-            });
+            // Where the request's clients hold the decode's, for a decode
+            // that moves.
+            let kept_client = clients.disaggregated_mut().map(|(_, decode)| decode);
+            let moved = match stage.decode_decider() {
+                // The gateway's controller is asked, and its answer placed
+                // where it arrives: nothing else is awaited between the
+                // call's two halves. The wait stands in a box of its own,
+                // which holds the decode's request across it.
+                placement::Decider::Controller(asking) => {
+                    let asked =
+                        decode_asked_again(stage, asking, again, first, held, decode_request);
+                    let (request, moved) = Box::pin(asked).await;
+                    decode_request = request;
+                    moved
+                }
+                placement::Decider::Here(_) => {
+                    let request = RequestAgain {
+                        tokens: decode_request.token_ids(),
+                        ..again
+                    };
+                    let mut moved = None;
+                    held.map_decode(|ahead| {
+                        let (decode, guard) = stage.decode_again(&request, first, ahead);
+                        moved = decode;
+                        guard
+                    });
+                    moved
+                }
+            };
             if let Some(MovedDecode {
                 decode,
                 client,
@@ -921,8 +964,8 @@ pub(crate) async fn execute_sequential_pd(
             }) = moved
             {
                 held.claim_moved(claim);
-                if let Some((_, held)) = clients.disaggregated_mut() {
-                    *held = client.clone();
+                if let Some(kept) = kept_client {
+                    *kept = client.clone();
                 }
                 decode_client = client;
                 *slot = workers.with_decode(decode);
@@ -931,14 +974,25 @@ pub(crate) async fn execute_sequential_pd(
         }
         guards = Some(held);
     }
-    let sides = PdSides { workers, ..sides };
+    sides.workers = workers;
+    // Moved whole: a harvest taken apart where it stands stays in this
+    // future beside its parts, for the length of every pair's dispatch.
+    let PrefillHarvest {
+        stream: prefill_stream,
+        kv_params,
+        media_identity,
+        input_logprobs: prefill_input_logprobs,
+        cached_tokens: prefill_cached_tokens,
+        started: prefill_start,
+        done: prefill_done,
+    } = std::convert::identity(harvest);
 
     let handed_off = relay_to_decode(
         &plan,
         workers,
         &mut decode_request,
         kv_params,
-        media_identity.as_ref(),
+        media_identity,
     )?;
     // The decode goes out: its send is said on the answer the request goes
     // to, with the guard made ahead of it.
@@ -985,6 +1039,47 @@ pub(crate) async fn execute_sequential_pd(
         },
         prefill_input_logprobs,
     })
+}
+
+/// A pair's decode asked of the gateway's controller behind its prefill's
+/// answer: the call's first half, its one wait and its second half
+/// ([`WorkerSelectionStage::ask_decode`],
+/// [`WorkerSelectionStage::decode_placed`]). The wait is the controller's
+/// own, [`placement::CONTROLLER_WAIT`] at most, and nothing else is awaited
+/// between the two halves. `again` states the request but for its token
+/// ids, which are read here off `decode_request`.
+///
+/// Answers `decode_request` as it came, and the decode the request moved to
+/// where it moved, as the engine's own call answers it
+/// ([`WorkerSelectionStage::decode_again`]). A decode that is owed no call
+/// asks nothing, and the first decode stands.
+///
+/// The dispatch awaits this in a box, and the box holds the decode's
+/// request across the wait. So the dispatch's own future, which every
+/// pair's request builds, keeps no room for that request at the wait: a
+/// pair that asks no controller pays nothing for it.
+async fn decode_asked_again(
+    stage: &WorkerSelectionStage,
+    asking: placement::Asking,
+    again: RequestAgain<'_>,
+    first: &Placed,
+    held: &mut LoadGuards,
+    decode_request: ProtoGenerateRequest,
+) -> (ProtoGenerateRequest, Option<MovedDecode>) {
+    let request = RequestAgain {
+        tokens: decode_request.token_ids(),
+        ..again
+    };
+    let mut moved = None;
+    if let Some(wait) = stage.ask_decode(&asking, &request, first) {
+        let asked = wait.await;
+        held.map_decode(|ahead| {
+            let (decode, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
+            moved = decode;
+            guard
+        });
+    }
+    (decode_request, moved)
 }
 
 /// The prefill side of the sequential dispatch: sent and answered within its
@@ -1084,15 +1179,15 @@ pub(crate) async fn sequential_prefill_side(
     while let Some(result) = prefill_stream.next().await {
         match result {
             Ok(response) => {
-                if let ProtoResponseVariant::Complete(complete) = response.into_response() {
+                if let ProtoResponseVariant::Complete(mut complete) = response.into_response() {
                     cached_tokens.note(&complete);
-                    if let Some(json) = complete.kv_transfer_params_json() {
-                        kv_params = Some(json.to_owned());
+                    if let Some(json) = complete.take_kv_transfer_params_json() {
+                        kv_params = Some(json);
                     }
-                    if let Some(identity) = complete.media_identity() {
-                        media_identity = Some(identity.clone());
+                    if let Some(identity) = complete.take_media_identity() {
+                        media_identity = Some(identity);
                     }
-                    if let Some(logprobs) = complete.input_logprobs() {
+                    if let Some(logprobs) = complete.take_input_logprobs() {
                         input_logprobs = Some(logprobs);
                     }
                 }
@@ -1156,7 +1251,7 @@ fn relay_to_decode(
     workers: &WorkerSelection,
     decode_request: &mut ProtoGenerateRequest,
     prefill_kv_params: Option<String>,
-    prefill_media_identity: Option<&vllm::MediaIdentity>,
+    prefill_media_identity: Option<vllm::MediaIdentity>,
 ) -> Result<bool, Response> {
     if let Some(rank) = workers.decode_worker().and_then(|w| w.dp_rank()) {
         decode_request.set_data_parallel_rank(rank as i32);
@@ -1589,6 +1684,19 @@ mod tests {
         assert_eq!(value.as_object().unwrap().len(), 2);
     }
 
+    /// The prompt ids a tokenized vLLM side carries.
+    fn prompt_ids(request: &ProtoGenerateRequest) -> Vec<u32> {
+        match request {
+            ProtoGenerateRequest::Vllm(request) => match &request.input {
+                Some(vllm::generate_request::Input::Tokenized(tokenized)) => {
+                    tokenized.input_ids.clone()
+                }
+                _ => panic!("the side stays tokenized"),
+            },
+            _ => panic!("expected vLLM request"),
+        }
+    }
+
     fn identity() -> vllm::MediaIdentity {
         vllm::MediaIdentity {
             prompt_token_ids: vec![7, 8, 100, 100, 100, 9],
@@ -1627,7 +1735,7 @@ mod tests {
     #[test]
     fn n_greater_than_one_keeps_media_refs_on_decode() {
         let mut decode = media_refs_request("n2", 2).clone_without_mm_pixels();
-        apply_prefill_media_identity(&mut decode, false, false, false, Some(&identity()));
+        apply_prefill_media_identity(&mut decode, false, false, false, Some(identity()));
         assert!(decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1642,7 +1750,7 @@ mod tests {
     #[test]
     fn n_greater_than_one_keeps_media_refs_despite_a_legacy_mooncake_handoff() {
         let mut decode = media_refs_request("n2-mooncake", 2).clone_without_mm_pixels();
-        apply_prefill_media_identity(&mut decode, true, false, false, Some(&identity()));
+        apply_prefill_media_identity(&mut decode, true, false, false, Some(identity()));
         assert!(decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1653,7 +1761,7 @@ mod tests {
     #[test]
     fn an_identity_without_a_kv_handoff_keeps_the_references() {
         let mut decode = media_refs_request("no-kv", 1).clone_without_mm_pixels();
-        apply_prefill_media_identity(&mut decode, false, true, true, Some(&identity()));
+        apply_prefill_media_identity(&mut decode, false, true, true, Some(identity()));
         assert!(decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1664,7 +1772,7 @@ mod tests {
     #[test]
     fn decode_side_from_media_identity_has_no_refs_and_no_pixels() {
         let mut decode = media_refs_request("relay", 1).clone_without_mm_pixels();
-        apply_prefill_media_identity(&mut decode, true, true, true, Some(&identity()));
+        apply_prefill_media_identity(&mut decode, true, true, true, Some(identity()));
         assert!(!decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1682,6 +1790,39 @@ mod tests {
         assert_eq!(tokenized.original_text, "describe <|image|>");
     }
 
+    /// The decode side takes the prefill identity's buffers as they are:
+    /// the expanded ids and the per-item hashes are moved in, not copied.
+    #[test]
+    fn the_prefill_identity_moves_into_the_decode_side() {
+        let identity = identity();
+        let ids = identity.prompt_token_ids.as_ptr();
+        let hashes = identity
+            .mm_inputs
+            .as_ref()
+            .expect("an image batch")
+            .mm_hashes
+            .as_ptr();
+        let mut decode = media_refs_request("moved", 1).clone_without_mm_pixels();
+        apply_prefill_media_identity(&mut decode, true, true, true, Some(identity));
+        let ProtoGenerateRequest::Vllm(request) = &decode else {
+            panic!("expected vLLM request");
+        };
+        let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &request.input else {
+            panic!("expected tokenized input");
+        };
+        assert_eq!(
+            tokenized.input_ids.as_ptr(),
+            ids,
+            "the expanded ids are moved in"
+        );
+        let mm = request.mm_inputs.as_ref().expect("identity mm_inputs");
+        assert_eq!(
+            mm.mm_hashes.as_ptr(),
+            hashes,
+            "the per-item hashes are moved in"
+        );
+    }
+
     /// An identity the side cannot take, empty ids or a side that is not
     /// tokenized, leaves the references in place: better a reprocessed
     /// decode than an empty prompt.
@@ -1690,7 +1831,7 @@ mod tests {
         let mut empty = identity();
         empty.prompt_token_ids.clear();
         let mut decode = media_refs_request("empty", 1).clone_without_mm_pixels();
-        apply_prefill_media_identity(&mut decode, true, true, true, Some(&empty));
+        apply_prefill_media_identity(&mut decode, true, true, true, Some(empty));
         assert!(decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1703,7 +1844,7 @@ mod tests {
                 "describe <|image|>".to_string(),
             ));
         }
-        apply_prefill_media_identity(&mut decode, true, true, true, Some(&identity()));
+        apply_prefill_media_identity(&mut decode, true, true, true, Some(identity()));
         assert!(decode.has_vllm_media_refs());
         let ProtoGenerateRequest::Vllm(request) = &decode else {
             panic!("expected vLLM request");
@@ -1967,15 +2108,15 @@ mod tests {
         let plan = refs_then_identity_plan();
         let workers = language_model_only_decode_pair(NIXL_CONNECTOR, None);
         let (prefill, mut decode) = plan.requests(media_refs_request("refs-relay", 1), &workers);
-        // The references go to the prefill side; the decode side holds them
-        // only until the identity lands.
+        // The references go to the prefill side only; the decode side, which
+        // the identity serves, is built without a copy of them.
         assert!(
             prefill.has_vllm_media_refs(),
             "the prefill side expands them"
         );
         assert!(
-            decode.has_vllm_media_refs(),
-            "the decode side holds them until the identity lands"
+            !decode.has_vllm_media_refs(),
+            "the decode side never carries them: the identity replaces them"
         );
         let ProtoGenerateRequest::Vllm(prefill_req) = &prefill else {
             panic!("expected vLLM request");
@@ -1991,7 +2132,7 @@ mod tests {
             &workers,
             &mut decode,
             Some("{\"do_remote_prefill\":true}".to_string()),
-            Some(&identity()),
+            Some(identity()),
         )
         .unwrap_or_else(|_| panic!("the identity serves the stripped side"));
         assert!(handed_off);
@@ -2017,8 +2158,9 @@ mod tests {
 
     /// A prefill that answers without a usable identity (none, or one
     /// without expanded ids) fails the request with a 502 the retry layer
-    /// does not replay; the decode side is never stripped, so its references
-    /// can never reach a language-model-only decode worker.
+    /// does not replay; the decode side is left as it was built, with its own
+    /// prompt ids and without the references, which never reach a
+    /// language-model-only decode worker.
     #[test]
     fn a_refs_side_without_an_identity_fails_before_the_refs_could_be_sent() {
         let plan = refs_then_identity_plan();
@@ -2041,19 +2183,24 @@ mod tests {
             !is_retryable_response(&response),
             "an older prefill servicer would fail every replay the same way"
         );
+        assert_eq!(
+            prompt_ids(&decode),
+            vec![7, 8, 9],
+            "without an identity the side is left as it was built"
+        );
         assert!(
-            decode.has_vllm_media_refs(),
-            "the references are never stripped without an identity"
+            !decode.has_vllm_media_refs(),
+            "it never carried the references"
         );
 
         let mut empty = identity();
         empty.prompt_token_ids.clear();
         let (_, mut decode) = plan.requests(media_refs_request("refs-empty", 1), &workers);
         assert!(
-            relay_to_decode(&plan, &workers, &mut decode, kv, Some(&empty)).is_err(),
+            relay_to_decode(&plan, &workers, &mut decode, kv, Some(empty)).is_err(),
             "an identity without ids is unusable"
         );
-        assert!(decode.has_vllm_media_refs());
+        assert_eq!(prompt_ids(&decode), vec![7, 8, 9]);
     }
 
     /// The stripped references side has no local recompute to fall back on:
@@ -2066,7 +2213,7 @@ mod tests {
         let plan = refs_then_identity_plan();
         let workers = language_model_only_decode_pair(NIXL_CONNECTOR, None);
         let (_, mut decode) = plan.requests(media_refs_request("refs-nokv", 1), &workers);
-        let Err(response) = relay_to_decode(&plan, &workers, &mut decode, None, Some(&identity()))
+        let Err(response) = relay_to_decode(&plan, &workers, &mut decode, None, Some(identity()))
         else {
             panic!("no handoff to pull the prompt KV from");
         };
@@ -2091,8 +2238,8 @@ mod tests {
     /// An identity whose batches do not all carry content hashes cannot key
     /// the decode prefix cache by what the media was: the request fails with
     /// the missing-identity 502 the retry layer does not replay, whether no
-    /// batch carries hashes or one of two does not, and the references are
-    /// never stripped.
+    /// batch carries hashes or one of two does not, and the identity is not
+    /// applied to the side.
     #[test]
     fn an_identity_without_hashes_for_every_batch_fails_before_the_side_could_be_sent() {
         let without_hashes = || {
@@ -2116,7 +2263,7 @@ mod tests {
                 &workers,
                 &mut decode,
                 Some("{\"do_remote_prefill\":true}".to_string()),
-                Some(&identity),
+                Some(identity),
             ) else {
                 panic!("{name}: the request fails");
             };
@@ -2130,7 +2277,11 @@ mod tests {
                 "{name}"
             );
             assert!(!is_retryable_response(&response), "{name}");
-            assert!(decode.has_vllm_media_refs(), "{name}: never stripped");
+            assert_eq!(
+                prompt_ids(&decode),
+                vec![7, 8, 9],
+                "{name}: the identity is not applied"
+            );
         }
     }
 

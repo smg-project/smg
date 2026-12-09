@@ -26,7 +26,7 @@ impl Replica {
     fn new() -> Self {
         Self {
             objects: Arc::new(Objects::new(Arc::new(WorkerRegistry::new()))),
-            store: MemoryStore::with_publish_window(Duration::ZERO),
+            store: MemoryStore::new(),
         }
     }
 
@@ -35,9 +35,8 @@ impl Replica {
     fn add(&self, facts: WorkerFacts) -> (WorkerId, Arc<dyn Worker>) {
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        let stored = self.store.row(id).expect("the registered record");
+        let stored = self.objects.read_row(id).expect("the registered record");
         self.objects.connect_row(&self.store, id, stored.revision);
-        self.store.publish_now();
         let registry = self.objects.registry();
         let object = registry.get_by_url(&stored.facts.key);
         (id, object.expect("an object"))
@@ -86,6 +85,26 @@ fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     let dialed = load_monitor(&checking.objects, PERIOD);
     assert!(dialed.loads_wanted(slice::from_ref(&stranger)));
     assert!(monitor.loads_wanted(slice::from_ref(&stranger)));
+}
+
+/// A host's load monitor polls at the interval its host states, a part of
+/// a second too: whole seconds as stated, and so 250 milliseconds, and two
+/// and a half seconds. The worker crate's floor of 100 milliseconds is the
+/// least it takes so. Under the floor, and with no interval at all, it
+/// polls every second, as it did before it took a part of a second: no
+/// host is polled faster for an interval the monitor does not poll at.
+#[test]
+fn a_hosts_load_monitor_polls_at_the_interval_its_host_states() {
+    let replica = Replica::new();
+    let polled = |every: Duration| load_monitor(&replica.objects, every).interval();
+    for stated in [100, 250, 1_000, 2_000, 2_500] {
+        let stated = Duration::from_millis(stated);
+        assert_eq!(polled(stated), stated, "{stated:?}");
+    }
+    for short in [0, 1, 99] {
+        let short = Duration::from_millis(short);
+        assert_eq!(polled(short), Duration::from_secs(1), "{short:?}");
+    }
 }
 
 /// A host's load monitor judges a worker where its report lands, by the

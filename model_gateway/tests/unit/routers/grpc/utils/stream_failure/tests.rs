@@ -865,7 +865,10 @@ fn a_collected_stream_failure_counts_against_the_worker_it_came_from() {
 #[test]
 fn a_reading_that_panicked_is_an_internal_error_under_its_code_and_charges_no_worker() {
     let panicked: Result<(), _> =
-        super::super::isolation::isolated_sync(|| panic!("the reader slipped"));
+        futures::FutureExt::now_or_never(super::super::isolation::isolated(async {
+            panic!("the reader slipped")
+        }))
+        .expect("a reading that never awaits ends on its first poll");
     let failure = StreamFailure::from(panicked.expect_err("the panic").read_by(Some("qwen3")));
     assert_eq!(failure.error_type(), INTERNAL_ERROR_TYPE);
     assert_eq!(failure.messages_error_type(), MESSAGES_API_ERROR_TYPE);

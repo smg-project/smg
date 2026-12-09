@@ -16,6 +16,7 @@ use std::sync::Arc;
 use smg::{
     observability::metrics_server::start_metrics_server,
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
@@ -47,9 +48,15 @@ fn worker() -> Arc<dyn Worker> {
 #[tokio::test]
 async fn removed_worker_series_leave_the_scrape() {
     let handle = recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle,
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
     let registry = WorkerRegistry::new();
 
     let worker_id = registry.register(worker()).expect("a fresh URL registers");

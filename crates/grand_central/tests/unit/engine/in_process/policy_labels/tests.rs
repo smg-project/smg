@@ -1,5 +1,5 @@
 use super::*;
-use crate::document::spec::{BindingSpec, Match};
+use crate::document::spec::{BindingSpec, Match, Pairing};
 
 const OWN: &str = "round_robin";
 
@@ -17,6 +17,9 @@ enum Build {
     /// The document of the labels under the number before the one asked:
     /// the engine refuses its apply.
     Stale,
+    /// The document of the labels, pairing strictly and keeping a sample
+    /// of its decisions: the two words an engine's host reads by one load.
+    Worded,
 }
 
 /// A host that makes the `round_robin` preset's document with a profile
@@ -77,6 +80,12 @@ impl PolicyLabelHost for Noted {
             Build::Labelled => document(labels, generation),
             Build::Unchanged => document(&BTreeMap::new(), generation),
             Build::Stale => document(labels, generation - 1),
+            Build::Worded => {
+                let mut document = document(labels, generation);
+                document.plans.pd_pair.pairing = Pairing::Strict;
+                document.explain.sample = 1;
+                document
+            }
         };
         let spec = AppliedSpec::validate(&document).expect("the document validates");
         Some((document, spec))
@@ -259,4 +268,23 @@ fn a_label_names_what_places_its_model() {
     assert!(!places("m-a", "random", true));
     assert!(places("m-b", OWN, true));
     assert!(!places("m-b", "random", true));
+}
+
+/// A change of labels puts its spec in force by the engine's own apply, so
+/// the two words a host reads of the engine by one load turn there too:
+/// the labels' document says them, and the document built without the
+/// label says them back.
+#[test]
+fn a_change_of_labels_turns_the_two_words_a_host_reads_by_one_load() {
+    let (engine, labels) = started();
+    let said = || (engine.pairing(), engine.keeps_sample());
+    assert_eq!(said(), (Pairing::Lenient, false), "the preset's own");
+
+    labels.host().next(Build::Worded);
+    assert!(labels.registered(&engine, "m-a", Some("random")));
+    assert_eq!(said(), (Pairing::Strict, true), "the labels' document");
+
+    labels.host().next(Build::Labelled);
+    assert!(labels.unserved(&engine, "m-a"));
+    assert_eq!(said(), (Pairing::Lenient, false), "without the label");
 }

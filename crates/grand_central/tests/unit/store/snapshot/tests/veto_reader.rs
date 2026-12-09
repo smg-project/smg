@@ -45,7 +45,7 @@ fn doubt(id: WorkerId) -> Read {
 /// decision does, the run whole.
 fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<Read> {
     let run = world.gateway_vetoes(gateway);
-    let listed: Vec<(WorkerId, u32)> = run.vetoes.iter().map(|&(id, _)| id).zip(0..).collect();
+    let listed: Vec<(WorkerId, u32)> = run.vetoes().iter().map(|&(id, _)| id).zip(0..).collect();
     let mut read = Vec::new();
     run.standing_among(&listed, now).for_each(|veto| {
         read.push(Read {
@@ -188,8 +188,8 @@ fn a_hold_noted_again_past_the_same_end_publishes_no_world() {
 }
 
 /// A veto is read once by its gateway, whatever its worker serves: two
-/// models, a model listed twice, another role, or no model. A membership
-/// build beside the standing vetoes leaves each read once.
+/// models, a model listed twice, another role, or no model. A join beside
+/// the standing vetoes leaves each read once.
 #[test]
 fn a_veto_is_read_once_whatever_its_worker_serves() {
     let store = MemoryStore::new();
@@ -207,15 +207,16 @@ fn a_veto_is_read_once_whatever_its_worker_serves() {
         store.gateway_veto(ASKER, id, Some(until));
     }
     assert_eq!(read(&store, ASKER, t0), ids.map(hold));
-    // The build of one more member: every veto stands on a member.
+    // One more member joins: every veto stands on a member.
     admit(&store, facts("http://e:8000", Role::Single, &["two"]));
     assert_eq!(read(&store, ASKER, t0), ids.map(hold));
     assert_eq!(read(&store, OTHER, t0), []);
 }
 
 /// A veto that left is read no more: a departed worker's leaves with its
-/// row, a dropped gateway's with the gateway, and one past its end at the
-/// next window's publication.
+/// row, and a dropped gateway's with the gateway. One past its end is read
+/// by no ask dated at that end or later. Its entry stays in the world
+/// through a join, and the next leave takes it out.
 #[test]
 fn a_veto_that_left_is_read_no_more() {
     let store = MemoryStore::new();
@@ -224,9 +225,9 @@ fn a_veto_that_left_is_read_no_more() {
         ["http://a:8000", "http://b:8000", "http://c:8000"].map(|key| member(&store, key));
     ids.sort_unstable();
     let [leaving, ending, staying] = ids;
-    let (soon, until) = (t0 + 10 * S, t0 + 60 * S);
+    let until = t0 + 60 * S;
     doubted(&store, ASKER, leaving, until, t0);
-    doubted(&store, ASKER, ending, soon, t0);
+    doubted(&store, ASKER, ending, until, t0);
     doubted(&store, ASKER, staying, until, t0);
     doubted(&store, OTHER, staying, until, t0);
     let all = [doubt(leaving), doubt(ending), doubt(staying)];
@@ -234,14 +235,22 @@ fn a_veto_that_left_is_read_no_more() {
 
     let revision = store.row(leaving).expect("the row").revision;
     store.remove(leaving, revision).expect("removed");
-    store.publish_now();
     assert_eq!(read(&store, ASKER, t0), [doubt(ending), doubt(staying)]);
 
-    // A window's publication at the first veto's end takes its entry out:
-    // an ask dated before that end reads it no more. A registration left
-    // the build that publication pays.
-    store.upsert(facts("http://d:8000", Role::Single, &[MODEL]));
-    store.publish(soon);
+    // The second veto is written again to end a millisecond on, and the
+    // clock passes that end: no ask dated at the end reads it. A join
+    // leaves its entry in the world, where an ask dated before the end
+    // still reads it. The next leave takes the entry out.
+    let ended = t0 + MS;
+    doubted(&store, ASKER, ending, ended, t0);
+    while Instant::now() <= ended {
+        std::thread::yield_now();
+    }
+    assert_eq!(read(&store, ASKER, ended), [doubt(staying)]);
+    let joined = store.upsert(facts("http://d:8000", Role::Single, &[MODEL]));
+    assert_eq!(read(&store, ASKER, t0), [doubt(ending), doubt(staying)]);
+    let revision = store.row(joined.id()).expect("the row").revision;
+    store.remove(joined.id(), revision).expect("removed");
     assert_eq!(read(&store, ASKER, t0), [doubt(staying)]);
 
     store.drop_gateways(&[ASKER]);
@@ -249,49 +258,12 @@ fn a_veto_that_left_is_read_no_more() {
     assert_eq!(read(&store, OTHER, t0), [doubt(staying)]);
 }
 
-/// A veto written inside its worker's registration window stands in the
-/// world its write leaves, and pays no build: the build the worker's join
-/// left owed stays owed, whatever the window. Here a timed publication
-/// opened one that ends an hour on.
+/// A listed worker written again under its id with one more model keeps
+/// the veto that stands on it, read as before: a veto names its worker,
+/// not a model. A decision in flight across the write holds the world it
+/// took before it, and reads the veto there too.
 #[test]
-fn a_veto_written_inside_its_workers_registration_window_stands_and_pays_no_build() {
-    let store = MemoryStore::with_publish_window(3_600 * S);
-    let t0 = Instant::now();
-    let until = t0 + S;
-    let join = |key: &str| store.upsert(facts(key, Role::Single, &[MODEL])).id();
-    // A timed publication lists the first member and opens the window.
-    let listed = join("http://a:8000");
-    store.publish(Instant::now());
-    assert_eq!(store.filed_members(), 0, "the timed publication built");
-    // Two joins behind it: their build is owed, and no world lists either.
-    let (first, second) = (join("http://b:8000"), join("http://c:8000"));
-    let builds = store.membership_builds();
-    let state = || {
-        let built = store.membership_builds() - builds;
-        (built, store.publish_due().is_some(), store.filed_members())
-    };
-    assert_eq!(state(), (0, true, 2));
-
-    store.gateway_veto(ASKER, listed, Some(until));
-    store.gateway_veto(ASKER, first, Some(until));
-    doubted(&store, ASKER, second, until, t0);
-    assert_eq!(state(), (0, true, 2), "no veto asks for the build");
-    let mut vetoed = [hold(listed), hold(first), doubt(second)];
-    vetoed.sort_unstable_by_key(|veto| veto.id);
-    assert_eq!(read(&store, ASKER, t0), vetoed);
-    // The owed build, paid by an ask, keeps each: its worker is a member.
-    store.publish_now();
-    assert_eq!(state(), (1, false, 0));
-    assert_eq!(read(&store, ASKER, t0), vetoed);
-}
-
-/// A listed worker written again under its id with one more model leaves
-/// its build owed, as a refresh does, and the veto that stands on it is
-/// read as before: a veto names its worker, not a model. A decision in
-/// flight across the write holds the world it took before it, and reads
-/// the veto there too.
-#[test]
-fn a_write_in_place_that_adds_a_model_owes_its_build_and_keeps_its_veto() {
+fn a_write_in_place_that_adds_a_model_keeps_its_veto() {
     let store = MemoryStore::new();
     let t0 = Instant::now();
     let until = t0 + 3_600 * S;
@@ -299,11 +271,6 @@ fn a_write_in_place_that_adds_a_model_owes_its_build_and_keeps_its_veto() {
     let id = member(&store, key);
     store.gateway_veto(ASKER, id, Some(until));
     assert_eq!(read(&store, ASKER, t0), [hold(id)]);
-    let builds = store.membership_builds();
-    let state = || {
-        let built = store.membership_builds() - builds;
-        (built, store.publish_due().is_some())
-    };
     let in_place = MembershipChange::Relabelled { id };
 
     let refreshed = WorkerFacts {
@@ -311,7 +278,6 @@ fn a_write_in_place_that_adds_a_model_owes_its_build_and_keeps_its_veto() {
         ..facts(key, Role::Single, &[MODEL])
     };
     assert_eq!(store.upsert(refreshed.clone()), in_place);
-    assert_eq!(state(), (0, true), "a refresh owes its build");
 
     let added = WorkerFacts {
         models: vec![MODEL.to_owned(), "model-b".to_owned()],
@@ -319,14 +285,12 @@ fn a_write_in_place_that_adds_a_model_owes_its_build_and_keeps_its_veto() {
     };
     let before = store.snapshot();
     assert_eq!(store.upsert(added), in_place);
-    assert_eq!(state(), (0, true), "so does the write that adds a model");
     assert_eq!(read(&store, ASKER, t0), [hold(id)], "a veto that stood");
     assert_eq!(read_of(&before, ASKER, t0), [hold(id)], "in flight");
 
     store.gateway_veto(ASKER, id, None);
     assert_eq!(read(&store, ASKER, t0), []);
     store.gateway_veto(ASKER, id, Some(until));
-    assert_eq!(state(), (0, true), "a veto behind the write pays none");
     assert_eq!(read(&store, ASKER, t0), [hold(id)], "a veto behind it");
 }
 

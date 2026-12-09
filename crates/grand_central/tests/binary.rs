@@ -171,6 +171,30 @@ fn the_served_benchs_settings_are_the_binarys() {
     assert_eq!(theirs, ours, "the in-process bench's settings differ");
 }
 
+/// The served bench counts a decision as this binary's process decides it.
+/// The binary's start says the worker crate's word on the process's
+/// recorder, and a worker object keeps the handle of its gauge behind it.
+/// A row counted without the word builds a key at each lease. Both sources
+/// are read by path: the bench's server says the word where the start says
+/// it, or this case fails.
+#[test]
+fn the_served_bench_says_the_starts_word_on_the_recorder() {
+    const WORD: &str = "handles::recorder_installed();";
+    let start = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/service/controller/run.rs"
+    ));
+    let bench = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/service/decide_stream/served.rs"
+    ));
+    assert!(start.contains(WORD), "the binary's start says no such word");
+    assert!(
+        bench.contains(WORD),
+        "the served bench does not say the start's word"
+    );
+}
+
 /// The byte string a source assigns after `name`, without its quotes.
 fn settings_after<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = source.split_once(name)?;

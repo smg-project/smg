@@ -24,6 +24,50 @@ fn says(decodes: usize, partners: &[&[u32]]) -> PartnerClasses {
     classes
 }
 
+/// The classes say once, where they are built, whether their two lists
+/// are one pair: one class a side, neither of them class `0`, the two
+/// pair, and no partner goes first. A decision reads that word and no
+/// class. A list longer than its classes holds a row of no class.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_classes_say_at_their_build_whether_their_lists_are_one_pair() {
+    let every: &[u32] = &[0, 1, 2];
+    let all = says(3, &[every, every]);
+    assert!(all.one_pair_over(2, 3));
+    assert!(all.one_pair_over(1, 2), "a list shorter than its classes");
+    assert!(!all.one_pair_over(3, 3), "a prefill past the classes");
+    assert!(!all.one_pair_over(2, 4), "a decode past the classes");
+    // Two groups that never pair are two classes a side.
+    let apart = says(4, &[&[0, 1], &[2, 3]]);
+    assert!(!apart.one_pair_over(2, 4));
+    // A decode two prefill classes share: two prefill classes.
+    let shared = says(3, &[&[0, 1], &[1, 2]]);
+    assert!(!shared.one_pair_over(2, 3));
+    // A decode nobody pairs with, and a prefill that pairs with nobody,
+    // are class 0, outside any pairing.
+    let lone = says(3, &[&[0, 1], &[0, 1]]);
+    assert!(!lone.one_pair_over(2, 3));
+    let idle = says(2, &[&[0, 1], &[]]);
+    assert!(!idle.one_pair_over(2, 2));
+    // A partner that goes first puts one pair ahead of another: the
+    // classes of a rule that states one, laid out as it derived them.
+    let one = || Box::<[u32]>::from([1]);
+    let level = PartnerClasses::derived(
+        one(),
+        one(),
+        [one(), one()],
+        [Box::default(), Box::default()],
+    );
+    assert!(level.one_pair_over(1, 1));
+    let ahead = PartnerClasses::derived(one(), one(), [one(), one()], [one(), one()]);
+    assert!(ahead.pairs_first(0, 0));
+    assert!(!ahead.one_pair_over(1, 1));
+    // Empty lists hold no class.
+    assert!(!PartnerClasses::default().one_pair_over(0, 0));
+    let none = PartnerClasses::number(0, std::iter::empty::<&[u32]>());
+    assert!(!none.one_pair_over(0, 0));
+}
+
 #[test]
 fn a_fleet_whose_workers_all_pair_is_one_class_a_side() {
     let every: &[u32] = &[0, 1, 2];

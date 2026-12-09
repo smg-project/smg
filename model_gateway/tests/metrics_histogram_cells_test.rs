@@ -8,9 +8,12 @@
 //! the suites that read the exporter's handle alone run in other processes.
 
 use metrics::histogram;
-use smg::observability::{
-    metrics::{start_prometheus, PrometheusConfig},
-    metrics_server::start_metrics_server,
+use smg::{
+    observability::{
+        metrics::{start_prometheus, PrometheusConfig},
+        metrics_server::start_metrics_server,
+    },
+    server::connection_timeouts::ConnectionTimeouts,
 };
 use smg_test_harness::test_app::scrape;
 use smg_worker::metrics::series as worker_series;
@@ -25,9 +28,15 @@ async fn the_scrape_reads_a_family_the_cells_keep_and_the_handle_alone_does_not(
         duration_buckets: None,
     });
     assert!(worker_series::keep_histograms());
-    let (addr, _server) = start_metrics_server(handle.clone(), "127.0.0.1".to_string(), 0, None)
-        .await
-        .expect("metrics server binds an ephemeral port");
+    let (addr, _server) = start_metrics_server(
+        handle.clone(),
+        "127.0.0.1".to_string(),
+        0,
+        None,
+        ConnectionTimeouts::disabled(),
+    )
+    .await
+    .expect("metrics server binds an ephemeral port");
 
     let series = histogram!(FAMILY, "method" => "POST", "path" => "/v1/chat/completions");
     series.record(0.02);

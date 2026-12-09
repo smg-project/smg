@@ -21,23 +21,33 @@ use std::{
 
 use bytes::Bytes;
 use engine_servicer::{
-    sglang::encoder::{EncoderMediaItem, EncoderModality, EncoderServer},
+    sglang::encoder::{
+        EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality, EncoderServer,
+    },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, ProcessedMedia, ServicerConfig,
-    ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
+    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue, ProcessedMedia,
+    ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
     SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
     TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
     VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
     DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
-use llm_multimodal::{jpeg_turbo::TurboJpegPolicy, MediaErrorCode, Modality};
+use llm_multimodal::{
+    jpeg_turbo::TurboJpegPolicy,
+    media::{
+        DEFAULT_FETCH_INITIAL_BACKOFF_MS, DEFAULT_FETCH_MAX_BACKOFF_MS, DEFAULT_FETCH_MAX_RETRIES,
+    },
+    MediaErrorCode, MediaFetchRetryConfig, Modality,
+};
 use prost::Message;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
+    exceptions::{
+        PyMemoryError, PyOverflowError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError,
+    },
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBool, PyBytes, PyDict, PyInt},
 };
 use smg::routers::grpc::worker_media::{
     PixelFormat, WorkerMediaError, WorkerMediaItem, WorkerMediaPipeline, WorkerMediaSettings,
@@ -45,6 +55,137 @@ use smg::routers::grpc::worker_media::{
 };
 use smg_grpc_client::vllm_proto as vllm;
 use tokio::sync::oneshot;
+
+/// Extract a Python `int` (rejecting `bool` and non-`int` with a field-named
+/// `TypeError`) into `i64`, mapping arbitrary-precision overflow to a
+/// field-specific `ValueError`.
+fn extract_rendezvous_int(
+    field: &str,
+    value: &Bound<'_, PyAny>,
+    range_error: impl FnOnce(&str) -> String,
+) -> PyResult<i64> {
+    if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "parallel_config {field} must be an int, got {}",
+            value.get_type().name()?
+        )));
+    }
+    match value.extract::<i64>() {
+        Ok(n) => Ok(n),
+        Err(err) if err.is_instance_of::<PyOverflowError>(value.py()) => {
+            let repr = value.str()?.to_string();
+            Err(PyValueError::new_err(range_error(&repr)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Only the vLLM rendezvous fields a remote EngineCore must adopt during
+/// coordinated multi-node data-parallel startup.
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct DpRendezvous<'py> {
+    data_parallel_master_ip: String,
+    data_parallel_master_port: Bound<'py, PyAny>,
+    #[pyo3(item("_data_parallel_master_port_list"), default)]
+    ports: Option<Vec<Bound<'py, PyAny>>>,
+    #[pyo3(item("_coord_store_port"), default)]
+    coord_store_port: Option<Bound<'py, PyAny>>,
+    data_parallel_size: Bound<'py, PyAny>,
+}
+
+impl DpRendezvous<'_> {
+    /// Validate the leader rendezvous fields against `engine_count` and
+    /// convert them into the wire `parallel_config` map sent in `INIT`.
+    fn into_parallel_config(self, engine_count: usize) -> PyResult<BTreeMap<String, OpaqueValue>> {
+        let master_ip = self.data_parallel_master_ip.trim();
+        if master_ip.is_empty() {
+            return Err(PyValueError::new_err(
+                "parallel_config data_parallel_master_ip must not be empty",
+            ));
+        }
+        let raw_master_port = extract_rendezvous_int(
+            "data_parallel_master_port",
+            &self.data_parallel_master_port,
+            |repr| {
+                format!("parallel_config data_parallel_master_port must be 1..65535, got {repr}")
+            },
+        )?;
+        let master_port = u16::try_from(raw_master_port)
+            .ok()
+            .filter(|&port| port != 0)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "parallel_config data_parallel_master_port must be 1..65535, got {raw_master_port}"
+                ))
+            })?;
+        let raw_dp_size = extract_rendezvous_int(
+            "data_parallel_size",
+            &self.data_parallel_size,
+            |repr| {
+                format!(
+                    "parallel_config data_parallel_size ({repr}) must match engine_count ({engine_count})"
+                )
+            },
+        )?;
+        if usize::try_from(raw_dp_size).ok() != Some(engine_count) {
+            return Err(PyValueError::new_err(format!(
+                "parallel_config data_parallel_size ({raw_dp_size}) must match engine_count ({engine_count})"
+            )));
+        }
+        let mut map = BTreeMap::from([
+            ("data_parallel_master_ip".into(), master_ip.into()),
+            ("data_parallel_master_port".into(), master_port.into()),
+            ("data_parallel_size".into(), engine_count.into()),
+        ]);
+        if let Some(ports) = self.ports {
+            if ports.is_empty() {
+                return Err(PyValueError::new_err(
+                    "parallel_config _data_parallel_master_port_list must not be empty",
+                ));
+            }
+            let validated = ports
+                .into_iter()
+                .map(|raw| {
+                    let port = extract_rendezvous_int(
+                        "_data_parallel_master_port_list entry",
+                        &raw,
+                        |repr| {
+                            format!(
+                                "parallel_config _data_parallel_master_port_list ports must be 1..65535, got {repr}"
+                            )
+                        },
+                    )?;
+                    u16::try_from(port)
+                        .ok()
+                        .filter(|&p| p != 0)
+                        .ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "parallel_config _data_parallel_master_port_list ports must be 1..65535, got {port}"
+                            ))
+                        })
+                })
+                .collect::<PyResult<Vec<u16>>>()?;
+            map.insert(
+                "_data_parallel_master_port_list".into(),
+                validated.into_iter().collect(),
+            );
+        }
+        if let Some(coord_store_port) = self.coord_store_port {
+            let raw_coord =
+                extract_rendezvous_int("_coord_store_port", &coord_store_port, |repr| {
+                    format!("parallel_config _coord_store_port must be 0..65535, got {repr}")
+                })?;
+            let validated = u16::try_from(raw_coord).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "parallel_config _coord_store_port must be 0..65535, got {raw_coord}"
+                ))
+            })?;
+            map.insert("_coord_store_port".into(), validated.into());
+        }
+        Ok(map)
+    }
+}
 
 fn to_py_err(error: ServicerError) -> PyErr {
     match error {
@@ -149,9 +290,10 @@ struct PythonMediaProcessor {
 impl PythonMediaProcessor {
     /// The bridge hands over a reference's modality and URL alone, and the
     /// engine's own processors behind it (`inprocess`, `redis`) take no
-    /// per-item hints: a worker running them never advertises
-    /// `mm_item_hints`.
+    /// per-item hints or detail: a worker running them never advertises
+    /// `mm_item_hints` or `mm_item_detail`.
     const APPLIES_ITEM_HINTS: bool = false;
+    const APPLIES_ITEM_DETAIL: bool = false;
 
     fn new(bridge: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
@@ -205,6 +347,11 @@ impl MediaProcessor for PythonMediaProcessor {
 
     fn applies_item_hints(&self) -> bool {
         Self::APPLIES_ITEM_HINTS
+    }
+
+    /// Python media processors do not apply per-item `MediaRef.detail`.
+    fn applies_item_detail(&self) -> bool {
+        Self::APPLIES_ITEM_DETAIL
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -497,9 +644,11 @@ struct SmgMediaProcessor {
 }
 
 impl SmgMediaProcessor {
-    /// The pipeline applies a reference's long-side cap and sampling rate as
-    /// the Router's does ([`smg_worker_media_items`] hands them over).
+    /// The pipeline applies a reference's long-side cap, sampling rate, and
+    /// per-item detail as the Router's does ([`smg_worker_media_items`] hands
+    /// them over).
     const APPLIES_ITEM_HINTS: bool = true;
+    const APPLIES_ITEM_DETAIL: bool = true;
 }
 
 impl MediaProcessor for SmgMediaProcessor {
@@ -529,6 +678,11 @@ impl MediaProcessor for SmgMediaProcessor {
         Self::APPLIES_ITEM_HINTS
     }
 
+    /// `SmgMediaProcessor` forwards validated `MediaRef.detail` into `WorkerMediaItem.detail`.
+    fn applies_item_detail(&self) -> bool {
+        Self::APPLIES_ITEM_DETAIL
+    }
+
     fn probe(&self) -> BoxFuture<bool> {
         // In-process and stateless between requests: serving whenever up.
         Box::pin(async { true })
@@ -541,19 +695,7 @@ impl MediaProcessor for SmgMediaProcessor {
             let output = pipeline
                 .process(request.prompt_token_ids, items, request.want_identity)
                 .await
-                .map_err(|error| match error {
-                    WorkerMediaError::Invalid(message) => MediaError::Invalid(message),
-                    WorkerMediaError::Media {
-                        fault,
-                        code,
-                        message,
-                    } => MediaError::Media {
-                        fault,
-                        code: code.as_str(),
-                        message,
-                    },
-                    WorkerMediaError::Internal(message) => MediaError::Internal(message),
-                })?;
+                .map_err(smg_media_error)?;
             Ok(ProcessedMedia {
                 prompt_token_ids: output.prompt_token_ids,
                 features: MediaFeatures::Batches(output.batches),
@@ -563,8 +705,27 @@ impl MediaProcessor for SmgMediaProcessor {
     }
 }
 
+/// smg's pipeline error as the processor's: a spent budget stays a refusal,
+/// as [`worker_media_error_to_status`] answers it.
+fn smg_media_error(error: WorkerMediaError) -> MediaError {
+    match error {
+        WorkerMediaError::Invalid(message) => MediaError::Invalid(message),
+        WorkerMediaError::Media {
+            fault,
+            code,
+            message,
+        } => MediaError::Media {
+            fault,
+            code: code.as_str(),
+            message,
+        },
+        WorkerMediaError::ResourceExhausted(message) => MediaError::ResourceExhausted(message),
+        WorkerMediaError::Internal(message) => MediaError::Internal(message),
+    }
+}
+
 /// A request's references as smg's pipeline takes them: image and video
-/// items, each with the per-item hints it carried.
+/// items, each with the per-item hints and validated `detail` it carried.
 fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaItem>, MediaError> {
     items
         .into_iter()
@@ -579,7 +740,16 @@ fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaIte
                     )))
                 }
             };
+            let detail = match item.hints.detail.as_deref() {
+                None => None,
+                Some(raw) => Some(llm_multimodal::ImageDetail::parse(raw).ok_or_else(|| {
+                    MediaError::Invalid(format!(
+                        "media_refs[{index}]: unsupported detail option {raw:?}"
+                    ))
+                })?),
+            };
             Ok(WorkerMediaItem {
+                detail,
                 hints: item.hints,
                 ..WorkerMediaItem::new(modality, item.url)
             })
@@ -592,6 +762,7 @@ fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     match error {
         WorkerMediaError::Invalid(message) => tonic::Status::invalid_argument(message),
         WorkerMediaError::Internal(message) => tonic::Status::internal(message),
+        WorkerMediaError::ResourceExhausted(message) => tonic::Status::resource_exhausted(message),
         WorkerMediaError::Media {
             fault,
             code,
@@ -608,24 +779,19 @@ fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     }
 }
 
-/// Parse an optional OpenAI image detail string (`auto`, `low`, `high`) into [`llm_multimodal::ImageDetail`].
+/// Parse an optional OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)
+/// into [`llm_multimodal::ImageDetail`], mapping `"default"` to [`llm_multimodal::ImageDetail::Auto`].
 fn parse_image_detail(
     raw: Option<&str>,
 ) -> Result<Option<llm_multimodal::ImageDetail>, tonic::Status> {
     let Some(detail) = raw.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    if detail.eq_ignore_ascii_case("auto") {
-        Ok(Some(llm_multimodal::ImageDetail::Auto))
-    } else if detail.eq_ignore_ascii_case("low") {
-        Ok(Some(llm_multimodal::ImageDetail::Low))
-    } else if detail.eq_ignore_ascii_case("high") {
-        Ok(Some(llm_multimodal::ImageDetail::High))
-    } else {
-        Err(tonic::Status::invalid_argument(format!(
-            "unsupported image detail option: {detail:?}"
-        )))
-    }
+    llm_multimodal::ImageDetail::parse(detail)
+        .map(Some)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(format!("unsupported image detail option: {detail:?}"))
+        })
 }
 
 struct SmgSglangMediaProcessor {
@@ -750,6 +916,35 @@ fn native_media_options(
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or(30_000);
+    let fetch_max_retries: u32 = item("fetch_max_retries")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_RETRIES);
+    let fetch_initial_backoff_ms: u64 = item("fetch_initial_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_INITIAL_BACKOFF_MS);
+    let fetch_max_backoff_ms: u64 = item("fetch_max_backoff_ms")?
+        .map(|v| v.extract())
+        .transpose()?
+        .unwrap_or(DEFAULT_FETCH_MAX_BACKOFF_MS);
+    if fetch_initial_backoff_ms == 0 {
+        return Err(PyValueError::new_err(
+            "fetch_initial_backoff_ms must be positive",
+        ));
+    }
+    if fetch_max_backoff_ms < fetch_initial_backoff_ms {
+        return Err(PyValueError::new_err(format!(
+            "fetch_max_backoff_ms ({fetch_max_backoff_ms}) must be >= \
+             fetch_initial_backoff_ms ({fetch_initial_backoff_ms})"
+        )));
+    }
+    let fetch_retry = MediaFetchRetryConfig {
+        max_retries: fetch_max_retries,
+        initial_backoff_ms: fetch_initial_backoff_ms,
+        max_backoff_ms: fetch_max_backoff_ms,
+        ..MediaFetchRetryConfig::default()
+    };
     // The engine's per-prompt limits by modality name; one the pipeline does
     // not fetch is of no consequence here.
     let engine_item_limits = item("engine_item_limits")?
@@ -795,6 +990,7 @@ fn native_media_options(
             allowed_domains,
             fetch_timeout: Duration::from_millis(fetch_timeout_ms),
             video_fetch_timeout: Duration::from_millis(video_fetch_timeout_ms),
+            fetch_retry,
             video_frame_budget,
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
@@ -836,6 +1032,7 @@ impl PyVllmGrpcServer {
         bos_token_id = 0,
         default_sampling_params_json = String::new(),
         data_parallel_size = 1,
+        parallel_config = None,
         pairing_protocol = String::new(),
         kv_connector = String::new(),
         kv_role = String::new(),
@@ -897,6 +1094,7 @@ impl PyVllmGrpcServer {
         bos_token_id: i32,
         default_sampling_params_json: String,
         data_parallel_size: i32,
+        parallel_config: Option<DpRendezvous<'_>>,
         pairing_protocol: String,
         kv_connector: String,
         kv_role: String,
@@ -1009,7 +1207,12 @@ impl PyVllmGrpcServer {
             metrics_bind_address,
             warmup_nonce,
         };
+        let parallel_config = parallel_config
+            .map(|dp| dp.into_parallel_config(engine_count))
+            .transpose()?
+            .unwrap_or_default();
         let mut config = VllmServicerConfig {
+            parallel_config,
             servicer,
             model,
             media_processor,
@@ -2103,6 +2306,12 @@ fn encoder_items_to_worker_items(
         .collect()
 }
 
+/// Keeps a native CPU buffer charged until its Python owners drop the reservation.
+#[pyclass(name = "EncoderCpuMemory")]
+struct PyEncoderMemory {
+    _memory: Arc<EncoderMemory>,
+}
+
 /// Native encoder control shares the existing servicer runtime and Rust media pipeline.
 #[pyclass(name = "ManagedEncoderServer")]
 pub struct PyManagedEncoderServer {
@@ -2124,6 +2333,8 @@ impl PyManagedEncoderServer {
             EncoderArtifact, EncoderPayload, EncoderProcessor, NativeBatchMeta, ShmGuard,
         };
         let native = native_media_options(&options, "managed-encoder")?;
+        let mut config: EncoderConfig = serde_json::from_str(&config_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         if max_artifact_bytes == 0
             || native.max_inflight == 0
             || native.max_inflight > tokio::sync::Semaphore::MAX_PERMITS
@@ -2149,15 +2360,39 @@ impl PyManagedEncoderServer {
                     .map_err(|error| PyValueError::new_err(format!("{error:#}")))?,
             );
             drop(runtime);
+            if let Some(bytes) = &mut config.max_cpu_work_bytes {
+                *bytes = bytes
+                    .checked_sub(pipeline.host_cache_capacity_bytes())
+                    .filter(|&available| available > 0)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "managed E CPU budget cannot fit its host caches and work",
+                        )
+                    })?;
+            }
+            let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
-                move |modality: EncoderModality, encoder_items: Vec<EncoderMediaItem>| {
+                move |modality: EncoderModality,
+                      encoder_items: Vec<EncoderMediaItem>,
+                      memory: Arc<EncoderMemory>| {
                     let pipeline = pipeline.clone();
                     Box::pin(async move {
                         let items = encoder_items_to_worker_items(modality, encoder_items)?;
-                        let compact = pipeline
-                            .process_sglang_encoder_compact(items, max_artifact_bytes)
+                        let preproc_memory = memory.clone();
+                        let (compact, live_bytes) = pipeline
+                            .process_sglang_encoder_compact(
+                                items,
+                                max_artifact_bytes,
+                                tp_size,
+                                move |bytes| {
+                                    preproc_memory
+                                        .reserve(bytes)
+                                        .map_err(|status| status.message().to_owned())
+                                },
+                            )
                             .await
                             .map_err(worker_media_error_to_status)?;
+                        memory.reserve_handoff(live_bytes)?;
                         let (shm_name, shm_nbytes, shm_guard) = match compact.shm_guard {
                             Some(guard) => {
                                 let (name, path, nbytes) = guard.into_parts();
@@ -2200,7 +2435,7 @@ impl PyManagedEncoderServer {
                     })
                 },
             );
-            EncoderServer::start(&config_json, process)
+            EncoderServer::start(config, process)
                 .map(|server| Self { server })
                 .map_err(to_py_err)
         })
@@ -2210,6 +2445,14 @@ impl PyManagedEncoderServer {
     fn drain(&self) {
         self.server.drain();
     }
+    /// Charge native host bytes against the same work budget as Rust preprocessing.
+    fn reserve_cpu_bytes(&self, bytes: usize) -> PyResult<PyEncoderMemory> {
+        self.server
+            .reserve_cpu_bytes(bytes)
+            .map(|memory| PyEncoderMemory { _memory: memory })
+            .map_err(|status| PyMemoryError::new_err(status.message().to_owned()))
+    }
+
     /// Count encoder owners that still lack a native release receipt.
     fn active(&self) -> usize {
         self.server.active()
@@ -2236,58 +2479,115 @@ mod media_processor_tests {
 
     use super::*;
 
-    /// Only smg's own pipeline applies per-item hints: the bridge to the
-    /// engine's processors (`inprocess`, `redis`) says it does not, so a
-    /// worker running them never advertises `mm_item_hints` and refuses a
-    /// hinted reference.
+    /// Only smg's own pipeline applies per-item hints and detail: the bridge to
+    /// the engine's processors (`inprocess`, `redis`) says it does not, so a
+    /// worker running them never advertises `mm_item_hints` or
+    /// `mm_item_detail` and refuses a hinted or detailed reference.
     #[test]
     fn only_the_smg_processor_applies_item_hints() {
         const {
             assert!(SmgMediaProcessor::APPLIES_ITEM_HINTS);
             assert!(!PythonMediaProcessor::APPLIES_ITEM_HINTS);
+            assert!(SmgMediaProcessor::APPLIES_ITEM_DETAIL);
+            assert!(!PythonMediaProcessor::APPLIES_ITEM_DETAIL);
         }
     }
 
-    /// smg's pipeline gets each reference with the per-item hints it
-    /// carried, and a plain one with none.
+    /// smg's pipeline gets each reference with the per-item hints and detail
+    /// it carried, and rejects unsupported modalities or detail values.
     #[test]
     fn the_smg_processor_hands_each_items_hints_to_the_pipeline() {
-        let item = |modality: &str, max_long_side_pixel, fps| MediaRefItem {
+        let item = |modality: &str, max_long_side_pixel, fps, detail: Option<&str>| MediaRefItem {
             modality: modality.to_string(),
             url: format!("https://example.test/{modality}"),
             hints: MediaItemHints {
                 max_long_side_pixel,
                 fps,
+                detail: detail.map(str::to_string),
             },
         };
         let items = smg_worker_media_items(vec![
-            item("image", Some(504), None),
-            item("video", Some(1008), Some(2.0)),
-            item("image", None, None),
+            item("image", Some(504), None, Some("low")),
+            item("video", Some(1008), Some(2.0), Some("high")),
+            item("image", None, None, Some("HIGH")),
+            item("image", None, None, Some("default")),
+            item("video", None, None, None),
         ])
         .unwrap();
-        let hints: Vec<_> = items
+        let summary: Vec<_> = items
             .iter()
             .map(|item| {
                 (
                     item.modality,
                     item.hints.max_long_side_pixel,
                     item.hints.fps,
+                    item.detail,
                 )
             })
             .collect();
         assert_eq!(
-            hints,
+            summary,
             [
-                (Modality::Image, Some(504), None),
-                (Modality::Video, Some(1008), Some(2.0)),
-                (Modality::Image, None, None),
+                (
+                    Modality::Image,
+                    Some(504),
+                    None,
+                    Some(llm_multimodal::ImageDetail::Low),
+                ),
+                (
+                    Modality::Video,
+                    Some(1008),
+                    Some(2.0),
+                    Some(llm_multimodal::ImageDetail::High),
+                ),
+                (
+                    Modality::Image,
+                    None,
+                    None,
+                    Some(llm_multimodal::ImageDetail::High),
+                ),
+                (
+                    Modality::Image,
+                    None,
+                    None,
+                    Some(llm_multimodal::ImageDetail::Auto),
+                ),
+                (Modality::Video, None, None, None),
             ]
         );
         assert!(matches!(
-            smg_worker_media_items(vec![item("audio", None, None)]),
+            smg_worker_media_items(vec![item("audio", None, None, None)]),
             Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")
         ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("video", None, None, Some("ultra"))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("image", None, None, Some("ultra"))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
+        ));
+        assert!(matches!(
+            smg_worker_media_items(vec![item("image", None, None, Some(""))]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported detail option")
+        ));
+    }
+
+    /// A spent budget of smg's pipeline reaches the servicer as a refusal
+    /// (`RESOURCE_EXHAUSTED`), not as a processor failure (`INTERNAL`); a
+    /// failure stays one.
+    #[test]
+    fn a_spent_budget_of_the_smg_pipeline_stays_a_refusal() {
+        assert_eq!(
+            smg_media_error(WorkerMediaError::ResourceExhausted(
+                "media CPU budget exhausted".to_string()
+            )),
+            MediaError::ResourceExhausted("media CPU budget exhausted".to_string())
+        );
+        assert_eq!(
+            smg_media_error(WorkerMediaError::Internal("decode task died".to_string())),
+            MediaError::Internal("decode task died".to_string())
+        );
     }
 }
 
@@ -2295,6 +2595,8 @@ mod media_processor_tests {
 mod managed_encoder_tests {
     use super::*;
 
+    /// Managed encoder conversion forwards `low`/`high`/`auto`/`default` detail
+    /// for both images and videos and rejects unknown detail strings.
     #[test]
     fn encoder_items_to_worker_items_forwards_image_detail_and_rejects_invalid() {
         let items = encoder_items_to_worker_items(
@@ -2313,17 +2615,37 @@ mod managed_encoder_tests {
                     detail: Some("auto".into()),
                 },
                 EncoderMediaItem {
+                    url: "https://example.test/c2.png".into(),
+                    detail: Some("default".into()),
+                },
+                EncoderMediaItem {
                     url: "https://example.test/d.png".into(),
                     detail: None,
                 },
             ],
         )
         .unwrap();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].detail, Some(llm_multimodal::ImageDetail::Low));
         assert_eq!(items[1].detail, Some(llm_multimodal::ImageDetail::High));
         assert_eq!(items[2].detail, Some(llm_multimodal::ImageDetail::Auto));
-        assert_eq!(items[3].detail, None);
+        assert_eq!(items[3].detail, Some(llm_multimodal::ImageDetail::Auto));
+        assert_eq!(items[4].detail, None);
+
+        let video_items = encoder_items_to_worker_items(
+            EncoderModality::Video,
+            vec![EncoderMediaItem {
+                url: "https://example.test/clip.mp4".into(),
+                detail: Some("high".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(video_items.len(), 1);
+        assert_eq!(video_items[0].modality, Modality::Video);
+        assert_eq!(
+            video_items[0].detail,
+            Some(llm_multimodal::ImageDetail::High)
+        );
 
         let err = encoder_items_to_worker_items(
             EncoderModality::Image,

@@ -20,10 +20,18 @@
 //!   zero-depth queue, so `admit` fails the fast path and the immediate
 //!   enqueue rejects with `QueueFull`. The rejection hot path (a 429).
 //! - **preemption_victim_search** — capacity full of N pre-marked
-//!   (post-TTFT, non-preemptible) low-class inflights. A preempt-capable
-//!   admission scans the whole inflight registry looking for a victim,
-//!   finds none, and falls through to a `QueueFull` rejection. Isolates the
-//!   O(N) registry scan cost.
+//!   (post-TTFT, non-preemptible) low-class inflights; a preempt-capable
+//!   admission finds no victim and falls through to a `QueueFull`
+//!   rejection. `N` marks the first byte on the handle: the first search
+//!   passes all N and takes them out of the order, so this arm times the
+//!   searches behind it; `permit_mark/N` marks it through the permit, as
+//!   the response body does, and the admission answers from the per-class
+//!   count without a scan.
+//! - **first_victim_search** — the first search over N requests marked on
+//!   the handle, the one that passes all N; the requests are admitted and
+//!   marked anew for every iteration.
+//! - **victim_search_at_once** — 1, 2 and 8 callers search at once against
+//!   64 requests marked on the handle; each caller times its own searches.
 //! - **baseline_token_bucket** — `TokenBucket::try_acquire(1.0)` +
 //!   `return_tokens(1.0)`, the thing being replaced. Measured both
 //!   sync-direct and wrapped in `block_on`, so the per-iteration runtime
@@ -31,7 +39,12 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
-use std::hint::black_box;
+use std::{
+    hint::black_box,
+    sync::{Arc, Barrier},
+    thread,
+    time::{Duration, Instant},
+};
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smg::middleware::{
@@ -171,35 +184,56 @@ fn bench_admit_at_capacity(c: &mut Criterion) {
 }
 
 /// preemption_victim_search: with N inflight low-class requests, all marked
-/// post-TTFT (non-preemptible), a preempt-capable admission scans the full
-/// registry, finds no eligible victim, and rejects with `QueueFull`
-/// (queue_size = 0). Isolates the O(N) `find_preemption_victim` scan.
+/// post-TTFT (non-preemptible), a preempt-capable admission finds no
+/// eligible victim and rejects with `QueueFull` (queue_size = 0). Two arms
+/// per N, by where the first byte was marked:
+/// - `N` (on the handle): the requests stay in the scheduler's count of
+///   requests ahead of their first byte, so every admission searches the
+///   registry. The first search passes all N and takes them out of the
+///   order; this arm times the searches behind it, which pass none.
+///   `first_victim_search` times the first one.
+/// - `permit_mark/N` (through the permit, as the response body marks it):
+///   the requests leave that count and the admission answers without a scan.
 fn bench_preemption_victim_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("preemption_victim_search");
 
-    for &n in &[64usize, 256, 1024] {
+    let arms = [64usize, 256, 1024]
+        .into_iter()
+        .flat_map(|n| [(n, false), (n, true)]);
+    for (n, through_permit) in arms {
         let cap = n as u16;
         let scheduler = PriorityScheduler::new(&settings(0), cap).unwrap();
 
         // Fill capacity with Bulk inflights and mark each past TTFT so it is
-        // present in the registry but NOT a valid preemption victim. The
-        // search must therefore iterate all N and reject every one.
+        // present in the registry but NOT a valid preemption victim. Marked
+        // on the handle, the first search passes all N and rejects every
+        // one; marked through the permit, no search starts.
         let mut held: Vec<SchedulerPermit> = Vec::with_capacity(n);
         for i in 0..n {
             let permit = scheduler
                 .acquire_inflight(Class::Bulk, rid(&format!("victim-{i}")))
                 .expect("under capacity");
-            // try_mark_first_byte(1) → is_preemptible() == false.
-            assert!(permit.handle().try_mark_first_byte(1));
+            // Either mark → is_preemptible() == false. Only the permit's also
+            // takes the request out of the scheduler's count.
+            if through_permit {
+                assert!(permit.try_mark_first_byte());
+            } else {
+                assert!(permit.handle().try_mark_first_byte(1));
+            }
             held.push(permit);
         }
 
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let request_id = rid("preemptor");
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
+        let id = if through_permit {
+            BenchmarkId::new("permit_mark", n)
+        } else {
+            BenchmarkId::from_parameter(n)
+        };
+        group.bench_with_input(id, &n, |b, _| {
             b.iter(|| {
                 rt.block_on(async {
-                    // Interactive can_preempt = true → runs the victim scan.
+                    // Interactive can_preempt = true → looks for a victim.
                     // No victim is eligible → falls through to enqueue →
                     // QueueFull (queue_size = 0).
                     let outcome = scheduler
@@ -220,6 +254,120 @@ fn bench_preemption_victim_search(c: &mut Criterion) {
         drop(held);
     }
 
+    group.finish();
+}
+
+/// Fill `scheduler` with `n` Bulk requests, each marked past its first byte
+/// on the handle: in the registry, counted as ahead of the first byte, and
+/// never a valid preemption victim.
+fn hold_marked_on_handle(scheduler: &Arc<PriorityScheduler>, n: usize) -> Vec<SchedulerPermit> {
+    (0..n)
+        .map(|i| {
+            let permit = scheduler
+                .acquire_inflight(Class::Bulk, rid(&format!("victim-{i}")))
+                .expect("under capacity");
+            assert!(permit.handle().try_mark_first_byte(1));
+            permit
+        })
+        .collect()
+}
+
+/// One preempt-capable admission against a full scheduler with no eligible
+/// victim: the search runs, then the admission is rejected with `QueueFull`
+/// (queue_size = 0).
+async fn search_and_reject(scheduler: &Arc<PriorityScheduler>, request_id: &RequestId) {
+    let outcome = scheduler
+        .admit(
+            black_box(Class::Interactive),
+            black_box(request_id.clone()),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        AdmitOutcome::Rejected(RejectionReason::QueueFull)
+    ));
+}
+
+/// first_victim_search: the search that first meets N in-flight requests
+/// marked past their first byte on the handle, so it passes all N. Each
+/// iteration admits and marks N requests anew, times that one search by the
+/// clock and releases the requests outside the timed span.
+fn bench_first_victim_search(c: &mut Criterion) {
+    let mut group = c.benchmark_group("first_victim_search");
+    group
+        .sample_size(50)
+        .warm_up_time(Duration::from_millis(300))
+        .measurement_time(Duration::from_millis(100));
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let request_id = rid("preemptor");
+    for n in [64usize, 256, 1024] {
+        let scheduler = PriorityScheduler::new(&settings(0), n as u16).unwrap();
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
+            b.iter_custom(|iters| {
+                let mut searching = Duration::ZERO;
+                for _ in 0..iters {
+                    let held = hold_marked_on_handle(&scheduler, n);
+                    let start = Instant::now();
+                    rt.block_on(search_and_reject(&scheduler, &request_id));
+                    searching += start.elapsed();
+                    drop(held);
+                }
+                searching
+            });
+        });
+    }
+
+    group.finish();
+}
+
+/// The time one of `callers` threads spends on `iters` searches while all of
+/// them search at once (the mean over the callers). Each caller runs its
+/// own runtime and starts with the others.
+fn search_at_once(scheduler: &Arc<PriorityScheduler>, callers: usize, iters: u64) -> Duration {
+    let ready = Barrier::new(callers);
+    let searching = thread::scope(|scope| {
+        let workers: Vec<_> = (0..callers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+                    let request_id = rid("preemptor");
+                    ready.wait();
+                    let start = Instant::now();
+                    for _ in 0..iters {
+                        rt.block_on(search_and_reject(scheduler, &request_id));
+                    }
+                    start.elapsed()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<Duration>()
+    });
+    searching / callers as u32
+}
+
+/// victim_search_at_once: 1, 2 and 8 callers search at once against 64
+/// in-flight requests marked past their first byte on the handle. Every
+/// search takes the registry lock; none finds a victim.
+fn bench_victim_search_at_once(c: &mut Criterion) {
+    let mut group = c.benchmark_group("victim_search_at_once");
+
+    let n = 64usize;
+    let scheduler = PriorityScheduler::new(&settings(0), n as u16).unwrap();
+    let held = hold_marked_on_handle(&scheduler, n);
+    for callers in [1usize, 2, 8] {
+        group.bench_with_input(
+            BenchmarkId::from_parameter(callers),
+            &callers,
+            |b, &callers| b.iter_custom(|iters| search_at_once(&scheduler, callers, iters)),
+        );
+    }
+
+    drop(held);
     group.finish();
 }
 
@@ -265,6 +413,8 @@ criterion_group! {
         bench_fast_path_admit,
         bench_admit_at_capacity,
         bench_preemption_victim_search,
+        bench_first_victim_search,
+        bench_victim_search_at_once,
         bench_baseline_token_bucket,
 }
 criterion_main!(benches);

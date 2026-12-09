@@ -1107,7 +1107,8 @@ class ServeOrchestrator:
             # router must await N engines per worker handshake.
             engine_dp = _backend_arg_int(self.backend_args, "--data-parallel-size", 1)
             if engine_dp > 1:
-                router_args.zmq_engine_count = engine_dp
+                router_args.engine_count = engine_dp
+                router_args.zmq_engine_count = None
         # Router-level retries and circuit breaker are redundant when there is a
         # single worker — per-worker resilience already handles failures — so
         # disable them by default for dp<=1. Users who want them must run dp>1.

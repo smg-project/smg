@@ -10,6 +10,8 @@
 
 pub(crate) mod parse;
 
+use std::collections::HashSet;
+
 pub(crate) use parse::Regex;
 
 use crate::error::Unsupported;
@@ -177,7 +179,7 @@ const DIGIT: [(u32, u32); 72] = [
 ];
 
 /// A class escape: `\w`, `\W`, `\s`, `\S`, `\d`, `\D`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Escape {
     Word,
     NotWord,
@@ -203,7 +205,7 @@ impl Escape {
 
 /// One character: a literal, `.`, a class escape, a property, or a class of
 /// characters, ranges of them, class escapes and properties.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Set {
     Char(char),
     Any,
@@ -283,8 +285,11 @@ impl First {
     /// `None` when the pattern can match the empty string, can start with
     /// any character, or starts with a backreference.
     fn of(node: &Node) -> Option<Self> {
-        let (mut chars, mut sets) = (Vec::new(), Vec::new());
-        if node.nullable() || !first_sets(node, &mut chars, &mut sets) || sets.contains(&Set::Any) {
+        let (mut chars, mut sets, mut later) = (Vec::new(), Vec::new(), None);
+        if node.nullable()
+            || !first_sets(node, &mut chars, &mut sets, &mut later)
+            || sets.contains(&Set::Any)
+        {
             return None;
         }
         chars.sort_unstable();
@@ -301,29 +306,57 @@ impl First {
     }
 }
 
+/// The first sets of a pattern that a new set is compared with. The sets
+/// behind them stand in a hash set, so that no set is compared with more.
+pub(crate) const WALKED_SETS: usize = 96;
+
+#[cfg(test)]
+thread_local! {
+    /// The sets `first_sets` compared with a new one: for a test to count.
+    pub(crate) static SET_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Add the characters and other sets that hold the first character of a
-/// match of `node`; false when a backreference can come first.
-fn first_sets(node: &Node, chars: &mut Vec<char>, sets: &mut Vec<Set>) -> bool {
+/// match of `node`; false when a backreference can come first. A set joins
+/// `sets` once: it is compared with the first `WALKED_SETS` of them, and the
+/// sets behind those are held in `later`, which is made when the first of
+/// them comes.
+fn first_sets<'a>(
+    node: &'a Node,
+    chars: &mut Vec<char>,
+    sets: &mut Vec<Set>,
+    later: &mut Option<HashSet<&'a Set>>,
+) -> bool {
     match node {
         Node::One(Set::Char(c)) => {
             chars.push(*c);
             true
         }
         Node::One(set) => {
-            if !sets.contains(set) {
+            let walked = &sets[..sets.len().min(WALKED_SETS)];
+            let new = !walked.iter().any(|held| {
+                #[cfg(test)]
+                SET_STEPS.with(|steps| steps.set(steps.get() + 1));
+                held == set
+            });
+            if new
+                && (sets.len() < WALKED_SETS || later.get_or_insert_with(HashSet::new).insert(set))
+            {
                 sets.push(set.clone());
             }
             true
         }
         Node::Look(_) | Node::Around { .. } => true,
         Node::Backref(_) | Node::Other(..) => false,
-        Node::Group(_, inner) | Node::Repeat { node: inner, .. } => first_sets(inner, chars, sets),
+        Node::Group(_, inner) | Node::Repeat { node: inner, .. } => {
+            first_sets(inner, chars, sets, later)
+        }
         Node::Alt(branches) => branches
             .iter()
-            .all(|branch| first_sets(branch, chars, sets)),
+            .all(|branch| first_sets(branch, chars, sets, later)),
         Node::Cat(nodes) => {
             for node in nodes {
-                if !first_sets(node, chars, sets) {
+                if !first_sets(node, chars, sets, later) {
                     return false;
                 }
                 if !node.nullable() {

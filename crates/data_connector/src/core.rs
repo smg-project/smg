@@ -150,7 +150,8 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
 /// answers it) that a caller of `tenant` may see: the newest records down to
 /// the first one stored under another tenant, where the history ends as it
 /// would at a missing record. Empty when the chain's head itself is not
-/// visible.
+/// visible. The cut is made in the list it is handed: the hidden records
+/// leave it and no second list is built.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -159,7 +160,8 @@ pub fn visible_chain(
         .iter()
         .rposition(|response| !response.is_visible_to(tenant))
         .map_or(0, |index| index + 1);
-    responses.split_off(hidden_up_to)
+    responses.drain(..hidden_up_to);
+    responses
 }
 
 /// Result alias for conversation storage operations
@@ -408,6 +410,31 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>>;
 
+    /// Lists a page as [`Self::list_items`] does and says whether the list ended behind
+    /// it: `true` only where the store knows that no item follows the last one listed.
+    ///
+    /// This default asks [`Self::list_items`] for one item more than the page and says
+    /// the list ended where the read came back short of that count, which is exact for
+    /// a store that lists every item it holds. A count past the largest signed value is
+    /// asked as it stands: the SQL stores bind it as that value, so one more would bring
+    /// nothing. A store whose read can come back short while items follow overrides it.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+        let limit = params.limit;
+        let asked = limit.saturating_add(usize::from(limit < isize::MAX.unsigned_abs()));
+        let params = ListParams {
+            limit: asked,
+            ..params
+        };
+        let mut items = self.list_items(conversation_id, params).await?;
+        let ended = items.len() < asked;
+        items.truncate(limit);
+        Ok((items, ended))
+    }
+
     /// Get a single item by ID
     async fn get_item(
         &self,
@@ -593,6 +620,32 @@ pub enum ConditionalStore {
     Closed(Box<StoredResponse>),
     /// Nothing is stored under the id; nothing was written.
     Missing,
+}
+
+/// The refusal of a write of a response whose id holds a record of another
+/// tenant: that record stays as it is. The text names no tenant.
+pub(crate) fn id_held_by_another_record() -> ResponseStorageError {
+    ResponseStorageError::StorageError("the response id is held by another record".to_string())
+}
+
+/// What a conditional write that moved nothing answers, from the record read
+/// back: `Missing` without one; the refusal of [`id_held_by_another_record`]
+/// for an open record of another tenant where the write checked the tenant
+/// (`writer` is the tenant of the write); `Closed` with it otherwise.
+pub(crate) fn unmoved_store_outcome(
+    current: Option<StoredResponse>,
+    writer: Option<Option<&str>>,
+) -> ResponseResult<ConditionalStore> {
+    match current {
+        None => Ok(ConditionalStore::Missing),
+        Some(current)
+            if writer.is_some_and(|writer| current.tenant.as_deref() != writer)
+                && !current.is_closed() =>
+        {
+            Err(id_held_by_another_record())
+        }
+        Some(current) => Ok(ConditionalStore::Closed(Box::new(current))),
+    }
 }
 
 /// Response chain - a sequence of related responses. The records are shared
@@ -796,6 +849,10 @@ impl Failure {
 #[path = "../tests/unit/core/failure_tests.rs"]
 mod failure_tests;
 
+/// The most records a walk of a response chain keeps where its caller names
+/// no depth: the newest ones, as many as this.
+pub(crate) const CHAIN_DEPTH_LIMIT: usize = 100;
+
 /// Trait for response storage
 #[async_trait]
 pub trait ResponseStorage: Send + Sync {
@@ -804,7 +861,9 @@ pub trait ResponseStorage: Send + Sync {
     /// A record already stored under the same id is replaced: a background
     /// response is written as `queued` before its work starts and again with
     /// its terminal object when the work ends, under the one id its client
-    /// polls.
+    /// polls. A record of another tenant under the id (no tenant counts as
+    /// one of its own) is not replaced: the write answers
+    /// [`ResponseStorageError::StorageError`] and that record stays.
     async fn store_response(&self, response: StoredResponse) -> ResponseResult<ResponseId>;
 
     /// Store `response` under its id unless the record stored there has
@@ -812,7 +871,9 @@ pub trait ResponseStorage: Send + Sync {
     /// missing: the write of a background response's status transition
     /// (`in_progress`, `cancelled`, `failed`, the terminal
     /// object) is one conditional write, so a record closed on one gateway
-    /// is never rewritten by another whatever the timing.
+    /// is never rewritten by another whatever the timing. An open record of
+    /// another tenant is refused with [`ResponseStorageError::StorageError`]
+    /// and that record stays.
     ///
     /// The default reads then writes, two round trips with a window between
     /// them; every backend of this crate overrides it with one atomic
@@ -916,7 +977,9 @@ pub trait ResponseStorage: Send + Sync {
 
     /// The part of [`Self::get_response_chain`] a caller of `tenant` may see:
     /// the newest records down to the first it may not see (this walk reads
-    /// that one and stops); none for a hidden, missing or unstored id.
+    /// that one and stops), and no more of them than `CHAIN_DEPTH_LIMIT`, the
+    /// depth the in-memory store walks to; none for a hidden, missing or
+    /// unstored id.
     ///
     /// The Responses loaders read history through this method, not through
     /// [`Self::get_response_chain`]: a backend that overrides that one with a
@@ -930,6 +993,9 @@ pub trait ResponseStorage: Send + Sync {
         let mut seen = HashSet::new();
         let mut next = Some(response_id.clone());
         while let Some(id) = next.take() {
+            if chain.responses.len() >= CHAIN_DEPTH_LIMIT {
+                break;
+            }
             if seen.contains(&id) {
                 return Err(ResponseStorageError::InvalidChain(format!(
                     "cycle detected at response {}",

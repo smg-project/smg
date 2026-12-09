@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::DecisionRecord;
 use crate::engine::{
-    decision::{Decision, LiftedVeto, PairSide, ShedReason, Target},
+    decision::{Decision, LiftedVeto, LimitAmount, PairSide, ShedReason, Target},
     framework::Engine,
     view::WorkerId,
 };
@@ -22,6 +22,17 @@ const fn shed_reason(reason: ShedReason) -> &'static str {
         ShedReason::NoEndpoints => "SHED_REASON_NO_ENDPOINTS",
         ShedReason::PolicyDeclined => "SHED_REASON_POLICY_DECLINED",
         ShedReason::Deadline => "SHED_REASON_DEADLINE",
+    }
+}
+
+/// The amount a limit's shed names, in the contract's word for it.
+const fn limit_amount(amount: LimitAmount) -> &'static str {
+    match amount {
+        LimitAmount::Requests => "LIMIT_AMOUNT_REQUESTS",
+        LimitAmount::Tokens => "LIMIT_AMOUNT_TOKENS",
+        LimitAmount::OutputTokens => "LIMIT_AMOUNT_OUTPUT_TOKENS",
+        LimitAmount::UncachedTokens => "LIMIT_AMOUNT_UNCACHED_TOKENS",
+        LimitAmount::CachedTokens => "LIMIT_AMOUNT_CACHED_TOKENS",
     }
 }
 
@@ -115,6 +126,7 @@ impl DecisionRecord {
                     "emptied_by": shed.emptied_by,
                     "retry_after_secs": shed.retry_after_secs,
                     "wait_allowed": shed.wait_allowed,
+                    "amount": shed.amount.map(limit_amount),
                     "side": shed.side.map(PairSide::as_str),
                 }),
             ),

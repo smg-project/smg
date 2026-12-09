@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -21,8 +21,8 @@ use crate::{
     config::RedisConfig,
     context::current_extra_columns,
     core::{
-        make_item_id, ConditionalStore, Conversation, ConversationId, ConversationItem,
-        ConversationItemId, ConversationItemResult, ConversationItemStorage,
+        id_held_by_another_record, make_item_id, ConditionalStore, Conversation, ConversationId,
+        ConversationItem, ConversationItemId, ConversationItemResult, ConversationItemStorage,
         ConversationItemStorageError, ConversationMetadata, ConversationResult,
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
@@ -478,12 +478,13 @@ impl RedisConversationItemStorage {
     }
 }
 
-/// How many ids a read of a conversation's index asks: the caller's count, and behind a
-/// cursor 32 more, for the cursor itself and the links that share its score. A sum past
-/// the largest signed value is asked as that value, which no index holds; added and cast
+/// How many ids a read of a conversation's index asks: from the head the caller's count
+/// and one more, which tells whether a link stands behind the count; behind a cursor 32
+/// more, for the cursor itself and the links that share its score. A sum past the
+/// largest signed value is asked as that value, which no index holds; added and cast
 /// unchecked it overflows or wraps.
 fn index_count(limit: usize, behind_cursor: bool) -> isize {
-    let slack = if behind_cursor { 32 } else { 0 };
+    let slack = if behind_cursor { 32 } else { 1 };
     isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
 }
 
@@ -501,18 +502,34 @@ struct Links {
     full: bool,
 }
 
-/// The two reads of the store behind a list read, so that a test drives [`list_walk`]
+/// What the index tells of the links that share a cursor's score.
+#[derive(Default)]
+struct Tied {
+    /// How many links share the score, the cursor among them: none where the index does
+    /// not hold the cursor.
+    links: usize,
+    /// How many of them read before the cursor.
+    before: usize,
+}
+
+/// The reads of the store behind a list read, so that a test drives [`list_walk`]
 /// against a scripted index.
 trait LinkReads {
     /// Whether the read runs newest first.
     fn newest_first(&self) -> bool;
 
-    /// One read of the index for `count` links behind `after`: [`index_count`] ids.
+    /// One read of the index for `count` links behind `after`: [`index_count`] ids. A
+    /// read behind a cursor the index holds leaves out the first `skip` of them.
     fn links(
         &mut self,
         after: Option<&str>,
         count: usize,
+        skip: usize,
     ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
+
+    /// The links of the index that share the score of `after`: how many, itself among
+    /// them, and how many of them read before it. None where the index does not hold it.
+    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<Tied>> + Send;
 
     /// Appends the rows of `ids` that are still there, none past `limit` rows in `items`,
     /// and answers how many were there.
@@ -526,7 +543,9 @@ trait LinkReads {
 
 /// The ids a list read keeps of one read of the index, `count` at most behind the
 /// cursor, and whether the index may hold more behind them: it answered every id asked
-/// for, or the cut dropped ids behind the kept ones.
+/// for, the cut dropped ids behind the kept ones, or the read does not hold the cursor
+/// its score read found (the link left the index between the two commands of the
+/// read), which tells nothing of what stands behind the cursor.
 fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
     let Links {
         mut ids,
@@ -537,19 +556,96 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
         ids.truncate(count);
         return (ids, full);
     };
-    let behind = ids
-        .iter()
-        .position(|id| id == cursor)
-        .map_or(ids.len(), |at| at + 1);
-    let more = full || ids.len() - behind > count;
+    let at = ids.iter().position(|id| id == cursor);
+    let behind = at.map_or(ids.len(), |at| at + 1);
+    let more = full || at.is_none() || ids.len() - behind > count;
     (ids.into_iter().skip(behind).take(count).collect(), more)
 }
 
+/// Whether a read behind `cursor` answered every id asked for and holds no link behind
+/// the cursor: the cursor is its last link, or stands later among the links that share
+/// its score than the read reached. [`cut`] keeps nothing of such a read.
+fn holds_none_behind(links: &Links, cursor: &str) -> bool {
+    links.behind_cursor
+        && links.full
+        && links
+            .ids
+            .iter()
+            .position(|id| id == cursor)
+            .is_none_or(|at| at + 1 == links.ids.len())
+}
+
+/// A read behind a cursor, read on where it holds no link behind the cursor. Such a
+/// read starts at the first link that shares the cursor's score, so with `count + 31`
+/// such links or more before the cursor a full read ends at the cursor or before it,
+/// and the list read would keep none of it over live rows. Each further read of the
+/// same range starts a whole number of steps in, a step being a full read less its last
+/// link, so a cursor that ended one read stands first in the next. The index tells once
+/// how many links share the cursor's score and how many of them read before it
+/// ([`Tied`]), and the first further read starts at the step that holds the cursor's
+/// place: with no link moving meanwhile that is one count and one further read, however
+/// many links read before the cursor. Where that read does not hold the cursor with a
+/// link behind it, a link moved meanwhile, and the further reads take every step from
+/// the first: a read that holds a link behind its cursor, or that the index did not
+/// fill, asks nothing more, and none starts past the links that share the cursor's
+/// score, so a link that leaves the index meanwhile cannot send the read through the
+/// whole index.
+///
+/// A further read is the answer only where it holds the cursor. One that does not (a
+/// link before the cursor left the index meanwhile, or the cursor itself did) tells
+/// nothing of what stands behind the cursor, so the first read stays the answer:
+/// [`cut`] keeps none of it and more may follow, as without the further reads.
+async fn read_on_to_cursor<R: LinkReads + Send>(
+    reads: &mut R,
+    links: Links,
+    cursor: &str,
+    count: usize,
+) -> ConversationItemResult<Links> {
+    if !holds_none_behind(&links, cursor) {
+        return Ok(links);
+    }
+    let tied = reads.tied(cursor).await?;
+    // A full read less its last link, which stands first in the next read.
+    let step = links.ids.len().saturating_sub(1);
+    // The step that holds the cursor's place, the first step at least: the read that a
+    // walk of every step from the first ends on.
+    let place = tied
+        .before
+        .checked_rem(step)
+        .map_or(step, |past| (tied.before - past).max(step));
+    // A count that tells as many links before the cursor as share its score, or more,
+    // names no place among them: the cursor was written again behind the read of its
+    // score and stands behind them all. Where they fill a step or more, the read at
+    // that place starts past the cursor and is not asked.
+    let past_the_links = tied.before >= tied.links && tied.links >= step;
+    if place > step && !past_the_links {
+        let on = reads.links(Some(cursor), count, place).await?;
+        if !holds_none_behind(&on, cursor) && on.ids.iter().any(|id| id == cursor) {
+            return Ok(on);
+        }
+        // A link moved meanwhile and the cursor left that step: every step from the first.
+    }
+    let mut skip = step;
+    while skip < tied.links {
+        let on = reads.links(Some(cursor), count, skip).await?;
+        if !holds_none_behind(&on, cursor) {
+            let holds_cursor = on.ids.iter().any(|id| id == cursor);
+            return Ok(if holds_cursor { on } else { links });
+        }
+        skip += on.ids.len().saturating_sub(1).max(1);
+    }
+    Ok(links)
+}
+
 /// A list read over `reads`: `limit` rows behind `after`. The first batch is the whole
-/// read unless it held a row that expired: such a row leaves its link in the index, so
-/// a batch can come back short while live rows follow it. The read then goes on behind
-/// the last link it read, and only then, so a read that met no expired row asks
-/// nothing more. A further batch asks the rows owed, [`EXPIRED_STRIDE`] at least. A
+/// read unless it leaves rows owed while the index may hold more. Two things leave rows
+/// owed so. A row that expired: it leaves its link in the index, so a batch can come
+/// back short while live rows follow it. And 32 or more links that share a cursor's
+/// score and read before it, the room [`index_count`] asks past the count: a read
+/// behind a cursor starts at the first link of its score, so it then holds fewer links
+/// behind the cursor than the count. The read then goes on behind the last link it
+/// read, and only then, so a read that met neither asks nothing more. A further batch
+/// asks the rows owed, [`EXPIRED_STRIDE`] at least. A
 /// link written again between two batches comes back behind the cursor: its row is
 /// listed once, the batch that read it again is short by it as by an expired row, and
 /// the next batch starts behind the last link read, so it is not read a third time.
@@ -560,24 +656,41 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
 /// asks `limit` further batches at most.
 /// Newest first, a batch that held a live row and ends in an expired one ends the read
 /// too: retention takes rows in link order, so nothing older is live.
+///
+/// A cursor late among links that share its score, the caller's or the read's own: a
+/// read of the index that holds no link behind it is read on to the cursor
+/// ([`read_on_to_cursor`]), so the page lists the rows behind the cursor.
+///
+/// The read also answers whether the list ended behind the rows it lists: `true` only
+/// where the index holds no link behind the last link the read read and that link is
+/// the last row listed; with no link read, where the index holds none behind the
+/// cursor. A link behind the last row leaves it `false`, also one whose row expired or
+/// lies past the count, and so does a read that ends on its own cursor.
 async fn list_walk<R: LinkReads + Send>(
     reads: &mut R,
     mut after: Option<String>,
     limit: usize,
-) -> ConversationItemResult<Vec<ConversationItem>> {
+) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
     let mut items: Vec<ConversationItem> = Vec::new();
     let mut count = limit;
     let mut first = true;
+    let mut ended = false;
     loop {
-        let links = reads.links(after.as_deref(), count).await?;
+        let mut links = reads.links(after.as_deref(), count, 0).await?;
+        if let Some(cursor) = after.as_deref() {
+            links = read_on_to_cursor(reads, links, cursor, count).await?;
+        }
         // A caller's cursor the index does not hold reads from the start; the read's
         // own, a link that left the index meanwhile, ends the read.
         if !first && !links.behind_cursor {
             break;
         }
         let (mut ids, more) = cut(links, after.as_deref(), count);
-        // The links this batch read: one that brings no new row leaves the batch short.
-        let read = ids.len();
+        // A batch that brings no link: the list ended where the index holds none behind
+        // the cursor and, in a further batch, that cursor is the last row listed.
+        ended = !more
+            && ids.is_empty()
+            && (first || after.as_ref() == items.last().map(|item| &item.id.0));
         // The last link read where the drop takes it: the next batch starts behind it.
         let mut listed_last = None;
         if !first {
@@ -592,8 +705,11 @@ async fn list_walk<R: LinkReads + Send>(
             break;
         }
         let live = reads.rows(&ids, &mut items, limit).await?;
+        // A batch that brought links: the list ended where the index holds none behind
+        // them and the last of them is the last row listed. A link whose row expired,
+        // was listed before or lies past the count stands behind the rows.
+        ended = !more && listed_last.is_none() && items.last().map(|item| &item.id.0) == ids.last();
         let owed = limit.saturating_sub(items.len());
-        let short = live < read;
         let run_of_expired = !first && live == 0;
         // Newest first, nothing older than an expired row is live where retention took it:
         // a batch that held a live row and ends in an expired one ends the read. Its last
@@ -601,14 +717,17 @@ async fn list_walk<R: LinkReads + Send>(
         // every live row it read.
         let expired_tail =
             reads.newest_first() && live > 0 && items.last().map(|item| &item.id.0) != ids.last();
-        if owed == 0 || !more || !short || run_of_expired || expired_tail {
+        // The read goes on while it owes rows and the index may hold more: the batch held
+        // an expired row or a link listed before, or links that share its cursor's score
+        // took the room of the read.
+        if owed == 0 || !more || run_of_expired || expired_tail {
             break;
         }
         after = listed_last.or_else(|| ids.into_iter().next_back());
         count = owed.max(EXPIRED_STRIDE);
         first = false;
     }
-    Ok(items)
+    Ok((items, ended))
 }
 
 /// The store's reads of one list read: a conversation's index and the rows of its
@@ -625,7 +744,12 @@ impl LinkReads for IndexReads<'_> {
         self.order == SortOrder::Desc
     }
 
-    async fn links(&mut self, after: Option<&str>, count: usize) -> ConversationItemResult<Links> {
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
         let mut min = "-inf".to_string();
         let mut max = "+inf".to_string();
         let mut behind_cursor = false;
@@ -646,16 +770,22 @@ impl LinkReads for IndexReads<'_> {
         }
 
         let fetch_limit = index_count(count, behind_cursor);
+        // Only a read behind a cursor the index holds starts at the links of one score.
+        let offset = if behind_cursor {
+            isize::try_from(skip).unwrap_or(isize::MAX)
+        } else {
+            0
+        };
 
         let ids: Vec<String> = match self.order {
             SortOrder::Asc => self
                 .conn
-                .zrangebyscore_limit(&self.key, min, max, 0, fetch_limit)
+                .zrangebyscore_limit(&self.key, min, max, offset, fetch_limit)
                 .await
                 .map_err(ConversationItemStorageError::from_redis)?,
             SortOrder::Desc => self
                 .conn
-                .zrevrangebyscore_limit(&self.key, max, min, 0, fetch_limit)
+                .zrevrangebyscore_limit(&self.key, max, min, offset, fetch_limit)
                 .await
                 .map_err(ConversationItemStorageError::from_redis)?,
         };
@@ -666,6 +796,38 @@ impl LinkReads for IndexReads<'_> {
             behind_cursor,
             full,
         })
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
+        let score: Option<f64> = self
+            .conn
+            .zscore(&self.key, after)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        let Some(score) = score.map(|s| s.to_string()) else {
+            return Ok(Tied::default());
+        };
+        // One state of the index: the links of the score, the place of the cursor in the
+        // order of the read and the links of the scores that read before its own.
+        let open = format!("({score}");
+        let mut pipe = redis::pipe();
+        pipe.atomic().zcount(&self.key, &score, &score);
+        match self.order {
+            SortOrder::Asc => pipe
+                .zrank(&self.key, after)
+                .zcount(&self.key, "-inf", &open),
+            SortOrder::Desc => pipe
+                .zrevrank(&self.key, after)
+                .zcount(&self.key, &open, "+inf"),
+        };
+        let (links, rank, ahead): (usize, Option<usize>, usize) = pipe
+            .query_async(&mut self.conn)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        // A cursor that left the index behind the score read has no place: the further
+        // reads then start at the first step.
+        let before = rank.map_or(0, |rank| rank.saturating_sub(ahead));
+        Ok(Tied { links, before })
     }
 
     async fn rows(
@@ -722,6 +884,11 @@ for i = 2, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
 if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return {}
 ";
+
+/// [`CREATE_ITEM_SCRIPT`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every item write.
+static CREATE_ITEM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CREATE_ITEM_SCRIPT));
 
 #[async_trait]
 impl ConversationItemStorage for RedisConversationItemStorage {
@@ -807,8 +974,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
-        let script = redis::Script::new(CREATE_ITEM_SCRIPT);
-        let mut invocation = script.key(&key);
+        let mut invocation = CREATE_ITEM.key(&key);
         invocation.arg(retention);
         for (field, value) in &fields {
             invocation.arg(*field).arg(value);
@@ -879,6 +1045,18 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let (items, _) = self.list_page(conversation_id, params).await?;
+        Ok(items)
+    }
+
+    /// The list read of this store with what its index knows. A read can come back
+    /// short while rows follow (an expired row, links that share a score), so the list
+    /// ended only where the last read of the index found no link behind the rows.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
         let conn = self.conn().await?;
@@ -1090,60 +1268,60 @@ impl RedisResponseStorage {
         Ok(fields)
     }
 
-    /// The writes that go with a stored response besides its hash: one key
-    /// per output item id (with the response's retention) and the hash's
-    /// expiry.
-    fn index_writes(&self, pipe: &mut redis::Pipeline, key: &str, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        let response_id_str = response.id.0.as_str();
-        let retention = self.store.retention_seconds();
-        if !sr.is_skipped("raw_response") {
-            for item_id in output_item_ids(&response.raw_response) {
-                let item_key = self.output_item_key(item_id);
-                match retention {
-                    Some(seconds) => {
-                        pipe.set_ex(item_key, response_id_str, seconds);
-                    }
-                    None => {
-                        pipe.set(item_key, response_id_str);
-                    }
-                }
-            }
-        }
-        if let Some(seconds) = retention {
-            pipe.expire(key, seconds as i64);
-        }
-    }
-
-    /// One run of [`store_if_open_script`] on the hash under `key`, answered
-    /// with the script's verdict: the output-item keys of `raw_response` go
-    /// with the hash as the further keys, then the response id they point
-    /// at, the retention and the hash's `fields`.
-    async fn write_if_open(
+    /// One run of `script` (a script of [`store_script`]) on the hash under
+    /// `key`, answered with the script's verdict: the output-item keys of
+    /// `raw_response` go with the hash as the further keys, and the index of
+    /// the `identifier` entry (its key and score; none: no entry) last; then
+    /// the tenant check (`writer`, the tenant of the write; none: no check),
+    /// the response id they point at, the retention and the hash's `fields`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one run of a store script: its keys and arguments, each named"
+    )]
+    async fn write_record(
         &self,
+        script: &redis::Script,
         conn: &mut Connection,
         key: &str,
         response_id: &str,
         raw_response: &Value,
         fields: &[(&str, String)],
+        writer: Option<Option<&str>>,
+        identifier: Option<(String, f64)>,
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
-        let script = redis::Script::new(&store_if_open_script());
         let mut invocation = script.key(key);
         if !sr.is_skipped("raw_response") {
             for item_id in output_item_ids(raw_response) {
                 invocation.key(self.output_item_key(item_id));
             }
         }
+        if let Some((index, _)) = &identifier {
+            invocation.key(index);
+        }
         let retention = self
             .store
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
+        let tenant_field = match writer {
+            Some(_) if !sr.is_skipped("tenant") => sr.col("tenant"),
+            _ => "",
+        };
+        let writer = writer
+            .flatten()
+            .map(|tenant| format!("={tenant}"))
+            .unwrap_or_default();
         invocation
             .arg(self.object_field_arg())
+            .arg(tenant_field)
+            .arg(writer)
             .arg(response_id)
             .arg(retention);
+        match identifier {
+            Some((_, score)) => invocation.arg(score),
+            None => invocation.arg(""),
+        };
         for (field, value) in fields {
             invocation.arg(*field).arg(value);
         }
@@ -1157,17 +1335,25 @@ impl RedisResponseStorage {
     /// identifier, if it has one, and the index's expiry (the retention, as
     /// the record's). Nothing when the schema skips the identifier.
     fn index_by_identifier(&self, pipe: &mut redis::Pipeline, response: &StoredResponse) {
-        let sr = &self.store.schema.responses;
-        if sr.is_skipped("safety_identifier") {
-            return;
-        }
-        if let Some(safety) = &response.safety_identifier {
-            let safety_key = self.safety_key(safety);
-            let score = response.created_at.timestamp_millis() as f64;
+        if let Some((safety_key, score)) = self.identifier_entry(response) {
             pipe.zadd(&safety_key, response.id.0.as_str(), score)
                 .ignore();
             self.store.expire_index(pipe, &safety_key);
         }
+    }
+
+    /// The key of the index of the response's safety identifier and the
+    /// score of its entry there (its creation, in milliseconds), if it has
+    /// one. None when the schema skips the identifier.
+    fn identifier_entry(&self, response: &StoredResponse) -> Option<(String, f64)> {
+        if self.store.schema.responses.is_skipped("safety_identifier") {
+            return None;
+        }
+        let safety = response.safety_identifier.as_deref()?;
+        Some((
+            self.safety_key(safety),
+            response.created_at.timestamp_millis() as f64,
+        ))
     }
 
     /// Pushes the expiry of the identifier index forward with the record's,
@@ -1289,13 +1475,21 @@ impl RedisResponseStorage {
         })
     }
 
-    /// The responses stored under `response_ids`, in that order, those the
-    /// caller's `tenant` may see; with them the ids whose hash is gone (the
-    /// retention took it), which belong in no index any more.
+    /// The responses stored under `response_ids`, in that order, those that
+    /// hold `identifier` and that the caller's `tenant` may see; with them the
+    /// ids whose hash is gone (the retention took it), which belong in no
+    /// index any more.
+    ///
+    /// A store adds an id to the index of the identifier it writes and takes
+    /// it out of no other, so a response stored again under another identifier
+    /// keeps its id in the index of the first. Its record tells the identifier
+    /// it holds: such an id is no response of `identifier`, and it stays in
+    /// that index until its record is gone.
     async fn visible_responses(
         &self,
         conn: &mut Connection,
         response_ids: &[String],
+        identifier: &str,
         tenant: Option<&str>,
     ) -> ResponseResult<(Vec<StoredResponse>, Vec<String>)> {
         if response_ids.is_empty() {
@@ -1318,11 +1512,60 @@ impl RedisResponseStorage {
                 continue;
             }
             let response = self.build_response_from_map(map, &response_ids[i])?;
-            if response.is_visible_to(tenant) {
+            if response.safety_identifier.as_deref() == Some(identifier)
+                && response.is_visible_to(tenant)
+            {
                 out.push(response);
             }
         }
         Ok((out, gone))
+    }
+
+    /// Takes `ids` out of the identifier index under `index`, each only while
+    /// its record is gone ([`TAKE_OUT_GONE_SCRIPT`]). The caller read or
+    /// deleted the records by an earlier command: a response stored again
+    /// under one of the ids since then keeps its place in the index.
+    ///
+    /// A server that answers the script with an error ([`server_answered`])
+    /// gets the plain `ZREM` behind it, which takes the ids out whatever
+    /// stands under their records: there alone a response stored again since
+    /// the earlier command still loses its place. A failure without an
+    /// answer is returned as it is.
+    async fn take_out_gone<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        self.take_out_gone_by(conn, TAKE_OUT_GONE_SCRIPT, index, ids)
+            .await
+    }
+
+    /// [`Self::take_out_gone`] with the script given by its text.
+    async fn take_out_gone_by<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        script: &str,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        let script = redis::Script::new(script);
+        let mut invocation = script.key(index);
+        for id in ids {
+            invocation
+                .key(self.response_key(id.as_ref()))
+                .arg(id.as_ref());
+        }
+        let outcome: redis::RedisResult<()> = invocation.invoke_async(conn).await;
+        match outcome {
+            Err(answer) if server_answered(&answer) => {
+                let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+                conn.zrem::<_, _, ()>(index, ids)
+                    .await
+                    .map_err(ResponseStorageError::from_redis)
+            }
+            outcome => outcome.map_err(ResponseStorageError::from_redis),
+        }
     }
 }
 
@@ -1338,17 +1581,25 @@ impl ResponseStorage for RedisResponseStorage {
 
         let mut conn = self.conn().await?;
 
-        // The hash, the keys that go with it and the identifier's index
-        // entry in the one round trip.
-        let mut pipe = redis::pipe();
-        for (field, value) in &fields {
-            pipe.hset(&key, *field, value);
+        // The tenant check, the hash, its output-item keys, the identifier's
+        // index entry and their expiries in the one round trip, as one
+        // script: a hash of another tenant is never written over, and a
+        // stored record never stands without its index entry.
+        let outcome = self
+            .write_record(
+                &STORE,
+                &mut conn,
+                &key,
+                &response_id.0,
+                &response.raw_response,
+                &fields,
+                Some(response.tenant.as_deref()),
+                self.identifier_entry(&response),
+            )
+            .await?;
+        if outcome == "held" {
+            return Err(id_held_by_another_record());
         }
-        self.index_writes(&mut pipe, &key, &response);
-        self.index_by_identifier(&mut pipe, &response);
-        pipe.query_async::<()>(&mut conn)
-            .await
-            .map_err(ResponseStorageError::from_redis)?;
 
         Ok(response_id)
     }
@@ -1367,15 +1618,19 @@ impl ResponseStorage for RedisResponseStorage {
         // check and the write, and the record is never stored without the
         // keys that find it, whatever becomes of the connection afterwards.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &response.id.0,
                 &response.raw_response,
                 &fields,
+                Some(response.tenant.as_deref()),
+                None,
             )
             .await?;
         match outcome.as_str() {
+            "held" => Err(id_held_by_another_record()),
             "stored" => {
                 // A repeat of the entry the record's first store made (the
                 // identifier does not change between the writes of one
@@ -1426,12 +1681,15 @@ impl ResponseStorage for RedisResponseStorage {
         // the output-item keys and the expiry follow the object in the same
         // run.
         let outcome = self
-            .write_if_open(
+            .write_record(
+                &STORE_IF_OPEN,
                 &mut conn,
                 &key,
                 &id.0,
                 &raw_response,
                 &[(sr.col("raw_response"), json_raw_response)],
+                None,
+                None,
             )
             .await?;
         match outcome.as_str() {
@@ -1495,6 +1753,9 @@ impl ResponseStorage for RedisResponseStorage {
             .get(self.output_item_key(item_id))
             .await
             .map_err(ResponseStorageError::from_redis)?;
+        // `get_response` takes a pooled connection of its own: this one goes
+        // back first, so the lookup holds one connection at a time.
+        drop(conn);
         match response_id {
             Some(id) => self.get_response(&ResponseId(id)).await,
             None => Ok(None),
@@ -1527,10 +1788,12 @@ impl ResponseStorage for RedisResponseStorage {
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
 
+            // The id leaves its identifier's index only while the record is
+            // still gone: a response stored again under it meanwhile keeps
+            // its place.
             if let Some(s) = safety {
-                conn.zrem::<_, _, ()>(self.safety_key(&s), id)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
+                self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
+                    .await?;
             }
         }
 
@@ -1583,22 +1846,22 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.safety_key(identifier);
         let mut conn = self.conn().await?;
 
-        // The whole index, newest first: the tenant is a field of each
-        // record, so the limit applies after the records the caller may not
-        // see are dropped.
+        // The whole index, newest first: the tenant and the identifier are
+        // fields of each record, so the limit applies after the records the
+        // caller may not see, and those stored again under another
+        // identifier, are dropped.
         let response_ids: Vec<String> = conn
             .zrevrange(&key, 0, -1)
             .await
             .map_err(ResponseStorageError::from_redis)?;
 
         let (mut out, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
-        // The ids whose hash the retention took leave the index here.
+        // The ids whose hash the retention took leave the index here, each
+        // only while its record is still gone.
         if !gone.is_empty() {
-            conn.zrem::<_, _, ()>(&key, &gone)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+            self.take_out_gone(&mut conn, &key, &gone).await?;
         }
         if let Some(limit) = limit {
             out.truncate(limit);
@@ -1627,19 +1890,18 @@ impl ResponseStorage for RedisResponseStorage {
             return Ok(0);
         }
 
-        // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too.
+        // Only the records of this identifier that the caller may see go; the
+        // others keep their place in the index; the ids whose hash is already
+        // gone leave it too, each only while its record is still gone.
         let (visible, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
+        if !gone.is_empty() {
+            self.take_out_gone(&mut conn, &key, &gone).await?;
+        }
         let visible_ids: Vec<String> = visible.into_iter().map(|response| response.id.0).collect();
         let count = visible_ids.len();
         if count == 0 {
-            if !gone.is_empty() {
-                conn.zrem::<_, _, ()>(&key, &gone)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
-            }
             return Ok(0);
         }
 
@@ -1657,9 +1919,7 @@ impl ResponseStorage for RedisResponseStorage {
             pipe.del(item_key);
         }
         // An index left empty goes with its last member.
-        let mut leaving = visible_ids;
-        leaving.extend(gone);
-        pipe.zrem(&key, &leaving);
+        pipe.zrem(&key, &visible_ids);
 
         pipe.query_async::<()>(&mut conn)
             .await
@@ -1669,30 +1929,72 @@ impl ResponseStorage for RedisResponseStorage {
     }
 }
 
-/// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
-/// the response's hash and `KEYS[2..]` the output-item keys that point at
-/// it; `ARGV[1]` the name of the field holding the stored object (empty when
-/// the schema skips it), `ARGV[2]` the response id (what each output-item
-/// key holds), `ARGV[3]` the retention in seconds (empty: none), `ARGV[4..]`
-/// the hash's fields and values. It writes only while the stored object's
-/// status is not terminal ([`TERMINAL_RESPONSE_STATUSES`]) and answers
-/// `stored`, `closed` or `missing`. A hash that exists without the object
+/// The take-out of ids from an identifier's index, one run on the server:
+/// `KEYS[1]` the index, `KEYS[2..]` the record keys of the ids `ARGV[1..]`, in
+/// the same order. An id leaves the index only while no key stands under its
+/// record: the caller found the record gone by an earlier command, and a
+/// response stored again under the id since then keeps its place in the index.
+const TAKE_OUT_GONE_SCRIPT: &str = "
+for i = 1, #ARGV do if redis.call('EXISTS', KEYS[i + 1]) == 0 then redis.call('ZREM', KEYS[1], ARGV[i]) end end
+";
+
+/// Whether `error` is an error the server answered, of any code: one the
+/// client knows by kind or one it does not ([`redis::ErrorKind::Extension`]).
+/// A failure without an answer (a lost connection, a timeout, an error of the
+/// client itself) is none.
+fn server_answered(error: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
+}
+
+/// [`store_script`] of [`ResponseStorage::store_response`] as the client runs
+/// it, built once: its text and the hash the server knows it by are the same
+/// at every write.
+static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&store_script(false)));
+
+/// [`store_if_open_script`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every conditional write.
+static STORE_IF_OPEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&store_if_open_script()));
+
+/// The script of [`ResponseStorage::store_response_if_open`]:
+/// [`store_script`] with the status check.
+fn store_if_open_script() -> String {
+    store_script(true)
+}
+
+/// The script of a response's write: `KEYS[1]` is the response's hash and
+/// `KEYS[2..]` the output-item keys that point at it, then the index of its
+/// safety identifier when it has an entry there; `ARGV[1]` the name of
+/// the field holding the stored object (empty when the schema skips it),
+/// `ARGV[2]` the name of the tenant field (empty: no tenant check), `ARGV[3]`
+/// the tenant of the write after a `=` (empty: none), `ARGV[4]` the response
+/// id (what each output-item key holds), `ARGV[5]` the retention in seconds
+/// (empty: none), `ARGV[6]` the score of its identifier entry, the last key
+/// (empty: no entry, and no such key), `ARGV[7..]` the hash's fields and
+/// values. An existing hash
+/// whose tenant is not the tenant of the write (no tenant is one of its own)
+/// is left as it is and answers `held`. With `check_open`, it writes only
+/// while the stored object's status is not terminal
+/// ([`TERMINAL_RESPONSE_STATUSES`]) and answers `stored`, `closed`, `held` or
+/// `missing`; without, `stored` or `held`. A hash that exists without the object
 /// field, or without a status in it, counts as open, as a row whose object
 /// column is NULL does in the SQL stores; so does every existing hash under
 /// a schema that skips the field, where the SQL stores' update is plain.
-/// Only a hash that is gone is `missing`. The fields, the output-item keys
-/// and the hash's expiry are written in the one run: a record is never
-/// stored without the keys that find it, whatever becomes of the connection
-/// afterwards (a retry finds the record closed and writes nothing more, so
-/// the keys would never come).
-fn store_if_open_script() -> String {
-    let closed = TERMINAL_RESPONSE_STATUSES
-        .iter()
-        .map(|status| format!("status == '{status}'"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!(
-        "
+/// Only a hash that is gone is `missing`. The fields, the output-item keys,
+/// the identifier entry and the expiries are written in the one run: a
+/// record is never stored without the keys that find it, whatever becomes
+/// of the connection afterwards (a retry finds the record closed and writes
+/// nothing more, so the keys would never come).
+fn store_script(check_open: bool) -> String {
+    let open = if check_open {
+        let closed = TERMINAL_RESPONSE_STATUSES
+            .iter()
+            .map(|status| format!("status == '{status}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "
 local raw = nil
 if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end
 if not raw and redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
@@ -1701,12 +2003,28 @@ if raw then
   local ok, doc = pcall(cjson.decode, raw)
   if ok and type(doc) == 'table' and type(doc['status']) == 'string' then status = doc['status'] end
 end
-if {closed} then return 'closed' end
-for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
-for k = 2, #KEYS do
-  if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end
+if {closed} then return 'closed' end"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{open}
+if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
+  local held = redis.call('HGET', KEYS[1], ARGV[2])
+  if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
 end
-if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+local items = #KEYS
+if ARGV[6] ~= '' then items = items - 1 end
+for k = 2, items do
+  if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end
+end
+if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end
+if ARGV[6] ~= '' then
+  redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])
+  if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end
+end
 return 'stored'
 "
     )

@@ -1,10 +1,10 @@
-//! The gRPC user plugin (design section 8, "the user plugin over gRPC"): a
+//! The gRPC user plugin (design section 12, a stage served over gRPC): a
 //! routing policy that answers the committed `smg.policy.v1` protocol as a
 //! server, bound to a profile as the framework's filter, scorer and picker
 //! through the stage adapters every plugin kind shares ([`crate::plugins::shared`]).
 //!
-//! What a plugin is: a `PolicyPlugin` server behind an address the spec
-//! names ([`Transport`]: a Unix socket whose peer credentials are checked at
+//! What a plugin is: a `PolicyPlugin` server behind an address its host
+//! states ([`Transport`]: a Unix socket whose peer credentials are checked at
 //! connect, or TCP under mutual TLS with a server-name pin). The engine is
 //! the client. The first frame on a stream is the hello: the protocol range,
 //! the plugin's name and its opaque config, the exposure, the declared
@@ -141,12 +141,20 @@
 //! it arrived and sampled at its whole flight: a miss is a frame the thread
 //! stopped waiting for, and a late answer's lateness is the latency rule's.
 //!
-//! What is not here yet: the spec's `plugins` row that names a gRPC plugin
-//! by address (it lands with the configuration schema; until then a host
-//! builds a [`GrpcPluginSpec`] itself), the view messages rendered from the
-//! engine's types as the WIT is, and the controller's shards, where one
-//! stream carries many decisions at once (its window holds one decision's
-//! frames today).
+//! What a document names: a plugin its host loaded and handed to the stage
+//! catalog ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)),
+//! by the name of its [`GrpcPluginSpec`], in the spec's `plugins` block. The
+//! block states no address: a host builds a [`GrpcPluginSpec`] itself and
+//! loads it, and a document dials nothing. The validator refuses a document
+//! that names the plugin at a place of a stage the ack left out when the
+//! plugin was loaded ([`Plugin::load`]). That ack is the plugin's word for
+//! its life: a later stream whose ack lists fewer stages takes the fallback
+//! at a place it leaves out, as above.
+//!
+//! What is not here yet: a stock program's list of the plugins it loads at
+//! its start, the view messages rendered from the engine's types as the WIT
+//! is, and the controller's shards, where one stream carries many decisions
+//! at once (its window holds one decision's frames today).
 
 pub(crate) mod config;
 mod plugin;
@@ -154,6 +162,9 @@ mod runtime;
 mod unit;
 pub(crate) mod view;
 
+/// [`GrpcPluginSpec`] under the name its twin holds in the other runtime's
+/// module. The older name stays readable for one release.
+pub use config::GrpcPluginSpec as PluginSpec;
 pub use config::{GrpcPluginSpec, Tls, Transport};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Stats};
 pub use runtime::Runtime;
@@ -171,8 +182,8 @@ pub type GrpcPicker = shared::PluginPicker<PluginBinding>;
 /// The newest protocol version this host speaks. Version 2 added the
 /// membership kind for the models a worker left; a stream that settled on
 /// version 1 is not sent it.
-pub const PROTOCOL: u32 = 2;
+pub(crate) const PROTOCOL: u32 = 2;
 /// The oldest protocol version this host speaks. A `Decide` hello offers
 /// from this one to [`PROTOCOL`] until the plugin's first settled stream
 /// fixes the version it speaks.
-pub const PROTOCOL_MIN: u32 = 1;
+pub(crate) const PROTOCOL_MIN: u32 = 1;

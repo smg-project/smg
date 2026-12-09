@@ -37,6 +37,8 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
+    native::NativeEncoder,
+    python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
@@ -55,7 +57,8 @@ pub struct CacheConfig {
     pub l0_max_memory: usize,
     /// Enable L1 (prefix) cache
     pub enable_l1: bool,
-    /// Maximum memory for L1 cache in bytes
+    /// Byte budget of the L1 cache: what its entries keep (the ids of each
+    /// prefix and per-entry overhead)
     pub l1_max_memory: usize,
 }
 
@@ -211,14 +214,16 @@ impl CachedTokenizer {
 
 impl Encoder for CachedTokenizer {
     fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-        // L0 cache lookup (exact match on input + add_special_tokens); a miss
-        // keeps the key it computed for the fill after the encode.
+        // L0 cache lookup (exact match on input + add_special_tokens); a hit
+        // copies the ids (of a short text while the entry is held, of a long
+        // one once its shard is released), a miss keeps the key it computed
+        // for the fill after the encode.
         let miss = match self
             .l0
             .as_ref()
-            .map(|l0| l0.lookup(input, add_special_tokens))
+            .map(|l0| l0.lookup(input, add_special_tokens, |cached| Encoding::clone(cached)))
         {
-            Some(L0Lookup::Hit(cached)) => return Ok((*cached).clone()),
+            Some(L0Lookup::Hit(encoding)) => return Ok(encoding),
             Some(L0Lookup::Miss(miss)) => Some(miss),
             None => None,
         };
@@ -269,7 +274,7 @@ impl Encoder for CachedTokenizer {
                     Encoding::Plain(tokens)
                 };
                 match l1.lookup_with_seeds(input, &self.special_tokens, add_special_tokens) {
-                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => {
+                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => 'arm: {
                         // The suffix is encoded after the boundary's token (never as segment 0)
                         // straight into the result: one allocation, one copy of the prefix.
                         // Two boundaries deeper than the match are cached on the way, as the
@@ -288,6 +293,42 @@ impl Encoder for CachedTokenizer {
                         // entries it sees, so speculations take up little of the budget and
                         // the deepest entries a next turn waits for live the longer for it.
                         let mut tokens = buffer(&prefix_tokens, hit.end);
+                        // A rest the encoder spreads over its pool goes in one call,
+                        // as a whole text does (a call that ends at the next
+                        // boundary holds a system turn alone and cannot), the two
+                        // prefixes cut from its ids where their tokens stand. A
+                        // rest it would not spread gains nothing by one call and
+                        // would still pay the count of the cut. Elsewhere, and
+                        // where a cut cannot be shown, the segment calls below.
+                        let at = tokens.len();
+                        let cut = deeper.deepest.is_some()
+                            && NativeEncoder::worth_the_pool(&input[hit.end..])
+                            && self
+                                .special_tokens
+                                .encode_segment_into(&hit, input, input.len(), inner, &mut tokens)
+                                .is_ok()
+                            && match self.special_tokens.cut_ends(input, &tokens[at..], &deeper) {
+                                Some((next_end, deepest_end)) => {
+                                    if let (Some(next), Some(end)) = (deeper.next, next_end) {
+                                        l1.insert_prefix_speculative(
+                                            next.digest,
+                                            &tokens[head..at + end],
+                                        );
+                                    }
+                                    if let Some(deepest) = deeper.deepest {
+                                        l1.insert_prefix(
+                                            deepest.digest,
+                                            &tokens[head..at + deepest_end],
+                                        );
+                                    }
+                                    true
+                                }
+                                None => false,
+                            };
+                        if cut {
+                            break 'arm finish(tokens);
+                        }
+                        tokens.truncate(at);
                         let mut from = hit;
                         let mut spliced = Ok(());
                         let learn = [(deeper.next, true), (deeper.deepest, false)];
@@ -306,13 +347,9 @@ impl Encoder for CachedTokenizer {
                                 break;
                             }
                             if speculative {
-                                l1.insert_prefix_speculative(
-                                    seed.digest,
-                                    seed.end,
-                                    &tokens[head..],
-                                );
+                                l1.insert_prefix_speculative(seed.digest, &tokens[head..]);
                             } else {
-                                l1.insert_prefix(seed.digest, seed.end, &tokens[head..]);
+                                l1.insert_prefix(seed.digest, &tokens[head..]);
                             }
                             from = seed;
                         }
@@ -505,6 +542,14 @@ impl Tokenizer for CachedTokenizer {
         self.inner.response_template()
     }
 
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.inner.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.inner.python_chat_startup_failed()
+    }
+
     fn apply_chat_template(
         &self,
         messages: &[serde_json::Value],
@@ -617,7 +662,10 @@ impl Tokenizer for CachedTokenizer {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::test_encoders::{SplittingEncoder, Tail};
+    use super::{
+        l0::L0_HIT_READ_HELD_MAX_IDS,
+        test_encoders::{SplittingEncoder, Tail},
+    };
     use crate::{mock::MockTokenizer, *};
 
     /// A tokenizer over a [`SplittingEncoder`]. What it reports to a cache is
@@ -937,6 +985,80 @@ mod tests {
         );
         let fresh = SplittingTokenizer::bos().encode(&third, true).unwrap();
         assert_eq!(encoded.token_ids(), fresh.token_ids());
+    }
+
+    #[test]
+    fn a_hit_stores_what_its_segments_store_where_other_text_brings_a_boundary_id() {
+        // On a pool of two threads, a rest the plain encoder would not spread
+        // is encoded segment by segment, a longer one in one call. The test
+        // encoder gives one id per byte, so U+0280 (bytes 0xCA 0x80) brings the
+        // id of `<|im_end|>` into the text of an answer, ahead of the
+        // `<|im_end|>` that ends the next boundary behind the match: the count
+        // of that id refuses the cut, and the rest is encoded segment by
+        // segment after its one call. The last two roads end the input with
+        // the token of the next boundary and with that of the deepest one, so
+        // that id stands once more as the last id of the rest and the deepest
+        // boundary is the one before it. Each entry holds its prefix as a plain
+        // encode gives it, on every road.
+        let plain = SplittingTokenizer::bos();
+        let turn_one =
+            "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|><|im_start|>assistant\n";
+        let long = "an answer ".repeat(8 << 10);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let assistant = "<|im_end|><|im_start|>assistant\n";
+            for (answer, ending, calls) in [
+                ("an answer".to_owned(), assistant, 3),
+                (long.clone(), assistant, 1),
+                (format!("an \u{280} {long}"), assistant, 4),
+                (long.clone(), "<|im_end|>", 1),
+                (long.clone(), "<|im_start|>", 1),
+            ] {
+                let road = format!("{} bytes, ending {ending:?}, calls {calls}", answer.len());
+                let counting = Arc::new(CountingTokenizer::new());
+                let cached = CachedTokenizer::new(counting.clone(), l1_only_config());
+                cached.encode(turn_one, true).unwrap();
+                let turn_two =
+                    format!("{turn_one}{answer}<|im_end|><|im_start|>user\nmore{ending}");
+                counting.reset();
+                let encoded = cached.encode(&turn_two, true).unwrap();
+                assert_eq!(counting.encode_calls(), calls, "{road}");
+                assert_eq!(
+                    encoded.token_ids(),
+                    plain.encode(&turn_two, true).unwrap().token_ids(),
+                    "{road}"
+                );
+                let next = turn_one.len() + answer.len() + "<|im_end|>".len();
+                // The deepest boundary ends the last special token short of the
+                // end of the input.
+                let deepest = ["<|im_start|>", "<|im_end|>"]
+                    .into_iter()
+                    .flat_map(|token| {
+                        turn_two
+                            .match_indices(token)
+                            .map(move |(at, _)| at + token.len())
+                    })
+                    .filter(|&end| end < turn_two.len())
+                    .max()
+                    .unwrap();
+                let l1 = cached.l1.as_ref().unwrap();
+                for end in [next, deepest] {
+                    let probe = format!("{}x", &turn_two[..end]);
+                    let (tokens, matched) = l1
+                        .longest_prefix_match(&probe, &TEST_SPECIALS, true)
+                        .unwrap();
+                    assert_eq!(matched, end, "{road}");
+                    assert_eq!(
+                        &tokens[..],
+                        plain.encode(&turn_two[..end], false).unwrap().token_ids(),
+                        "{road}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
@@ -1414,6 +1536,24 @@ mod tests {
     }
 
     #[test]
+    fn an_l0_hit_past_the_held_read_bound_returns_the_ids_of_the_inner_encoder() {
+        let counting = Arc::new(CountingTokenizer::new());
+        let cached = CachedTokenizer::new(counting.clone(), CacheConfig::default());
+        let text = "a long tool result ".repeat(L0_HIT_READ_HELD_MAX_IDS / 16);
+        let inner = counting.inner.encode(&text, false).unwrap();
+        assert!(inner.token_ids().len() > L0_HIT_READ_HELD_MAX_IDS);
+        counting.reset();
+
+        let miss = cached.encode(&text, false).unwrap();
+        let hit = cached.encode(&text, false).unwrap();
+        assert_eq!(miss.token_ids(), inner.token_ids());
+        assert_eq!(hit.token_ids(), inner.token_ids());
+        assert_eq!(counting.encode_calls(), 1, "the second encode is a hit");
+        let stats = cached.cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
+    }
+
+    #[test]
     fn test_cache_disabled() {
         let tokenizer = Arc::new(MockTokenizer::new());
         let config = CacheConfig {
@@ -1554,5 +1694,149 @@ mod tests {
         let cached = CachedTokenizer::new(Arc::new(inner), CacheConfig::default());
 
         assert_eq!(cached.response_template(), Some(&expected));
+    }
+
+    /// What a [`MeetingTokenizer`] saw since it was armed.
+    #[derive(Default)]
+    struct Meeting {
+        armed: bool,
+        inside: usize,
+        met: bool,
+    }
+
+    /// Wraps [`SplittingTokenizer::bos`]. Once armed, the first `encode`
+    /// waits, at most `patience`, for a second one to be inside at the same
+    /// moment: segments encoded on two threads of a pool meet there, segments
+    /// encoded one after the other cannot.
+    struct MeetingTokenizer {
+        inner: SplittingTokenizer,
+        meeting: std::sync::Mutex<Meeting>,
+        arrival: std::sync::Condvar,
+        patience: std::time::Duration,
+    }
+
+    impl MeetingTokenizer {
+        fn new(patience: std::time::Duration) -> Self {
+            Self {
+                inner: SplittingTokenizer::bos(),
+                meeting: std::sync::Mutex::default(),
+                arrival: std::sync::Condvar::new(),
+                patience,
+            }
+        }
+
+        fn arm(&self) {
+            *self.meeting.lock().unwrap() = Meeting {
+                armed: true,
+                ..Meeting::default()
+            };
+        }
+
+        /// Whether two calls were inside at once since [`Self::arm`].
+        fn met(&self) -> bool {
+            self.meeting.lock().unwrap().met
+        }
+    }
+
+    impl Encoder for MeetingTokenizer {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            {
+                let mut meeting = self.meeting.lock().unwrap();
+                meeting.inside += 1;
+                if meeting.inside > 1 {
+                    meeting.met = true;
+                    self.arrival.notify_all();
+                } else if meeting.armed {
+                    meeting.armed = false;
+                    drop(
+                        self.arrival
+                            .wait_timeout_while(meeting, self.patience, |meeting| !meeting.met)
+                            .unwrap(),
+                    );
+                }
+            }
+            let encoding = self.inner.encode(input, add_special_tokens);
+            self.meeting.lock().unwrap().inside -= 1;
+            encoding
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            inputs
+                .iter()
+                .map(|input| self.encode(input, add_special_tokens))
+                .collect()
+        }
+    }
+
+    impl Decoder for MeetingTokenizer {
+        fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+            self.inner.decode(token_ids, skip_special_tokens)
+        }
+    }
+
+    impl traits::Tokenizer for MeetingTokenizer {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.inner.get_special_tokens()
+        }
+        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
+            None
+        }
+        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
+            None
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    const POOL_TURN: &str = "<|im_start|>a turn of the conversation<|im_end|>";
+
+    /// The fewest turns whose text the plain encoder takes the pool for, on
+    /// the pool this is called on.
+    fn fewest_turns_worth_the_pool() -> usize {
+        (1..)
+            .find(|&turns| native::NativeEncoder::worth_the_pool(&POOL_TURN.repeat(turns)))
+            .unwrap()
+    }
+
+    /// A first request (a miss) through the wrapper, on a pool of two threads,
+    /// of `fewer` turns less than the plain encoder takes the pool for:
+    /// whether two of its segments met inside the encoder, with the ids
+    /// checked against the uncached ones.
+    fn segments_of_a_miss_meet(fewer: usize, patience: u64) -> bool {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = POOL_TURN.repeat(fewest_turns_worth_the_pool() - fewer) + "next";
+            let meeting = Arc::new(MeetingTokenizer::new(std::time::Duration::from_millis(
+                patience,
+            )));
+            let cached = CachedTokenizer::new(meeting.clone(), l1_only_config());
+            let uncached = meeting.inner.encode(&text, false).unwrap();
+            meeting.arm();
+            let encoding = cached.encode(&text, false).unwrap();
+            assert_eq!(encoding.token_ids(), uncached.token_ids());
+            meeting.met()
+        })
+    }
+
+    #[test]
+    fn a_long_miss_encodes_its_segments_on_the_pool() {
+        // The deepest boundary lies right where the plain encoder starts to
+        // take the pool: two segments of the miss are inside the encoder at
+        // once. One after the other, the first would wait here in vain.
+        assert!(segments_of_a_miss_meet(0, 30_000));
+    }
+
+    #[test]
+    fn a_miss_below_the_size_of_the_pool_encodes_one_segment_after_the_other() {
+        // One turn fewer: the plain encoder would not take the pool for the
+        // text up to the deepest boundary, and no two segments meet.
+        assert!(!segments_of_a_miss_meet(1, 200));
     }
 }

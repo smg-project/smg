@@ -2,15 +2,24 @@
 //! worker was built with, refused without one, kept by a rebuild. The builder
 //! named here is the one without a default connector.
 
-use std::sync::Arc;
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use tokio::sync::OnceCell;
 
 use crate::{
-    connection::engine::{EngineConnectionCache, EngineConnector, NO_ENGINE_CONNECTOR},
+    connection::engine::{
+        EngineConnection, EngineConnectionCache, EngineConnector, ZmqLink, NO_ENGINE_CONNECTOR,
+    },
     identity::{basic::Worker, builder::BasicWorkerBuilder, error::WorkerError},
     test_support::{no_health_check, CountingConnector, NoEngine},
-    worker::ConnectionMode,
+    worker::{ConnectionMode, RuntimeType},
 };
 
 fn grpc_worker() -> BasicWorkerBuilder {
@@ -58,6 +67,70 @@ async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
         ),
         "{refusal}"
     );
+    assert!(worker.engine_connection_if_initialized().is_none());
+}
+
+/// A connector whose gRPC connect is counted and fails at a bound, as a
+/// connect to an engine that does not answer does.
+#[derive(Debug, Default)]
+struct Unanswered {
+    connects: AtomicUsize,
+}
+
+#[async_trait]
+impl EngineConnector for Unanswered {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Err("no answer within the bound".to_string())
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("a gRPC connector".to_string())
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The acquisitions that queue behind a connect that fails take its
+/// failure: one connect between them, where each queued acquisition
+/// connected again and waited out its own bound. The next one connects
+/// anew.
+#[tokio::test(start_paused = true)]
+async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
+    let connector = Arc::new(Unanswered::default());
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .build();
+    let refused = |refusal: Option<WorkerError>| {
+        let refusal = refusal.expect("no engine answers");
+        assert!(
+            matches!(
+                &refusal,
+                WorkerError::ConnectionFailed { reason, .. } if reason.contains("no answer within")
+            ),
+            "{refusal}"
+        );
+    };
+
+    let (first, second, third) = tokio::join!(
+        worker.engine_connection(),
+        worker.engine_connection(),
+        worker.engine_connection(),
+    );
+    for refusal in [first, second, third] {
+        refused(refusal.err());
+    }
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    refused(worker.engine_connection().await.err());
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
     assert!(worker.engine_connection_if_initialized().is_none());
 }
 
@@ -193,4 +266,108 @@ async fn the_rank_workers_of_a_zmq_group_connect_once_between_them() {
     for rank in &ranks {
         assert!(rank.engine_connection_if_initialized().is_none());
     }
+}
+
+/// Revoking a gRPC `InferencePool` worker's plaintext policy while
+/// `connect_grpc` is in flight must reject `engine_connection()`, drop the
+/// opened connection instead of caching it, and fail subsequent calls at the
+/// entry check without dialing again.
+#[tokio::test]
+async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_during_connect() {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::{
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        registry: Arc<PoolBackendTlsRegistry>,
+        connects: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            // Simulate pool policy revoking plaintext mid-dial before connect returns Ok.
+            self.registry
+                .replace_snapshot(HashMap::new(), HashSet::new());
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+
+    let connector = Arc::new(RevokingConnector {
+        registry: Arc::clone(&registry),
+        connects: AtomicUsize::new(0),
+    });
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool_key))
+        .build();
+
+    let first_err = worker
+        .engine_connection()
+        .await
+        .err()
+        .expect("revoking plaintext during connect_grpc must fail closed");
+    assert!(
+        matches!(
+            &first_err,
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+        ),
+        "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
+    );
+    assert!(
+        worker.engine_connection.load_full().get().is_none(),
+        "connection opened under superseded policy must not be cached in the cell"
+    );
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    // Subsequent call must fail at the entry check without dialing again.
+    let second_err = worker
+        .engine_connection()
+        .await
+        .err()
+        .expect("stale worker must fail at entry check");
+    assert!(
+        matches!(
+            &second_err,
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+        ),
+        "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
+    );
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    // Restoring plaintext makes `engine_connection_if_initialized()` read the
+    // cell directly; an empty result confirms the revoked connection was
+    // dropped rather than merely hidden behind the stale guard.
+    connector.registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([InferencePoolKey::new("ml", "grpc-pool").unwrap()]),
+    );
+    assert!(
+        worker.engine_connection_if_initialized().is_none(),
+        "restoring plaintext must still see an empty connection cell"
+    );
 }

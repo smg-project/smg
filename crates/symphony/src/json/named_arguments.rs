@@ -71,6 +71,12 @@ impl Object {
         self.done
     }
 
+    /// Whether the bytes so far end inside one of the open object's strings, where any text, a
+    /// marker of the table included, is the string's.
+    pub(crate) fn in_string(&self) -> bool {
+        !self.done && self.scanner.in_string()
+    }
+
     /// Whether the object closed as one whole JSON value a strict reader takes.
     pub(crate) fn whole(&self) -> bool {
         self.done && !self.fragments.refused() && self.fragments.whole()

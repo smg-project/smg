@@ -143,7 +143,7 @@ fn the_namings_test_is_the_draws_own() {
                 ..Constraints::default()
             };
             for (built, engine) in [("folded", &folded), ("a host's", &each)] {
-                let keeps = engine.keeps_for(facts.model, facts.phase, &facts, &cx);
+                let keeps = engine.keeps_for(false, facts.model, facts.phase, &facts, &cx);
                 let keeps = keeps.expect("every filter answers row by row");
                 for row in &pool {
                     let want = asked.iter().all(|filter| filter.keep(&facts, row, &cx));
@@ -169,8 +169,9 @@ fn the_namings_test_is_the_draws_own() {
 
 /// The function answers none where the pass alone can say which rows
 /// stay: under a filter that does not answer row by row, under one
-/// that holds a decision's scope, and for a profile under the key's
-/// mark, whatever the request carries.
+/// that holds a decision's scope, under one that declares what is
+/// written behind the test, and for a profile under the key's mark,
+/// whatever the request carries.
 #[test]
 fn the_namings_test_is_none_where_the_pass_alone_can_say() {
     use crate::stages::filters::tests::filters_of;
@@ -213,6 +214,26 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
             self.0.then_some(self as &dyn DecisionScope)
         }
     }
+    /// A filter that answers row by row and declares what it reads.
+    #[derive(Debug)]
+    struct Reads(Needs);
+    impl Filter for Reads {
+        fn name(&self) -> &'static str {
+            "reads"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn needs(&self) -> Needs {
+            self.0
+        }
+    }
     let cx = Constraints::default();
     let plain = request(7);
     let keyed = RequestFacts {
@@ -220,7 +241,7 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
         ..plain
     };
     let tests = |engine: &Engine, facts: &RequestFacts<'_>| {
-        let keeps = engine.keeps_for(facts.model, facts.phase, facts, &cx);
+        let keeps = engine.keeps_for(false, facts.model, facts.phase, facts, &cx);
         keeps.is_some()
     };
     let whole = engine_of(vec![Box::new(Whole)], Box::new(Random));
@@ -234,6 +255,23 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
     );
     let unscoped = engine_of(vec![Box::new(Scoped(false))], Box::new(Random));
     assert!(tests(&unscoped, &plain), "the same filter with no scope");
+    // The naming's column and the key's counts are written behind the
+    // test: ahead of them no row holds either, so a filter that declares
+    // one is asked by its pass alone.
+    let naming = Needs {
+        affinity: true,
+        ..Needs::default()
+    };
+    let reads = engine_of(vec![Box::new(Reads(naming))], Box::new(Random));
+    assert!(!tests(&reads, &plain), "a filter that reads the naming");
+    let counts = Needs {
+        session_in_flight: true,
+        ..Needs::default()
+    };
+    let reads = engine_of(vec![Box::new(Reads(counts))], Box::new(Random));
+    assert!(!tests(&reads, &plain), "one that reads the key's counts");
+    let reads = engine_of(vec![Box::new(Reads(Needs::default()))], Box::new(Random));
+    assert!(tests(&reads, &plain), "the same filter with no such need");
     // The key's mark, set by hand: the validator sets it for the plain
     // ring's shape alone, which is named no row. A keyed request is
     // tested without the mark, and none is under it.
@@ -314,7 +352,8 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
                         ..request(seed ^ u64::from(set) << 32)
                     };
                     // Every fourth request is held to the pool's front
-                    // places: the staged pass decides it on both engines.
+                    // places: the folded engine asks its fold of the rows
+                    // at them, and the other engine its stages.
                     let held = (seed + number as u64) % 4 == 3;
                     let cx = Constraints {
                         excluded: if seed % 4 == 3 {
@@ -365,6 +404,156 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
     assert!(
         stood > 10_000 && fell > 10_000 && shed > 5_000 && aside > 1_000,
         "{stood} stood, {fell} fell, {shed} shed, {aside} aside"
+    );
+}
+
+/// The staged pass of a request held to places opens by the fold a whole
+/// pass handed with its set ([`open_held`], [`keep_held`]), and the rows
+/// that pass keeps are the rows the stages leave, wherever it keeps one
+/// ([`filter`]): the same rows in the same order, and no row outside the
+/// places. So a set that hands the fold is filtered as one that hands
+/// none: to the same stage's name, or to none, and to the same rows. The
+/// lead sends every such request to the stages ([`leads`]). Over every
+/// set of the engine's filters and every pool under the draw's floor, a
+/// request is held to the pool's front places, to every second place with
+/// one past the pool's end, to no place, to every place, and to every
+/// place with two past the pool's end. It names workers it tried, and its
+/// host excludes one, masks one row, every row, or as many places as the
+/// pool holds, and lifts the overload veto.
+///
+/// Where the fold keeps none, or no fold came with the set, the set opens
+/// with the places below the pool's end and the stages run. Held to no
+/// place, the stages name no stage. A mask as long as the pool sends the
+/// request to the stages too.
+#[test]
+fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
+    use crate::stages::filters::tests::filters_of;
+    let pools = pools_under_the_floor();
+    let (mut stood, mut fell, mut masked) = (0u32, 0u32, 0u32);
+    for set in 0..32u8 {
+        let profile = Profile {
+            name: "p".into(),
+            filters: filters_of(set),
+            scorers: Vec::new(),
+            picker: Box::new(Passthrough),
+        };
+        let fold = RowTests::of(&profile.filters).expect("the engine's own filters fold");
+        for (number, pool) in pools.iter().enumerate() {
+            let middle = pool.len() / 2;
+            let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
+            let places: Vec<u32> = (0..pool.len() as u32).collect();
+            // A mask as long as the pool that names its first place twice:
+            // over two rows or more it leaves the last row free.
+            let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
+            // Every second place, and one past the pool's end behind them.
+            let spread: Vec<u32> = (0..=pool.len() as u32)
+                .filter(|at| at % 2 == 0 || *at == pool.len() as u32)
+                .collect();
+            // Every place, and two past the pool's end behind them.
+            let beyond: Vec<u32> = (0..pool.len() as u32 + 2).collect();
+            for seed in 0..10u64 {
+                let facts = RequestFacts {
+                    tried: match seed % 3 {
+                        0 => &[],
+                        1 => &ids[middle..=middle],
+                        _ => &ids,
+                    },
+                    ..request(seed ^ u64::from(set) << 32)
+                };
+                let cx = Constraints {
+                    excluded: if seed % 4 == 3 {
+                        &ids[middle..=middle]
+                    } else {
+                        &[]
+                    },
+                    stalled: match seed % 5 {
+                        2 => &doubled,
+                        3 => &places[middle..=middle],
+                        4 => &places,
+                        _ => &[],
+                    },
+                    overload_lifted: seed % 7 == 0,
+                    ..Constraints::default()
+                };
+                let forms: [&[u32]; 5] = [&places[..=middle], &spread, &[], &places, &beyond];
+                for (form, stated) in forms.into_iter().enumerate() {
+                    let held = Constraints {
+                        places: Some(stated),
+                        ..cx
+                    };
+                    let at = format!("set {set:#07b}, pool {number}, seed {seed}, places {form}");
+                    assert!(
+                        leads(fold, &facts, pool, &held).is_none(),
+                        "{at}: the lead sends a request held to places to the stages"
+                    );
+                    // The stages over a set that hands no fold: the rows a
+                    // request held to places is to be left, and the set
+                    // they open with.
+                    let whole = Set::side(pool, None, None);
+                    let mut staged = Buffers::default();
+                    let emptied = filter(&profile, &facts, &held, &mut staged, whole);
+                    let below: Vec<u32> = stated
+                        .iter()
+                        .copied()
+                        .filter(|place| (*place as usize) < pool.len())
+                        .collect();
+                    // The fold's own pass, and the opening that asks it of
+                    // a set that hands the fold, as a whole pass's does.
+                    let mut kept = Vec::new();
+                    let tests = fold.asked(&facts, &held);
+                    let keeps = keep_held(tests, &facts, pool, &held, &mut kept);
+                    let folded = whole.folded(Some(fold));
+                    let mut buf = Buffers::default();
+                    assert_eq!(
+                        open_held(&facts, &held, &mut buf, &folded),
+                        keeps,
+                        "{at}: the opening asks the fold of the rows at the places"
+                    );
+                    if keeps {
+                        assert_eq!(emptied, None, "{at}: no stage empties it");
+                        assert_eq!(kept, staged.kept, "{at}: the stages' rows");
+                        assert_eq!(buf.kept, staged.kept, "{at}: the opening's rows");
+                        assert!(
+                            kept.iter().all(|row| stated.contains(row)),
+                            "{at}: no row outside the places"
+                        );
+                        stood += 1;
+                        masked += u32::from(!held.stalled.is_empty());
+                    } else {
+                        assert!(kept.is_empty(), "{at}: nothing left behind");
+                        assert_eq!(buf.kept, below, "{at}: the stages' set");
+                        fell += 1;
+                    }
+                    // No fold with the set: the stages' set, whatever a
+                    // row passes.
+                    let mut plain = Buffers::default();
+                    assert!(
+                        !open_held(&facts, &held, &mut plain, &whole),
+                        "{at}: no fold, no pass of it"
+                    );
+                    assert_eq!(plain.kept, below, "{at}: the places under the pool's end");
+                    // The filter half over the set that hands the fold: the
+                    // stage and the rows of the set that hands none.
+                    let mut both = Buffers::default();
+                    assert_eq!(
+                        filter(&profile, &facts, &held, &mut both, folded),
+                        emptied,
+                        "{at}: the same stage"
+                    );
+                    assert_eq!(both.kept, staged.kept, "{at}: the same rows");
+                    if stated.is_empty() {
+                        assert_eq!(emptied, Some(NO_STAGE), "{at}: no row, no stage");
+                        assert!(kept.is_empty(), "{at}: the fold kept none");
+                    }
+                }
+            }
+        }
+    }
+    // Both ends were reached often: places the fold kept rows of, under a
+    // host's mask too, and places it kept none of.
+    assert!(
+        stood > 5_000 && fell > 5_000 && masked > 500,
+        "{stood} stood, {fell} fell, {masked} masked"
     );
 }
 
@@ -586,7 +775,7 @@ fn has_room_with_a_rule_folds_into_nothing_and_still_draws_first() {
     };
     let bare = engine(r#""has-room""#);
     assert!(bare.row_tests[0].is_some(), "the host's bit folds");
-    let rule = engine(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#);
+    let rule = engine(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#);
     assert!(rule.row_tests[0].is_none(), "the rule is asked as a stage");
     assert!(draws_first(&bare.profiles[0]) && draws_first(&rule.profiles[0]));
 }
@@ -864,10 +1053,20 @@ fn a_folded_engine_decides_as_a_staged_one_on_scratches_that_are_kept() {
 /// side's classes and as a prefill side's partnered list in turn. A
 /// request names workers it tried, and its host excludes one, masks one
 /// row, every row, or as many places as the list holds, and lifts the
-/// overload veto. No fold is asked of a side held to places, of a set
-/// that carries none, or of a set under the `epd` plan's rules
-/// ([`side_fold`]). The lead's count is held last, by lists whose first
-/// rows of the class are refused.
+/// overload veto. No fold is asked of a set that carries none, or of a
+/// set under the `epd` plan's rules ([`side_fold`]).
+///
+/// A side held to places is asked its fold over the rows at them, and
+/// both passes run over it ([`keep_side_held`]): held to the list's front
+/// places, to every second place with one past the list's end, to no
+/// place, to every place, and to every place with two past the list's
+/// end. Where the fold keeps a row, the rows kept are the staged pass's,
+/// the same rows in the same order. One that names its decode by number
+/// beside its places is asked no fold.
+///
+/// The lead's count is held last, by lists whose first rows of the class
+/// are refused: over the whole side, and over a side held to the places
+/// behind those rows, whose lead counts the rows at its places alone.
 #[test]
 fn a_sides_fold_keeps_the_rows_its_stages_leave() {
     use crate::stages::filters::tests::filters_of;
@@ -884,6 +1083,7 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
         .collect();
     let lists: [&[u32]; 5] = [&[1], &[2], &[1, 2], &[0], &[3]];
     let (mut stood, mut fell, mut masked) = (0u32, 0u32, 0u32);
+    let (mut held_stood, mut held_fell, mut unpaired) = (0u32, 0u32, 0u32);
     for set in 0..32u8 {
         let profile = Profile {
             name: "p".into(),
@@ -900,6 +1100,12 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
             // A mask as long as the list that names its first place
             // twice: over two rows or more it leaves the last row free.
             let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
+            // Every second place, and one past the list's end behind them.
+            let spread: Vec<u32> = (0..=pool.len() as u32)
+                .filter(|at| at % 2 == 0 || *at == pool.len() as u32)
+                .collect();
+            // Every place, and two past the list's end behind them.
+            let beyond: Vec<u32> = (0..pool.len() as u32 + 2).collect();
             for (which, list) in lists.into_iter().enumerate() {
                 for seed in 0..10u64 {
                     let facts = RequestFacts {
@@ -933,26 +1139,77 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                         Set::side(pool, None, Some(list))
                     };
                     let at = format!("set {set:#07b}, pool {number}, list {which}, seed {seed}");
-                    // No fold is asked of a side held to places, of a set
-                    // that carries none, or of an encode item's.
-                    let held = Constraints {
-                        places: Some(&places[..=middle]),
-                        ..cx
-                    };
+                    // No fold is asked of a set that carries none, or of
+                    // an encode item's.
                     let item = Set {
                         encode: true,
                         ..side.folded(fold)
                     };
-                    assert!(
-                        side_fold(&facts, side.folded(fold), &held).is_none(),
-                        "{at}: held to places"
-                    );
-                    assert!(side_fold(&facts, side, &cx).is_none(), "{at}: no fold");
-                    assert!(side_fold(&facts, item, &cx).is_none(), "{at}: an item's");
+                    let stages = |asked| matches!(asked, SideFold::Stages);
+                    assert!(stages(side_fold(&facts, side, &cx)), "{at}: no fold");
+                    assert!(stages(side_fold(&facts, item, &cx)), "{at}: an item's");
+                    // A side held to places is asked its fold over the rows
+                    // at them, and the staged pass opens with the same
+                    // rows: where the fold keeps one, the two leave the
+                    // same rows in the same order. One that names its
+                    // decode by number is the staged pass's.
+                    let forms: [&[u32]; 5] = [&places[..=middle], &spread, &[], &places, &beyond];
+                    for (form, stated) in forms.into_iter().enumerate() {
+                        let held = Constraints {
+                            places: Some(stated),
+                            ..cx
+                        };
+                        let named = Constraints {
+                            target_worker: Some(0),
+                            ..held
+                        };
+                        assert!(
+                            stages(side_fold(&facts, side.folded(fold), &named)),
+                            "{at}: a decode named beside its places"
+                        );
+                        let mut buf = Buffers::default();
+                        let emptied = filter(&profile, &facts, &held, &mut buf, side);
+                        let SideFold::Held(tests, classes) =
+                            side_fold(&facts, side.folded(fold), &held)
+                        else {
+                            panic!("{at}: a side held to places is asked its fold over them");
+                        };
+                        let mut kept = Vec::new();
+                        if keep_side_held(tests, &facts, pool, classes, &held, &mut kept) {
+                            assert_eq!(emptied, None, "{at}, places {form}: no stage empties it");
+                            assert_eq!(kept, buf.kept, "{at}, places {form}: the stages' rows");
+                            assert!(
+                                kept.iter().all(|row| stated.contains(row)),
+                                "{at}, places {form}: no row outside the places"
+                            );
+                            held_stood += 1;
+                        } else {
+                            assert!(kept.is_empty(), "{at}, places {form}: nothing left behind");
+                            held_fell += 1;
+                        }
+                        // A held side whose places hold no row of its
+                        // classes is the staged pass's, which names its
+                        // stage as before: `partners` for a decode side's
+                        // classes, and for a prefill side's partnered
+                        // list `partnered`, or no stage over no row.
+                        let rows_at = || stated.iter().filter_map(|&at| pool.get(at as usize));
+                        if !rows_at().any(|c| classed(list, c.pair_class)) {
+                            let stage = match (side.class, rows_at().next()) {
+                                (Some(_), _) => PARTNERS,
+                                (None, Some(_)) => PARTNERED,
+                                (None, None) => NO_STAGE,
+                            };
+                            assert_eq!(emptied, Some(stage), "{at}, places {form}: its stage");
+                            assert!(kept.is_empty(), "{at}, places {form}: the fold kept none");
+                            unpaired += 1;
+                        }
+                    }
                     let mut buf = Buffers::default();
                     let emptied = filter(&profile, &facts, &cx, &mut buf, side);
-                    let (tests, classes) = side_fold(&facts, side.folded(fold), &cx)
-                        .expect("a side under no places is asked its fold");
+                    let SideFold::Whole(tests, classes) = side_fold(&facts, side.folded(fold), &cx)
+                    else {
+                        panic!("{at}: a side under no places is asked its fold over its list");
+                    };
                     assert_eq!(classes, list, "{at}: the side's classes");
                     let mut kept = Vec::new();
                     let stands = keep_side_folded(tests, &facts, pool, classes, &cx, &mut kept);
@@ -994,6 +1251,11 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
         stood > 15_000 && fell > 45_000 && masked > 18_000,
         "{stood} stood, {fell} fell, {masked} under a standing veto"
     );
+    // Over the held sides the fold kept rows often and kept none often.
+    assert!(
+        held_stood > 30_000 && held_fell > 200_000 && unpaired > 50_000,
+        "{held_stood} held sides stood, {held_fell} fell, {unpaired} held no row of their classes"
+    );
     // The lead's count, by a list whose class stands at the even places
     // and whose first rows of it are unhealthy: the pass stands where
     // fewer than `FOLD_LEAD` of them stand ahead of the first healthy one,
@@ -1017,8 +1279,9 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                 .collect();
             let (facts, cx) = (request(7), Constraints::default());
             let side = Set::side(&rows, Some(list), None).folded(every);
-            let (tests, classes) =
-                side_fold(&facts, side, &cx).expect("a side under no places is asked its fold");
+            let SideFold::Whole(tests, classes) = side_fold(&facts, side, &cx) else {
+                panic!("a side under no places is asked its fold over its list");
+            };
             let mut kept = Vec::new();
             assert_eq!(
                 keep_side_folded(tests, &facts, &rows, classes, &cx, &mut kept),
@@ -1026,7 +1289,100 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                 "list {list:?}: {ahead} rows of the class refused ahead of the first one kept"
             );
             assert_eq!(kept.len(), if ahead < FOLD_LEAD { 8 - ahead } else { 0 });
+            // Held to the places behind the refused rows of the class, the
+            // side's lead counts the rows at its places alone: its first
+            // row of the class is kept, however many were refused ahead of
+            // the places. Held to every place, it leads as the whole side.
+            let behind: Vec<u32> = (2 * ahead as u32..16).collect();
+            let every_place: Vec<u32> = (0..16).collect();
+            for (stated, stands, rows_kept) in [
+                (&behind, true, 8 - ahead.min(8)),
+                (
+                    &every_place,
+                    ahead < FOLD_LEAD,
+                    if ahead < FOLD_LEAD { 8 - ahead } else { 0 },
+                ),
+            ] {
+                let held = Constraints {
+                    places: Some(stated),
+                    ..Constraints::default()
+                };
+                let SideFold::Held(tests, classes) = side_fold(&facts, side, &held) else {
+                    panic!("a held side is asked its fold over the rows at its places");
+                };
+                let mut kept = Vec::new();
+                assert_eq!(
+                    keep_side_held(tests, &facts, &rows, classes, &held, &mut kept),
+                    stands,
+                    "list {list:?}: {ahead} rows of the class refused, held to {} places",
+                    stated.len()
+                );
+                assert_eq!(kept.len(), rows_kept, "list {list:?}, {ahead} refused");
+            }
         }
+    }
+}
+
+/// A list held to places keeps its rows in the room its pass is given
+/// once: the places stated less the first row kept ([`side_pass_over`]).
+/// Sixteen rows of one class that every filter keeps, held to every place
+/// of the list: a single request's fold and a side's keep all sixteen, in
+/// a list of rows that came with room for sixteen and holds room for no
+/// more behind the pass. Held to those places and two past the list's end,
+/// each keeps the same sixteen.
+#[test]
+fn a_held_fold_keeps_every_row_in_the_room_of_its_places() {
+    use crate::stages::filters::tests::filters_of;
+    let every = RowTests::of(&filters_of(31)).expect("the engine's own filters fold");
+    let rows: Vec<Candidate> = (0..16u32)
+        .map(|i| {
+            let mut c = Candidate {
+                has_capacity: true,
+                has_room: true,
+                pair_class: 1,
+                ..candidate(i, 0)
+            };
+            c.health.healthy = true;
+            c
+        })
+        .collect();
+    let facts = request(7);
+    let all: Vec<u32> = (0..16).collect();
+    let beyond: Vec<u32> = (0..18).collect();
+    for stated in [&all, &beyond] {
+        let held = Constraints {
+            places: Some(stated),
+            ..Constraints::default()
+        };
+        let at = format!("held to {} places", stated.len());
+        let exact = stated.len() == rows.len();
+        // A single request's fold.
+        let mut kept = Vec::with_capacity(rows.len());
+        let room = kept.capacity();
+        let tests = every.asked(&facts, &held);
+        assert!(keep_held(tests, &facts, &rows, &held, &mut kept), "{at}");
+        assert_eq!(kept, all, "{at}: a single request's rows");
+        assert!(
+            !exact || kept.capacity() == room,
+            "{at}: no row grew the list"
+        );
+        // A side's.
+        let class: &[u32] = &[1];
+        let side = Set::side(&rows, Some(class), None).folded(Some(every));
+        let SideFold::Held(tests, classes) = side_fold(&facts, side, &held) else {
+            panic!("{at}: a held side is asked its fold over the rows at its places");
+        };
+        let mut kept = Vec::with_capacity(rows.len());
+        let room = kept.capacity();
+        assert!(
+            keep_side_held(tests, &facts, &rows, classes, &held, &mut kept),
+            "{at}"
+        );
+        assert_eq!(kept, all, "{at}: a side's rows");
+        assert!(
+            !exact || kept.capacity() == room,
+            "{at}: no row grew the list"
+        );
     }
 }
 

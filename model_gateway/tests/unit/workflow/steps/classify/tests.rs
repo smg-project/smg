@@ -1,9 +1,13 @@
-use axum::{routing::get, Json, Router};
+use axum::{
+    http::{header::LOCATION, StatusCode},
+    routing::get,
+    Json, Router,
+};
 use serde_json::json;
 use tokio::net::TcpListener;
 
 use super::probe_models_owned_by;
-use crate::server::http_client;
+use crate::server::{http_client, worker_client_builder};
 
 #[tokio::test]
 async fn probe_models_owned_by_accepts_nvidia_as_local() {
@@ -36,4 +40,119 @@ async fn probe_models_owned_by_accepts_nvidia_as_local() {
     server.abort();
 
     assert_eq!(owned_by, "nvidia");
+}
+
+/// A `/v1/models` route that answers every request with `status`, a
+/// `Location` and a list a local backend would serve.
+async fn models_route_answering(status: StatusCode) -> String {
+    let app = Router::new().fallback(move || async move {
+        (
+            status,
+            [(LOCATION, "/elsewhere")],
+            Json(json!({ "data": [{ "id": "test-model", "owned_by": "vllm" }] })),
+        )
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the server lives for the duration of the case"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// A worker client follows no redirect, so a redirect answer of the models
+/// route lists no model: the probe reads no owner from its body, and reads
+/// the owner from the same body under a 2xx.
+#[tokio::test]
+async fn a_redirect_answer_of_the_models_route_names_no_owner() {
+    let client = worker_client_builder().build().unwrap();
+    let redirecting = models_route_answering(StatusCode::TEMPORARY_REDIRECT).await;
+    let listing = models_route_answering(StatusCode::OK).await;
+
+    assert_eq!(
+        probe_models_owned_by(&redirecting, 5, &client, None).await,
+        None
+    );
+    assert_eq!(
+        probe_models_owned_by(&listing, 5, &client, None)
+            .await
+            .as_deref(),
+        Some("vllm")
+    );
+}
+
+#[tokio::test]
+async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        jobs::{WorkerJobAsker, WorkerRegistrationMode},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        workflow::WorkerKind,
+    };
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use super::{stated_kind, ClassifyWorkerTypeStep};
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::create_worker_workflow_data,
+    };
+
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted_conns);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only TCP acceptor verifying ClassifyWorkerTypeStep opens zero connections"
+    )]
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let mut spec = WorkerSpec::new(format!("https://{addr}"));
+    spec.api_key = Some("should-not-be-sent-on-raw-ip-probe".to_string());
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    spec.labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+
+    assert_eq!(stated_kind(&spec), Some(WorkerKind::Local));
+    assert_eq!(
+        stated_kind(&WorkerSpec::new(format!("https://{addr}"))),
+        None
+    );
+
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        app_ctx,
+        WorkerJobAsker::Discovery,
+    );
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let result = ClassifyWorkerTypeStep.execute(&mut context).await.unwrap();
+    server.abort();
+
+    assert!(matches!(result, StepResult::Success));
+    assert_eq!(context.data.worker_kind, Some(WorkerKind::Local));
+    assert_eq!(
+        accepted_conns.load(Ordering::SeqCst),
+        0,
+        "ClassifyWorkerTypeStep must never open a TCP connection to a discovery-owned InferencePool worker"
+    );
 }

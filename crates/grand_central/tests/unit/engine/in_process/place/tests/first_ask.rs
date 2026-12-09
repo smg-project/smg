@@ -168,16 +168,16 @@ fn places(decision: &Decision) -> Vec<u32> {
 /// gives up one none of whose targets it can send to.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     let made = Made::asked(engine.loaded(), request, &call);
     let mut whole = None;
-    let decided = decide(engine.loaded(), &made, &mut whole);
+    let decided = decide(engine.loaded(), &made, made.plain(), &mut whole);
     assert!(matches!(decided, Ok((None, _))), "a whole decision");
     let (outcome, later) = whole.expect("the decision");
     let named = places(&outcome.decision);
-    give_up(engine, outcome, later, Instant::now());
+    give_up(engine, &outcome, later, Instant::now());
     named
 }
 
@@ -218,7 +218,7 @@ async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
         .and_then(Decided::whole)
         .expect("a whole decision");
     assert_eq!(places(&handed.decision), four, "a host's maker");
-    give_up(engine, handed, later, Instant::now());
+    give_up(engine, &handed, later, Instant::now());
     let made = Made::new(engine, &request, &[]);
     let unleased = engine.loaded().decide_without_lease(&made, Instant::now());
     let (unleased, _) = unleased.expect("a decision");
@@ -279,6 +279,92 @@ async fn a_request_a_canary_decides_keeps_the_first_asks_four() {
     assert_eq!(named(host.engine, &request, 0), [0, 1, 2, 3]);
     let placed = host.engine.place(&request).expect("a placement");
     assert_eq!(host.place_of(&placed.worker), 0, "the holder");
+}
+
+/// The `cache_aware` preset whose binding asks the prompt's size, under a
+/// host that lends its token tree, and the tree. A binding of every other
+/// request stands behind the preset's, under a profile of a random pick.
+/// The preset's binding names `canary` where one is given: that profile
+/// decides every request the binding takes. The profile `next` is the
+/// `least_load` preset's and reads the load alone. The profiles stand by
+/// name: the preset's, `next`, the one behind.
+fn by_size(canary: Option<&str>) -> (InProcess, Arc<TokenTree>) {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let by_load = PolicySpec::preset("least_load").expect("a built-in preset");
+    let next = by_load.profiles.values().next().expect("its profile");
+    document.profiles.insert("next".into(), next.clone());
+    let mut document = serde_json::to_value(&document).expect("a document");
+    document["profiles"]["plain"] = serde_json::json!({ "pick": "random" });
+    let bindings = &mut document["bindings"];
+    bindings[0]["match"]["prompt_tokens"] = serde_json::json!({ "min": 100 });
+    if let Some(profile) = canary {
+        bindings[0]["canary"] = serde_json::json!({ "profile": profile, "percent": 100 });
+    }
+    let behind = serde_json::json!({ "match": { "model": "*" }, "profile": "plain" });
+    bindings.as_array_mut().expect("the bindings").push(behind);
+    let document: PolicySpec = serde_json::from_value(document).expect("a document");
+    lending(AppliedSpec::validate(&document).expect("the document validates"))
+}
+
+/// Beside a binding that asks a fact of the request the canary is asked
+/// where the decision finds the request's binding, behind the word of a
+/// caller that reads the first target alone. The decision takes that word
+/// back as the canary takes the request: the first ask keeps its four
+/// there too. This document holds one profile that reads who holds a
+/// prompt, and no other puts rows in front, so the canary here names its
+/// binding's own profile. Without the canary the same first ask is named
+/// the holder alone.
+#[tokio::test(start_paused = true)]
+async fn a_request_a_canary_decides_beside_a_request_match_keeps_the_first_asks_four() {
+    let tokens = prompt();
+    let four = [0_u32, 1, 2, 3];
+    for (canary, first) in [(None, &four[..1]), (Some("cache_aware"), &four[..])] {
+        let host = Reporting::over(by_size(canary), 8).await;
+        host.hold(&tokens);
+        let entry = Entry::of(&tokens);
+        let request = stating(&host.members, &entry, None);
+        assert_eq!(named(host.engine, &request, 0), first, "{canary:?}");
+    }
+}
+
+/// A held prompt the canary decides beside a binding that asks a fact of
+/// the request. The binding's own profile reads who holds a prompt and the
+/// canary's reads the load alone. A request of the binding is decided
+/// under the canary's profile, and the host's tree holds its prompt for
+/// the worker it went to. A request of the binding behind it is that
+/// binding's own profile's, and the tree keeps nothing of where it went.
+#[tokio::test(start_paused = true)]
+async fn a_held_prompt_a_canary_decides_beside_a_request_match_is_kept_for_its_worker() {
+    let (engine, tree) = by_size(Some("next"));
+    let host = Reporting::over((engine, Arc::clone(&tree)), 8).await;
+    let tokens = prompt();
+    // The canary's profile places it on the least loaded worker, and the
+    // tree holds it for that worker.
+    host.hold(&tokens);
+    let held = tree.get_tenant_token_counts();
+    assert!(held.contains_key("http://worker-0:8000"), "{held:?}");
+    let entry = Entry::of(&tokens);
+    let request = stating(&host.members, &entry, None);
+    assert_eq!(named(host.engine, &request, 0), [0, 1, 2, 3], "by load");
+    let under = |request: &PlaceRequest<'_>| {
+        let made = Made::new(host.engine, request, &[]);
+        let handed = host.engine.decide_at(&made, Instant::now);
+        let whole = handed.ok().and_then(Decided::whole);
+        let (handed, later) = whole.expect("a whole decision");
+        let under = handed.decision.trace().made_under();
+        give_up(host.engine, &handed, later, Instant::now());
+        under
+    };
+    assert_eq!(under(&request), Some(1), "the canary's profile");
+    // A prompt of one page is under the first binding's size.
+    let page: Vec<u32> = (2_000..2_016).collect();
+    let short = Entry::of(&page);
+    let short = stating(&host.members, &short, None);
+    assert_eq!(under(&short), Some(2), "the binding behind");
+    let placed = host.engine.place(&short).expect("a placement");
+    let kept = tree.get_tenant_token_counts();
+    assert_eq!(kept, held, "worker {}", host.place_of(&placed.worker));
 }
 
 /// What one call of a held prompt took: its decisions, the worker each

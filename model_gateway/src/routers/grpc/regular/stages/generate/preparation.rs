@@ -12,7 +12,9 @@ use crate::routers::{
     error,
     grpc::{
         context::{PreparationOutput, RequestContext},
-        regular::stages::token_ids::{reject_unknown_token_id, reported_embedding_rows},
+        regular::stages::token_ids::{
+            reject_unknown_token_id, reported_embedding_rows, validate_stop_token_ids,
+        },
         utils::{self, PromptError},
     },
 };
@@ -62,6 +64,15 @@ impl GeneratePreparationStage {
 
         // Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer = utils::resolve_tokenizer(ctx, FUNCTION).map_err(|e| *e)?;
+        validate_stop_token_ids(
+            request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.stop_token_ids.as_deref()),
+            tokenizer.as_ref(),
+            || reported_embedding_rows(&ctx.components.worker_registry, &ctx.input.model_id),
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         let (original_text, token_ids) = match self
             .resolve_generate_input(
@@ -165,10 +176,13 @@ impl GeneratePreparationStage {
         tokenizer: &Arc<dyn Tokenizer>,
         text: &str,
     ) -> Result<(String, Vec<u32>), String> {
+        // The original this returns is the one copy made of the text: an
+        // encode that goes to the blocking pool is lent it.
+        let mut original = text.to_string();
         // Don't add special tokens - raw text generation uses text as-is
-        let encoding = utils::encode_blocking(tokenizer.clone(), text, false)
+        let encoding = utils::encode_blocking(tokenizer.clone(), &mut original, false)
             .await
             .map_err(|e| format!("Tokenization failed: {e}"))?;
-        Ok((text.to_string(), encoding.into_token_ids()))
+        Ok((original, encoding.into_token_ids()))
     }
 }

@@ -109,6 +109,16 @@ mod grpc_plugin;
 mod net;
 #[path = "../common/pair.rs"]
 mod pair;
+#[expect(
+    dead_code,
+    reason = "this binary takes the folder of a case's lease file; the other helpers are the replicas cases'"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the replicas cases' helpers run inside a case; a failure there is the case's failure"
+)]
+#[path = "../common/replicas.rs"]
+mod replicas;
 #[cfg(feature = "wasm")]
 #[expect(
     dead_code,
@@ -231,17 +241,17 @@ const HELD: u32 = 3;
 /// An ask for the fleet's model named `id`. It brings the budget of a
 /// client's own patience: an ask that states none has none left.
 fn ask(id: &[u8]) -> DecideRequest {
-    DecideRequest {
-        request_id: id.to_vec(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            budget_micros: 5_000_000,
-            ..RequestFacts::default()
-        }),
-        constraints: None,
-        again: false,
-        ..Default::default()
-    }
+    let mut decide_request = DecideRequest::default();
+    decide_request.request_id = id.to_vec();
+    decide_request.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.budget_micros = 5_000_000;
+        request_facts
+    });
+    decide_request.constraints = None;
+    decide_request.again = false;
+    decide_request
 }
 
 /// The asks an assertion makes where one draw could hide what it reads.
@@ -284,8 +294,10 @@ async fn monitored(
 /// `ask` under the routing key `key`.
 fn keyed(mut ask: DecideRequest, key: u64) -> DecideRequest {
     if let Some(facts) = &mut ask.facts {
-        facts.session_key = Some(Identity {
-            form: Some(Form::Hash(key)),
+        facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Hash(key));
+            identity
         });
     }
     ask
@@ -390,10 +402,11 @@ async fn answered(harness: &mut Harness, ask: DecideRequest) -> Result<Answer, c
 /// waits until the store's file holds `left` leases of the gateway.
 async fn given_up(harness: &mut Harness, leases: &[u64], left: usize) -> Result<(), String> {
     for &lease in leases {
-        let released = Released {
-            what: Some(released::What::LeaseId(lease)),
-            reason: released::Reason::ClientGone.into(),
-            ..Released::default()
+        let released = {
+            let mut built = Released::default();
+            built.what = Some(released::What::LeaseId(lease));
+            built.reason = released::Reason::ClientGone.into();
+            built
         };
         let reported = match harness.client().released(released).await {
             // A leader that took its renew deadline whole ended its

@@ -15,7 +15,7 @@ use std::{
 use axum::{routing::get, Json, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{encode, EncodingKey, Header};
-use rsa::{traits::PublicKeyParts, RsaPrivateKey};
+use rsa::{traits::PublicKeyParts, Generate, PrivateKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, ControlPlaneAuthState, JwtConfig, Role};
@@ -31,18 +31,16 @@ struct TestKeyPair {
 }
 
 impl TestKeyPair {
+    /// Generate a new RSA key pair for test token signing and JWKS serving.
     #[expect(clippy::expect_used)]
     fn generate() -> Self {
-        // Generate a new 2048-bit RSA key pair for testing
-        use rsa::{pkcs8::EncodePrivateKey, rand_core::OsRng};
+        use rsa::pkcs8::EncodePrivateKey;
 
-        let mut rng = OsRng;
-        let private_key =
-            RsaPrivateKey::new(&mut rng, 2048).expect("Failed to generate RSA key pair");
+        let private_key = PrivateKey::generate();
 
         // Get the public key components
-        let n_bytes = private_key.n().to_bytes_be();
-        let e_bytes = private_key.e().to_bytes_be();
+        let n_bytes = private_key.n_bytes();
+        let e_bytes = private_key.e_bytes();
 
         // Encode to base64url (no padding) for JWKS
         let n_base64url = URL_SAFE_NO_PAD.encode(&n_bytes);

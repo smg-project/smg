@@ -15,6 +15,7 @@ use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
     document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, Phase},
+    service::worker_follower::{self, UnderControllerCell},
 };
 use smg_worker::{
     identity::{
@@ -23,6 +24,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 /// Policy Registry for managing model-to-policy mappings
@@ -44,15 +46,23 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
+    middleware::scheduler::{settings_from_config, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        place_request::Callers,
         snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
 };
+
+/// What a gateway under a controller asks its controller through: the one
+/// link the gateway holds, and the holder of the worker objects the
+/// controller's list lays, which names each followed worker's record. It
+/// is the crate's record, which the link's keeper hands in a cell.
+pub(crate) type UnderController = worker_follower::UnderController<ModelWorkerSnapshot>;
 
 /// A side of a pair deployment: the place of one of the registry's side
 /// policies ([`PolicyRegistry::set_side_policy`]).
@@ -355,11 +365,19 @@ pub struct PolicyRegistry {
     /// every request.
     engine: Arc<OnceLock<&'static InProcess>>,
 
+    /// The gateway's side of its controller, where the gateway is under one
+    /// (`grand_central_address`): the cell the link's keeper hands, set
+    /// once at start ([`Self::set_controller`]), where the gateway's one
+    /// link is dialed. The keeper empties it once, where the gateway
+    /// leaves its controller. A request's ask of the controller goes
+    /// through it. Never set, it costs a request the read of one word.
+    controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+
     /// The trees Grand Central is lent, in their cell: filled where a
     /// document put in force first reads sent prefixes, at the start
     /// ([`Self::lend_trees`]) or behind a worker's label
     /// ([`LentTrees::under`]). A worker the registry lost is taken out of
-    /// them by their own task ([`LentTrees::follow_removals`]).
+    /// them by a task their owner starts ([`LentTrees`]).
     lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
 
     /// Shared sticky selector for the routing-key override. `Some` when the
@@ -398,6 +416,11 @@ pub struct PolicyRegistry {
     routing_key_headers: Arc<Vec<HeaderName>>,
     /// How strictly PD placement pairs prefill and decode descriptors.
     pd_pairing_mode: PdPairingMode,
+    /// Whether the gateway is under a controller's address. The pairing
+    /// word in force is then the engine's own word of its spec in force,
+    /// which each pushed document turns. A registry under no address reads
+    /// the field above alone ([`Self::pd_pairing_mode`]).
+    under_controller: bool,
     /// Grand Central decides under a document the gateway was supplied
     /// ([`Self::runs_supplied_document`]).
     supplied_document: bool,
@@ -408,6 +431,16 @@ pub struct PolicyRegistry {
     /// force ([`Labels`](super::labels::Labels)). A classic registry leaves
     /// it empty: it keeps a policy object for such a model.
     labels: Arc<super::labels::Labels>,
+    /// What a route states of a request's caller where Grand Central
+    /// decides ([`Callers`]): its two flags are stored with the engine's
+    /// spec ([`Self::read_spec_again`]). A classic registry never reads it.
+    callers: Arc<Callers>,
+    /// The room of the requests this gateway holds on a ticket under a
+    /// controller's address ([`Self::wait_place`]): fewer than its bound
+    /// on requests in flight (`RouterConfig::hold_room`). `None` where
+    /// nothing bounds them here: with that bound off, and with no
+    /// controller, where the spec's own check holds its caps under it.
+    hold_room: Option<Arc<Semaphore>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -545,7 +578,37 @@ impl PolicyRegistry {
         } else {
             Self::with_override(policy, routing_key_override)
         };
-        registry.supplied_document = decides && config.policy_spec.is_some();
+        // Under a controller the spec that runs is the one it pushes.
+        let under_controller = config.grand_central_address.is_some();
+        let supplied = config.policy_spec.is_some() || under_controller;
+        registry.supplied_document = decides && supplied;
+        // A request's priority band is read under its tenant's highest
+        // class, by the scheduler's settings: handed where the engine
+        // decides, with the scheduler on or off, and to no other registry.
+        // With the scheduler on, or under a spec that reads a band, the
+        // start read the settings ahead of this read, so a failure here is
+        // a file that changed in between. At any other start this is their
+        // first read. Either way no class is handed, every request is in
+        // band 0, and one line says so.
+        if decides {
+            match settings_from_config(config) {
+                Ok(settings) => {
+                    let classes = StaticTenantPolicyResolver::from_settings(&settings);
+                    registry.callers.set_classes(classes);
+                }
+                Err(error) => warn!(
+                    "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
+                ),
+            }
+        }
+        // The pairing word in force is that spec's too: the engine answers
+        // it there. A pair under no address reads the field it always
+        // read.
+        registry.under_controller = under_controller;
+        // Under a controller the gateway keeps its bound on requests in
+        // flight by its own count of the requests it holds on a ticket.
+        let room = |room| Arc::new(Semaphore::new(room));
+        registry.hold_room = config.hold_room().map(room);
         registry.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
 
@@ -590,6 +653,7 @@ impl PolicyRegistry {
             mesh_tree_sync: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
+            controller: Arc::new(OnceLock::new()),
             lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
             routing_key_override: routing_key_override.enabled,
@@ -598,9 +662,12 @@ impl PolicyRegistry {
             side_names: Arc::default(),
             routing_key_headers: Arc::new(routing_key_headers),
             pd_pairing_mode: PdPairingMode::default(),
+            under_controller: false,
             supplied_document: false,
             rings: Arc::new(KeptRings::default()),
             labels: Arc::default(),
+            callers: Arc::default(),
+            hold_room: None,
         }
     }
 
@@ -652,7 +719,9 @@ impl PolicyRegistry {
         self.rings.keep_warm(registry, runtime);
     }
 
-    /// Set how strictly PD placement pairs prefill and decode descriptors.
+    /// Set how strictly PD placement pairs prefill and decode descriptors:
+    /// the start's word. A registry under a controller reads it until its
+    /// engine stands, whose spec in force says the word from there on.
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.pd_pairing_mode = mode;
@@ -660,8 +729,28 @@ impl PolicyRegistry {
     }
 
     /// How strictly PD placement pairs prefill and decode descriptors.
+    ///
+    /// Under a controller it is the word of the spec in force, which the
+    /// gateway's engine answers by one load (`InProcess::pairing`): the
+    /// start's own spec until the first push, then each pushed document's.
+    /// The start's spec states the gateway's setting where its settings
+    /// plan a pair. A regular gateway of one router plans none, and its
+    /// spec says the plan's default there, whatever the setting
+    /// (`RouterConfig::pd_pairing_in_force`). A route reads the word here
+    /// at each request and derives the pair's classes under the word it
+    /// read: a membership keeps the classes of each mode apart, so none
+    /// derived under the word before is read under the next. Under no
+    /// address it is the start's word, read off its field as before: that
+    /// test comes first, and no engine is asked. A registry under an
+    /// address whose engine is not made yet answers that field too.
     pub fn pd_pairing_mode(&self) -> PdPairingMode {
-        self.pd_pairing_mode
+        if !self.under_controller {
+            return self.pd_pairing_mode;
+        }
+        match self.engine() {
+            Some(engine) => RouterConfig::pd_pairing_of(engine.pairing()),
+            None => self.pd_pairing_mode,
+        }
     }
 
     /// Derive the session key from a request id: trailing `_r<n>` retry and
@@ -958,8 +1047,9 @@ impl PolicyRegistry {
     /// text questions ([`TextNeeds::of_spec`]): the stored answer is
     /// written here, and a request reads it as before. What a pair's two
     /// decisions read is stored here too, of the engine that is taken
-    /// ([`TextNeeds::of_pairs`]). Both are stored again behind each spec a
-    /// worker's `policy` label puts in force ([`Self::read_spec_again`]).
+    /// ([`TextNeeds::of_pairs`]), and what its spec's bindings ask of a
+    /// request's caller. Each is stored again behind each later spec
+    /// ([`Self::read_spec_again`]).
     pub(crate) fn set_engine(&self, engine: &'static InProcess) {
         if self.engine.set(engine).is_err() {
             warn!("Grand Central is already set: the second one is not taken");
@@ -969,15 +1059,141 @@ impl PolicyRegistry {
         }
     }
 
-    /// Stores again the two answers the registry keeps of the spec in force
-    /// on `engine`, behind the start and behind each later spec: what a
-    /// pair's two decisions read, and the text questions' answer. Nothing
-    /// else of the spec is kept here: every other read asks the engine at
-    /// its call.
+    /// Stores again the three answers the registry keeps of the spec in
+    /// force on `engine`, behind the start and behind each later spec: what
+    /// a pair's two decisions read, what its bindings ask of a request's
+    /// caller with whether it limits tokens ([`Callers::read_spec`]), and
+    /// the text questions' answer.
+    /// Nothing else of the spec is kept here: every other read asks the
+    /// engine at its call, the pairing word and whether the spec keeps a
+    /// sample among them (`InProcess::pairing`, `InProcess::keeps_sample`).
     fn read_spec_again(&self, engine: &InProcess) {
-        let pairs = TextNeeds::of_pairs(engine.spec().engine());
+        let spec = engine.spec();
+        let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
+        self.callers.read_spec(&spec);
         self.refresh_text_needs();
+    }
+
+    /// What a route states of a request's caller where Grand Central
+    /// decides: the caller's tenant and its priority band, each where the
+    /// spec in force reads it ([`Callers::states`]).
+    #[inline]
+    pub(crate) fn callers(&self) -> &Callers {
+        &self.callers
+    }
+
+    /// A place among the requests this gateway holds on a ticket, for one
+    /// that starts its first wait: its hold keeps it to the request's
+    /// placement or end, and frees it there. `Ok(None)` where nothing
+    /// bounds them here. `Err` where one more would reach the gateway's
+    /// bound on requests in flight: that request does not wait.
+    pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        let room = self.hold_room.clone();
+        room.map(Semaphore::try_acquire_owned).transpose()
+    }
+
+    /// The gateway's side of its controller, where the start set one and
+    /// the gateway has not left it: the gateway is under a controller's
+    /// address. `None` for every other gateway, which reads one word for
+    /// it. The caller keeps the answer for as long as it asks through it:
+    /// the keeper's cell lets go of its own at the gateway's leave
+    /// ([`crate::server::leave_the_controller`]). A request behind that
+    /// asks no controller: the gateway's own engine decides it.
+    #[inline]
+    pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
+        self.controller.get()?.get()
+    }
+
+    /// Hands the registry the cell of the gateway's side of its controller,
+    /// once, where the start dials the gateway's one link: a second one is
+    /// not taken.
+    pub(crate) fn set_controller(&self, cell: UnderControllerCell<ModelWorkerSnapshot>) {
+        if self.controller.set(cell).is_err() {
+            warn!("A controller's link is already set: the second one is not taken");
+        }
+    }
+
+    /// Puts in force a spec this gateway's controller pushed: `spec`, the
+    /// checked form of `document`, on `engine`, the gateway's own, with the
+    /// three steps a spec a worker's label builds takes
+    /// ([`trees_under`](super::labels::trees_under) states them). For a
+    /// label's spec the label host's hooks take them
+    /// ([`Host`](super::labels::Host)). A gateway under a controller is
+    /// handed no maker of specs, so no hook runs there, and they are taken
+    /// here, over `workers`' lists.
+    ///
+    /// A refused apply is answered as the engine answers it. The trees go
+    /// back under the document they followed, and the spec before stands.
+    /// The engine refuses a number that is not above its standing one,
+    /// which takes a second applier beside this call. Under a controller's
+    /// address the reader of the pushes is the engine's one applier: no
+    /// worker's label builds a spec there ([`Self::label_engine`]).
+    ///
+    /// A pushed spec is not made from this gateway's settings, so two
+    /// things a label's spec cannot do are met behind its apply. It can
+    /// write a model's `index` entry anew: the stores of trees it names no
+    /// more are let go with their timers, and a store that stays is
+    /// emptied of a model that left it ([`LentTrees::retire`]). And it can
+    /// state another block size: the lent trees' page moves with the
+    /// document they follow, and the stores of the page before are let go
+    /// the same way, so a model's next tree has the pushed page and holds
+    /// no prompt. The retirement is the call's last step, behind the
+    /// three: a request reads the registry's stored answers while it runs.
+    ///
+    /// Two words a start reads once follow the document that took force.
+    /// Its pairing word is the engine's to answer, and turns at the apply
+    /// ([`Self::pd_pairing_mode`], over `InProcess::pairing`). The shed
+    /// word `workers`' routes read is the document's own answer
+    /// (`PolicySpec::shed_word`), written here behind the apply. Each is
+    /// the document's alone: a document with no pair plan, and a binding
+    /// with no `overload` block, say the document's defaults, never this
+    /// gateway's own settings again. A refused apply turns neither. A
+    /// request decided between the apply and the write can read this
+    /// document beside the shed word of the one before.
+    ///
+    /// A document whose bindings differ on the shed word says no one word
+    /// to the routes, which read one for the process: they steer, and one
+    /// warning line says so, once a push. Under steer no request is
+    /// refused against its binding's word: the engine sheds by each
+    /// binding's own, and a binding that sheds loses the routes' re-check
+    /// of the chosen worker alone.
+    ///
+    /// A gateway under a controller calls it, and a gateway alone for each
+    /// edit of the spec file it watches that the start's own check takes
+    /// (`AppContextBuilder::with_spec_watch`). That check refuses a
+    /// document whose bindings differ on the shed word, so no route steers
+    /// there, and beside a supplied spec no label applies one: the watch is
+    /// that engine's one applier.
+    pub(crate) fn put_pushed(
+        &self,
+        engine: &InProcess,
+        workers: &WorkerRegistry,
+        document: PolicySpec,
+        spec: AppliedSpec,
+    ) -> Result<(), smg_grand_central::store::StaleGeneration> {
+        // Read here: the lent trees take the document.
+        let shed = RouterConfig::shed_word_of(&document);
+        let trees = &self.lent_trees;
+        let followed = super::labels::trees_under(trees, workers, document, &spec);
+        if let Err(stale) = engine.apply(spec) {
+            super::labels::trees_back(trees, followed);
+            return Err(stale);
+        }
+        workers.publish_again();
+        self.read_spec_again(engine);
+        let shed = shed.unwrap_or_else(|differs| {
+            warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
+            false
+        });
+        workers.set_overload_shed(shed);
+        // The retirement comes last. It can wait for a store's timer and
+        // it walks each tree it empties, and a request reads the answers
+        // stored above meanwhile.
+        if let Some(owner) = trees.get() {
+            owner.retire();
+        }
+        Ok(())
     }
 
     /// Hands the registry the maker of every later spec of this process,
@@ -1023,7 +1239,9 @@ impl PolicyRegistry {
     /// traced request's decision record reads none of them. False for a
     /// registry made of settings alone, as a classic one is, and beside a
     /// document's path whose document was not loaded: that configuration
-    /// runs the settings' document.
+    /// runs the settings' document. True under a controller's address,
+    /// from the start: the spec that runs there is the one the controller
+    /// pushes, and until its first push no row names a policy.
     pub(crate) fn runs_supplied_document(&self) -> bool {
         self.supplied_document
     }
