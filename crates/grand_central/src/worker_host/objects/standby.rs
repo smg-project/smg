@@ -249,8 +249,14 @@ impl<G: Generation> Objects<G> {
     /// ([`OldLife::HandsOn`]): the count goes on, and the registry removes
     /// nothing. The status is of that state: where the snapshot tells
     /// another, the registry tells that change behind its replacement. A
-    /// told next life is laid so too ([`Self::follow_at`]). A restore ends
-    /// the standing object first: it lays another history's rows whole.
+    /// told next life is laid so too ([`Self::follow_at`]). A row that
+    /// the pass lays and that reads pending as built is admitted anew in
+    /// the replacement itself ([`OldLife::HandsOnAnew`]), under another
+    /// id or under its own: its probes are counted anew, and it reads
+    /// pending there. A row that stands as its object states it is not
+    /// laid: its status follows by the pass of the cut's statuses, and
+    /// its counts stand. A restore ends the standing object first: it
+    /// lays another history's rows whole.
     #[cfg_attr(
         not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")

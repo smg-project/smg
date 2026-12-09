@@ -2015,7 +2015,7 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
   Its registry replaces the object and removes nothing, so every model keeps its workers through the snapshot of a controller started anew.
 
 - The object laid so takes the standing one's running state: a request in flight at the address still counts on its worker.
-  Its status is of that state: where the snapshot tells another, the registry tells the change behind the replacement.
+  Its status is of that state: where the snapshot tells another that is not `Pending`, the registry tells the change behind the replacement.
 
 - A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
 
@@ -2026,6 +2026,9 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - A next life that starts pending reads pending in the replacement that the registry tells, with its probes counted anew, and no status is told ahead of it.
   Another worker's next life starts so, and one behind a drain.
+
+- A watcher's snapshot starts every row that it lays and tells `Pending` so too, under another id or under its own.
+  A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

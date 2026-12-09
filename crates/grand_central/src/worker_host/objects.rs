@@ -188,7 +188,9 @@ enum OldLife {
     /// [`Self::HandsOn`], and the registry admits the row's object anew in
     /// that same write: its probes are counted anew and it reads pending,
     /// unless a drain marks it. A next life that starts pending is laid so
-    /// ([`Objects::put`]). A snapshot's lay is not.
+    /// ([`Objects::put`]), at a write and at an event. So is every row
+    /// that a watcher's snapshot lays and that reads pending as built,
+    /// under another id or under its own ([`Objects::lay`]).
     HandsOnAnew,
 }
 
@@ -1652,8 +1654,16 @@ impl<G: Generation> Objects<G> {
 
     /// Lay `row`'s object: one built from the row. `old` is the put's
     /// word on an object another row holds under the URL.
+    ///
+    /// A watcher's snapshot hands on at every row it lays
+    /// ([`OldLife::HandsOn`]). So each such row that reads pending as built
+    /// is admitted anew ([`Self::put`]): another worker's next life, and
+    /// a row laid again under its own id, whose revision or facts moved.
+    /// A cut trusts no held id ([`Self::reconcile`]). A told change in
+    /// place keeps its counts, and a restore's lay ends the standing
+    /// object first.
     fn lay(&self, row: &WorkerRow, old: OldLife) {
-        self.put_beside(row, self.build(row), RowRemainder::of(row), old);
+        self.put(row, self.build(row), old);
     }
 
     /// State the entry of the object that stands for `row` again, from the

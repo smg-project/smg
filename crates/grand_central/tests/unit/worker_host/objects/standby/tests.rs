@@ -1340,10 +1340,11 @@ fn a_snapshot_of_new_ids_over_a_draining_object_lays_the_status_its_row_tells() 
 /// writes the status the snapshot tells through the registry. So a
 /// subscriber is told one replacement, and one status behind it where the
 /// snapshot tells another: from the status that stood to the told one. A
-/// drain the snapshot tells too stands as it is. One it does not tell is
-/// cleared with no event, so the status told behind it starts at
-/// `Pending`. While the standing object was ended first a subscriber was
-/// told a removal and a registration, and no status.
+/// row the snapshot tells pending is no such row: it is admitted anew in
+/// the replacement itself, as a told next life that starts pending is, so
+/// its object reads pending there and no status follows. A drain the
+/// snapshot tells too stands as it is. One it does not tell is cleared
+/// with no event, so the status told behind it starts at `Pending`.
 #[test]
 fn a_snapshot_of_new_ids_tells_a_status_behind_the_replacement_where_it_tells_another() {
     use WorkerStatus::{Draining, Pending, Ready};
@@ -1354,11 +1355,7 @@ fn a_snapshot_of_new_ids_tells_a_status_behind_the_replacement_where_it_tells_an
     // The status that stands, the one the snapshot tells with its
     // object's reading of it, and the events.
     let cases = [
-        (
-            Ready,
-            (Pending, pending),
-            vec![replaced, status(ready, pending)],
-        ),
+        (Ready, (Pending, pending), vec![replaced]),
         (Ready, (Ready, ready), vec![replaced]),
         (Draining, (Draining, ObjectStatus::Draining), vec![replaced]),
         (
@@ -1401,6 +1398,50 @@ fn a_snapshot_of_new_ids_tells_a_status_behind_the_replacement_where_it_tells_an
         assert_eq!(order, wanted, "{stands:?} stands, {tells:?} is told");
         let laid = registry.get_by_url(A).expect("an object");
         assert_eq!(laid.status(), reads, "the status told");
+    }
+}
+
+/// A row that a watcher's snapshot lays and tells pending has its probes
+/// counted anew, under another id and under its own. The lay hands the
+/// standing object's running state on, with what its probes counted, and
+/// the admission anew sets those counts to nothing in the same write. A
+/// cut trusts no held id: a row under one, at another revision, may be
+/// another life.
+#[test]
+fn a_snapshot_that_lays_a_row_pending_counts_its_probes_anew() {
+    // Whether the snapshot tells the row under its own id, at a later
+    // revision, or under another, as a leader that numbers it anew does.
+    for own in [false, true] {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = WorkerStatus::Ready;
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        // What the standing object's probes counted: a failure and a
+        // pending probe.
+        let standing = registry.get_by_url(A).expect("an object");
+        let counted = standing.runtime_state().expect("its running state");
+        counted.consecutive_failures_increment();
+        counted.total_pending_probes_increment();
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            if own {
+                row.revision += 1;
+            } else {
+                row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            }
+            row.status = WorkerStatus::Pending;
+        }
+        assert!(objects.watch_from(store, cut));
+        let laid = registry.get_by_url(A).expect("an object");
+        assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
+        let state = laid.runtime_state().expect("its running state");
+        let counts = (state.consecutive_failures(), state.total_pending_probes());
+        assert_eq!(counts, (0, 0), "counted anew, under its own id: {own}");
     }
 }
 
