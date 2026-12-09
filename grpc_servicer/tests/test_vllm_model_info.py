@@ -67,6 +67,13 @@ def test_thinking_budget_requires_support_in_the_selected_sampler(
     config.reasoning_config.enabled = False
     assert not model_info.supports_thinking_token_budget(config)
 
+    config.reasoning_config = SimpleNamespace(
+        enabled=True, reasoning_start_token_ids=[], reasoning_end_token_ids=[]
+    )
+    assert model_info.supports_thinking_token_budget(config)
+    config.reasoning_config = None
+    assert not model_info.supports_thinking_token_budget(config)
+
 
 def test_constrained_decoding_start_follows_the_reasoning_parser():
     # No structured-outputs section (an older vLLM): neither fact is known,
