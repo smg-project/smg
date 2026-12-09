@@ -704,7 +704,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   The spec names a target source in `view.routing_key` (`KeySourceSpec::target`).
   Its header holds the number of the one worker the request goes to.
   The number holds a request only where the profile that decides it is the plain hash ring: a single request's own profile, and each side's of a pair.
-  A binding's canary has two sentences of its own on the spec's page, under a target entry.
+  A binding's canary has sentences of its own on the spec's page, under a target entry.
   The `consistent_hashing` preset names `x-smg-target-worker`, the header classic reads.
   The gateway writes that source for the whole spec when `consistent_hashing` reads a request's key.
 
@@ -869,7 +869,7 @@ A controller's served decision holds an encode request's frame by the same count
 
 One limit is a supplied policy spec's own.
 The spec's target source holds a single request or a side of a pair only where its profile is the plain hash ring.
-A binding's canary has two sentences of its own on the spec's page, under a target entry.
+A binding's canary has sentences of its own on the spec's page, under a target entry.
 
 An encode request is placed over its three lists as a pair is over its two, and its call's decisions spend one budget as a pair's do.
 Where it carries items its call makes three decisions at most.

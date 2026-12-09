@@ -2087,7 +2087,7 @@ bindings:
 - Where the canary's profile alone scores so, the number holds the requests the canary takes, by its `tenants` or its `header`.
 
 - A limit: by `percent`, such a canary holds every single request of its binding to the number, also those its own profile decides.
-  A share is drawn inside the decision, so the number cannot be told ahead.
+  A share is drawn inside the decision, so nothing ahead of it tells whether the canary takes a request.
 
 - For this count a worker can take the request where it is ready and under no veto.
   It also meets the hard demands its role is held to, and passes its host's rule for the route.
