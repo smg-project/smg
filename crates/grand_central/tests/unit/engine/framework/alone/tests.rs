@@ -747,10 +747,12 @@ fn no_other_place_is_decided_with_no_request_made() {
 
     let scorer = InTheWay::Scorer("least-load");
     let counted = PolicySpec::power_of_two(PowerOfTwoMetric::Requests);
+    // `session-affinity` does not say what it reads: it scores a row by the
+    // request's session.
     let mut second = preset("power_of_two");
     two_draws_of(&mut second)
         .score
-        .push("least-requests".into());
+        .push("session-affinity".into());
     let mut unfiltered = preset("power_of_two");
     two_draws_of(&mut unfiltered).filter.remove(1);
     let mut canaried = preset("power_of_two");
@@ -871,7 +873,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
             own.pick = "round-robin".into();
         }),
         ("a second scorer", |own| {
-            own.score.push("least-requests".into());
+            own.score.push("session-affinity".into());
         }),
         ("a health test left out", |own| {
             own.filter.remove(1);
