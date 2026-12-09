@@ -94,7 +94,8 @@ profiles:                          # required; 1 to 65535 profiles
       - healthy                    # a filter by its name
       - has-capacity:              # the one filter that asks whether a worker is overloaded
           limits: []               # its own limits, each written as a load limit is, with no reopen_at_percent;
-                                   # [] = the admission's, or the two built in
+                                   # [] = the admission's; the two built in stand where it writes no limit on a load;
+                                   # a session's request reads the two built in and the admission's caps on candidate.in_flight
           refuse_when_all_overloaded: false   # where every worker is overloaded: true = refuse; false = send anyway
           refusal:                 # how that refusal is answered
             status: 503            # the answer's status
@@ -157,8 +158,8 @@ admissions:                        # at most 16
               multiplier: 1        # what one unit of the metric counts; not 0, and above 0 on a metric that moves
                                    # at a send: a sent. name, or candidate.in_flight
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
-          reopen_at_percent: 90    # a worker that reached the limit is overloaded until its load falls to this percent of it;
-                                   # at 100 it has capacity again as soon as its load is under the limit
+          reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
+                                   # at 100, the default, it has capacity again as soon as its load is under the limit
           headroom_percent: 0      # the percent of the limit kept free; 0 to under 100
       decode:
         - limit: 800
@@ -212,7 +213,7 @@ plans:
 # 11. bindings: who (which requests) and what (things defined above, by their names)
 # ====================================================================================================
 bindings:                          # read in order, and the first match wins; default []; not empty where the spec has several profiles
-                                   # the bindings of the plans pd-pair and epd come first: the spec check refuses the other order
+                                   # the bindings of the plans pd-pair and epd come first: the spec check says so, and refuses nothing
   - match:                         # who: which requests the binding takes; default { model: "*" }
       model: "*"                   # an exact id, prefix*, *suffix or *
       tenant:                      # the tenant the request resolved to
@@ -470,14 +471,14 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | An admission's load limits name at least one `sent.` name | They name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Its multiplier is above 0, as a `sent.` name's is. |
 | `load_limits[].capacity_per_worker` | `limit` | Renamed. It also takes `load.max_running`, the worker's own running window. |
 | `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
-| `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `90` by default | A percent in the place of a share. |
+| `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
 | `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
 | `scheduler.queues`, 1 to 4 | `scheduler.queues`, 1 to 8 | More queues. |
 | `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
 | `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. |
-| `tenants` | `tenants` | A tenant that a binding or a canary names is listed there. |
+| `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
 | No key | `tenants.<id>.priority` | New: a tenant's own priority, for a request whose header states none. |
 | `tenants.<id>.max_priority`, unset: no cap | `tenants.<id>.max_priority`, unset: that of `"*"`, then the table's `default` | A request may lower its priority freely. It is raised only as far as its tenant's `max_priority`. |
 | `bindings[].match.phase` | Removed | A single request passes over a binding of `pd-pair` or `epd`. A spec writes those bindings first. |
