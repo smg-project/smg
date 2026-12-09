@@ -3,8 +3,8 @@
 //! request takes decides the pair's first decision and names its kept
 //! record. A decode decided again on the placement finds the binding of
 //! the request it is handed, and reads the key from the view or that
-//! binding's sessions rule. Where that call reads another key than the first call
-//! read, the request's count follows the key.
+//! binding's sessions rule. Where that call reads another key than the
+//! first call read, the request's count follows the key.
 
 use smg_worker::identity::basic::WorkerLoadGuard;
 

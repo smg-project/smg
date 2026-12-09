@@ -490,7 +490,8 @@ fn an_epd_request_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
             }
         }
     }
-    // An encode request also takes the key alone or a shadow alone under a model match.
+    // An encode request also takes the key alone or a shadow alone under a
+    // match by the model.
     let mut keyed = document(&rest(profiles, ""));
     keyed.view.routing_key = Some(serde_json::from_str(KEY).expect("a routing key"));
     let shadowed = document(&rest(profiles, SHADOW));

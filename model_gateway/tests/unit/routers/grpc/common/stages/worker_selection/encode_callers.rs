@@ -669,8 +669,9 @@ async fn placed_four(
 
 /// The stage reads the key from the sessions rule of the binding that
 /// takes the encode request. A tenant's four requests carry one value
-/// under `x-talk` and four under `x-chat`. The key is the first header's, so the rule's pins hold them to the pair
-/// their first one took. Another caller's four requests are keyed by
+/// under `x-talk` and four under `x-chat`. The key is the first header's,
+/// so the rule's pins hold them to the pair their first one took. Another
+/// caller's four requests are keyed by
 /// `x-chat` so, whatever they carry under `x-talk`. Four requests that
 /// carry four values under their own binding's header are four keys: their
 /// prefills and their decodes come in turn. The key places no item: the

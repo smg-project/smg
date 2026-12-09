@@ -640,8 +640,8 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 /// The four bodies of one token that the limit passes take the rotation's
 /// turns, and each placement keeps the engine's side of its request. A
 /// whole decision names the id the view reads, so the route's guard counts
-/// each request under that id. Under no admission the same bodies go by one pick,
-/// which names no routing value.
+/// each request under that id and not under the route's own key. Under no
+/// admission the same bodies go by one pick, which names no routing value.
 ///
 /// A fifth body is over what is left, and is refused with a hint. The
 /// limit counts each request it passed once, and the refusal once.

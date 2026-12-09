@@ -308,7 +308,10 @@ fn estimate_field(at: usize) -> String {
 /// A match by the estimate is refused by the field's own path where no
 /// estimate is taken: over a catalog that does not say so, the stock one
 /// among them. Over one that says so a binding of any plan takes the
-/// field. Its bounds are held as a prompt size's are.
+/// field: a pair's and an encode request's, as a single's does. A field so
+/// refused makes its document no matching one: the refusal read is the
+/// field's own, ahead of what an earlier binding states that this build
+/// lacks beside a match alone. Its bounds are held as a prompt size's are.
 #[test]
 fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
@@ -337,6 +340,24 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     for plan in [pair, epd] {
         assert_eq!(lacks_in(&document(&sided(plan)), &estimating()), None);
     }
+    // A field that is refused is no match of its document. So an earlier
+    // binding's shadow that this build lacks beside a match is not asked,
+    // and the refusal read is the field's own. Beside the field where it
+    // is taken, that shadow is asked as beside any match.
+    let shadowed = r#"{"match":{"model":"other"},"profile":"second","shadow":"held"}"#;
+    let mut behind = document(&format!("{shadowed},{estimated}"));
+    behind.profiles.insert("held".to_owned(), aware());
+    assert_eq!(
+        lacks_in(&behind, &stock),
+        Some((estimate_field(1), "the uncached-tokens matcher"))
+    );
+    assert_eq!(
+        lacks_in(&behind, &estimating()),
+        Some((
+            "bindings[0].shadow".to_owned(),
+            "a shadow that reads who holds a prompt in a document that matches by a fact of the request"
+        ))
+    );
     // Bounds that cross are refused as a prompt size's are, over either
     // catalog: the field's own check stands ahead of the build's word.
     let crossed = |field: &str| {
@@ -839,9 +860,10 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
-/// profile that reads a hash ring has its own cases ([`rings`]). A canary
-/// is taken beside such a match. A pair's canary must name its profiles
-/// by side.
+/// profile that reads a hash ring has its own cases ([`rings`]). Each of the
+/// four request fields is such a match, a tenant and a band under a host
+/// that states them. A canary is taken beside such a match. A pair's
+/// canary must name its profiles by side.
 /// A pair's that names its sides is taken beside such a match over a
 /// catalog that says a later decode's word, and refused by the canary's
 /// own word over any other. A sessions rule is taken
@@ -979,6 +1001,26 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     );
     assert!(ruled(sessions).validate().is_ok());
     assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
+    // By whichever of the four fields the document matches: here the same
+    // rule behind a tenant, a band and a header, over a catalog that
+    // states a tenant and a band and does not say that its host keys a
+    // request by the request's own binding.
+    for matcher in [
+        r#""tenant":"acme""#,
+        r#""priority":{"max":-1}"#,
+        r#""header":{"name":"x-session-id"}"#,
+    ] {
+        let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
+        assert_eq!(
+            ruled(&asking).validate_in(&stating(), &[]).err(),
+            Some(SpecError::NotAlikeInBuild {
+                path: "bindings[1].sessions".to_owned(),
+                what: "a sessions key chosen by a fact of the request",
+                other: 0,
+            }),
+            "{matcher}"
+        );
+    }
 }
 
 /// The document of `bindings` with each of `profiles` beside its three: a

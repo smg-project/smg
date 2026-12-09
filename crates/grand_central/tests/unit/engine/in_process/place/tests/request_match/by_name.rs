@@ -192,10 +192,11 @@ fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
 /// A request that names its profile and its worker takes no estimate. The
 /// binding that its whole prompt finds says whether its name counts, and
 /// the view supplies its number. Here the binding of cold prompts lets a
-/// request name its profile, and a worker's events store the prompt whole. With no number
-/// the request is estimated at nothing: it is the locked binding's,
-/// whatever it names. With a number it is decided by the profile it names,
-/// under the first binding, on the worker its number counts.
+/// request name its profile, and a worker's events store the prompt whole.
+/// With no number the request is estimated at nothing: it is the locked
+/// binding's, whatever it names. With a number it is decided by the
+/// profile it names, under the first binding, on the worker its number
+/// counts.
 #[test]
 fn a_named_request_that_names_its_worker_is_matched_by_its_whole_prompt() {
     let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);

@@ -1177,7 +1177,8 @@ It reads the frame's block hashes in its own index of cache events, over its own
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
   Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.
-  It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
+
+- It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
   Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
@@ -2239,7 +2240,8 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 
 - A target entry is refused there beside a binding whose `max` leaves requests that no later binding takes.
   A whole prompt over that `max` finds no binding, and the estimate could still give the request to that one.
-  Such a request could carry a number that nobody reads.
+
+- Such a request could carry a number that nobody reads.
   The refusal names the entry's path, `view.routing_key.sources[M].target`.
 
 - The block reaches a binding under `pd-pair` or `epd` there too.

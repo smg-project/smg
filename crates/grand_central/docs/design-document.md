@@ -155,8 +155,7 @@ A `pd-pair` binding or an `epd` binding of such a document can say `override: al
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
 Beside a pair's canary `override: allowed` stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
-Only that binding reads the id, after its other sources.
-Its name joins `ISSUED_SESSION` to the return header with a colon, as in `:session:x-session-id`.
+The id is one more source of that binding's key alone, read behind the spec's own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
 A host that issues ids lends each request a value (`engine::IssuedSession`, in `PlaceRequest::issued_session`).
 The engine asks it under that name alone, and it answers an id derived of the host's own id of the request.
@@ -259,9 +258,7 @@ Each of those decisions hands its sides' shadows the place of the binding it ran
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
 Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
-Every host takes `view.routing_key` beside such a match under any plan.
-Each decision of a pair reads the sources of its request's binding, including during an encode request's pass.
-An item's own key picks its encoder.
+The spec's routing key stands there under a binding of either plan, under every host: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
@@ -570,8 +567,8 @@ Such a profile's stages keep what they hold, and a decision under way and a new 
 A profile that changed, and a new one, start empty, and read the count of sends that the profiles kept beside them read.
 
 A label writes no signal.
-It adds headers to `view.headers` where the list lacks them.
-Its keyed side must agree with the settings' other keyed sides on the key's sources.
+Into the view it writes only headers the view does not list yet, and the spec's routing key where its policy reads one.
+Its keyed side reads the one list of key sources that the settings' other keyed sides read, or the settings are refused.
 Where a label needs the key in the view, the manual policy's rules read their headers from that block too.
 A `manual` label adds its key's headers.
 A label whose policy the sticky override places adds the override's headers to `view.headers`, even beside a main policy of `consistent_hashing`.

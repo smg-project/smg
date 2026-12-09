@@ -673,11 +673,11 @@ fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_pro
 
 /// A request that its ring's walk places ahead is such a request too, where
 /// its ring profile reads no holder beside a profile of its model that
-/// reads them. The view names the routing key for both profiles.
-/// The walk's answer is returned as it stands, as the whole pass's pick is
-/// for the same request lent no ring: the tree that its host lends holds nothing of the
-/// prompt behind either send, and the model's other profile is named no
-/// holder of it.
+/// reads them. The view names the routing key for both profiles. The
+/// walk's answer is returned as it stands, as the whole pass's pick is
+/// for the same request lent no ring: the tree that its host lends holds
+/// nothing of the prompt behind either send, and the model's other
+/// profile is named no holder of it.
 #[test]
 fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     let reader = stock("cache_aware");
@@ -686,7 +686,8 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     document.profiles.extend(reader.profiles);
     let bound = serde_json::from_value(json!({ "min": PROMPT }));
     document.bindings[0].matcher.prompt_tokens = Some(bound.expect("a well-formed bound"));
-    // Keep only the sources of the ring's key.
+    // The ring's key less its target source: a spec that names one asks a
+    // request's number first, ahead of the walk this case is about.
     let key = document.view.routing_key.as_mut();
     key.expect("the preset's key")
         .sources

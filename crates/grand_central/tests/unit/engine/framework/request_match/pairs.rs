@@ -1568,11 +1568,18 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
     }
 }
 
-/// Nine stock presets stand on either side of a pair beside a match.
-/// The two rings may pair with themselves or a profile that reads no ring.
-/// Each side reads the same list of places, so the two ring forms cannot
-/// pair with each other. A side that reads who holds a prompt is refused.
-/// The manual preset's sessions rule stands when both bindings name it.
+/// The stock presets a pair's side takes beside a match on the request, by
+/// name: nine of the ten, on either side. The pair is
+/// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
+/// long prompts, then for every other request. A preset whose ring places
+/// by the routing key or by a prompt's heads stands on a side there: the
+/// view names the pair's routing key, which every catalog takes beside a
+/// match. Two sides that read the ring read it by one rule, so a ring by
+/// the key beside a ring by the heads is refused by the later side's
+/// path, the prefill's. The preset that reads who holds a prompt is
+/// refused by the side that names it. The `manual` preset's profile
+/// stands, and so does its sessions rule: the binding stated twice names
+/// one key.
 #[test]
 fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     const RING: &str = "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request";

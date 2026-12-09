@@ -176,7 +176,8 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
 /// First the hash ring picks the prefills, and the prefill's side reads the
 /// number. Then a rotation picks them and no side reads it: the pair names
 /// no worker, so a number past every worker sheds nothing. It takes no
-/// estimate all the same: the binding that decides it is the one its whole prompt finds.
+/// estimate all the same: the binding that decides it is the one its
+/// whole prompt finds.
 #[test]
 fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
     let key =

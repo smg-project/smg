@@ -1510,7 +1510,7 @@ fn key_sources(
             return Err(unsupported(
                 "routing_key_override.headers",
                 spelled(&config.routing_key_override.headers),
-                "under the override the routing key header is read as sent behind these headers, and a binding strips every source or none",
+                "under the override the routing key header is read as sent behind these headers, and a spec strips every source or none",
             ));
         }
         sources.push(header(MANUAL_SESSION_HEADER, false));

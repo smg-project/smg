@@ -1052,14 +1052,15 @@ The call takes no principal.
 - So a client owes one thing: the key it states is read by the sources of the binding that takes the request.
   `InProcess::place_asked` does that.
 
-- A client that reads by the model states a key where the bindings read the same sources.
-  Where their sessions rules give them different sources, it states none for a model whose first binding matches on such a fact.
+- A client that reads the sources by the model states the key a model's bindings read alike.
+  Where they read two keys it states none for a model whose first binding matches on such a fact.
   The controller pins no request of that model, and says no word of it.
 
 - The controller pushes such a spec too.
-  Every catalog takes `view.routing_key` beside a match on a request fact.
-  Without `keying_by_binding`, bindings that can take the same request must read the same key sources.
-  If their rules give them different sources, the host warns at `bindings[N].sessions` on the later binding and keeps its running spec.
+  Every host takes its `view.routing_key`, whatever its catalog says.
+
+- A host whose catalog does not say `keying_by_binding` takes a push of one key.
+  It refuses a push of two keys, which `sessions` rules alone name, by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host still asks the controller.
   Its frames state the key its kept spec reads, or none where that spec names no key source.

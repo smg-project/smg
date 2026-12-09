@@ -27,7 +27,8 @@ const BOOKED: Unplaced = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused
 /// A pair document of two bindings under the hash ring's decode. A prompt
 /// of eight token ids or more pairs under the first, whose prefill profile
 /// is the preset `long`, and every other request under the second, whose
-/// prefill profile is the preset `short`. Both read the ring's target source from the view.
+/// prefill profile is the preset `short`. Both read the ring's target
+/// source from the view.
 fn sized(long: &str, short: &str) -> PolicySpec {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(long, ring).expect("presets");
@@ -257,9 +258,9 @@ impl Scorer for Weighs {
 /// A prefill over its thresholds opens the pair of a decode named alone
 /// where the prefill profile of the request's binding weighs load itself.
 /// Here a long prompt's prefill profile holds a host's scorer that says so,
-/// beside the ring's decode. A short prompt's prefill profile holds none. Every prefill is over its
-/// thresholds. A long prompt's number is read, and counts the partners of
-/// the prefill its profile picks.
+/// beside the ring's decode. A short prompt's prefill profile holds none.
+/// Every prefill is over its thresholds. A long prompt's number is read,
+/// and counts the partners of the prefill its profile picks.
 #[test]
 fn a_prefill_over_its_thresholds_opens_the_pair_by_the_requests_binding() {
     let mut document = sized("round_robin", "round_robin");

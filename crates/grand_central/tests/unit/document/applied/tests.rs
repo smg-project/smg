@@ -384,9 +384,10 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
 
 /// A later spec whose view differs in its header list alone keeps its
 /// profiles, however the list changed: it grew, it shrank, or it
-/// changed inside. A change to any field compared by
-/// `ViewSpec::same_for_stages` builds every profile anew, beside the
-/// same header list and beside another.
+/// changed inside. So does one whose view differs in its routing key
+/// alone: a host reads both for a request, and no stage is built from
+/// either. Each other field of the view, changed alone, builds every
+/// profile anew, beside the same header list and beside another.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
@@ -414,7 +415,24 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         next.keep_from(&standing);
         assert_eq!(kept(&next, &standing), ([true; 3], true), "lists {at}");
     }
-    // Each field compared for stage reuse, changed alone.
+    // The routing key alone: named, changed and left out again.
+    let keyed = |sources: &str| {
+        let mut spec = listing(&["x-a"]);
+        let block = format!(r#"{{"sources":[{sources}]}}"#);
+        spec.view.routing_key = Some(serde_json::from_str(&block).expect("a routing key"));
+        spec
+    };
+    let plain = listing(&["x-a"]);
+    let by_header = keyed(r#"{"header":"x-a"}"#);
+    let by_id = keyed(r#"{"header":"x-a"},{"rid":true}"#);
+    let keys = [(&plain, &by_header), (&by_header, &by_id), (&by_id, &plain)];
+    for (at, (stood, later)) in keys.into_iter().enumerate() {
+        let standing = applied(stood);
+        let mut next = applied(later);
+        next.keep_from(&standing);
+        assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
+    }
+    // Each other field of the view, changed alone.
     type Edit = fn(&mut ViewSpec);
     let fields: [Edit; 7] = [
         |view| view.block_size = Some(32),
