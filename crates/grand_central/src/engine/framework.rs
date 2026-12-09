@@ -2031,6 +2031,43 @@ impl Buffers {
         self.whole = WholeRows::LEFT;
     }
 
+    /// Drops the draw left with these buffers ([`DrawLeft`]), where one
+    /// stands ([`Scratch::forget_draw`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn forget_draw(&mut self) {
+        self.left = None;
+    }
+
+    /// Drops the draw left with these buffers unless the thread's last
+    /// borrow left it: the word that [`Self::leave`] says in the place of
+    /// the word of whole rows then still stands ([`Scratch::keep_left`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keep_left(&mut self) {
+        if !self.whole.is_left() {
+            self.left = None;
+        }
+    }
+
+    /// The draw that the last ask of a host left in these buffers
+    /// ([`DrawLeft`]), for this ask to take up: `None` where none stands,
+    /// which is every decision but the ask behind an answer to ask again.
+    /// Whatever stands is taken out of the buffers here, so no later
+    /// decision finds it. One read and one write of the buffers on that
+    /// road, and the rest out of line.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn draw_left(
+        &mut self,
+        profile: &Arc<Profile>,
+        facts: &RequestFacts<'_>,
+        fixed: &[Candidate],
+    ) -> Option<DrawLeft> {
+        let left = self.left.take()?;
+        taken_up(left, profile, facts, fixed)
+    }
+
     /// The word a front said of the rows it wrote whole, where it was said
     /// of `candidates` ([`WholeRows::of`]).
     #[inline(always)]
@@ -2725,7 +2762,7 @@ impl Scratch {
     /// draw of an earlier request.
     #[cfg(feature = "in-process")]
     pub(crate) fn forget_draw(&mut self) {
-        self.single.left = None;
+        self.single.forget_draw();
     }
 
     /// Drops the draw left with this scratch ([`DrawLeft`]) unless the
@@ -2737,9 +2774,7 @@ impl Scratch {
     /// answer, so that ask takes up a draw only as it was left.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_left(&mut self) {
-        if !self.single.whole.is_left() {
-            self.single.left = None;
-        }
+        self.single.keep_left();
     }
 
     /// States what a front wrote of the rows it hands this scratch's
@@ -5588,24 +5623,7 @@ fn again_behind_draw(
     (!stands).then(|| Decision::again_under(index))
 }
 
-/// The draw that the last ask of a host left in `buf` ([`DrawLeft`]), for
-/// this ask to take up: `None` where none stands, which is every decision
-/// but the ask behind an answer to ask again. Whatever stands is taken out
-/// of the buffers here, so no later decision finds it. One read and one
-/// write of the buffers on that road, and the rest out of line.
-#[cfg(feature = "in-process")]
-#[inline(always)]
-fn draw_left(
-    buf: &mut Buffers,
-    profile: &Arc<Profile>,
-    facts: &RequestFacts<'_>,
-    fixed: &[Candidate],
-) -> Option<DrawLeft> {
-    let left = buf.left.take()?;
-    taken_up(left, profile, facts, fixed)
-}
-
-/// [`draw_left`] where a draw stood: it is handed on to the ask that
+/// [`Buffers::draw_left`] where a draw stood: it is handed on to the ask that
 /// follows its answer ([`AffinityRows::asked_again`]), where it is this
 /// request's own under `profile` over the list of `fixed` ([`DrawOf`]). Any
 /// other draw is dropped: its host never asked again.
@@ -6341,7 +6359,7 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// the seed's stream stand as the draw left them. So no value is drawn
 /// twice and no picker draws once more, and the decision is the one a host
 /// that asked its test first is given by one ask. Any other ask drops a
-/// draw that it finds ([`draw_left`]).
+/// draw that it finds ([`Buffers::draw_left`]).
 ///
 /// The draw stands only until the next borrow of the thread's buffers
 /// ([`Buffers::leave`]). A decision made on the thread between the two
@@ -6382,7 +6400,7 @@ fn run_drawn_written<const AGAIN: bool>(
     // opened ahead of the reserve, a draw paid 2 instructions more for
     // each row named, counted with Callgrind.
     let left = if AGAIN {
-        draw_left(buf, profile, facts, fixed)
+        buf.draw_left(profile, facts, fixed)
     } else {
         None
     };
