@@ -240,3 +240,151 @@ fn stale_pool_tls_policy_invalidates_rl_control_client() {
         .expect_err("rotated pool TLS policy must invalidate RL control client");
     assert_eq!(err, STALE_POOL_TLS_POLICY);
 }
+
+#[tokio::test]
+async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission() {
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        http::{HeaderValue, Method},
+        routing::post,
+        Router,
+    };
+    use bytes::Bytes;
+    use smg_rl::{fanout::run_fanout, proxy::ProxyRequest, RlConfig, RlState};
+    use smg_worker::{
+        connection::{
+            backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+    };
+    use tokio::net::TcpListener;
+
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_a = InferencePoolKey::new("ml", "pool-a").unwrap();
+    let pool_b = InferencePoolKey::new("ml", "pool-b").unwrap();
+    tls_registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([pool_a.clone(), pool_b.clone()]),
+    );
+
+    // Server A rotates pool_b to TLS while handling target 1's request.
+    let reg_for_a = Arc::clone(&tls_registry);
+    let pool_b_for_a = pool_b.clone();
+    let pool_a_for_a = pool_a.clone();
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = Router::new().route(
+        "/pause_generation",
+        post(move || {
+            let reg = Arc::clone(&reg_for_a);
+            let pool_a = pool_a_for_a.clone();
+            let pool_b = pool_b_for_a.clone();
+            async move {
+                // Switch pool_b to TLS while target 2 is waiting for the single
+                // fanout concurrency slot.
+                let tls_b = Arc::new(BackendTlsPolicyConfig {
+                    ca_certificates: vec![b"ca-b".to_vec()],
+                    sni_hostname: Some("pool-b.ml.svc".to_string()),
+                    ..BackendTlsPolicyConfig::default()
+                });
+                reg.replace_snapshot(HashMap::from([(pool_b, tls_b)]), HashSet::from([pool_a]));
+                "ok"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server for RL fan-out admission guard check"
+    )]
+    let srv_a = tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+
+    // Server B must receive ZERO requests once pool_b switches to TLS.
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_srv = Arc::clone(&hits_b);
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let app_b = Router::new().route(
+        "/pause_generation",
+        post(move || {
+            let counter = Arc::clone(&hits_b_srv);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "should-not-be-reached"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server verifying zero requests reach stale RL fan-out target"
+    )]
+    let srv_b = tokio::spawn(async move {
+        let _ = axum::serve(listener_b, app_b).await;
+    });
+
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr_a}"))
+            .api_key("secret-a")
+            .http_client(Arc::new(http_client()))
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&tls_registry),
+                pool_a,
+            ))
+            .build(),
+    );
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr_b}"))
+            .api_key("secret-b")
+            .http_client(Arc::new(http_client()))
+            .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(tls_registry, pool_b))
+            .build(),
+    );
+    let view = Arc::new(view_over(vec![worker_a, worker_b]));
+    // Capture both workers into the fan-out target list BEFORE either runs,
+    // ensuring target A runs first under fanout_concurrency = 1.
+    let mut targets = view.list();
+    targets.sort_by_key(|w| w.url != format!("http://{addr_a}"));
+    assert_eq!(targets.len(), 2);
+    assert!(targets[0].control_client.is_ok());
+    assert!(targets[1].control_client.is_ok());
+
+    let state = RlState::new(
+        view,
+        RlConfig {
+            enabled: true,
+            fanout_concurrency: 1,
+            control_timeout_secs: 5,
+        },
+    );
+    let req = ProxyRequest {
+        method: Method::POST,
+        path: "pause_generation".to_string(),
+        query: None,
+        body: Bytes::from_static(b"{}"),
+        content_type: Some(HeaderValue::from_static("application/json")),
+        forward: vec![],
+    };
+
+    let report = run_fanout(&state, targets, &req).await;
+    srv_a.abort();
+    srv_b.abort();
+
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0].message.contains(STALE_POOL_TLS_POLICY),
+        "queued target B must fail with STALE_POOL_TLS_POLICY, got {:?}",
+        report.failed[0]
+    );
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        0,
+        "zero plaintext requests (or bearer keys) may reach target B after pool switches to TLS"
+    );
+}

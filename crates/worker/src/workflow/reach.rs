@@ -9,9 +9,16 @@ use reqwest::{
     Client,
 };
 
-use super::runtimes::{listed, GRPC_RUNTIMES};
+use super::{
+    host::POOL_TLS_SUPERSEDED,
+    runtimes::{listed, GRPC_RUNTIMES},
+};
 use crate::{
-    connection::engine::{EngineConnector, HealthAnswer},
+    connection::{
+        backend_tls::PoolTlsPolicyGuard,
+        engine::{EngineConnector, HealthAnswer},
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     identity::{
         basic::RuntimeType,
         endpoint::{strip_protocol, strip_scheme, Endpoint},
@@ -284,11 +291,26 @@ pub async fn try_grpc_reachable(
     url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    try_grpc_reachable_guarded(connector, url, timeout_secs, None).await
+}
+
+pub(super) async fn try_grpc_reachable_guarded(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<(), String> {
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 
     let reachability = Box::pin(async {
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
         grpc_transport_reachable(connector, &grpc_url, timeout_secs).await?;
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
 
         let checks = FuturesUnordered::new();
         for (index, runtime) in GRPC_RUNTIMES.iter().copied().enumerate() {

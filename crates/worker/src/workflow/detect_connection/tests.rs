@@ -611,7 +611,10 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
             InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
         },
         labels::DISCOVERY_PROVIDER_LABEL,
-        workflow::host::testing::ProbingHost,
+        workflow::{
+            detect_runtime::DetectRuntimeStep, discover_dp::DiscoverDpInfoStep,
+            discover_metadata::DiscoverMetadataStep, host::testing::ProbingHost,
+        },
     };
 
     let is_retryable = |error: &WorkflowError| {
@@ -671,7 +674,41 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "plaintext-refused-under-TLS error must be non-retryable: {plain_err:?}"
     );
 
-    // 3. Transient probe failures remain retryable.
+    // 3. Queued plaintext grpc:// InferencePool registration is also refused
+    //    with a non-retryable error when the pool is not explicitly plaintext.
+    let mut grpc_spec = WorkerSpec::new("grpc://127.0.0.1:9");
+    grpc_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    grpc_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut grpc_ctx = local_context(Arc::clone(&host), grpc_spec);
+    let grpc_err = DetectConnectionModeStep
+        .execute(&mut grpc_ctx)
+        .await
+        .expect_err(
+            "plaintext gRPC InferencePool probe must fail closed when pool is not plaintext",
+        );
+    assert!(
+        !is_retryable(&grpc_err),
+        "gRPC plaintext-refused error must be non-retryable: {grpc_err:?}"
+    );
+
+    // 4. Down-pipeline steps (DetectRuntimeStep, DiscoverMetadataStep,
+    //    DiscoverDpInfoStep) also treat superseded guard errors as non-retryable.
+    assert!(!<DetectRuntimeStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DetectRuntimeStep, &err));
+    assert!(!<DiscoverMetadataStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverMetadataStep, &err));
+    assert!(!<DiscoverDpInfoStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverDpInfoStep, &err));
+
+    // 5. Transient probe failures remain retryable.
     let transient = WorkflowError::StepFailed {
         step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
         message: "HTTP health check failed: connection refused".to_string(),

@@ -626,6 +626,17 @@ impl LazyHttpClient {
         }
     }
 
+    /// Defer HTTP client construction while carrying a live
+    /// [`PoolTlsPolicyGuard`] (for example on a gRPC `InferencePool` worker
+    /// whose policy freshness still gates engine connections).
+    pub fn deferred_with_policy_guard(guard: PoolTlsPolicyGuard) -> Self {
+        Self {
+            cell: OnceLock::new(),
+            fallback: OnceLock::new(),
+            policy_guard: Some(guard),
+        }
+    }
+
     /// Live `InferencePool` TLS policy guard attached to this slot, if any.
     pub fn policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
         self.policy_guard.as_ref()

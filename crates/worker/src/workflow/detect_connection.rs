@@ -13,8 +13,11 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{is_https_url, registration_client, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
-    reach::{http_reachable_with, try_grpc_reachable},
+    host::{
+        check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
+        require_host, WorkflowHost,
+    },
+    reach::{http_reachable_with, try_grpc_reachable_guarded},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
@@ -171,7 +174,24 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         Err(err) => Err(err),
                     }
                 }
-                ConnectionMode::Grpc => try_grpc_reachable(connector.as_ref(), &url, timeout).await,
+                ConnectionMode::Grpc => {
+                    match check_plaintext_inference_pool(host.as_ref(), &context.data.config) {
+                        Ok(guard) => {
+                            let res = try_grpc_reachable_guarded(
+                                connector.as_ref(),
+                                &url,
+                                timeout,
+                                guard.as_ref(),
+                            )
+                            .await;
+                            if res.is_ok() {
+                                context.data.pool_tls_policy_guard = guard;
+                            }
+                            res
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
                 // The host binds the ZMQ sockets and the engine dials in, so there is
                 // no endpoint to probe before binding; an explicit ipc:// URL is
                 // taken as reachable.
@@ -189,10 +209,22 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             debug!("{shown} explicitly configured as {connection_mode}");
             connection_mode
         } else {
-            let (http_result, grpc_result) = tokio::join!(
-                probe_http(host.as_ref(), &context.data, timeout),
-                try_grpc_reachable(connector.as_ref(), &url, timeout)
-            );
+            let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);
+            let (http_result, grpc_result) =
+                tokio::join!(probe_http(host.as_ref(), &context.data, timeout), async {
+                    match &grpc_guard {
+                        Ok(guard) => {
+                            try_grpc_reachable_guarded(
+                                connector.as_ref(),
+                                &url,
+                                timeout,
+                                guard.as_ref(),
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err.clone()),
+                    }
+                });
 
             match (http_result, grpc_result) {
                 (Ok(probe), _) => {
@@ -202,6 +234,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                 }
                 (_, Ok(())) => {
                     debug!("{shown} detected as gRPC");
+                    if let Ok(guard) = grpc_guard {
+                        context.data.pool_tls_policy_guard = guard;
+                    }
                     ConnectionMode::Grpc
                 }
                 (Err(http_err), Err(grpc_err)) => {
@@ -227,10 +262,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     }
 
     fn is_retryable(&self, error: &WorkflowError) -> bool {
-        !matches!(
-            error,
-            WorkflowError::StepFailed { message, .. } if message.contains(POOL_TLS_SUPERSEDED)
-        )
+        !is_pool_tls_superseded(error)
     }
 }
 

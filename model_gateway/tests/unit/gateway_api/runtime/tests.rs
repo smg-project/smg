@@ -559,7 +559,7 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
     let registry = Arc::new(PoolBackendTlsRegistry::new());
     // Synchronously capture PoolBackendTlsRegistry at the exact moment
     // pool_targets is published (inside send_modify), so reversing
-    // `pool_backend_tls.replace_with_blocked` and `pool_targets_tx` fails
+    // `pool_backend_tls.replace_snapshot` and `pool_targets_tx` fails
     // deterministically even on a single-threaded Tokio runtime.
     let observed = Arc::new(parking_lot::Mutex::new(Vec::<(
         PoolTransport,
@@ -880,6 +880,43 @@ async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_swi
     assert!(
         invalid_err.to_string().contains(STALE_POOL_TLS_POLICY),
         "unexpected error: {invalid_err}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_tls);
+
+    // 4. Removing the last HTTPRoute omits the pool from `inference_pools`
+    //    while `backend_tls` still holds its policy. Plaintext must stay
+    //    blocked fail-closed (never re-enabled by an absent registry entry).
+    let mut unreferenced = CompiledGatewayState {
+        gateways: vec![CompiledGateway {
+            key: gw.clone(),
+            backend_client_certificate: None,
+            backend_client_certificate_error: None,
+        }],
+        ..Default::default()
+    };
+    let ca_cert_2 = generate_cert("vllm.ml.svc", 100);
+    unreferenced.backend_tls.insert(
+        BackendTlsTargetKey::inference_pool("ml", "plain-to-tls", None),
+        Ok(Arc::new(CompiledBackendTls::new(
+            vec![ca_cert_2.cert_pem],
+            false,
+            "vllm.ml.svc".to_owned(),
+            vec![],
+            None,
+        ))),
+    );
+    publisher.publish(unreferenced);
+    timeout(Duration::from_secs(3), targets_rx.changed())
+        .await
+        .expect("timed out waiting for unreferenced-pool transition")
+        .unwrap();
+    let unref_err = worker
+        .check_health_async()
+        .await
+        .expect_err("removing last route must not re-enable plaintext probes");
+    assert!(
+        unref_err.to_string().contains(STALE_POOL_TLS_POLICY),
+        "unexpected error: {unref_err}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_tls);
 

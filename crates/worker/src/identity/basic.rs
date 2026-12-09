@@ -32,7 +32,7 @@ use crate::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
             PROFILE_HTTP_TIMEOUT,
         },
-        http_client::LazyHttpClient,
+        http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
@@ -2172,6 +2172,9 @@ impl Worker for BasicWorker {
     }
 
     fn engine_connection_if_initialized(&self) -> Option<Arc<dyn EngineConnection>> {
+        if !self.http_client.is_policy_current() {
+            return None;
+        }
         self.engine_connection.load_full().get().cloned()
     }
 
@@ -2232,6 +2235,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                if !self.http_client.is_policy_current() {
+                    return Err(WorkerError::ConnectionFailed {
+                        url: self.metadata.spec.url.clone(),
+                        reason: STALE_POOL_TLS_POLICY.to_string(),
+                    });
+                }
                 // OnceCell provides lock-free reads after initialization.
                 // get_or_try_init only acquires internal lock on first call.
                 // The initializer's future is boxed: this method's own future

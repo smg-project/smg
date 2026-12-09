@@ -10,7 +10,10 @@ use wfaas::{StepId, WorkflowData, WorkflowError, WorkflowResult};
 
 use super::{
     find_workers_to_remove::WorkerRemovalRequest,
-    host::{registration_client, require_host, WorkflowHost},
+    host::{
+        check_plaintext_inference_pool, registration_client, require_host, WorkflowHost,
+        POOL_TLS_SUPERSEDED,
+    },
     registration::WORKER_REGISTRATION_WORKFLOW,
     removal::WORKER_REMOVAL_WORKFLOW,
 };
@@ -257,6 +260,33 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         }
     }
 
+    /// Verify that any attached (or deserialized plaintext `InferencePool`)
+    /// [`PoolTlsPolicyGuard`] is still current in the host's
+    /// [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry),
+    /// failing closed with [`POOL_TLS_SUPERSEDED`] so the workflow terminates
+    /// immediately without retrying.
+    pub(crate) fn check_pool_tls_guard(
+        &self,
+        step_id: &str,
+    ) -> WorkflowResult<Option<PoolTlsPolicyGuard>> {
+        if let Some(guard) = &self.pool_tls_policy_guard {
+            if !guard.is_current() {
+                return Err(WorkflowError::StepFailed {
+                    step_id: StepId::new(step_id),
+                    message: format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"),
+                });
+            }
+            return Ok(Some(guard.clone()));
+        }
+        let host = require_host(self.host.as_ref())?;
+        check_plaintext_inference_pool(host.as_ref(), &self.config).map_err(|message| {
+            WorkflowError::StepFailed {
+                step_id: StepId::new(step_id),
+                message,
+            }
+        })
+    }
+
     /// The worker-directed HTTP client, optional SNI-origin dial base URL, and
     /// optional live `InferencePool` TLS policy guard for the resolved HTTP
     /// version, re-fetched from the host's cache when a deserialize dropped the
@@ -273,18 +303,11 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Option<PoolTlsPolicyGuard>,
     )> {
         if let Some(client) = &self.http_client_handle {
-            if let Some(guard) = &self.pool_tls_policy_guard {
-                if !guard.is_current() {
-                    return Err(WorkflowError::StepFailed {
-                        step_id: StepId::new(step_id),
-                        message: STALE_POOL_TLS_POLICY.to_owned(),
-                    });
-                }
-            }
+            let guard = self.check_pool_tls_guard(step_id)?;
             return Ok((
                 Arc::clone(client),
                 self.http_request_base_url.clone(),
-                self.pool_tls_policy_guard.clone(),
+                guard,
             ));
         }
         let host = require_host(self.host.as_ref())?;

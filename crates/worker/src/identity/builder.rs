@@ -526,7 +526,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let http_client = Arc::new(match (self.http_client, self.http_client_policy_guard) {
             (Some(client), Some(guard)) => LazyHttpClient::ready_with_policy_guard(client, guard),
             (Some(client), None) => LazyHttpClient::ready(client),
-            (None, _) => LazyHttpClient::deferred(),
+            (None, Some(guard)) => LazyHttpClient::deferred_with_policy_guard(guard),
+            (None, None) => LazyHttpClient::deferred(),
         });
 
         let resilience = self.resilience.unwrap_or_default();

@@ -5024,7 +5024,8 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         "https InferencePool workers must not be imported via mesh without local policy"
     );
 
-    // 2. Plaintext http:// InferencePool workers still import over mesh.
+    // 2. Plaintext http:// InferencePool workers also require process-local
+    //    transport guards and are skipped on mesh import.
     let mut http_pool = WorkerSpec::new("http://10.0.0.11:8000");
     http_pool.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -5039,7 +5040,10 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         true,
         serde_json::to_vec(&http_pool).unwrap(),
     ));
-    assert!(registry.get_by_url("http://10.0.0.11:8000").is_some());
+    assert!(
+        registry.get_by_url("http://10.0.0.11:8000").is_none(),
+        "plaintext InferencePool workers must stay host-local and be skipped on mesh import"
+    );
 
     // 3. Non-InferencePool https:// workers still import over mesh.
     let manual_https = WorkerSpec::new("https://10.0.0.12:8443");

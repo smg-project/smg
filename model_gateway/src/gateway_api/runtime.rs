@@ -54,7 +54,6 @@ use smg_service_discovery::{
 };
 use smg_worker::{
     connection::backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry},
-    identity::basic::ConnectionMode,
     inference_pool::InferencePoolKey,
 };
 use thiserror::Error;
@@ -534,18 +533,14 @@ pub fn plan_inference_pools(
     (targets, policies)
 }
 
-/// Pools whose planned transport forbids plaintext traffic even though no
-/// active HTTP TLS policy is installed in [`PoolBackendTlsRegistry`] (invalid
-/// or unsupported policies such as `sectionName`, broken CA/client certs, or
-/// gRPC+TLS).
-fn blocked_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<InferencePoolKey> {
+/// Pools whose planned transport explicitly permits plaintext HTTP or gRPC
+/// traffic. Every other pool (TLS-configured, `Invalid`, `gRPC+TLS`, or
+/// omitted after losing its last route) is left out of the plaintext set so
+/// [`PoolBackendTlsRegistry`] fails closed for plaintext guards.
+fn plaintext_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<InferencePoolKey> {
     targets
         .iter()
-        .filter(|target| {
-            matches!(target.transport(), PoolTransport::Invalid)
-                || (matches!(target.transport(), PoolTransport::Tls { .. })
-                    && target.connection_mode() == ConnectionMode::Grpc)
-        })
+        .filter(|target| matches!(target.transport(), PoolTransport::Plaintext))
         .map(|target| target.key().clone())
         .collect()
 }
@@ -794,12 +789,12 @@ impl GatewayApiRuntime {
 
         let (initial_targets, initial_pool_tls) =
             plan_inference_pools(&initial_state, options.target_gateway.as_ref());
-        let initial_blocked = blocked_pools_from_targets(&initial_targets);
+        let initial_plaintext = plaintext_pools_from_targets(&initial_targets);
         let pool_backend_tls = options.pool_backend_tls;
-        // Publish initial TLS policies and blocked-pool markers before creating
-        // the discovery target channel so any consumer sees the policy before
-        // registering workers.
-        pool_backend_tls.replace_with_blocked(initial_pool_tls, initial_blocked);
+        // Publish initial TLS policies and explicit plaintext allow-list before
+        // creating the discovery target channel so any consumer sees the exact
+        // transport state before registering workers.
+        pool_backend_tls.replace_snapshot(initial_pool_tls, initial_plaintext);
         #[cfg(test)]
         if let Some(observer) = &on_targets_published {
             observer(&initial_targets);
@@ -1217,14 +1212,14 @@ impl SnapshotReconciler {
             plan_listeners(&state, self.target_gateway.as_ref(), &self.reserved_ports);
         if !Arc::ptr_eq(&self.last_published_state, &state) {
             let (targets, pool_tls) = plan_inference_pools(&state, self.target_gateway.as_ref());
-            let blocked = blocked_pools_from_targets(&targets);
-            // Update process-local backend TLS policies and blocked-pool
-            // markers BEFORE publishing the updated discovery targets so
+            let plaintext_pools = plaintext_pools_from_targets(&targets);
+            // Update process-local backend TLS policies and explicit plaintext
+            // allow-list BEFORE publishing the updated discovery targets so
             // registration workflows always see the policy before probing
-            // `https://` endpoints and plaintext pool workers stop probing
-            // immediately.
+            // `https://` endpoints and stale plaintext workers stop probing
+            // immediately (including when a pool loses its last route).
             self.pool_backend_tls
-                .replace_with_blocked(pool_tls, blocked);
+                .replace_snapshot(pool_tls, plaintext_pools);
             self.scoped_publisher.publish(scoped_state);
             #[cfg(test)]
             let observer = self.on_targets_published.clone();

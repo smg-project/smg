@@ -9,7 +9,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost},
     reach::http_base_url,
     registration::DISCOVER_DP_STEP,
     runtimes::reports_dp,
@@ -240,6 +240,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
             // pins independently of its width report. Other servicers either
             // have no pin or advertise a width as their pin capability.
             Some(ConnectionMode::Grpc) => {
+                context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
                 let fallback = match (
                     context.data.detected_runtime_type.as_deref(),
                     config.dp_size,
@@ -326,8 +327,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         Ok(StepResult::Success)
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

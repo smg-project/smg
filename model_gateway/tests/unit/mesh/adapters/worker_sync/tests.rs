@@ -432,6 +432,23 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
     );
     let tls_pool_id = registry.register(tls_pool_worker).unwrap();
 
+    // Plaintext http:// InferencePool workers are also discovery-owned and
+    // must never be published (mesh state cannot carry the plaintext guard).
+    let mut http_pool_spec = WorkerSpec::new("http://10.0.0.22:8000");
+    http_pool_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let http_pool_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(http_pool_spec)
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let http_pool_id = registry.register(http_pool_worker).unwrap();
+
     // Ordering fence: a regular local HTTP worker IS published.
     let http_id = registry
         .register(local_worker("http://local:8080"))
@@ -445,6 +462,11 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
             .is_none(),
         "an https:// InferencePool worker must never be published to the mesh"
     );
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "a plaintext http:// InferencePool worker must never be published to the mesh"
+    );
 
     let mut published = HashMap::new();
     adapter.resync_local(&mut published);
@@ -453,7 +475,16 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
             .is_none(),
         "resync must not publish an https:// InferencePool worker"
     );
-    assert!(published.contains_key(&http_id) && !published.contains_key(&tls_pool_id));
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "resync must not publish a plaintext http:// InferencePool worker"
+    );
+    assert!(
+        published.contains_key(&http_id)
+            && !published.contains_key(&tls_pool_id)
+            && !published.contains_key(&http_pool_id)
+    );
 }
 
 #[tokio::test]

@@ -135,6 +135,16 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
+    // Re-read the worker from the live view at concurrency-slot admission so
+    // queued fan-out calls never send through a client whose pool TLS policy
+    // rotated, switched to TLS/blocked, or was removed while waiting in line.
+    let live = state.view.get(&worker.id).ok_or_else(|| {
+        no_control_endpoint(
+            worker,
+            "worker was removed from the registry before the control call started",
+        )
+    })?;
+    let worker = &live;
     // Control is independent of the data transport: what matters is that the
     // gateway knows an HTTP control endpoint and has a client to reach it, or,
     // without one, that the worker's engine connection carries the calls.

@@ -1,6 +1,9 @@
 //! The registration and removal data's cases.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use wfaas::WorkflowError;
 
@@ -462,7 +465,31 @@ fn registration_client_uses_pool_policy_and_fails_closed_when_missing_or_invalid
     pooled_http
         .labels
         .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+    // While the TLS policy is still installed for `pool_key`, plaintext
+    // registration must be refused fail-closed.
+    let rejected = registration_client(host.as_ref(), &pooled_http, false, None)
+        .expect_err("plaintext InferencePool registration must fail while TLS policy is active");
+    assert!(
+        rejected.contains("refusing plaintext registration"),
+        "{rejected}"
+    );
+
+    // Once the pool is explicitly recorded as plaintext, it uses the default
+    // client with a live plaintext guard that fails closed if the pool leaves
+    // the snapshot (e.g. last route removed).
+    host.pool_backend_tls()
+        .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
     let http_target = registration_client(host.as_ref(), &pooled_http, false, None).unwrap();
     assert!(Arc::ptr_eq(&http_target.client, &default_client));
     assert!(http_target.request_base_url.is_none());
+    let plain_guard = http_target
+        .policy_guard
+        .expect("plaintext pool worker must carry a live plaintext guard");
+    assert!(plain_guard.is_current());
+
+    host.pool_backend_tls().replace(HashMap::new());
+    assert!(
+        !plain_guard.is_current(),
+        "removing pool from snapshot must immediately invalidate plaintext guard"
+    );
 }
