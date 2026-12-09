@@ -136,6 +136,10 @@ pub struct AppliedSpec {
     /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
+    /// The paths of the queues whose `preemptible` has no effect
+    /// ([`AppliedSpec::unreached_preemptible`]).
+    #[cfg(feature = "in-process")]
+    unreached_preemptible: Box<[Box<str>]>,
     /// The number an engine in a host's own process holds the generation
     /// in force under ([`AppliedSpec::held_under`]): zero while none does.
     #[cfg(feature = "in-process")]
@@ -279,6 +283,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
+            unreached_preemptible: document.unreached_preemptible(),
+            #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
         }
@@ -399,6 +405,8 @@ impl AppliedSpec {
             names_key_source: false,
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
             names_target: false,
@@ -843,6 +851,17 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
+    }
+
+    /// The paths of the queues whose `preemptible` has no effect, decided
+    /// when the document was applied: each lets its requests be evicted
+    /// where no queue over it writes `can_preempt: true`, in an admission
+    /// that a binding names. Such a document loads, and the queue is built
+    /// as one that writes no such word. The engine says so where it takes
+    /// the document, a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
+        &self.unreached_preemptible
     }
 
     /// The number an engine in a host's own process holds this generation

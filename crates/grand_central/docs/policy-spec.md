@@ -502,7 +502,8 @@ Under `smallest-first` the smallest ticket of a band that fits goes first.
 Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
-A request of its bands that would wait then puts one placed request of a lower band out, before that request's first data frame.
+A request of its bands that would wait then puts one placed request of a lower queue out, as far as that queue's `preemptible` reaches.
+A queue's `preemptible` is `never`, `before_first_byte` or `always`: how far a put-out reaches into its own requests.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -564,7 +565,8 @@ admissions:                          # at most 16
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
-          can_preempt: false         # true only over another queue's band
+          can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
+          preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
 ```
 
 | Field | What it holds | Default |
@@ -617,7 +619,8 @@ A queue states what the scheduler keeps for a range of bands:
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
-| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
+| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
+| `preemptible` | How far a put-out reaches into the queue's own placed requests: `never`, `before_first_byte` or `always`. | `never` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -747,11 +750,30 @@ A queue states what the scheduler keeps for a range of bands:
   A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
-  A request that was put out is refused with a retry hint of one second.
   An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
+- A queue's `preemptible` says how far a put-out reaches into its own requests: `never` where it writes none.
+  Under `before_first_byte` a request is put out while its client has received nothing.
+
+- The word has no effect where no queue over the queue writes `can_preempt: true`.
+  Such a spec loads, and the engine warns of the word at its start, by the word's path.
+
+- Under `always` a request is put out at any time, where its host still waits for that word behind the first byte.
+  A request that is put out behind its first byte ends: its host ends the stream with an error.
+
+- A request that is put out before its first byte is put back: it waits again, first in its own queue.
+  No ticket of its band passes it, and it is not put out again.
+
+- The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
+  Its longest wait is the queue's `timeout_ms`, less what the request waited on a ticket before.
+
+- An SMG gateway puts no request back yet, and reads `always` as `before_first_byte`: a request put out is answered 503.
+  Under a controller a queue's `never` holds, its `always` reads as `before_first_byte`, and no request is put back.
+
 - An arrival puts one request out, and only where its ticket stands first in its order.
-  The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
+  It puts out a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
+
+- The room is not kept for the arrival: the end of the request put out hands the room to the first waiting ticket.
 
 - Under a load limit that reads a `load.` term that room can come late: the worker's last report can still state the request put out.
   The room then goes on behind that worker's next report.

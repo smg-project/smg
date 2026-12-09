@@ -1,11 +1,12 @@
-//! The cases of the two warnings a document gets at its start: for a hash
-//! ring that no request of its binding can key
+//! The cases of two of the warnings a document gets at its start: for a
+//! hash ring that no request of its binding can key
 //! ([`InForce::warn_of_keyless_rings`]), and for an estimate of a request's
 //! uncached tokens that its view reads at 256 block hashes or fewer
 //! ([`InForce::warn_of_estimate_depth`]). The engine says each where it
 //! takes the document, and a document that is checked and not taken says
 //! none. The rule of the second has its rows beside the load limit that
-//! reads the estimate.
+//! reads the estimate. The third warning, of a queue's `preemptible` that
+//! no queue over it acts on, has its case beside the hold's put-out.
 
 use std::{collections::BTreeMap, fmt};
 

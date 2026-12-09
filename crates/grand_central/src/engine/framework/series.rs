@@ -47,13 +47,13 @@ const TICKETS: Family = Family {
     kind: "counter",
     help: "Tickets by their end.",
 };
-/// Placed requests that an arrival put out ahead of their first byte, by
-/// `admission`, by their own `band` and by the band of that arrival,
-/// `by_band`: under a queue that says `can_preempt`.
+/// Placed requests that an arrival put out, ahead of their first byte or
+/// behind it, by `admission`, by their own `band` and by the band of that
+/// arrival, `by_band`: under a queue that says `can_preempt`.
 const PREEMPTED: Family = Family {
     name: "smg_policy_admission_preempted_total",
     kind: "counter",
-    help: "Placed requests put out ahead of their first byte.",
+    help: "Placed requests that an arrival put out.",
 };
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.

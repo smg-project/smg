@@ -10,7 +10,17 @@
 //! request is listed only by its host's word: a host that never takes the
 //! wait has no request put out. The word is the call itself, so a
 //! placement holds no byte of it, and a request that no admission holds
-//! runs none of this.
+//! runs none of this. Its own queue says how far a put-out reaches into
+//! its requests (`preemptible`): a request of a queue that says `never`,
+//! or says nothing, is listed nowhere.
+//!
+//! A request that an arrival puts out ahead of its first byte is put back:
+//! its host's wait ends with a ticket, the first of the request's own
+//! queue ([`InProcess::put_back`]). Its host stops the request at its
+//! worker, waits for the ticket's turn and places the request again. Its
+//! client hears nothing of it. A request that is put out behind its first
+//! byte, which a queue's `always` alone allows, ends: its host's wait ends
+//! with the refusal. A request that was put back is listed no more.
 //!
 //! The admission step sits deep inside the placing call, and hands
 //! nothing back beside its answer. So the calling thread keeps the word
@@ -51,7 +61,12 @@ use rustc_hash::FxHashMap;
 
 #[cfg(feature = "controller")]
 use super::Loaded;
-use super::{unplaced::Unplaced, InProcess};
+use super::{
+    request::Ticket,
+    tickets::{once_more, Back, PutBack, Rooms},
+    unplaced::Unplaced,
+    InProcess,
+};
 #[cfg(feature = "follower")]
 use crate::engine::framework::admission::put_out::Mark;
 #[cfg(feature = "controller")]
@@ -64,7 +79,10 @@ use crate::{
     engine::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::HeldDecision,
-        framework::admission::{put_out::Listed, LoadLimits, Part},
+        framework::admission::{
+            put_out::{Carried, Listed},
+            LoadLimits, Part,
+        },
     },
     tracking::{
         lease::{Said, Side},
@@ -83,26 +101,30 @@ thread_local! {
 
 /// A request that its admission passed, as the step leaves it for the
 /// entry: the load limits that list it, its part with the pools that part
-/// books, its band, and the seed of its placing call.
+/// books, its band, and what its listing keeps for a put-back, the seed of
+/// its placing call among it.
 struct Offer {
     room: Arc<LoadLimits>,
     part: Part,
     pools: u8,
     band: i32,
-    seed: u64,
+    carried: Carried,
 }
 
 /// Leaves a request of `band` that `load_limits` passed for the entry that
 /// the calling thread runs its placing call through: its part `part` stands
-/// booked on the pools `pools`, and `seed` is the seed of its placing call.
-/// Nothing is left where the thread runs no such call, where the load
-/// limits keep no list, or for a band that lies under no entry with the
-/// right. The step calls it where a first ask fits, and a ticket where its
+/// booked on the pools `pools`. `carried` is what its listing keeps for a
+/// put-back: the seed of its placing call, how long it waited on a ticket
+/// before this pass, and the count of held blocks that its first call
+/// stated. Nothing is left where the thread runs no such call, where the
+/// load limits keep no list, for a band that lies under no entry with the
+/// right, or for one whose own entry lets none of its requests be put out.
+/// The step calls it where a first ask fits, and a ticket where its
 /// request takes the turn up.
 ///
 /// A request that a stage places from inside the call leaves its own
 /// offer too. The entry tells them apart by the seed.
-pub(super) fn offer(load_limits: &LoadLimits, part: Part, pools: u8, band: i32, seed: u64) {
+pub(super) fn offer(load_limits: &LoadLimits, part: Part, pools: u8, band: i32, carried: Carried) {
     if !CONSENTS.get() {
         return;
     }
@@ -120,7 +142,7 @@ pub(super) fn offer(load_limits: &LoadLimits, part: Part, pools: u8, band: i32, 
         part,
         pools,
         band,
-        seed,
+        carried,
     };
     OFFERED.with_borrow_mut(|left| left.push(offer));
 }
@@ -153,7 +175,7 @@ impl Consent {
         let from = self.from;
         OFFERED.with_borrow_mut(|left| {
             let mut own = left.drain(from.min(left.len())..);
-            own.find(|offer| Some(offer.seed) == seed)
+            own.find(|offer| Some(offer.carried.seed) == seed)
         })
     }
 }
@@ -534,21 +556,48 @@ impl Loaded<'_, '_> {
 /// request being put out ([`Self::preempted`]). Until the first byte the
 /// engine reads the request as one that sent none.
 ///
+/// The request's own queue says how far a put-out reaches (`preemptible`).
+/// Under `before_first_byte` the request leaves the list at its first
+/// byte. Under `always` it stays listed behind that byte, for as long as
+/// its host keeps this value and its placement stands.
+///
 /// The request leaves the list where its placement ends, whatever its host
 /// does with this value: dropping the value takes it off the list too.
 /// Where the request was put out, the end of its placement hands its room
 /// to the tickets that wait, in that call. A host may let the value go
 /// ahead of that end or behind it.
 ///
+/// A request that was put out ahead of its first byte is put back: the
+/// wait ends with a ticket ([`Unplaced::Held`]), which stands first in the
+/// request's own queue. The ticket is the wait's until its host takes the
+/// ticket's turn ([`InProcess::turn`]). A value dropped while the ticket
+/// still waits and no host took its turn gives the ticket up, so a host
+/// that reads no ticket off the wait leaves none on file. So the order is
+/// the host's to keep: it takes the turn first, and lets this value go
+/// behind that call. A request whose ticket was given up asks as a new
+/// arrival where its host places it again.
+///
 /// A request that its controller's answer placed stands on no list of
 /// this engine: its controller lists the request's lease, and names that
 /// lease to its host's link where it puts the request out. The value is
 /// the same to its host. Dropping it hands nothing on here: the room is
-/// its controller's, which hands it on at the lease's end.
+/// its controller's, which hands it on at the lease's end. Such a request
+/// is put out ahead of its first byte alone, and is not put back: its
+/// wait ends with the refusal.
 #[must_use = "dropping the wait takes the request off the list of those an arrival may put out"]
 pub struct Preemptible {
     held: Held,
 }
+
+/// What a wait ends with where its request is put out and not put back:
+/// the refusal under [`ADMISSION_PREEMPTED`], with a retry hint of one
+/// second.
+const PREEMPTED: Unplaced = Unplaced::Shed {
+    reason: ShedReason::Saturated,
+    emptied_by: ADMISSION_PREEMPTED,
+    retry_after_secs: 1,
+    side: None,
+};
 
 /// What a wait stands on: who may put its request out.
 enum Held {
@@ -582,9 +631,13 @@ impl fmt::Debug for Preemptible {
 
 impl Preemptible {
     /// The first byte of the request's answer is about to go: `true` where
-    /// it may go. From then on no arrival puts the request out. `false`
-    /// where an arrival put the request out first: its host sends no byte,
-    /// and answers by what [`Self::preempted`] ends with.
+    /// it may go. `false` where an arrival put the request out first: its
+    /// host sends no byte, and goes on by what [`Self::preempted`] ends
+    /// with, which then ends at once.
+    ///
+    /// Behind a `true` no arrival puts the request out, but under a queue
+    /// that says `always`: there the request stays listed, and an arrival
+    /// may still put it out, to end ([`Self::preempted`]).
     ///
     /// One compare-and-swap against the engine's own decides, so exactly
     /// one of the two wins. A host that asks again reads the same answer,
@@ -603,14 +656,35 @@ impl Preemptible {
         }
     }
 
-    /// Ends where an arrival puts the request out, with the refusal its
-    /// host answers by: the kind
-    /// [`Refusal::Preempted`](super::unplaced::Refusal::Preempted), under a
-    /// retry hint of one second. The host ends its call to the worker, as
-    /// it ends any request it gives up, and ends the placement.
+    /// Ends where an arrival puts the request out, with what its host goes
+    /// on by. Either way the host ends its call to the worker, as it ends
+    /// any request it gives up, and ends the placement.
     ///
-    /// It never ends for a request whose first byte went, or whose
-    /// placement ended: its host selects it beside the request's own work.
+    /// - **Put back** ([`Unplaced::Held`]): the request was put out ahead
+    ///   of its first byte, and its client received nothing. The ticket
+    ///   stands first in the request's own queue, with the wait that its
+    ///   first ticket left it. The host takes the ticket's turn
+    ///   ([`InProcess::turn`]) and places the request again with it
+    ///   ([`PlaceRequest::ticket`](super::request::PlaceRequest::ticket)),
+    ///   as it does for any held request. It takes the turn while it still
+    ///   keeps this wait: a wait dropped ahead of that call gives the
+    ///   ticket up. The client waits on, and hears nothing of it. A
+    ///   request that was put back is listed no more.
+    /// - **Ended**: the refusal of the kind
+    ///   [`Refusal::Preempted`](super::unplaced::Refusal::Preempted),
+    ///   under a retry hint of one second. A request that was put out
+    ///   behind its first byte ends so, under a queue that says `always`
+    ///   and where its host kept this wait behind that byte: its host ends
+    ///   the stream with an error. So does a request that
+    ///   its controller's answer placed, ahead of its first byte. So does
+    ///   one whose ticket the engine could not file: the admission step is
+    ///   closed, or its admission holds 65535 tickets.
+    ///
+    /// Every ask reads the same answer: the ticket is filed once.
+    ///
+    /// It never ends for a request that nobody put out. Under
+    /// `before_first_byte` that is every request whose first byte went.
+    /// Its host selects it beside the request's own work.
     pub async fn preempted(&self) -> Unplaced {
         let put_out = poll_fn(|cx| match &self.held {
             Held::Listed { listed, .. } => listed.poll_put_out(cx),
@@ -618,11 +692,16 @@ impl Preemptible {
             Held::Named(mark) => mark.poll_put_out(cx),
         });
         put_out.await;
-        Unplaced::Shed {
-            reason: ShedReason::Saturated,
-            emptied_by: ADMISSION_PREEMPTED,
-            retry_after_secs: 1,
-            side: None,
+        match &self.held {
+            Held::Listed {
+                engine,
+                room,
+                listed,
+                ..
+            } if listed.sent_none() => engine.put_back(room, listed),
+            Held::Listed { .. } => PREEMPTED,
+            #[cfg(feature = "follower")]
+            Held::Named(_) => PREEMPTED,
         }
     }
 }
@@ -636,6 +715,12 @@ impl Drop for Preemptible {
                 listed,
                 lease,
             } => {
+                // The ticket of a put-back whose turn no host took: it
+                // leaves the file here, with the booking of a turn that
+                // came unread.
+                if let Some(id) = listed.backed() {
+                    engine.untaken(id);
+                }
                 let Some(list) = room.put_out_list() else {
                     return;
                 };
@@ -667,17 +752,19 @@ impl InProcess {
     /// request.
     ///
     /// A queue of an admission's scheduler may give its bands the right to
-    /// put one placed request of a lower band out, where that request has
-    /// sent no byte of its answer (`can_preempt`). Calling through this
-    /// entry is the host's consent: a request placed by any other call is
-    /// never put out.
+    /// put one placed request of a lower queue out (`can_preempt`), as far
+    /// as that queue's own word reaches (`preemptible`). Calling through
+    /// this entry is the host's consent: a request placed by any other
+    /// call is never put out.
     ///
     /// The wait is `None` for a request that the call did not place, and
     /// for one that nobody may put out: no admission of the spec in force
     /// holds its band, its admission's entries state no such right, no
-    /// entry with the right lies over its band, or no part of it stands
-    /// booked. A host that reads `None` owes no word of the request's
-    /// first byte.
+    /// entry with the right lies over its band, its own queue says `never`
+    /// or says nothing, or no part of it stands booked. It is `None` too
+    /// for a request that was put back, at the call that takes its
+    /// ticket's turn up: nobody puts that request out again. A host that
+    /// reads `None` owes no word of the request's first byte.
     ///
     /// A request that the call placed by its controller's answer is
     /// handed a wait too, under a spec that states the right: its
@@ -733,7 +820,7 @@ impl InProcess {
         let left = consent.left(own.map(|(seed, _)| seed));
         let wait = left.zip(own).and_then(|(offer, (_, lease))| {
             let list = offer.room.put_out_list()?;
-            let listed = list.list(offer.part, offer.pools, offer.band)?;
+            let listed = list.list(offer.part, offer.pools, offer.band, offer.carried)?;
             // No lease's number is given twice: a listing that stood under
             // this one is of a lease that ended with no word.
             if let Some(before) = self.listings.keep(lease, &offer.room, &listed) {
@@ -759,6 +846,83 @@ impl InProcess {
             Some(Preemptible { held })
         });
         wait
+    }
+
+    /// What the wait of `listed` ends with, where an arrival put the
+    /// request out ahead of its first byte: the ticket of its put-back
+    /// ([`Unplaced::Held`]). `room` is the load limits that listed the
+    /// request.
+    ///
+    /// The ticket is filed at the first ask, and every later ask reads
+    /// that one ([`Listed::back`]). It is filed under the document in
+    /// force now, which may be a later one than placed the request
+    /// ([`Tickets::put_back`](super::tickets::Tickets::put_back)). A push
+    /// between this call's read of the document and the file's lock lends
+    /// the file an earlier document: the call then asks once more, under
+    /// the document in force.
+    ///
+    /// Where no ticket is filed the wait ends with the refusal
+    /// ([`PREEMPTED`]): the step is closed, the admission holds as many
+    /// tickets as a file counts, or a second push met the second ask.
+    ///
+    /// Out of line and cold: only a request that was put out comes here.
+    #[cold]
+    #[inline(never)]
+    fn put_back(&self, room: &LoadLimits, listed: &Listed) -> Unplaced {
+        let filed = listed.back(|| {
+            let model = room.put_out_list()?.model();
+            let (band, pools) = (listed.band(), listed.pools());
+            let ask = || {
+                let (rooms, now) = (self.in_force(), Instant::now());
+                // The load limits that the document in force lends for the
+                // request, read here as what they are: the file's ask reads
+                // one kind of room for every filing.
+                let lent = Rooms::room(&*rooms, room.name(), model, pools);
+                let lent = lent.filter(|lent| lent.holds(band));
+                let back = PutBack {
+                    room,
+                    lent: lent.as_deref(),
+                    model,
+                    band,
+                    part: listed.part(),
+                    pools,
+                    carried: listed.carried(),
+                };
+                self.tickets.put_back(&back, &*rooms, now)
+            };
+            let answer = match ask() {
+                Back::Earlier => ask(),
+                answer => answer,
+            };
+            match answer {
+                Back::Filed {
+                    id,
+                    max_wait_micros,
+                } => Some((id, max_wait_micros)),
+                Back::Refused | Back::Earlier => None,
+            }
+        });
+        filed.map_or(PREEMPTED, |(id, max_wait_micros)| {
+            Unplaced::Held(Ticket {
+                id,
+                max_wait_micros,
+            })
+        })
+    }
+
+    /// The wait of a request that was put back is let go: the ticket of
+    /// number `id`, which its put-back filed, is given up where no host
+    /// took its turn, with the booking of a turn that came unread
+    /// ([`Tickets::give_up_untaken`](super::tickets::Tickets::give_up_untaken)).
+    ///
+    /// A push between this call's read of the document and the file's lock
+    /// lends the file an earlier document. The call then asks once more,
+    /// under the document in force.
+    #[cold]
+    #[inline(never)]
+    fn untaken(&self, id: u64) {
+        let now = Instant::now();
+        once_more(|| self.tickets.give_up_untaken(id, &*self.in_force(), now));
     }
 
     /// One word of the lease that `held` holds was told, under a document

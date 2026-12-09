@@ -6,7 +6,7 @@
 //! (tests/unit/engine/in_process/tickets/tenant_fair/tests.rs).
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::engine::framework::admission::{BandTerms, Reach};
 
 /// The age the cases' entries state: half a second.
 const AGE: Duration = Duration::from_millis(500);
@@ -45,7 +45,8 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         reserved_share: 0.0,
     });
     let pool = Pool {
-        entries: BandEntries::of(listed).putting_out(rights.iter().copied()),
+        entries: BandEntries::of(listed)
+            .putting_out(rights.iter().map(|&right| (right, Reach::Never))),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,

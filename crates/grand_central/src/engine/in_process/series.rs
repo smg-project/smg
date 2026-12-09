@@ -105,8 +105,9 @@ impl InProcess {
     ///   10, 30, 60, 300, 900 and 3600 seconds, with `+Inf` behind them,
     ///   and its count is the sum of the tickets' rows.
     /// - `smg_policy_admission_preempted_total{admission,band,by_band}`, a
-    ///   counter: the placed requests that an arrival put out ahead of
-    ///   their first byte, by their own band and by that arrival's
+    ///   counter: the placed requests that an arrival put out, ahead of
+    ///   their first byte or behind it, by their own band and by that
+    ///   arrival's
     ///   (`can_preempt`, in a queue of a scheduler). A pair of the contract's
     ///   four bands is told, a count of zero too, where the arrival's
     ///   entry may put a request of the other band out. Any other pair is

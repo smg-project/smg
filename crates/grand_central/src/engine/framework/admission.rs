@@ -341,7 +341,7 @@ pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
 
-pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
+pub(crate) use booked::{BandEntries, BandTerms, Hold, Reach, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a load limit is crossed
 /// ([`LoadLimits::book`]): for a band of the highest level, which reads a

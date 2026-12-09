@@ -135,6 +135,7 @@ use crate::{
         framework::{
             admission::{
                 booked::{Booked, Key, Left, Under},
+                put_out::Carried,
                 Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
@@ -943,10 +944,10 @@ fn by_level(
 /// A request whose part stands booked is offered to the list of the
 /// requests an arrival may put out, under its own seed
 /// ([`put_out::offer`]): it is listed where its host placed it through the
-/// call that takes that wait, and where its band lies under an entry with
-/// the right. Any other request pays the offer's two reads. A part that
-/// weighs on no load limit is no booking ([`passed`]), and its request is
-/// offered to no list.
+/// call that takes that wait, where its band lies under an entry with the
+/// right, and where its own entry lets its requests be put out. Any other
+/// request pays the offer's reads. A part that weighs on no load limit is
+/// no booking ([`passed`]), and its request is offered to no list.
 #[cold]
 #[inline(never)]
 fn under_right(
@@ -960,9 +961,21 @@ fn under_right(
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, part, pools, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, facts.seed);
+        put_out::offer(load_limits, part, pools, band, unheld(facts));
     }
     judged
+}
+
+/// What the listing of a request that passed with no ticket keeps for a
+/// put-back ([`put_out::offer`]): its seed, no wait, the count of held
+/// blocks that its call stated, and no ticket's document.
+const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+    Carried {
+        seed: facts.seed,
+        waited: Duration::ZERO,
+        held_blocks: facts.held_blocks,
+        under: None,
+    }
 }
 
 /// The step's answer to a request that passes: `booked` is the part that
@@ -1224,7 +1237,7 @@ fn offered(
     facts: &RequestFacts<'_>,
 ) {
     if stated.is_none() && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, facts.priority, facts.seed);
+        put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }
 

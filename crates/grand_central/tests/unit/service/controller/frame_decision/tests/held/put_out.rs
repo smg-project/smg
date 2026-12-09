@@ -54,7 +54,7 @@ pub(super) fn granting(
                 "timeout_ms": 1000,
                 "can_preempt": true,
             },
-            { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
+            { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
         ])
     } else {
         serde_json::json!([{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }])

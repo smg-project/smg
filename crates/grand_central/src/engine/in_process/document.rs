@@ -746,6 +746,27 @@ impl InForce {
         );
     }
 
+    /// One warning at the document's start, where a queue lets its requests
+    /// be evicted (`preemptible`) and no queue over it writes
+    /// `can_preempt: true` ([`AppliedSpec::unreached_preemptible`]). The
+    /// word is a leave, so the document loads: nothing evicts a request of
+    /// such a queue, and nothing else says so. The warning names each such
+    /// word by its path.
+    ///
+    /// [`InProcess::warn_of_start`] says it beside the other two, once for
+    /// a document.
+    fn warn_of_unreached_preemptible(spec: &AppliedSpec) {
+        let paths = spec.unreached_preemptible();
+        if paths.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            queues = %paths.join(", "),
+            "a queue writes `preemptible`, and no queue over it writes `can_preempt: true`: nothing evicts a request of the queue, so the word has no effect"
+        );
+    }
+
     /// One line at the document's start, and no warning, where an
     /// admission that is on has a `share` of `auto`, written or left out,
     /// and the host states no count of hosts
@@ -754,8 +775,8 @@ impl InForce {
     /// limit's room and of each rate limit's budget. Several such hosts
     /// under one spec each take the whole, and nothing else says so.
     ///
-    /// [`InProcess::warn_of_start`] says it behind the two warnings, once
-    /// for a document. No request says it.
+    /// [`InProcess::warn_of_start`] says it behind the three warnings,
+    /// once for a document. No request says it.
     fn say_of_one_host_alone(spec: &AppliedSpec) {
         let admitted = spec.engine().admitted();
         if admitted.is_some_and(|admitted| admitted.alone()) {
@@ -1466,13 +1487,14 @@ impl<'d> Loaded<'_, 'd> {
 
 impl InProcess {
     /// Warns of `spec` as an engine does where it takes a document: the
-    /// two warnings of a document's start, each said once where the
+    /// three warnings of a document's start, each said once where the
     /// document earns it. One is for an estimate of uncached tokens that
-    /// the document's view reads at 256 block hashes or fewer, and one for
-    /// a hash ring that no request of its binding can key. Behind them it
-    /// says one line, and no warning, where an admission's `share` is
-    /// `auto` and the host states no count of hosts: the host is one host
-    /// alone, and takes the whole.
+    /// the document's view reads at 256 block hashes or fewer, one for a
+    /// hash ring that no request of its binding can key, and one for a
+    /// queue's `preemptible` over which no queue writes `can_preempt`.
+    /// Behind them it says one line, and no warning, where an admission's
+    /// `share` is `auto` and the host states no count of hosts: the host
+    /// is one host alone, and takes the whole.
     ///
     /// An engine says them by this function where it starts and where it
     /// puts a document in force, so a host that runs an engine does not
@@ -1483,6 +1505,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }
 

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::hold_of;
 use crate::{
     document::spec::{AdmissionScheduler, QueueOrder},
-    engine::framework::admission::{BandEntries, BandTerms, Hold},
+    engine::framework::admission::{BandEntries, BandTerms, Hold, Reach},
 };
 
 /// The scheduler that `written` states.
@@ -130,6 +130,51 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
         reserved_share: 0.2,
     };
     assert_eq!(built, hold(120_000, 256, BandEntries::of([stated])));
+}
+
+/// A queue's `preemptible` is a leave and no act. Where no queue over it
+/// states `can_preempt`, nothing reaches its requests: the queue is built
+/// as one that writes no such word, and the word alone gives no entry.
+/// Where a queue over it states the right under `enforce`, the queue is an
+/// entry that keeps the word. Under `count-only` nobody is put out, so the
+/// word keeps nothing there either.
+#[test]
+fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches_it() {
+    let of = |mode: &str, can_preempt: bool| {
+        let upper = json!({
+            "priority": { "min": 0 }, "size": 8, "timeout_ms": 1000, "can_preempt": can_preempt,
+        });
+        let lower = json!({
+            "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000,
+            "preemptible": "before_first_byte",
+        });
+        let retry = json!({ "min": 1, "max": 5 });
+        let written = json!({
+            "mode": mode, "retry_after_s": retry, "size": 8, "queues": [upper, lower],
+        });
+        hold_of(&scheduler(written), 1.0).1
+    };
+    let upper = entry((0, i32::MAX), 8, 1000);
+    let lower = entry((i32::MIN, -1), 8, 1000);
+
+    // No queue over the lower one states the right: each queue says the
+    // hold's own two words, and the hold keeps no entry.
+    assert_eq!(of("enforce", false), hold(1000, 8, BandEntries::NONE));
+
+    // The upper queue states the right: it is an entry, and so is the
+    // lower one, which keeps its word.
+    let reached = BandEntries::of([upper, lower]);
+    let reached = reached.putting_out([(true, Reach::Never), (false, Reach::BeforeFirstByte)]);
+    assert_eq!(of("enforce", true), hold(1000, 8, reached));
+
+    // Under `count-only` the right does not act: the lower queue keeps
+    // nothing of its word, and is no entry.
+    let counted = BandEntries::of([upper]).putting_out([(false, Reach::Never)]);
+    let counted = Hold {
+        enforce: false,
+        ..hold(1000, 8, counted)
+    };
+    assert_eq!(of("count-only", true), counted);
 }
 
 /// The hold keeps one wait of its own: the longest among the queues that

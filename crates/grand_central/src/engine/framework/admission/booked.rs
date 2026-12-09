@@ -111,6 +111,25 @@ impl BandTerms {
     }
 }
 
+/// How far a put-out reaches into the placed requests of one queue, as
+/// that queue states it (`preemptible`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// No request of the queue is put out: none is listed.
+    #[default]
+    Never,
+    /// A request is put out while it has sent no byte of its answer, and
+    /// is then put back: it leaves the list at its first byte.
+    BeforeFirstByte,
+    /// A request stays listed behind its first byte too. One that is put
+    /// out there ends.
+    Always,
+}
+
+/// The bands of one entry, its lowest and its highest, with how far a
+/// put-out reaches into their requests ([`BandEntries::ranges`]).
+pub(crate) type EntryReach = ((i32, i32), Reach);
+
 /// The entries an admission's queues give, in the document's order. A band
 /// that no entry names reads the hold's own words.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,6 +164,11 @@ pub(crate) struct BandEntries {
     /// (`can_preempt`), a bit an entry in the document's order
     /// ([`Self::putting_out`]).
     rights: u8,
+    /// How far a put-out reaches into each entry's own requests
+    /// (`preemptible`), in the document's order ([`Self::putting_out`]). A
+    /// band that no entry names is of a queue that states no such word:
+    /// no request of it is put out.
+    reaches: [Reach; Self::MOST],
     /// Whether an entry reserves a share or states that right
     /// ([`Self::banded`]): one byte, so the request that reads it behind a
     /// closed latch reads no second word.
@@ -205,6 +229,7 @@ impl BandEntries {
         factors: [1.0; Self::LEVELS],
         chosen: 0,
         rights: 0,
+        reaches: [Reach::Never; Self::MOST],
         banded: false,
         apart: false,
     };
@@ -409,13 +434,15 @@ impl BandEntries {
         })
     }
 
-    /// These entries with their rights: `rights` says of each entry, in
-    /// the document's order, whether it may put a placed request of a
-    /// lower band out (`can_preempt`).
-    pub(crate) fn putting_out(mut self, rights: impl IntoIterator<Item = bool>) -> Self {
-        let listed = rights.into_iter().take(usize::from(self.listed));
-        for (index, right) in listed.enumerate() {
+    /// These entries with their words of a put-out: `words` says of each
+    /// entry, in the document's order, whether it may put a placed request
+    /// of a lower band out (`can_preempt`), and how far a put-out reaches
+    /// into its own requests (`preemptible`).
+    pub(crate) fn putting_out(mut self, words: impl IntoIterator<Item = (bool, Reach)>) -> Self {
+        let listed = words.into_iter().take(usize::from(self.listed));
+        for ((index, (right, reach)), kept) in listed.enumerate().zip(&mut self.reaches) {
             self.rights |= u8::from(right) << index;
+            *kept = reach;
         }
         self.banded |= self.rights != 0;
         self.apart |= self.rights != 0;
@@ -439,22 +466,27 @@ impl BandEntries {
         (self.rights & (1 << index) != 0).then_some(entry.bands.0)
     }
 
-    /// The entries' bands, the lowest entry first, and how many they are:
-    /// the order a list of placed requests keeps its classes in. No band
-    /// stands in two entries, so the entries stand apart by their lowest
-    /// band.
-    pub(crate) fn ranges(&self) -> ([(i32, i32); Self::MOST], usize) {
+    /// The entries' bands, each with how far a put-out reaches into its
+    /// requests, the lowest entry first, and how many they are: the order
+    /// a list of placed requests keeps its classes in. No band stands in
+    /// two entries, so the entries stand apart by their lowest band.
+    pub(crate) fn ranges(&self) -> ([EntryReach; Self::MOST], usize) {
         let listed = usize::from(self.listed);
-        let mut ranges = self.entries.map(|entry| entry.bands);
+        let mut ranges = [((0, 0), Reach::Never); Self::MOST];
+        let stated = self.entries.iter().zip(self.reaches);
+        for (range, (entry, reach)) in ranges.iter_mut().zip(stated) {
+            *range = (entry.bands, reach);
+        }
         if let Some(stated) = ranges.get_mut(..listed) {
-            stated.sort_unstable_by_key(|&(lowest, _)| lowest);
+            stated.sort_unstable_by_key(|&((lowest, _), _)| lowest);
         }
         (ranges, listed)
     }
 
     /// The highest of the lowest bands of the entries that may put a
-    /// request out: a request of a band under it may be put out. `None`
-    /// where no entry states the right.
+    /// request out: a request of a band under it may be put out, as far as
+    /// its own entry's word reaches. `None` where no entry states the
+    /// right.
     pub(crate) fn right_over(&self) -> Option<i32> {
         let listed = self.entries.iter().take(usize::from(self.listed));
         let stated = listed.enumerate();

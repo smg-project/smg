@@ -583,7 +583,7 @@ The keys of one queue:
 | `starvation_threshold_ms` | The age at which the queue's first request goes ahead of higher priorities. | Unset: it never does |
 | `order` | Which waiting request of the queue goes next. | `fifo` |
 | `can_preempt` | Whether a request of the queue that would wait may evict a request of a lower queue. | `false` |
-| `preemptible` | How far an eviction reaches into the queue's own requests. | Open: [Open questions](#open-questions) |
+| `preemptible` | How far an eviction reaches into the queue's own requests. | `never` |
 
 **`limit_percent`, with numbers.**
 The lower queue writes `limit_percent: 60`, and a load limit is 10.
@@ -626,7 +626,8 @@ The lower queue says how far that reaches, by `preemptible`:
 | `always` | At any time. |
 
 In the example, a request of the upper queue that would wait may evict a request of the lower queue whose client has received nothing.
-A queue writes `can_preempt: true` only where a queue under it can be evicted.
+A queue that writes no `preemptible` says `never`, so `can_preempt` alone evicts nobody.
+A spec that writes `can_preempt: true` with no queue under it that can be evicted is refused.
 A request whose priority has no queue is never evicted: it has no queue to go back to.
 
 What becomes of an evicted request:
@@ -911,6 +912,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
+| The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
 | A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, with up to three amounts. A named tenant may have amounts of its own. |
@@ -945,19 +947,15 @@ This page decides none of these.
    Today `--worker-overload-waiting-requests`, `--worker-overload-token-usage` and a worker's registration set the two numbers that are built in here.
    What becomes of them under a spec is not settled.
 
-5. **The default of `preemptible`.**
-   Which value a queue has where it writes none is not settled.
-   Main's eviction reaches a request until its answer's first data frame.
-
-6. **A whole admission's budget.**
+5. **A whole admission's budget.**
    Every rate limit is a tenant's own, so no limit caps what all tenants send together.
    Main's `by: admission` did that.
    It also bounded a caller that arrives under many tenant ids, and the tenants past the 65,536 that one limit counts.
 
-7. **The send rule, for each role.**
+6. **The send rule, for each role.**
    An admission's load limits name one metric that moves at a send.
    Whether the load limits of each role must name one is not settled.
 
-8. **`share: auto` while the count changes.**
+7. **`share: auto` while the count changes.**
    Gateways join and leave, and for a moment each counts differently.
    What that costs, and how a gateway bounds it, is not settled.

@@ -188,7 +188,7 @@ admissions:                        # at most 16
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
-                                   # its default is an open point
+                                   # unwritten: never
 
 # ====================================================================================================
 # 9. tenants
@@ -497,7 +497,6 @@ The file above shows these keys as the target design has them so far.
 - `match.uncached_tokens`: whether a binding still matches by the estimate.
 - A sticky rule's `sticky_header` and `headers`, beside `view.routing_key`.
 - The gateway's two threshold flags and a worker's registered thresholds, beside the two limits built into `has-capacity`.
-- The default of `queues[].preemptible`.
 - `rate_limits`: what caps the amounts that all tenants send together.
 - `load_limits`: whether each role's limits must name a metric that moves at a send.
 - `share: auto`: what a gateway does while the count of gateways changes.

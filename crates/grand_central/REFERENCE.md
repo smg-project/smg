@@ -316,12 +316,17 @@ Each refusal that prints "is not in this build" has an item here.
   Every other load limit refuses the name.
   What an admission runs stands under [Admissions](#admissions).
 
-- A placed request put out before its first data frame, for the kinds of request that an SMG gateway never puts out: a queue's `can_preempt`.
+- A placed request put out, for the kinds of request that an SMG gateway never puts out: a queue's `can_preempt`.
   The gateway takes the word, and puts no such request out: the hold's guide lists [the kinds](docs/hold-low-priority-requests.md#which-requests-it-holds).
   It runs the word for every other request, alone and under a controller, ahead of an answer's first data frame.
   Under a controller the standalone service names the lease of a request that an arrival may put out to the gateway that holds it.
   A Rust program that links the crate runs it, through `InProcess::preemptible`: in its own process, and under a controller for a request that the controller's answer placed.
-  The policy spec has [the word](docs/policy-spec.md#admissions).
+  The policy spec has [the two words](docs/policy-spec.md#admissions), `can_preempt` and `preemptible`.
+
+- A request that is put back, in an SMG gateway and under a controller: a queue's `preemptible`.
+  A program that links the crate puts a request back in its own process: one put out ahead of its first byte waits again, first in its queue.
+  An SMG gateway takes no such ticket yet: it answers the request 503, and it reads a queue's `always` as `before_first_byte`.
+  Under a controller a request that the controller's answer placed is put out ahead of its first byte alone, and ends.
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profile.encode`): the validator refuses it by its path.
   It refuses such a picker in the binding's own encode profile too, by its path (`profile.encode`).

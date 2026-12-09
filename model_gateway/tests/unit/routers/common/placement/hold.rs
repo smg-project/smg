@@ -446,7 +446,11 @@ pub(crate) fn banded_spec(words: serde_json::Value) -> PolicySpec {
         own[word.as_str()] = value.clone();
     }
     own["priority"] = serde_json::json!({ "min": -100, "max": -100 });
-    let under = serde_json::json!({ "priority": { "max": -101 }, "size": 2, "timeout_ms": 60_000 });
+    let mut under =
+        serde_json::json!({ "priority": { "max": -101 }, "size": 2, "timeout_ms": 60_000 });
+    if words["can_preempt"] == true {
+        under["preemptible"] = "before_first_byte".into();
+    }
     let over = serde_json::json!({
         "priority": { "min": -99, "max": 0 },
         "size": 2,
