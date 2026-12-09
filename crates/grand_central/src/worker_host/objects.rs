@@ -187,13 +187,10 @@ enum OldLife {
     HandsOn,
     /// [`Self::HandsOn`], and the registry admits the row's object anew in
     /// that same write: its probes are counted anew and it reads pending,
-    /// unless a drain marks an object that another writer of the registry
-    /// laid there: in the row's own place, or under a URL the holder held
-    /// no entry for ([`Objects::put_beside`]). A next life that starts
-    /// pending is laid so ([`Objects::put`]), at a write and at an event.
-    /// So is every row that a watcher's snapshot lays and that reads
-    /// pending as built, under another id or under its own
-    /// ([`Objects::lay`]).
+    /// unless a drain marks it. A next life that starts pending is laid so
+    /// ([`Objects::put`]), at a write and at an event. So is every row
+    /// that a watcher's snapshot lays and that reads pending as built,
+    /// under another id or under its own ([`Objects::lay`]).
     HandsOnAnew,
 }
 
@@ -1662,11 +1659,13 @@ impl<G: Generation> Objects<G> {
     /// ([`OldLife::HandsOn`]). So each such row that reads pending as built
     /// is admitted anew ([`Self::put`]): another worker's next life, and
     /// a row laid again under its own id, whose revision or facts moved.
-    /// A cut trusts no held id ([`Self::reconcile`]). Either reads pending
-    /// in its replacement where the holder laid the object that stood: a
-    /// drain's mark on that object is cleared there
-    /// ([`Self::put_beside`]). A told change in place keeps its counts,
-    /// and a restore's lay ends the standing object first.
+    /// A cut trusts no held id ([`Self::reconcile`]). A drain's mark on
+    /// the row's own object stands through that write, as the registry's
+    /// admission anew leaves it: the replacement reads draining, and the
+    /// status the cut tells follows it. One on another row's object is
+    /// cleared, as at every hand-on ([`Self::put_beside`]). A told change
+    /// in place keeps its counts, and a restore's lay ends the standing
+    /// object first.
     fn lay(&self, row: &WorkerRow, old: OldLife) {
         self.put(row, self.build(row), old);
     }
@@ -1913,13 +1912,6 @@ impl<G: Generation> Objects<G> {
     /// entry for, and the registry's write lays `object` in its place.
     /// That write is the one a registration of the URL makes: a removal's
     /// drain of the old row's object does not take the new row's with it.
-    /// A row admitted anew over its own object is written so too, at a
-    /// watcher's snapshot ([`Self::lay`]): a drain's mark on that object
-    /// is cleared in the replacement. Its own object is the one the
-    /// holder laid for it, where the registry holds that very object
-    /// still. A mark stands through the write on an object that another
-    /// writer laid in its place under the id, and on one that such a
-    /// writer left under a URL the holder held no entry for.
     /// A row that tells `Draining` itself is written as every other put
     /// is: the mark stands. `object` takes the standing status with the
     /// running state, so a status the row tells anew is told behind the
@@ -2007,30 +1999,14 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        // A drain's mark the row does not tell is cleared where another
-        // row's object hands on: it is a removal's, pinned to the object
-        // laid over. A row admitted anew over its own object leaves the
-        // mark behind too: it stood for the life before, told or written
-        // by a removal, and the row is laid as another worker. Its own
-        // object is the one the holder laid, where the registry holds
-        // that very object still. Another writer's replacement under the
-        // id leaves the holder's entry behind it: a mark on that writer's
-        // object stands, and the status the row tells follows the write.
-        // The registry is asked ahead of its write, as it is for an object
-        // left under the URL. A writer whose replacement lands between
-        // the two is met as the object it replaced. A row its controller
+        // A drain's mark the row does not tell is cleared: it is a
+        // removal's, pinned to the object laid over. A row its controller
         // tells draining keeps the shared status as it stands, so no
-        // status is told of it. A next life admitted anew is registered
-        // as another worker: the registry counts its probes anew and lays
+        // status is told of it. A next life admitted anew is registered as
+        // another worker: the registry counts its probes anew and lays
         // pending under the lock of its replacement.
         let told_draining = object.status() == ObjectStatus::Draining;
-        let registered = |standing: &Laid| {
-            let stands = self.registry.get(&id);
-            stands.is_some_and(|stands| Arc::ptr_eq(&stands, &standing.object))
-        };
-        let anew = old == OldLife::HandsOnAnew;
-        let anew_over_own = anew && standing.as_ref().is_some_and(registered);
-        let clear_drain = (handed.is_some() || anew_over_own) && !told_draining;
+        let clear_drain = handed.is_some() && !told_draining;
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry

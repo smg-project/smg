@@ -7,7 +7,7 @@ use std::{
 };
 
 use smg_worker::{
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::inflight::WorkerLoadGuard,
     registry::{event::WorkerEvent, WorkerRegistry},
@@ -1446,13 +1446,14 @@ fn a_snapshot_that_lays_a_row_pending_counts_its_probes_anew() {
 }
 
 /// A row that a watcher's snapshot lays again under its own id, at a later
-/// revision, and tells pending leaves a drain's mark behind, as one laid
-/// under another id does. The mark stood for the life before: its
-/// controller told it, or a removal wrote it on the object. The admission
-/// anew clears it in the replacement itself. So the registry tells that
-/// one event, and no status behind it.
+/// revision, and tells pending is admitted anew, and a drain's mark on its
+/// own object stands through that write. No other row hands on there, and
+/// the registry's admission anew leaves a draining worker as it reads. So
+/// the replacement reads draining, and the status the snapshot tells
+/// follows it. The mark is the status the row was told in, or one a
+/// removal wrote on the object. Its probes are counted anew all the same.
 #[test]
-fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_one_replacement() {
+fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_the_status_behind_it() {
     // Whether the drain that stands is the status the row was told in, or
     // a mark a removal wrote on its object.
     for told_drain in [true, false] {
@@ -1474,6 +1475,8 @@ fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_one_replacement()
             standing.set_status(ObjectStatus::Draining);
         }
         assert_eq!(standing.status(), ObjectStatus::Draining, "a drain stands");
+        let counted = standing.runtime_state().expect("its running state");
+        counted.consecutive_failures_increment();
         let mut events = registry.subscribe_events();
         let mut cut = told.objects.checkpoint(&told.store);
         for row in &mut cut.rows {
@@ -1484,64 +1487,25 @@ fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_one_replacement()
         let mut order = Vec::new();
         while let Ok(event) = events.try_recv() {
             order.push(match event {
-                WorkerEvent::Registered { .. } => "registered",
-                WorkerEvent::Removed { .. } => "removed",
-                WorkerEvent::Replaced { .. } => "replaced",
-                WorkerEvent::StatusChanged { .. } => "status",
+                WorkerEvent::Registered { .. } => ("registered", None),
+                WorkerEvent::Removed { .. } => ("removed", None),
+                WorkerEvent::Replaced { .. } => ("replaced", None),
+                WorkerEvent::StatusChanged {
+                    old_status,
+                    new_status,
+                    ..
+                } => ("status", Some((old_status, new_status))),
             });
         }
-        assert_eq!(order, ["replaced"], "a told drain: {told_drain}");
+        let left_the_drain = Some((ObjectStatus::Draining, ObjectStatus::Pending));
+        let wanted = [("replaced", None), ("status", left_the_drain)];
+        assert_eq!(order, wanted, "a told drain: {told_drain}");
         let laid = registry.get_by_url(A).expect("an object");
         assert!(!Arc::ptr_eq(&standing, &laid), "another object");
         assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
+        let state = laid.runtime_state().expect("its running state");
+        assert_eq!(state.consecutive_failures(), 0, "counted anew");
     }
-}
-
-/// Another writer of the registry laid an object of its own under the
-/// row's id, over the one the holder laid, and a drain marks it. A
-/// snapshot that lays the row again under its own id and tells it pending
-/// admits it anew, and that mark stands through the write: the object
-/// replaced is not the holder's. So the replacement reads draining, and
-/// the status the snapshot tells follows it.
-#[test]
-fn a_snapshot_that_lays_its_own_row_pending_leaves_another_writers_drain_standing() {
-    let (told, watching) = (Replica::new(), Replica::new());
-    told.upsert(facts(1, "gold"));
-    let (store, objects) = (&watching.store, &watching.objects);
-    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
-    let registry = objects.registry();
-    let id = watching.object(A).expect("the object stands");
-    let foreign: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(A).build());
-    assert!(
-        registry.replace(&id, Arc::clone(&foreign)),
-        "another writer"
-    );
-    foreign.set_status(ObjectStatus::Draining);
-    let mut events = registry.subscribe_events();
-    let mut cut = told.objects.checkpoint(&told.store);
-    for row in &mut cut.rows {
-        row.revision += 1;
-        row.status = WorkerStatus::Pending;
-    }
-    assert!(objects.watch_from(store, cut));
-    let mut order = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        order.push(match event {
-            WorkerEvent::Registered { .. } => ("registered", None),
-            WorkerEvent::Removed { .. } => ("removed", None),
-            WorkerEvent::Replaced { .. } => ("replaced", None),
-            WorkerEvent::StatusChanged {
-                old_status,
-                new_status,
-                ..
-            } => ("status", Some((old_status, new_status))),
-        });
-    }
-    let left_the_drain = Some((ObjectStatus::Draining, ObjectStatus::Pending));
-    assert_eq!(order, [("replaced", None), ("status", left_the_drain)]);
-    let laid = registry.get_by_url(A).expect("an object");
-    assert!(!Arc::ptr_eq(&foreign, &laid), "the row's object");
-    assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
 }
 
 /// A told next life is laid as a snapshot of new ids lays its row: in the
