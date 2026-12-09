@@ -1949,15 +1949,17 @@ pub struct AdmissionQueue {
     pub timeout_ms: Option<u32>,
     /// The queue's own ceiling: the percent of every load limit's ceiling
     /// under which a request of the queue's bands passes, but for a
-    /// starved ticket: above 0, at most 100 (default 100, the whole
-    /// ceiling). No queue states more than the queue over it, so what a
-    /// queue leaves over its own ceiling stays free for the bands above.
+    /// starved ticket: a whole number from 1 to 100 (default 100, the
+    /// whole ceiling). No queue states more than the queue over it, so
+    /// what a queue leaves over its own ceiling stays free for the bands
+    /// above. A whole percent of a whole ceiling is exact: 29 percent of
+    /// 100 is 29.
     #[serde(
         default = "AdmissionQueue::whole_limit",
         skip_serializing_if = "AdmissionQueue::reads_the_whole_limit"
     )]
-    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 100))]
-    pub limit_percent: f64,
+    #[schemars(extend("minimum" = 1, "maximum" = 100))]
+    pub limit_percent: u8,
     /// The age, in milliseconds, at which the first waiting ticket of the
     /// queue's bands is starved: where room opens, it is tried ahead of
     /// every higher band, against each load limit's whole ceiling: its
@@ -1988,9 +1990,9 @@ impl AdmissionQueue {
 
     /// The ceiling of a queue that states none, in percent: the whole of
     /// every load limit's.
-    pub(crate) const WHOLE_LIMIT: f64 = 100.0;
+    pub(crate) const WHOLE_LIMIT: u8 = 100;
 
-    const fn whole_limit() -> f64 {
+    const fn whole_limit() -> u8 {
         Self::WHOLE_LIMIT
     }
 
@@ -1999,8 +2001,8 @@ impl AdmissionQueue {
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `skip_serializing_if` calls"
     )]
-    fn reads_the_whole_limit(percent: &f64) -> bool {
-        percent.to_bits() == Self::WHOLE_LIMIT.to_bits()
+    const fn reads_the_whole_limit(percent: &u8) -> bool {
+        *percent == Self::WHOLE_LIMIT
     }
 }
 

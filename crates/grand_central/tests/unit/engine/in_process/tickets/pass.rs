@@ -72,7 +72,7 @@ fn every_turn() -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
-        limit_percent: 100.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         entries: BandEntries::of([entry]),

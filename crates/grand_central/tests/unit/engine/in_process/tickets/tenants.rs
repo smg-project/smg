@@ -42,7 +42,7 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order,
-        limit_percent: 100.0,
+        limit_percent: 100,
     });
     let pool = Pool {
         entries: BandEntries::of(listed).putting_out(rights.iter().copied()),

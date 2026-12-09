@@ -88,7 +88,7 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
 fn the_measure_reads_the_bands_own_ceiling() {
     let entry = BandTerms {
         bands: (-100, -11),
-        limit_percent: 50.0,
+        limit_percent: 50,
         ..BandTerms::default()
     };
     let hold = Hold {

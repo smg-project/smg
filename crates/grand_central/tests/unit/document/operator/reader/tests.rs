@@ -741,6 +741,27 @@ fn a_share_that_is_no_part_and_no_auto_is_refused_at_the_keys_path() {
     }
 }
 
+/// A queue's own ceiling is a whole number of percent. A fraction is
+/// refused where the document is read, in both forms: at the word's own
+/// path, and by what the word takes.
+#[test]
+fn a_fraction_of_a_queues_limit_percent_is_refused_at_the_words_path() {
+    let refused = "admissions.held.scheduler.queues[0].limit_percent: invalid type: floating \
+                   point `5.1`, expected u8";
+    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\n\
+                admissions:\n  held:\n    scheduler:\n      queues:\n        \
+                - {size: 8, timeout_ms: 1000, limit_percent: 5.1}\n";
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"admissions":{"held":{"scheduler":{"queues":[{"size":8,"timeout_ms":1000,"limit_percent":5.1}]}}}}"#;
+    assert_eq!(
+        refusal(Format::Yaml, yaml.as_bytes()),
+        format!("not a policy spec in yaml: {refused}")
+    );
+    assert_eq!(
+        refusal(Format::Json, json),
+        format!("not a policy spec in json: {refused}")
+    );
+}
+
 /// One document in both forms, with `number` the weight of its one
 /// scorer: what the YAML form reads, which the JSON form reads too.
 fn weighted(number: &str) -> PolicySpec {

@@ -614,7 +614,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `priority` | The queue's bands, from `min` to `max`. Write one bound or both. | Every band |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `limit_percent` | The percent of every load limit under which those bands' requests pass, but for a starved ticket: above 0, at most 100, at most that of the queue above. | `100` |
+| `limit_percent` | The percent of every load limit under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
@@ -673,7 +673,7 @@ A queue states what the scheduler keeps for a range of bands:
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
-- The percent is read as the decimal number that the spec writes: 5.1 percent of 100,000 is exactly 5,100.
+- The percent is a whole number, and a whole percent of a whole ceiling is exact: 29 percent of 100 is 29.
 
 - No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
   A queue that leaves the word out states 100, so it is refused under a queue that states less.

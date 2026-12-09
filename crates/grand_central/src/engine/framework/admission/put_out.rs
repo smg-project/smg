@@ -50,10 +50,12 @@ use super::{
 /// turn, so listings that come together take different ones.
 const SHARDS: usize = 16;
 
-/// The classes a list keeps its requests in, by band: one for each entry
-/// under the highest and one for each run of bands between two entries,
-/// the lowest first. A band of the highest entry, or over it, lies
-/// under no entry: no request of it is listed.
+/// The classes a list keeps its requests in, by band: one for each queue
+/// that stands apart, under the highest of them, and one for each run of
+/// bands between two such queues, the lowest first. A queue stands apart
+/// where it gives an entry or states a ceiling of its own
+/// ([`BandEntries::ranges`]). A band of the highest such queue, or over
+/// it, lies under no entry with the right: no request of it is listed.
 const CLASSES: usize = 2 * BandEntries::MOST - 1;
 
 /// The most listed requests that one arrival looks at.
@@ -314,8 +316,8 @@ struct Shard {
 /// The requests of one admission and one model that may be put out.
 #[derive(Debug)]
 pub(crate) struct List {
-    /// The entries' bands, the lowest entry first, and how many they are:
-    /// the bounds of the classes.
+    /// The bands of the queues that stand apart, the lowest first, and how
+    /// many they are: the bounds of the classes.
     ranges: [(i32, i32); BandEntries::MOST],
     stated: usize,
     /// A request of a band under it may be put out: the highest of the
@@ -370,9 +372,9 @@ impl List {
         &self.model
     }
 
-    /// The class of `band`: the entries and the runs between them, in the
-    /// order of their bands. A band under the lowest entry is of class 0,
-    /// one of that entry of class 1, and so on.
+    /// The class of `band`: the queues that stand apart and the runs
+    /// between them, in the order of their bands. A band under the lowest
+    /// such queue is of class 0, one of that queue of class 1, and so on.
     fn class_of(&self, band: i32) -> usize {
         let mut class = 0;
         for &(lowest, highest) in self.ranges.iter().take(self.stated) {

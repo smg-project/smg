@@ -126,6 +126,36 @@ fn a_request_whose_part_does_not_serve_stays() {
     assert!(!list.ended(&small), "the small one was never put out");
 }
 
+/// A queue that states a ceiling of its own and gives no entry keeps a
+/// class of its own, as an entry does. Under one entry with the right, the
+/// lower of two such queues holds the one request that serves, placed
+/// first. The queue over it then lists 32 small requests, two for each
+/// shard. In one class with them, the large request would stand behind the
+/// two newest of its shard, where no arrival looks. In its own class, the
+/// lowest, it is read first and goes.
+#[test]
+fn a_queue_with_a_ceiling_of_its_own_keeps_its_class_with_no_entry() {
+    let ceilings = [((100, i32::MAX), 100), ((0, 99), 75), ((-100, -1), 50)];
+    let entries = BandEntries::of([entry(100, i32::MAX)]).lowering(ceilings);
+    let entries = entries.putting_out([true]);
+    let (ranges, stated) = entries.ranges();
+    assert_eq!(stated, 3, "the entry and the two queues");
+    assert_eq!(ranges[..3], [(-100, -1), (0, 99), (100, i32::MAX)]);
+    let list = List::of(&entries, "model", &Weak::new()).expect("an entry states the right");
+    let large = Part {
+        tokens: 40,
+        uncached: 0,
+    };
+    let only = list.list(large, 1, -50).expect("listed");
+    for _ in 0..32 {
+        list.list(PART, 1, 50).expect("listed");
+    }
+    let out = list
+        .put_out(100, 100, |part, _| part.tokens >= 22)
+        .expect("put out");
+    assert!(Arc::ptr_eq(&out, &only), "the band {}", out.band);
+}
+
 #[test]
 fn the_first_byte_and_a_put_out_take_one_mark() {
     let list = list();

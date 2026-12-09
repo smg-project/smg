@@ -29,7 +29,7 @@ fn entry(bands: (i32, i32)) -> BandTerms {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
-        limit_percent: 100.0,
+        limit_percent: 100,
     }
 }
 
@@ -572,7 +572,7 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
 #[test]
 fn a_look_judges_a_part_under_its_bands_ceiling() {
     let half = BandTerms {
-        limit_percent: 50.0,
+        limit_percent: 50,
         ..first_fit((-100, -100))
     };
     let pool = Pool {
