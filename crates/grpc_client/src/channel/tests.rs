@@ -20,7 +20,6 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
-    connect_channel_with,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
@@ -530,7 +529,8 @@ async fn a_keyed_channel_sends_the_key_on_every_call_and_a_bare_one_sends_none()
 
 /// The header is made once, as the channel is, and marked sensitive: h2's
 /// encoder writes it never indexed, and its debug form holds no part of it.
-/// A channel with no key holds none.
+/// A channel with no key holds none, and an empty key or one a header cannot
+/// carry is no key.
 #[test]
 fn the_key_is_made_once_a_channel_and_marked_sensitive() {
     let dial = EngineDial::default().with_api_key("made-up-key");
@@ -546,23 +546,13 @@ fn the_key_is_made_once_a_channel_and_marked_sensitive() {
     let bare = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
         .expect("a plain origin");
     assert!(bare.shared.authorization.is_none());
-}
-
-/// A key that is no valid header value (a line break, a space or tab at its
-/// end, nothing at all) is refused before any dial, in words that hold no
-/// part of it.
-#[tokio::test]
-async fn a_key_that_is_no_header_value_is_refused_in_words_that_hold_none_of_it() {
-    for key in ["made-up\nkey", "made-up-key ", "made-up-key\t", ""] {
+    // An empty key, and keys a gRPC header cannot carry, are no key.
+    for key in ["", "made-up-key ", "made-up-key\t", "made-up\nkey"] {
         let dial = EngineDial::default().with_api_key(key);
-        let refused =
-            connect_channel_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial).await;
-        let Err(refused) = refused else {
-            panic!("a key that is no header value was taken");
-        };
-        let text = format!("{refused} {refused:?}");
-        assert!(!text.contains("made-up"), "{text}");
-        assert!(text.contains("API key"), "{text}");
+        let channel =
+            Channel::unconnected_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+                .expect("a plain origin");
+        assert!(channel.shared.authorization.is_none());
     }
 }
 
