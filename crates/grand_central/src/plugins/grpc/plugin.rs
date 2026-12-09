@@ -791,9 +791,8 @@ impl PluginBinding {
             return;
         };
         let mut on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
-        let budget = on_thread.budget();
-        let (lane, waited) = self.wait(ticket, budget);
-        self.take(lane, open, ticket, waited, budget, shown);
+        let (lane, waited) = self.wait(ticket, &on_thread);
+        self.take(lane, open, ticket, waited, &mut on_thread, shown);
     }
 
     /// The wait between a frame's send and its take: this thread blocks
@@ -956,7 +955,7 @@ impl PluginBinding {
         // runtime built over the same open decisions) draws on it.
         let mut on_thread = inner.runtime.decisions().on_this_thread();
         open.stamp = on_thread.open(facts.budget_micros);
-        let budget = on_thread.budget();
+        let budget = &*on_thread;
         if inner.unit.enter(open.stamp) {
             // The plugin already failed this decision (the other side of a
             // pair, another binding): its part in the decision is over, with
@@ -1056,7 +1055,7 @@ impl PluginBinding {
             // The plugin's last close of the decision takes its sample: its
             // round trips in it, over the decision's budget or over their
             // frames where those are the lesser.
-            inner.unit.leave(stamp, on_thread.budget(), || inner.now());
+            inner.unit.leave(stamp, &on_thread, || inner.now());
         }
     }
 
@@ -1146,8 +1145,8 @@ impl PluginBinding {
                     }
                 }
                 open.named_survivors = true;
-                let mut on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
-                self.send(&mut open, on_thread.budget(), frame, PICK);
+                let on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
+                self.send(&mut open, &on_thread, frame, PICK);
             }
         }
         if open.asked & PICK == 0 {

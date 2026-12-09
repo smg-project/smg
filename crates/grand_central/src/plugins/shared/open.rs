@@ -40,7 +40,7 @@ pub struct OpenDecisions {
     /// By `thread_local`'s thread id. That crate recycles the id of a thread
     /// that exited, and a cell at rest has no open, so an adopter's first
     /// open starts a decision of its own under the next number.
-    threads: ThreadLocal<RefCell<OpenDecision>>,
+    threads: ThreadLocal<RefCell<Budget>>,
 }
 
 impl OpenDecisions {
@@ -49,25 +49,33 @@ impl OpenDecisions {
         Arc::new(Self::default())
     }
 
-    /// The decision open on this thread.
-    pub(crate) fn on_this_thread(&self) -> RefMut<'_, OpenDecision> {
+    /// The budget of the decision open on this thread.
+    pub(crate) fn on_this_thread(&self) -> RefMut<'_, Budget> {
         self.threads.get_or_default().borrow_mut()
     }
 }
 
-/// What is left of a decision's budget on its thread, and the budget as
-/// seeded, in microseconds of the request's. A budget begins at a
-/// decision's first open, which seeds it ([`OpenDecision::open`]), or
-/// outside every decision under a bound of its own ([`Budget::alone`]).
-/// Every call of every plugin and side the decision opens asks here what
-/// it may spend, and draws the remainder down here and nowhere else
-/// ([`Budget::draw`]): the remainder only falls, and never below zero.
-/// That rule is of the two fields: a whole budget can still be assigned
-/// through [`OpenDecision::budget`].
+/// The budget of the decision open on a thread: what is left of it and
+/// the budget as seeded, in microseconds of the request's, with the
+/// decision's number and the count of its opens. A budget begins at a
+/// decision's first open, which numbers the decision and seeds it
+/// ([`Budget::open`]), or outside every decision under a bound of its own
+/// ([`Budget::alone`]). Every call of every plugin and side the decision
+/// opens asks here what it may spend, and draws the remainder down here
+/// and nowhere else ([`Budget::draw`]): the remainder only falls, and
+/// never below zero. The decision's last close forgets it
+/// ([`Budget::close`]): the next open seeds it anew. That rule is of the
+/// fields: a whole budget can still be assigned through
+/// [`OpenDecisions::on_this_thread`].
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     remaining_micros: u64,
     seed_micros: u64,
+    /// The decision's number on this thread, never zero once one opened: a
+    /// plugin keys its part in the decision by it ([`Part`]). A budget that
+    /// no decision seeded keeps zero.
+    number: u64,
+    opens: u32,
 }
 
 impl Budget {
@@ -80,8 +88,27 @@ impl Budget {
     pub(crate) fn alone(micros: u32) -> Self {
         Self {
             remaining_micros: u64::from(micros),
-            seed_micros: 0,
+            ..Self::default()
         }
+    }
+
+    /// One more open of the decision on this thread (a plugin, a side, a
+    /// binding): the first numbers the decision and seeds its budget from
+    /// the request's. Returns the decision's number, the one way to learn
+    /// it: a kind keeps what its open returned.
+    pub(crate) fn open(&mut self, budget_micros: u32) -> u64 {
+        self.opens += 1;
+        if self.opens == 1 {
+            self.seed(budget_micros);
+            self.number = self.number.wrapping_add(1).max(1);
+        }
+        self.number
+    }
+
+    /// One close of the decision on this thread: after its last, the next
+    /// open starts another decision.
+    pub(crate) fn close(&mut self) {
+        self.opens = self.opens.saturating_sub(1);
     }
 
     /// Seeds the budget from the request's: a decision's first open.
@@ -91,8 +118,8 @@ impl Budget {
     }
 
     /// Draws `micros` from the remainder, which never falls below zero: the
-    /// one write of a field after the budget began, seeded by a decision's
-    /// first open or made alone ([`Budget::alone`]).
+    /// one write of the remainder after the budget began, seeded by a
+    /// decision's first open or made alone ([`Budget::alone`]).
     pub(crate) fn draw(&mut self, micros: u64) {
         self.remaining_micros = self.remaining_micros.saturating_sub(micros);
     }
@@ -205,44 +232,6 @@ impl Budget {
     /// asks at its last close of the decision.
     pub(crate) fn sample_frame(&self, frames_micros: u64) -> u32 {
         Latency::frame(self.seed_micros, frames_micros)
-    }
-}
-
-/// The decision open on a thread and its budget: numbered and seeded by its
-/// first open, drawn down by every call of every plugin and side the
-/// decision opens, forgotten by its last close.
-#[derive(Debug, Default)]
-pub(crate) struct OpenDecision {
-    budget: Budget,
-    /// The decision's number on this thread, never zero once one opened: a
-    /// plugin keys its part in the decision by it ([`Part`]).
-    number: u64,
-    opens: u32,
-}
-
-impl OpenDecision {
-    /// One more open of the decision on this thread (a plugin, a side, a
-    /// binding): the first numbers the decision and seeds its budget from
-    /// the request's. Returns the decision's number, the one way to learn
-    /// it: a kind keeps what its open returned.
-    pub(crate) fn open(&mut self, budget_micros: u32) -> u64 {
-        self.opens += 1;
-        if self.opens == 1 {
-            self.budget.seed(budget_micros);
-            self.number = self.number.wrapping_add(1).max(1);
-        }
-        self.number
-    }
-
-    /// The decision's budget: the one way to it.
-    pub(crate) fn budget(&mut self) -> &mut Budget {
-        &mut self.budget
-    }
-
-    /// One close of the decision on this thread: after its last, the next
-    /// open starts another decision.
-    pub(crate) fn close(&mut self) {
-        self.opens = self.opens.saturating_sub(1);
     }
 }
 
