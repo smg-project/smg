@@ -319,7 +319,7 @@ const RING: &str = "consistent_hashing";
 
 /// [`holding`] of one request a pool, under the encode plan whose pair's
 /// two sides are the presets `prefill` and `decode`. A side that is the
-/// plain hash ring's brings the binding its target source, and reads the
+/// plain hash ring's sets the view's target source, and reads the
 /// number a frame names its worker by. The admission is the one of
 /// [`holding_document`].
 fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {

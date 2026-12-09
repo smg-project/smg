@@ -27,7 +27,7 @@ The same line with other `--policy` values prints these profiles:
 | `least_load` | `least-load` | `best` | |
 | `power_of_two` | `least-load` | `power-of-two` | |
 | `bucket` | `bucket` | `best` | |
-| `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
+| `consistent_hashing` | `consistent-hash` | `best` | `view.routing_key` lists four header sources. |
 
 Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
 Each spec has one binding, which sends every request that one worker answers alone to its one profile, whatever its model.
@@ -249,6 +249,18 @@ It then refuses every single request: the answer is a 501 with the code `no_poli
 A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
 Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
+With no `--policy-spec` and under no controller, the start also refuses `--priority-scheduler-enabled` where your other flags make a pair wait.
+A request waits in one hold alone, and the priority scheduler holds it already.
+A pair waits where `--prefill-max-inflight-requests-per-worker` sets a prefill cap, in a pair gateway or under `--enable-igw`.
+
+A pair also waits where the decode admission holds a dispatch: the gateway's limit on what a decode worker runs at once.
+The decode admission holds one for a pair over gRPC or ZMQ and under `--enable-igw`.
+It holds none where you state `--disable-pd-admission`, or `--pd-admission-wait-secs 0`: with no wait it refuses at a full worker.
+
+The refusal names three ways out.
+Switch the scheduler off; or set no prefill cap and state `--disable-pd-admission` or `--pd-admission-wait-secs 0`; or hold requests by priority in the queues of a spec's [admission](glossary.md#holding-requests).
+A gateway of single workers without `--enable-igw` starts with both flags, as before.
+
 ## What changes for your metrics
 
 Most of the gateway's metrics keep their names, and the shipped dashboard reads those names.
@@ -265,7 +277,7 @@ Some families are new with Grand Central:
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
-| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none in this build, so it reads 0. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none of its own in this build: it reads its controller's count, and 0 with none. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

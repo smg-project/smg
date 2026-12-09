@@ -99,6 +99,8 @@ pub(crate) use alone::AloneAsks;
 #[cfg(feature = "in-process")]
 pub(crate) use alone::ModelTakers;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
+#[cfg(feature = "in-process")]
+pub(crate) use canary::NumberHolds;
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool};
@@ -446,8 +448,12 @@ pub trait Scorer: Lifecycle + Debug {
     /// be sent to. That call asks the rule of every worker of its list
     /// ahead of the first decision, as under a picker that takes turns
     /// ([`Picker::takes_turns`]), but for the draw named below. It holds
-    /// no request that names its worker, and none of a model whose first
-    /// binding asks a fact of the request, as under that picker. Where
+    /// no request that names its worker, as under that picker. A request
+    /// of a model whose first binding asks a fact of the request is held
+    /// by the word of the profile of the binding that decides it. A
+    /// binding's canary decides the requests it takes, so the word of a
+    /// scorer of the canary's profile holds the binding's request as one
+    /// of its own profile's does. Where
     /// the rule refuses a
     /// worker and takes another, every decision of the call is made
     /// among the workers it takes. Where it takes none, the request is
@@ -1088,10 +1094,13 @@ pub trait Picker: Lifecycle + Debug {
     /// takes, and the request takes no turn of the whole pool. Under the
     /// crate's own rotation a first attempt that states no demand is then
     /// one pick among those workers. Under a host's own picker the whole
-    /// decision decides it, as it decides a retry. A model
-    /// whose first binding asks a fact of the request is the exception:
-    /// the call holds none of its requests, and each decision asks the
-    /// rule of its pick alone.
+    /// decision decides it, as it decides a retry. So it does, under
+    /// either, for a model whose first binding asks a fact of the request:
+    /// the call finds such a request's binding by the request's own facts
+    /// and holds it by the reading of that binding's picker. A binding's
+    /// canary decides the requests it takes, so a single request is held
+    /// where its binding's picker takes turns, or the canary's: the whole
+    /// decision decides it, unless both are the crate's own rotation.
     ///
     /// A pair, and an encode request, is held where a picker that may
     /// decide a side of its pair takes turns: one decision of a pair turns
@@ -1460,6 +1469,17 @@ impl Profile {
         self.filters.iter().any(|f| f.refuses_by_reports())
             || self.scorers.iter().any(|w| w.scorer.refuses_by_reports())
             || self.picker.refuses_by_reports()
+    }
+
+    /// Whether a scorer of this profile places a request by the routing
+    /// value's own text on a ring ([`Scorer::places_by_key_text`]): the
+    /// hash ring keyed by no prefix. The spec's target source holds a
+    /// request to the worker it names under such a profile alone. The
+    /// engine keeps the word as a mark of the profile, and the validator
+    /// asks it ahead of the engine's build.
+    pub(crate) fn places_by_key_text(&self) -> bool {
+        let mut scorers = self.scorers.iter();
+        scorers.any(|stage| stage.scorer.places_by_key_text())
     }
 
     /// Opens every stage's scope over the view; the guard closes them. Out
@@ -2029,6 +2049,43 @@ impl Buffers {
     fn leave(&mut self, of: DrawOf, state: u64, drew: bool) {
         self.left = Some(DrawLeft { of, state, drew });
         self.whole = WholeRows::LEFT;
+    }
+
+    /// Drops the draw left with these buffers ([`DrawLeft`]), where one
+    /// stands ([`Scratch::forget_draw`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn forget_draw(&mut self) {
+        self.left = None;
+    }
+
+    /// Drops the draw left with these buffers unless the thread's last
+    /// borrow left it: the word that [`Self::leave`] says in the place of
+    /// the word of whole rows then still stands ([`Scratch::keep_left`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keep_left(&mut self) {
+        if !self.whole.is_left() {
+            self.left = None;
+        }
+    }
+
+    /// The draw that the last ask of a host left in these buffers
+    /// ([`DrawLeft`]), for this ask to take up: `None` where none stands,
+    /// which is every decision but the ask behind an answer to ask again.
+    /// Whatever stands is taken out of the buffers here, so no later
+    /// decision finds it. One read and one write of the buffers on that
+    /// road, and the rest out of line.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn draw_left(
+        &mut self,
+        profile: &Arc<Profile>,
+        facts: &RequestFacts<'_>,
+        fixed: &[Candidate],
+    ) -> Option<DrawLeft> {
+        let left = self.left.take()?;
+        taken_up(left, profile, facts, fixed)
     }
 
     /// The word a front said of the rows it wrote whole, where it was said
@@ -2725,7 +2782,7 @@ impl Scratch {
     /// draw of an earlier request.
     #[cfg(feature = "in-process")]
     pub(crate) fn forget_draw(&mut self) {
-        self.single.left = None;
+        self.single.forget_draw();
     }
 
     /// Drops the draw left with this scratch ([`DrawLeft`]) unless the
@@ -2737,9 +2794,7 @@ impl Scratch {
     /// answer, so that ask takes up a draw only as it was left.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_left(&mut self) {
-        if !self.single.whole.is_left() {
-            self.single.left = None;
-        }
+        self.single.keep_left();
     }
 
     /// States what a front wrote of the rows it hands this scratch's
@@ -5588,24 +5643,7 @@ fn again_behind_draw(
     (!stands).then(|| Decision::again_under(index))
 }
 
-/// The draw that the last ask of a host left in `buf` ([`DrawLeft`]), for
-/// this ask to take up: `None` where none stands, which is every decision
-/// but the ask behind an answer to ask again. Whatever stands is taken out
-/// of the buffers here, so no later decision finds it. One read and one
-/// write of the buffers on that road, and the rest out of line.
-#[cfg(feature = "in-process")]
-#[inline(always)]
-fn draw_left(
-    buf: &mut Buffers,
-    profile: &Arc<Profile>,
-    facts: &RequestFacts<'_>,
-    fixed: &[Candidate],
-) -> Option<DrawLeft> {
-    let left = buf.left.take()?;
-    taken_up(left, profile, facts, fixed)
-}
-
-/// [`draw_left`] where a draw stood: it is handed on to the ask that
+/// [`Buffers::draw_left`] where a draw stood: it is handed on to the ask that
 /// follows its answer ([`AffinityRows::asked_again`]), where it is this
 /// request's own under `profile` over the list of `fixed` ([`DrawOf`]). Any
 /// other draw is dropped: its host never asked again.
@@ -6341,7 +6379,7 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// the seed's stream stand as the draw left them. So no value is drawn
 /// twice and no picker draws once more, and the decision is the one a host
 /// that asked its test first is given by one ask. Any other ask drops a
-/// draw that it finds ([`draw_left`]).
+/// draw that it finds ([`Buffers::draw_left`]).
 ///
 /// The draw stands only until the next borrow of the thread's buffers
 /// ([`Buffers::leave`]). A decision made on the thread between the two
@@ -6382,7 +6420,7 @@ fn run_drawn_written<const AGAIN: bool>(
     // opened ahead of the reserve, a draw paid 2 instructions more for
     // each row named, counted with Callgrind.
     let left = if AGAIN {
-        draw_left(buf, profile, facts, fixed)
+        buf.draw_left(profile, facts, fixed)
     } else {
         None
     };
@@ -8464,8 +8502,7 @@ impl Marks {
         } else {
             0
         };
-        let by_key_text = |stage: &WeightedScorer| stage.scorer.places_by_key_text();
-        let key_place = if profile.scorers.iter().any(by_key_text) {
+        let key_place = if profile.places_by_key_text() {
             Self::KEY_PLACE
         } else {
             0
@@ -8884,6 +8921,23 @@ enum ByBinding {
     /// The pair bindings of the document differ: the binding of the
     /// request's model answers ([`Entry::stands`]).
     Asked,
+}
+
+/// What a model answers for the hold of its single requests that state a
+/// route's rule ([`Engine::turns_for`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldAhead {
+    /// No such request is held: no profile that may decide the model's
+    /// requests holds one, or no binding takes them.
+    No,
+    /// Each is held to the workers its rule takes, with whether every
+    /// profile that may decide it picks by the crate's own rotation.
+    Yes(bool),
+    /// The request answers: no one binding takes the model's every
+    /// request, under a document that asks a request a fact
+    /// ([`Engine::turns_by`]).
+    ByRequest,
 }
 
 /// Whether rows read by these profiles and placed by these assignments may
@@ -11540,11 +11594,10 @@ impl Engine {
         (own.key_place() || decode.key_place()) && !(own.other_place() || decode.other_place())
     }
 
-    /// Which sides of `model`'s pair a target source of its binding holds
-    /// to the worker a request names: the prefill's, then the decode's. A
-    /// pair's binding names one list of sources for its two sides, and the
-    /// source is the side's whose profile holds a scorer that places by
-    /// the routing value's own text on a ring
+    /// Which sides of `model`'s pair the spec's target source holds to
+    /// the worker a request names, the prefill's and then the decode's.
+    /// A side reads the number where its profile holds a scorer that
+    /// places by the routing value's own text on a ring
     /// ([`Scorer::places_by_key_text`]): the hash ring keyed by no prefix.
     /// Neither side where no such profile stands beside the source, and
     /// where the model's prefill resolves to no pair's binding. One lookup
@@ -11559,12 +11612,68 @@ impl Engine {
     /// which of them is the hash ring keyed by no prefix.
     #[cfg(feature = "in-process")]
     fn plain_sides(&self, (prefill, decode): RingProfiles) -> [bool; 2] {
-        let plain = |at: Option<usize>| {
-            let marks = at.and_then(|at| self.marks.get(at));
-            marks.is_some_and(|marks| marks.key_place())
-        };
         // A binding that pairs names a decode profile: no other has sides.
-        [decode.is_some() && plain(prefill), plain(decode)]
+        [decode.is_some() && self.plain(prefill), self.plain(decode)]
+    }
+
+    /// Whether the profile at `at` is the hash ring keyed by no prefix: it
+    /// holds a scorer that places by the routing value's own text
+    /// ([`Scorer::places_by_key_text`]). `false` for no profile.
+    #[cfg(feature = "in-process")]
+    fn plain(&self, at: Option<usize>) -> bool {
+        let marks = at.and_then(|at| self.marks.get(at));
+        marks.is_some_and(|marks| marks.key_place())
+    }
+
+    /// Which requests that the binding at `at` decides alone at `phase`
+    /// the spec's target source holds to the worker each names: a single
+    /// request, and a frame decided over one list. The number holds a
+    /// request under the hash ring keyed by no prefix, as it holds a side
+    /// of a pair ([`Self::names_worker_on`]): that is the policy that
+    /// reads the header in a gateway. Under any other profile the request
+    /// carries the header for nothing, and the profile's pick stands. No
+    /// request where the binding's plan has no side for the phase.
+    ///
+    /// The binding's own profile answers for every request of the
+    /// binding, as a pair's side does. Where it is that ring, a request
+    /// that the binding's canary takes is decided over the one worker it
+    /// names, as a canary decides over what the binding's own profile is
+    /// handed.
+    ///
+    /// Where the canary's profile alone is that ring, the number holds the
+    /// requests the canary takes and no other ([`NumberHolds::Taken`]):
+    /// each request says by its tenant or by a header whether the canary
+    /// takes it ([`Canary::told_by_request`]), and its caller asks the
+    /// canary ahead of the request's decision. A canary by a share draws
+    /// inside the decision, behind the number's read. So under such a
+    /// canary the number holds every request of the binding: the decision
+    /// picks the one worker the request names, whichever profile decides
+    /// it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn names_worker_alone_at(&self, at: u32, phase: Phase) -> NumberHolds<'_> {
+        let Some(entry) = self.bindings.get(at as usize) else {
+            return NumberHolds::No;
+        };
+        let Some(own) = profile_index(&entry.binding, phase) else {
+            return NumberHolds::No;
+        };
+        if self.plain(Some(usize::from(own))) {
+            return NumberHolds::Every;
+        }
+        // The canary whose profile at the phase is that ring.
+        let ring = |canary: &&Canary| {
+            let profile = match phase {
+                Phase::Single | Phase::Prefill => Some(canary.profile),
+                Phase::Decode => Some(canary.sides()[1]),
+                Phase::Encode => canary.encode,
+            };
+            self.plain(profile.map(usize::from))
+        };
+        match entry.canary.as_ref().filter(ring) {
+            Some(canary) if canary.told_by_request() => NumberHolds::Taken(canary),
+            Some(_) => NumberHolds::Every,
+            None => NumberHolds::No,
+        }
     }
 
     /// [`Self::resolve`] at a pair's prefill for a request that found its
@@ -12648,38 +12757,125 @@ impl Engine {
         self.resolve(model, phase).is_none() && self.asked_holders(model, phase).is_some()
     }
 
-    /// Whether the picker of the profile a decision of `phase` for `model`
-    /// resolves to takes turns ([`Picker::takes_turns`]): the picker's own
-    /// word, as the build read it. `Some` where it does, with whether that
-    /// picker is the crate's own rotation, by the word of the builder that
-    /// made the engine's pickers ([`Self::made_by_a_catalog`]): the mark a
-    /// whole pass reads before it turns a set by its key. The rotation's
-    /// pick among a set of workers ([`Picker::pick_among`]) turns that
-    /// set's own rotation, as its whole decision's pick does, and no word
-    /// a host's own picker says of itself tells as much of it.
+    /// Whether a single request of `model` that states a route's rule is
+    /// held to the workers the rule takes ahead of its first decision at
+    /// `phase`: the word of the profile the model's one binding names for
+    /// the phase, and of its canary's ([`Self::holds_ahead_of`]). A
+    /// profile holds such a request where its picker takes turns
+    /// ([`Picker::takes_turns`]): the picker's own word, as the build read
+    /// it. [`HeldAhead::Yes`] then says whether that picker is the crate's
+    /// own rotation, by the word of the builder that made the engine's
+    /// pickers ([`Self::made_by_a_catalog`]): the mark a whole pass reads
+    /// before it turns a set by its key. The rotation's pick among a set
+    /// of workers ([`Picker::pick_among`]) turns that set's own rotation,
+    /// as its whole decision's pick does, and no word a host's own picker
+    /// says of itself tells as much of it.
     ///
-    /// `Some` too, with no rotation, where the picker keeps no order and a
-    /// scorer of that profile orders a single request's rows by a figure
-    /// it takes over them ([`Scorer::orders_by_its_rows`]), as the build
-    /// read it: either word holds a single request that states a route's
-    /// rule to the workers the rule takes.
+    /// A profile holds one too, with no rotation, where its picker keeps
+    /// no order and one of its scorers orders a single request's rows by a
+    /// figure it takes over them ([`Scorer::orders_by_its_rows`]), as the
+    /// build read it: either word holds a single request that states a
+    /// route's rule to the workers the rule takes.
     ///
     /// No stage is asked here, so no stage's fault reaches a request by
-    /// this question. `None` where no binding matches. `None` too for a
-    /// model whose first binding asks a fact of the request
-    /// ([`Self::binding`]): its requests resolve to more than one profile,
-    /// and no fact of a request is made here to find its own. The call
-    /// that places a request asks it of a single request that states a
-    /// route's rule, once, ahead of that request's first decision. Under a
-    /// document none of whose profiles holds such a request the answer is
-    /// one read of the build's mark, and this question looks no binding up.
+    /// this question. Where no one binding answers for the model, under a
+    /// document that asks a request a fact ([`Self::matches_requests`]),
+    /// the answer is [`HeldAhead::ByRequest`]: the model's first binding
+    /// may ask one ([`Self::binding`]), its requests then resolve to more
+    /// than one profile, and no fact of a request is made here to find its
+    /// own. Such a request is asked by its own facts ([`Self::turns_by`]).
+    /// A model one binding of which takes its every request answers here
+    /// whatever the document asks of another, so its request pays no
+    /// second lookup. Under any other document a model no binding takes
+    /// is answered [`HeldAhead::No`]. The call that places a request asks
+    /// it of a single request that states a route's rule, once, ahead of
+    /// that request's first decision. Under a document none of whose
+    /// profiles holds such a request the answer is one read of the
+    /// build's mark, and this question looks no binding up.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> Option<bool> {
+    pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> HeldAhead {
+        if !self.some_hold_ahead {
+            return HeldAhead::No;
+        }
+        match self.resolve(model, phase) {
+            Some((entry, index, _)) => {
+                let held = self.holds_ahead_of(entry, index, phase);
+                held.map_or(HeldAhead::No, HeldAhead::Yes)
+            }
+            None if self.matches_requests() => HeldAhead::ByRequest,
+            None => HeldAhead::No,
+        }
+    }
+
+    /// [`Self::turns_for`] by a request: the same word for the binding
+    /// the request of `facts` resolves to, at the facts' own phase
+    /// ([`Self::resolve_of`]), with whether every profile that may decide
+    /// the request picks by the crate's own rotation. It answers a request
+    /// of a model whose first binding asks a fact of the request, where
+    /// the model's own question answers [`HeldAhead::ByRequest`]: such a
+    /// request is held to the workers its route's rule takes by the word
+    /// of its own binding's profile, and of that binding's canary's, as a
+    /// request of any other model is by its model's.
+    ///
+    /// `facts` are what a binding's match reads, stated with no request
+    /// made. The call that places the request states them as its own, the
+    /// ones its decision's making states behind them, so the hold and the
+    /// decision find one binding. `None` where no binding takes the facts,
+    /// and where no profile that may decide the request holds one. No
+    /// stage is asked here either.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn turns_by(&self, facts: &RequestFacts<'_>) -> Option<bool> {
         if !self.some_hold_ahead {
             return None;
         }
-        let (_, index, _) = self.resolve(model, phase)?;
+        let (entry, index, _) = self.resolve_of(facts, facts.phase)?;
+        self.holds_ahead_of(entry, index, facts.phase)
+    }
+
+    /// What holds a single request that `entry`'s binding takes at
+    /// `phase`, where the binding's own profile stands at `index`:
+    /// [`Self::holds_ahead_at`] of that profile, and of the profile its
+    /// canary names for the phase. A request the canary takes is decided by
+    /// the canary's profile ([`Canary::takes`]). A share is drawn by the
+    /// request's key or its seed, which no hold states. A canary by tenants
+    /// or by a header could be asked of the facts a request's own hold
+    /// states, and is not: it holds as a share does. So the request is held
+    /// where either profile holds one, as a pair is by each profile that
+    /// may decide a side of it ([`Self::pair_turns_for`]): where the other
+    /// then decides it, it is decided among its rule's workers, and it pays
+    /// the rule's pass ahead. The rotation is said where both pick by it. A
+    /// canary whose profile the engine does not hold decides no request
+    /// ([`Self::place`]), and is not read. Built into its two callers.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn holds_ahead_of(&self, entry: &Entry, index: u16, phase: Phase) -> Option<bool> {
+        let own = self.holds_ahead_at(index);
+        let Some(canary) = entry.canary.as_ref() else {
+            return own;
+        };
+        let next = match phase {
+            Phase::Single | Phase::Prefill => canary.profile,
+            Phase::Decode => canary.sides()[1],
+            Phase::Encode => canary.encode.unwrap_or(index),
+        };
+        if usize::from(next) >= self.takes_turns.len() {
+            return own;
+        }
+        match (own, self.holds_ahead_at(next)) {
+            (None, None) => None,
+            (own, next) => Some(own == Some(true) && next == Some(true)),
+        }
+    }
+
+    /// What [`Self::turns_for`] answers for the profile at `index`, by the
+    /// two words the build read of it: whether its picker takes turns,
+    /// with whether that picker is the crate's own rotation, or whether
+    /// one of its scorers orders a single request's rows. Built into its
+    /// callers.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn holds_ahead_at(&self, index: u16) -> Option<bool> {
         let at = usize::from(index);
         if self.takes_turns[at] {
             return Some(self.set_turns[at]);
@@ -12689,8 +12885,8 @@ impl Engine {
 
     /// Whether the profile `profile` names holds a single request that
     /// states a route's rule by a scorer's word: what [`Self::turns_for`]
-    /// answers `Some(false)` by, for a model whose every request resolves
-    /// to that profile. Its picker takes no turns, and one of its scorers
+    /// answers yes with no rotation by, for a model whose every request
+    /// resolves to that profile. Its picker takes no turns, and one of its scorers
     /// orders a single request's rows by a figure it takes over them
     /// ([`Scorer::orders_by_its_rows`]). Two reads of the build's tables
     /// and no binding looked up, for a caller that holds the profile of a
@@ -12745,8 +12941,9 @@ impl Engine {
     /// request that is then decided under pickers that keep no order is
     /// decided among its rule's workers all the same, as the gateway's own
     /// selection narrows a list ahead of its policy: it pays the rule's
-    /// pass ahead. A single request keeps its exception for a model whose
-    /// first binding asks a fact of the request ([`Self::turns_for`]).
+    /// pass ahead. A single request of a model whose first binding asks a
+    /// fact of the request is asked by its own facts instead, and is held
+    /// by the profile of the binding that decides it ([`Self::turns_by`]).
     ///
     /// A model's one pair binding whose own picker takes turns answers as
     /// it did, by the same reads: its canary is read behind them, and the

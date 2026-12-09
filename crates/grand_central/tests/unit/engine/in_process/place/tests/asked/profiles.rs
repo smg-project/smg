@@ -387,9 +387,8 @@ async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules
 /// host keys a request by the request's own binding and hands the engine
 /// the profile a request names. `ring` is the plain hash ring and `turns`
 /// the rotation. A prompt of eight token ids or more pairs under the first
-/// binding, which names the ring's target source, runs `own` on both sides
-/// and lets a request name its profile. Every other request pairs under
-/// the second, which is locked and whose key names no target source.
+/// binding, which runs `own` on both sides and lets a request name its
+/// profile. Every other request pairs under the locked second binding.
 fn named_by_size(own: &str) -> InProcess {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
@@ -403,9 +402,7 @@ fn named_by_size(own: &str) -> InProcess {
     }
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
     document.bindings[0].profile = Some(ProfileNames::Sides(sides.into()));
-    let mut rest = document.bindings[0].clone();
-    let key = rest.routing_key.as_mut().expect("the ring's key");
-    key.sources.retain(|source| !source.target);
+    let rest = document.bindings[0].clone();
     let first = &mut document.bindings[0];
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
@@ -487,4 +484,116 @@ async fn a_pair_that_names_its_profile_states_its_later_decode_by_that_profile()
     let sent = frame_naming(&pair.host, &mut old, &request, b"ring");
     assert!(sent.named_profile.is_empty(), "protocol 2 reads no name");
     assert_eq!((sent.named_worker, sent.decode_later), (number, true));
+}
+
+/// An `epd` spec whose view names the hash ring's target source, in the
+/// engine of a host that hands the engine the profile a request names.
+/// `ring` is the plain hash ring and `turns` the rotation. The one binding
+/// runs `own` on both sides of its pair and lets a request name its
+/// profile. Its encoders take turns.
+fn named_three(own: &str) -> InProcess {
+    let ring = "consistent_hashing";
+    let mut document = PolicySpec::epd_presets("round_robin", ring, ring).expect("presets");
+    document.generation = 1;
+    document.profiles.retain(|name, _| name == "encode");
+    for (name, preset) in [("ring", ring), ("turns", "round_robin")] {
+        let mut stock = PolicySpec::preset(preset).expect("a built-in preset");
+        let profile = stock.profiles.remove(preset).expect("the preset's profile");
+        document.profiles.insert(name.to_owned(), profile);
+    }
+    let binding = &mut document.bindings[0];
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("expected profiles by side");
+    };
+    for side in ["prefill", "decode"] {
+        sides.insert(side.to_owned(), own.to_owned());
+    }
+    binding.profile_override = Override::Allowed;
+    naming(&document)
+}
+
+/// An encode request with items that names its profile is read for the
+/// number it carries by the document that decides it: the one its host
+/// holds for the name, as its controller decides its frame under the one
+/// it holds for that name. A request that names its worker stays with its
+/// host. Under a binding whose own sides take turns, a request that names
+/// the plain hash ring names its worker and is not asked: its host's
+/// engine holds its pair to that worker, by the name. Under a binding
+/// whose own sides are that ring, a request that names the rotation
+/// carries its number for nothing here: it is asked, and its frame states
+/// its items, the name and the number as the request carries it. A
+/// controller that decides the frame under another document, one whose
+/// binding takes no name, holds the pair to that number by its own sides.
+/// A request that names no profile, or its binding's own, goes by the
+/// binding's own sides each way.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides() {
+    let headers = [(target::TARGET, "1")];
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut asks = 0_u8;
+    let mut said = Vec::new();
+    for (own, other) in [("turns", "ring"), ("ring", "turns")] {
+        // A window of three: no ask of the case is answered. A session of
+        // protocol 3 reads the name a frame states.
+        let mut peer = Peer::speaking(3, 3);
+        peer.read_hello().await;
+        let pair = PairHost::of(named_three(own), 2, 2, &peer);
+        let lists = pair.lists(&Open);
+        let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+        for name in [other, "", own] {
+            // Each ask under an id of its own: an earlier one's stays taken.
+            asks += 1;
+            let id = char::from(asks).to_string();
+            let request = PlaceRequest {
+                request_id: Some(&id),
+                headers: &headers,
+                encode: Some(items),
+                ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+            };
+            let ask = naming_ask(&pair.host, &request, name.as_bytes());
+            // What the request's frame states: its number, and whether it
+            // holds the items. None for a request that is not asked.
+            let frame = match poll(pin!(ask)) {
+                Poll::Ready(asked) => {
+                    let unsent = poll(pin!(peer.requests.next())).is_pending();
+                    assert!(unsent, "{own}, {name}: no frame went out");
+                    assert!(asked.unavailable().is_none(), "the call's own rule");
+                    // The host's engine decides it, by the name.
+                    let placed = |placed: Placement<'_>| {
+                        (placed.profile.to_owned(), placed.worker.url().to_owned())
+                    };
+                    let engine = pair.host.engine;
+                    let by_name = engine.place_overriding(&request, name.as_bytes());
+                    let by_name = by_name.map(placed);
+                    assert_eq!(asked.place(&request).map(placed), by_name);
+                    None
+                }
+                Poll::Pending => {
+                    let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
+                        panic!("an ask went out");
+                    };
+                    assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+                    Some((sent.named_worker, sent.encode.is_some()))
+                }
+            };
+            said.push((own, name, frame));
+        }
+    }
+    let asked = Some((Some(1), true));
+    let stated = [
+        ("turns", "ring", None),
+        ("turns", "", asked),
+        ("turns", "turns", asked),
+        ("ring", "turns", asked),
+        ("ring", "", None),
+        ("ring", "ring", None),
+    ];
+    assert_eq!(
+        said, stated,
+        "own, named, and the frame of one that is asked"
+    );
 }

@@ -158,7 +158,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     // A source of a routing value, the request's own id: a request made
     // states its key and its placement names it, and a pick names none.
     let mut keyed = by_size("passthrough", "round_robin");
-    keyed.bindings[1].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()

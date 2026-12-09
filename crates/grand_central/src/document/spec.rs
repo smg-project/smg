@@ -521,6 +521,12 @@ pub struct ViewSpec {
     #[schemars(length(max = 64), inner(length(min = 1)))]
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
+    /// Where a request's routing key is read from: one definition for the
+    /// spec, and every binding's requests read their key by it. Absent, a
+    /// sessions rule's own headers are the sources of its binding's
+    /// requests, and a request under a binding with no rule carries no key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_key: Option<RoutingKeySpec>,
 }
 
 /// Lists the runtime list's first key, `engines`, in the view's schema
@@ -557,6 +563,7 @@ impl Default for ViewSpec {
             labels: Vec::new(),
             zones: Vec::new(),
             engines: Vec::new(),
+            routing_key: None,
         }
     }
 }
@@ -575,10 +582,12 @@ impl ViewSpec {
         }
     }
 
-    /// Whether this view and `other` are equal but for their header lists.
+    /// Whether this view and `other` are equal but for what no stage is
+    /// built from: their header lists and their routing keys. A host reads
+    /// both of a request, and a stage reads what the host made of them.
     /// Two equal views are such a pair.
     #[cfg(feature = "in-process")]
-    pub(crate) fn same_but_for_headers(&self, other: &Self) -> bool {
+    pub(crate) fn same_for_stages(&self, other: &Self) -> bool {
         // Every field stands here by its name, with no `..`. So a field
         // added to the view does not build until this function compares it
         // or names it as left out.
@@ -591,6 +600,7 @@ impl ViewSpec {
             labels,
             zones,
             engines,
+            routing_key: _,
         } = self;
         *block_size == other.block_size
             && *boundaries == other.boundaries
@@ -1268,14 +1278,14 @@ pub enum RulePlaced {
 #[non_exhaustive]
 pub struct SessionsSpec {
     /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where a binding that names the rule names its key's sources
-    /// under `routing_key`: a binding names them once.
+    /// Left out where the spec names the key's sources under
+    /// `view.routing_key`: a spec names them once.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
     pub sticky_header: String,
     /// The headers looked up in order for the key, the sticky header among
     /// them; empty means the sticky header alone. Each listed in
-    /// `view.headers`. Left out under `routing_key` too.
+    /// `view.headers`. Left out under `view.routing_key` too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
@@ -1362,11 +1372,12 @@ fn default_inflight_cap() -> u16 {
     2
 }
 
-/// Where a binding's requests take their routing key from: the sources a
-/// host reads in order, and the first that holds a value is the key. A ring
-/// places by the key and a sessions rule pins it. In a gateway's own
-/// process a ring's prefix form places by a header's key alone. No value
-/// enters a view, so the list is not held to `view.headers`.
+/// Where a spec's requests take their routing key from, written once under
+/// `view.routing_key`: the sources a host reads in order, and the first
+/// that holds a value is the key. A ring places by the key and a sessions
+/// rule pins it. In a gateway's own process a ring's prefix form places by
+/// a header's key alone. No value enters a view, so the list is not held
+/// to `view.headers`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1428,7 +1439,7 @@ pub struct KeySourceSpec {
     /// A source that tells one client from another, not one session: a
     /// header a proxy or a browser sets. Its key places a request that
     /// carries no session key on a ring. It lifts no overload veto, pins
-    /// no session and is counted under no key. Of a binding's client
+    /// no session and is counted under no key. Of the block's client
     /// sources, the first whose header a request carries is the one read,
     /// and a value it cannot hand ends the read. The value is read whole
     /// and leaves as its fingerprint alone, so `rid` and `max_bytes` are
@@ -1441,8 +1452,8 @@ pub struct KeySourceSpec {
     /// no key. The header's value is a number that counts, from 0 and in
     /// the order of the request's list of workers, the workers that can
     /// take the request when it arrives: so a number names another worker
-    /// while one ahead of it is down. A request that carries it goes to
-    /// that worker and to no other. Where the value is no number, or
+    /// while one ahead of it is down. A request that names a worker by it
+    /// goes to that worker and to no other. Where the value is no number, or
     /// fewer workers can take the request, it is shed under
     /// `target-worker`. Where no worker at all can take it, it is placed
     /// as a request that names none: a single request then carries no
@@ -1450,9 +1461,11 @@ pub struct KeySourceSpec {
     /// not text names no worker. One entry a block,
     /// beside the eight and never without one of them: a header alone,
     /// so `rid`, `max_bytes` and `client` are refused beside it. It is
-    /// read for a request a program places in process: a single request,
-    /// and a pair under the `pd-pair` plan, on each side whose profile
-    /// scores by `consistent-hash` with no `prefix_tokens`. A pair's
+    /// read for a request a program places in process, where the profile
+    /// that decides it scores by `consistent-hash` with no
+    /// `prefix_tokens`: a single request, and a pair under the `pd-pair`
+    /// plan on each side whose profile scores so. Under any other
+    /// profile the header is carried for nothing. A pair's
     /// prefill is counted among the prefills that have a decode to pair
     /// with. Its decode is counted among the partners of its prefill: the
     /// one the request names, or the one the prefill's own profile picks.
@@ -2468,11 +2481,6 @@ pub struct BindingSpec {
     /// and its decode pool is the decode phase's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overload: Option<OverloadSpec>,
-    /// Where the binding's requests take their routing key from. Absent, a
-    /// sessions rule's own headers are the sources, and a binding with no
-    /// rule names none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing_key: Option<RoutingKeySpec>,
     /// The sticky rule the binding's requests follow: the name of a rule
     /// the document lists under `sessions`. Left out, no rule pins them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3005,8 +3013,8 @@ const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
 
 /// The sticky header as the schema states it: a header name
-/// ([`HEADER_NAME_PATTERN`]), or nothing where the binding names its key's
-/// sources under `routing_key`.
+/// ([`HEADER_NAME_PATTERN`]), or nothing where the spec names its key's
+/// sources under `view.routing_key`.
 const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
 /// A label selector as the schema states it: `key`, or `key=value` split

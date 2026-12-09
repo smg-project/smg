@@ -38,8 +38,8 @@ fn by_header() -> serde_json::Value {
 /// The document of the preset `own` with the profile of the preset `ring`
 /// as [`NEXT`], its binding's canary ([`canary_of`]). Where the binding's
 /// own preset reads no ring, the document is the ring preset's with the
-/// own preset's profile in the binding's place: the binding keeps the
-/// ring preset's routing key.
+/// own preset's profile in the binding's place. The view keeps the ring
+/// preset's routing key.
 fn ring_canary(own: &str, ring: &str, by: serde_json::Value) -> PolicySpec {
     let mut document = PolicySpec::preset(ring).expect("a built-in preset");
     let next = document.profiles.clone().into_values().next();

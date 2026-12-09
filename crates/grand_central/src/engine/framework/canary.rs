@@ -149,6 +149,20 @@ pub(crate) struct Canary {
     holds: bool,
 }
 
+/// Which requests that a binding decides alone the spec's target source
+/// holds to the worker each names ([`Engine::names_worker_alone_at`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NumberHolds<'e> {
+    /// No request: each carries the header for nothing.
+    No,
+    /// Every request of the binding.
+    Every,
+    /// The requests that this canary of the binding takes
+    /// ([`Canary::takes`]), and no other.
+    Taken(&'e Canary),
+}
+
 impl Canary {
     /// The canary profile's place among the engine's profiles.
     pub(super) fn at(&self) -> usize {
@@ -195,6 +209,16 @@ impl Canary {
     /// each request's tenant, as a binding's `match.tenant` is.
     pub(super) const fn by_tenants(&self) -> bool {
         matches!(self.by, CanaryBy::Tenants(_))
+    }
+
+    /// Whether each request itself says that the canary takes it: by its
+    /// tenant or by a header, which stand ahead of the request's decision
+    /// as they stand in it ([`Self::takes`]). A share is drawn inside the
+    /// decision, by the request's routing key or by the seed of its
+    /// making.
+    #[cfg(feature = "in-process")]
+    pub(super) const fn told_by_request(&self) -> bool {
+        !matches!(self.by, CanaryBy::Share(_))
     }
 
     /// Whether the canary decides the request of `facts`.

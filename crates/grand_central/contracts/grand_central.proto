@@ -268,6 +268,14 @@ message Hello {
   // worker: a Hello past either is refused RESOURCE_EXHAUSTED and makes no
   // session.
   repeated VetoAssertion vetoes = 17;
+  // The gateway says it where it reads each frame of its session behind
+  // the Welcome, and its own engine parts by the count of gateways
+  // (ControllerFrame.gateways). The leader tells such a session each count
+  // that moves, by a frame that states no member. A gateway that says no
+  // such word is sent no frame for a count alone: every frame that goes to
+  // it anyway states the count. A controller of a build before this word
+  // reads past it, and states no count.
+  bool reads_counts = 18;
   // Never assigned; kept out of use so a later field takes a fresh number.
   reserved 12 to 15;
 }
@@ -526,6 +534,13 @@ message SpecAck {
 
 // --- Session: controller to gateway -----------------------------------------
 
+// A frame states one member of `frame` at the most. One that states none
+// tells its envelope alone: the leading controller sends such a frame where
+// its count of gateways moved and no other frame is due, to a session whose
+// Hello says that its gateway reads its counts (Hello.reads_counts). It is
+// never a session's first frame: the Welcome is. A reader of any build
+// takes it: it reads the frame's term, and nothing of a member that it does
+// not know.
 message ControllerFrame {
   uint64 seq = 1;
   uint64 term = 2;
@@ -539,6 +554,41 @@ message ControllerFrame {
     // tickets.
     Turns turns = 7;
   }
+  // How many gateways are present at the leading controller, the reader
+  // among them: each from its Welcome until its grace period ends with no
+  // new Hello (Welcome.grace_period_ms). The leader states it on every
+  // frame, the Welcome first, on a session of any version. A count that
+  // moved is told within a tenth of the grace period, by a frame that
+  // states no member where no other frame is due. That frame goes only to a
+  // session whose Hello says that its gateway reads its counts
+  // (Hello.reads_counts): such a gateway reads its frames, and its engine
+  // parts by the count. A client that reads no frame behind its Welcome
+  // says no such word: no frame of a count fills its stream's window.
+  //
+  // 0 states no count, and the count stated before stands. A controller
+  // states 0 for one grace period behind each take of its lease: its own
+  // list fills one Hello at a time, so the count that the leader before it
+  // told stands meanwhile. A NotLeader states 0 too.
+  //
+  // The field has presence. A controller that states its count writes the
+  // field on every frame, a 0 too. A build before this field writes none.
+  // So a gateway reads off its Welcome's frame which of the two its
+  // controller is. Under a Welcome that states the field, a gateway that
+  // holds no count awaits one while the session stands. Under a Welcome
+  // without it the controller states none ever, and its gateway is one
+  // host alone at once, whatever count it held: it takes the whole, until
+  // a later frame states a count. So is a gateway that holds no count and
+  // had no session for one grace period, by its last Welcome's
+  // grace_period_ms.
+  //
+  // A gateway's own engine reads the count where an admission's `share`
+  // is `auto`, the value of one that writes none: it decides the requests
+  // that its controller answers no decision for at one part in that many
+  // of each load limit and of each rate limit's budget. A gateway of a
+  // build before this field reads past it and takes the whole of each. One
+  // of a build that knows no `auto` refuses a document that writes it
+  // (SpecAck).
+  optional uint32 gateways = 8;
 }
 
 // The turn of requests a gateway holds. Each ticket is the one an answer
@@ -766,7 +816,7 @@ message DecideRequest {
   // phase says.
   EncodeItems encode = 7;
   // The number this request names its worker by, as its host read it under
-  // the target source of its binding's routing key. It counts, from 0 and
+  // the target source of the spec's routing key. It counts, from 0 and
   // in the order of the controller's list, the workers the asking gateway
   // can be sent to: a place it may take of the list, that none of its
   // standing vetoes holds back, and whose worker is available by the
@@ -779,10 +829,10 @@ message DecideRequest {
   // that is no number is stated as 4294967295: it reaches no worker of any
   // list, as that text does. Absent, the request names no worker, so the
   // frame of a host older than the field is decided as it was. Read under a
-  // spec whose binding for the frame names a target source: on a frame that
-  // is decided over one list, a single request's and one that stands alone
-  // at a side's phase, and on a pair's frame at its prefill, an encode
-  // request's too.
+  // spec that names a target source: on a frame that is decided over one
+  // list, a single request's and one that stands alone at a side's phase,
+  // where the profile that decides it is the plain hash ring, and on a
+  // pair's frame at its prefill, an encode request's too.
   //
   // A pair's frame states the one number for its two sides, and each side
   // whose profile is the plain hash ring reads it. The prefill's side counts

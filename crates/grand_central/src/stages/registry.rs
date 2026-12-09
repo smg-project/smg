@@ -883,9 +883,9 @@ impl StageRegistry {
     /// the model is then answered the key those bindings name alike
     /// ([`AppliedSpec::key_sources_for`]).
     ///
-    /// The validator takes a routing key in such a document over this
-    /// catalog too, on a binding of any plan. Over any other it refuses
-    /// the key as not in this build, by its own path.
+    /// The spec's routing key (`view.routing_key`) is every binding's: the
+    /// validator takes it in such a document over every catalog. Two
+    /// bindings name different keys by their sessions rules alone.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
@@ -939,7 +939,7 @@ impl StageRegistry {
     /// `engine::IssuedSession` (`PlaceRequest::issued_session`), with the
     /// name of the header that holds its own id of the request: the id is
     /// derived of that id. And it hands the id to its client, which sends
-    /// it back under the header the binding names for it
+    /// it back under the return header of the sources its binding reads
     /// (`KeySources::issues`).
     ///
     /// The validator takes a sessions rule that says `issue_session_id`

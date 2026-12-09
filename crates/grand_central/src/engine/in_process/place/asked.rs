@@ -297,9 +297,10 @@ impl InProcess {
     ///   ([`PlaceRequest::tried`]), each by the id of its record: the one
     ///   `objects` holds for the worker of that id in the request's list,
     ///   or in either of a pair's two;
-    /// - the number the request names its worker by, under a document
-    ///   whose binding names a target source. An encode request's frame
-    ///   states its items, and no number.
+    /// - the number the request carries under the spec's target source,
+    ///   whatever profile decides it: the controller says whether it
+    ///   holds the request. An encode request's frame states its items
+    ///   and the number alike.
     ///
     /// The future this call answers holds the frame and nothing of
     /// `request`: it is [`Send`] where the request is not. It sends the
@@ -866,21 +867,28 @@ fn frame<G: Generation>(
     } else {
         Some(DecisionUnavailable::Ended)
     };
-    // Whether a binding names a target source was decided when the
-    // document was applied: under one that names none, no header is read.
-    // The number is read off the binding that takes the request, as the
-    // host's own call reads it, and that binding's place is answered
-    // beside it where the request found it. A fault of that lookup states
-    // no cause: the call asks nobody, and the host's own engine answers the
-    // request.
+    // Applying the document records whether it names a target source.
+    // A request reads no target header if the spec names none or if no
+    // binding takes it. Otherwise the host's own call reads the same
+    // header for the number, and the binding's place is answered
+    // beside it where the request found it. The frame states the number as
+    // the request carries it: its controller says whether the profile
+    // that decides the frame reads it, as it says which sides of a pair
+    // do. A fault of that lookup states no cause: the call asks nobody,
+    // and the host's own engine answers the request.
     let names = |own: Loaded<'static, '_>| {
         if !own.document.spec.names_target() {
             return Ok(None);
         }
-        target::number(own, request).map_err(|_| None::<DecisionUnavailable>)
+        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
     };
-    // No frame of an encode request states the number: the host's engine
-    // holds the pair of one that names its worker to that worker.
+    // The host's engine holds the pair of an encode request with items
+    // that names its worker to that worker. Such a request names its
+    // worker where a side of its pair reads the number under the document
+    // that decides the request (`side_named`). One whose number neither
+    // side reads is asked, and its frame states the number as the request
+    // carries it: its controller judges it by the document it decides the
+    // frame under, which may be another than this host's.
     let items = request.encode.filter(|_| decode_of.is_none());
     if let Some(cause) = refused {
         // The call's own rule states no cause here either, and this one is
@@ -888,7 +896,13 @@ fn frame<G: Generation>(
         // the number it names its worker by, and no other for anything.
         let by_rule = items.is_some() && {
             let document = engine.in_force();
-            names(engine.under(&document))?.is_some()
+            // The name its frame would state: a first ask's own.
+            let crossing = match profile {
+                Names::Stated(name) if crosses(link, name) => Some(name),
+                _ => None,
+            };
+            let taken = names(engine.under(&document))?;
+            taken.is_some_and(|(_, taken)| side_named(engine, &document, request, taken, crossing))
         };
         return Err((!by_rule).then_some(cause));
     }
@@ -919,20 +933,6 @@ fn frame<G: Generation>(
     let document = engine.in_force();
     let own = engine.under(&document);
     let spec = &own.document.spec;
-    let named = names(own)?;
-    if named.is_some() && items.is_some() {
-        return Err(None);
-    }
-    let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
-    let made = Made {
-        budget_micros,
-        ..Made::new(engine, request, &[])
-    };
-    // A second maker of the request, made for a request that names its
-    // profile alone: the places of another document's word are its own.
-    let again;
-    let mut stated = made.make(spec);
-    stated.facts.tried = &rows;
     // A decode call states the name its pair's placement kept, as the
     // document in force writes the name of that number: a lease keeps none.
     let name = match profile {
@@ -952,7 +952,26 @@ fn frame<G: Generation>(
     // name taken out of its frame, and the list stays as the named
     // document's word cut it: its controller reads that one frame's list
     // by its own word.
-    let names_profile = !name.is_empty() && reads_names(link.welcome().protocol);
+    let names_profile = crosses(link, name);
+    let named = names(own)?;
+    if let (Some((_, taken)), Some(_)) = (named, items) {
+        // Read ahead of the request's making: one that its host keeps is
+        // made once, in that engine's own call.
+        let crossing = names_profile.then_some(name);
+        if side_named(engine, &document, request, taken, crossing) {
+            return Err(None);
+        }
+    }
+    let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let made = Made {
+        budget_micros,
+        ..Made::new(engine, request, &[])
+    };
+    // A second maker of the request, made for a request that names its
+    // profile alone: the places of another document's word are its own.
+    let again;
+    let mut stated = made.make(spec);
+    stated.facts.tried = &rows;
     // A frame states the one list of places that the word of the document
     // deciding the request reads: its routing value's own place, or its
     // heads' places, the deepest head's first. A controller walks its lay
@@ -994,10 +1013,14 @@ fn frame<G: Generation>(
             &digest
         }
     };
+    // The number as the request carries it. An encode request with items
+    // left above where a side of its pair reads the number under this
+    // host's deciding document: the one asked states a number that no
+    // side reads here.
+    let number = named.map(|(number, _)| number);
     let (mut asked, left_out) = match items {
-        // Left above where the request names its worker: no number is stated.
-        Some(items) => wire::encode_request(&stated, items, None),
-        None => wire::request(&stated, named.map(|(number, _)| number)),
+        Some(items) => wire::encode_request(&stated, items, number),
+        None => wire::request(&stated, number),
     };
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
@@ -1036,6 +1059,54 @@ fn frame<G: Generation>(
     // Zero states none, and writes no byte.
     asked.body_tokens = request.body_tokens;
     Ok((asked, left_out))
+}
+
+/// Whether a frame over `link` states `name`, the profile its request
+/// names: the name is not empty, and the link's session reads names
+/// ([`reads_names`]). A request whose name does not cross is decided as
+/// one that names none.
+fn crosses(link: &Link, name: &[u8]) -> bool {
+    !name.is_empty() && reads_names(link.welcome().protocol)
+}
+
+/// Whether a side of the pair of `request`, an encode request with items,
+/// reads the number the request carries, under the document that decides
+/// the request: what keeps such a request to its host's own engine
+/// ([`frame`]). `document` is the one in force, `taken` the place its
+/// lookup answered beside the number ([`target::stated`]), and `name` the
+/// profile the request's frame would state, where it would state one.
+///
+/// A controller decides a frame that states a name under the document it
+/// holds for that name, and the host's own call decides the request under
+/// the same one ([`InProcess::named_under`]). So the sides are asked of
+/// that document. A request that names a hash ring's profile names its
+/// worker, under a binding whose own sides read no number: it stays with
+/// its host, which holds its pair to that worker. One that names another
+/// profile under a binding of the ring's sides carries its number for
+/// nothing here, and is asked: its frame states the number, and its
+/// controller judges it by the document it decides the frame under.
+/// `document` itself answers for a frame that states no name, for the
+/// name of the binding's own profile and under a locked binding. A name
+/// the binding cannot take reads no number here: its controller declines
+/// that frame.
+///
+/// Out of line and cold: only an encode request with items that carries a
+/// number comes here.
+#[cold]
+#[inline(never)]
+fn side_named(
+    engine: &'static InProcess,
+    document: &InForce,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+    name: Option<&[u8]>,
+) -> bool {
+    let deciding = match name.map(|name| engine.named_under(document, request, name)) {
+        None | Some(Ok((None | Some((None, _)), _))) => document,
+        Some(Ok((Some((Some(held), _)), _))) => held,
+        Some(Err(_)) => return false,
+    };
+    target::a_side_reads(engine.under(deciding), request, taken)
 }
 
 /// Whether the decode side of the binding at `at` reads the number its

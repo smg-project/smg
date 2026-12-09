@@ -321,7 +321,7 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
 }
 
 /// A list's word that its place is decided with no request made is its
-/// document's too. A binding that names a source of a routing value has a
+/// document's too. A view that names a source of a routing value has a
 /// request made state its key. A document one of whose single decisions
 /// reads who holds a prompt has every single request asked the lookup of
 /// its holders, which reads the prompt's blocks. A binding that names a
@@ -334,7 +334,7 @@ fn a_document_that_reads_more_of_a_request_has_it_made() {
     assert_eq!(word_under(plain), Some(AloneAsks::Bare));
 
     let (keyed, noted) = leveled(true, |document| {
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![KeySourceSpec {
                 header: Some("x-conversation".to_owned()),
                 ..KeySourceSpec::default()

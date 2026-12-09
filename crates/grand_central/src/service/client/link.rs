@@ -291,9 +291,13 @@ impl Link {
         let frames = shared.session_frames(session, first, reports);
         // A controller that refuses the pages ahead of its welcome is sent
         // none by the next hello.
-        let (controller, welcome, term) = Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
-            .await
-            .inspect_err(|why| shared.state().refused(why))?;
+        let (controller, welcome, term, gateways) =
+            Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
+                .await
+                .inspect_err(|why| shared.state().refused(why))?;
+        // The welcome stated its controller's count: kept here, since a
+        // decide stream that fails to open starts no session.
+        shared.welcomed(session, term, gateways);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -366,6 +370,31 @@ impl Link {
             last.mark_changed();
         }
         SpecPushes { last }
+    }
+
+    /// The count of gateways that the controller stated last over this
+    /// link (`ControllerFrame.gateways`), for the reader of its pushes
+    /// ([`apply_pushes`](super::apply_pushes)): 0 until a frame states
+    /// one. The link reads it off every frame of a session, the welcome
+    /// first, where the frame's term stands at or above the floor. A
+    /// welcome's count is kept though the decide stream behind it fails
+    /// to open, and no session starts. A frame that states 0, or none,
+    /// leaves the count before standing, and so does the end of a
+    /// session. The answer has seen the count that stands: its holder
+    /// reads that one first, and wakes at each count that differs from
+    /// the one before.
+    ///
+    /// A controller that states its count writes the field on every
+    /// frame, 0 where it holds none yet: a link that holds no count awaits
+    /// one while such a session stands. A welcome that states no count at
+    /// all is of a build before the field, whose controller states none
+    /// ever. There the count reads one at once, whatever the link held:
+    /// the gateway is one host alone, and the link says so in one line.
+    /// It reads one too where the link holds no count and no session
+    /// stood for one grace period, the one that its last welcome stated.
+    /// A count that a later frame states takes that one's place.
+    pub(crate) fn gateways(&self) -> watch::Receiver<u32> {
+        self.shared.gateways()
     }
 
     /// Answers the push of `generation`: taken, or refused with why. A

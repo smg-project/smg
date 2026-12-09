@@ -41,6 +41,23 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
 | `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
+| `routing_key` | map | See below | Unset | Where every binding's requests read their routing key. |
+
+### `view.routing_key`
+
+Every binding uses this block where the view names it.
+Without it, a binding reads its sessions rule's headers, or gives its requests no key where it has no rule.
+The validator checks the block once and reports an entry's errors under `view.routing_key.sources[M]`.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `sources` | list | 1 to 8 plain entries, plus up to 4 client and 1 target; 13 at most | Required | The sources, read in order; the first with a value is the key. |
+| `sources[].header` | string | Lower case; credential headers refused | Unset | A request header to read. |
+| `sources[].rid` | boolean | | `false` | `true` reads the request's own id. |
+| `sources[].max_bytes` | integer | 1 to 8192 | `128` | The longest value the source accepts, in bytes. |
+| `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
+| `sources[].target` | boolean | | `false` | The header picks one worker by number, among those that can serve the request, and gives no key. Only a profile that scores by `consistent-hash` with no `prefix_tokens` reads it. |
+| `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
 
 ## `index.<pattern>`
 
@@ -152,9 +169,12 @@ The `least-cost` weight is at most 1e15.
 
 ## `sessions.<name>`
 
+With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
+Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
+
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required if a binding uses the rule without `routing_key` | The header whose value is the session key. |
+| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `view.routing_key` | The header whose value is the session key. |
 | `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
 | `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
@@ -309,7 +329,6 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `plan` | string | `single`, `pd-pair` or `epd` | `single` | Which roles one decision fills. A single request passes over a binding of `pd-pair` or `epd`. |
 | `labels` | list of strings | Unique, listed in `view.labels` | `[]`: no restriction | The binding's workers must carry every label. |
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
-| `routing_key` | map | See below | Unset | Where the binding's requests take their routing key from. |
 | `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `shadow` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
@@ -337,18 +356,6 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
-### `bindings[].routing_key`
-
-| Field | Type | Bounds | Default | Meaning |
-|---|---|---|---|---|
-| `sources` | list | 1 to 8 plain entries, plus up to 4 client and 1 target; 13 at most | Required | The sources, read in order; the first with a value is the key. |
-| `sources[].header` | string | Lower case; credential headers refused | Unset | A request header to read. |
-| `sources[].rid` | boolean | | `false` | `true` reads the request's own id. |
-| `sources[].max_bytes` | integer | 1 to 8192 | `128` | The longest value the source accepts, in bytes. |
-| `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
-| `sources[].target` | boolean | | `false` | The header picks one worker by its number among the workers that can serve the request, and gives no key. |
-| `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
-
 ### `bindings[].canary`
 
 | Field | Type | Bounds | Default | Meaning |
@@ -359,6 +366,10 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `header.name`, `header.values` | as in `match.header` | | Unset | A request header that selects the canary. |
 
 A canary sets exactly one of `percent`, `tenants` and `header`.
+
+A canary whose profile alone scores by `consistent-hash` with no `prefix_tokens` has a limit beside a target entry.
+By `percent` it holds every single request of its binding to the number, also those the binding's own profile decides.
+By `tenants` or `header` the number holds the canary's requests alone.
 
 ## `explain`
 

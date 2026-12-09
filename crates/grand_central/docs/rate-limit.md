@@ -11,7 +11,7 @@ None of it is built, so this page still states a limit as main has it.
 | [The counter](#the-counter) | The requests of no tenant share one budget. Here such a request passes a limit by tenant uncounted. |
 | [The answer](#the-answer) | A block `refusal` states the answer's status and headers. The status is 429 where a spec writes none. |
 | [Count-only, and what an operator sees](#count-only-and-what-an-operator-sees) | The word `mode` goes: a limit that is written is enforced. |
-| [What can go wrong](#what-can-go-wrong) | Three rows answer with a limit `by: admission`, which goes. What caps all tenants together is an open question of the target design. |
+| [What can go wrong](#what-can-go-wrong) | Three rows answer with a limit `by: admission`, which goes. A limit that writes `shared: true` caps all tenants together. |
 
 **Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
@@ -598,7 +598,7 @@ Until a first count, a limit has room for no request under its first amount: whe
 A request that asks more than the limit states keeps the hint zero.
 
 A host that states no count is one host alone, and its budget is the whole amount.
-An SMG gateway is such a host in this build.
+An SMG gateway is such a host in this build, under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
@@ -612,6 +612,7 @@ That end is a single request's, or the decode's of a pair or of a request with a
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
 So set `share` to one over the number of gateways there too.
+Under `share: auto` in a spec that the controller pushes, a gateway's part is one of as many gateways as the controller counts.
 Each side's counter holds `burst_s` seconds of its own budget: the controller's of the whole amount, a gateway's of its `share`.
 
 A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.

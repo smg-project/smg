@@ -60,17 +60,18 @@ use crate::{
 ///   The pairing mode lands on the pair plan, the index settings under
 ///   every model, and the block size and the cache boundaries in the view.
 /// - The manual policy's settings land in the binding's session rule.
-/// - A keyed policy's key sources land on the binding. The two rings name
-///   them under `routing_key`. The manual policy names them in its session
-///   rule while they are headers alone. It names them under `routing_key`
-///   once the override adds the request's own id, or the pair's other side
-///   is the hash ring's.
+/// - The keyed policies' key sources land once, for every binding. The two
+///   rings name them in the view, under `view.routing_key`. The manual
+///   policy names them in its session rules while they are headers alone
+///   and no other policy's side reads them. They stand in the view once
+///   the override adds the request's own id, or a side of any binding is a
+///   ring's. Two keyed sides that read two lists are refused.
 /// - The sticky override lands as a session rule on the binding of every
 ///   policy but `manual` and `consistent_hashing`, which place by the key
 ///   themselves (`override_places` says why of each). The rule holds the
 ///   override's own assignment and times and its two requests of a key a
-///   worker. Under `routing_key` stand the configured headers, then the
-///   request's own id.
+///   worker. Under `view.routing_key` stand the configured headers, then
+///   the request's own id.
 /// - A number that means never lands as the largest its place holds: a
 ///   balance threshold past the document's width, and the sweep interval of
 ///   an index the configuration never sweeps. The gateway's own policy

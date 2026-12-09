@@ -545,8 +545,8 @@ pub struct PlaceRequest<'a> {
     /// decision refuses it by its own word, as it refuses one with no
     /// rule. The time those calls take is counted in the request's
     /// budget ([`Self::budget_micros`]). A request of a model whose first
-    /// binding asks a fact of the request is not held so, whatever its
-    /// stages: its rule is asked of its picks.
+    /// binding asks a fact of the request is held by the word of its own
+    /// binding's profile, and is decided whole among its rule's workers.
     ///
     /// One request that such a scorer holds is asked its rule of no list:
     /// a first attempt that states no demand and no budget, under a

@@ -594,8 +594,13 @@ fn snapshot(seq: u64, last: bool) -> proto::WorkerEvent {
     }
 }
 
+/// How many gateways the welcome of a leader played by hand states as
+/// present with it, the welcomed one among them.
+const WELCOMED_AMONG: u32 = 3;
+
 /// A welcome that echoes the session's principal, as a controller's does:
-/// the name a keeper of these cases states ([`settings`]).
+/// the name a keeper of these cases states ([`settings`]). Its envelope
+/// states [`WELCOMED_AMONG`] gateways.
 fn welcome() -> proto::ControllerFrame {
     let welcome = proto::Welcome {
         principal: Some(proto::Principal {
@@ -607,6 +612,7 @@ fn welcome() -> proto::ControllerFrame {
     proto::ControllerFrame {
         term: 1,
         frame: Some(proto::controller_frame::Frame::Welcome(welcome)),
+        gateways: Some(WELCOMED_AMONG),
         ..Default::default()
     }
 }

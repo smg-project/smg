@@ -283,8 +283,8 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
 
 /// An encode request that names its worker takes no estimate: its pair is
 /// counted and decided under the binding that its whole prompt finds. Here
-/// the hash ring picks both sides of the pair, so both bindings name the
-/// ring's key with its target source. The first binding takes the requests
+/// the hash ring picks both sides of the pair. The view names the ring's
+/// key with its target source. The first binding takes the requests
 /// of 512 estimated uncached tokens or more, and names the decode profile
 /// `cold-decode`, a copy of `decode`. A prefill holds the prompt whole. A
 /// request that names no worker is estimated at nothing, and the stock

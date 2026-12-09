@@ -587,6 +587,8 @@ It narrows its lists by the route's filter ahead of every judgment of a worker (
 
 A call's later decision is given what the call has left of the request's budget, and a request with none left when a decision is due is shed under `budget`.
 Where a call holds its request to its rule's workers ahead of the first decision, the budget is counted from that hold, and the first decision is given what is left.
+The budget of a ruled request whose binding its own facts find is counted from ahead of those facts, whether or not a hold follows: stating them reads its headers by the host's reader, and under a match by its estimated uncached tokens it hashes the prompt and reads the list's index.
+A panic while they are stated costs that request alone and is counted, as a panic in a decision is.
 A pair's call and an encode request's count as a single request's does: one budget a call.
 A pair's shed under `budget` names no side.
 
@@ -701,8 +703,12 @@ In it the engine's answer is of another kind than the gateway's own selection's:
 **[built]** A single request can name its worker.
 
 - **Where it is named.**
-  A binding's `routing_key` block names a target source (`KeySourceSpec::target`): a header whose number names the one worker the request goes to.
-  The preset of `consistent_hashing` names `x-smg-target-worker` as that source, as classic's policy of that name reads it, and the routing settings write the same source for that policy alone.
+  The spec names a target source in `view.routing_key` (`KeySourceSpec::target`).
+  Its header holds the number of the one worker the request goes to.
+  The number holds a request only where the profile that decides it is the plain hash ring: a single request's own profile, and each side's of a pair.
+  A binding's canary has sentences of its own on the spec's page, under a target entry.
+  The `consistent_hashing` preset names `x-smg-target-worker`, the header classic reads.
+  The gateway writes that source for the whole spec when `consistent_hashing` reads a request's key.
 
 - **How the number counts.**
   The one call reads the header once, ahead of its decision.
@@ -717,7 +723,8 @@ In it the engine's answer is of another kind than the gateway's own selection's:
   Where some worker of the list can be sent to, the request is shed with no endpoint, under `target-worker`, in each of these cases: the text is no number, the number reaches no worker, or the worker it reaches cannot take the request after all.
 
 - **What it costs under a document that names none.**
-  Whether a binding names a target source is decided when the document is applied: a request under a document that names none pays one test of that answer, and no header of it is read for a target.
+  When the document is applied, the engine records whether the view names a target source.
+  Under a document that names none, a request pays one test and reads no header for a target.
 
 Where no worker of the list can be sent to, there is none to count.
 Classic answers such a request by its default for workers that are all vetoed, as it answers any request, and lifts no veto for its routing value (`overload_fallback` in `placement.rs`; `routes_by_session_key` in `consistent_hashing.rs`).
@@ -725,7 +732,8 @@ The engine places it as a request that names no worker and carries no routing va
 
 **[built]** A pair can name its worker too, a side at a time.
 Classic reads the header once a side, each side's policy over its own workers (`pair_pass` in `placement.rs`), and a side it holds is narrowed by no admission filter and by no retry (`strict_target`, `admission_prefilters`).
-A pair's binding names one list of sources for its two sides, so the target source is the side's whose profile is the hash ring keyed by no prefix (`Engine::names_worker_on`): classic's policy of that name alone reads the header.
+Both sides of a pair share the spec's target header.
+A side uses its number where its profile reads the hash ring with no prefix (`Engine::names_worker_on`).
 
 The call counts the prefill's number as classic counts its candidates: the prefills that can be sent to and have a partner that can, at the places the caller states for each side, and those with such a partner among their first partners alone where there is one.
 A worker that fails a hard demand its side's role is held to takes no number on that side: classic narrows both pools of a pinned pair to its wire ahead of the count.
@@ -802,7 +810,7 @@ Over a list of the pair that holds no worker, the request is answered as its pai
 **[built]** An encode request can name its worker too: the number names its pair's workers, on each side that reads it, and no encoder.
 Classic takes such a request's pair by its pair selection, and picks an item's encoder under headers that hold the item's content hash alone (`assign_encode_workers` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 A request that names no worker is placed as under any other document.
-A target source its binding names costs it one lookup of that source's header.
+A bound request reads the spec's target header once where the view names one.
 
 A request the encode pass is not laid for is its pair's alone: it states no item and holds its decode to no images.
 Where it names a worker, it is answered as a pair that names that worker is, by the pair's own rule.
@@ -862,7 +870,8 @@ Any other answer of the call stands as it is, as for a pair named on its decode 
 A controller's served decision holds an encode request's frame by the same count (section 10.1).
 
 One limit is a supplied policy spec's own.
-A pair's target source holds a side only where that side's profile is the plain hash ring: the spec has no word for a side.
+The spec's target source holds a single request or a side of a pair only where its profile is the plain hash ring.
+A binding's canary has sentences of its own on the spec's page, under a target entry.
 
 An encode request is placed over its three lists as a pair is over its two, and its call's decisions spend one budget as a pair's do.
 Where it carries items its call makes three decisions at most.
@@ -904,7 +913,8 @@ That is one none of whose picks can be sent to, or an encode request's whose enc
 So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.
 
 A picker that takes turns is one exception, and a scorer that orders by its rows is the other (`Scorer::orders_by_its_rows`).
-Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
+Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision.
+A model whose first binding states a fact of the request has no one profile: its request is held by the word of its own binding's profile (section 5.6).
 Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
 Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
 The pick is made among them, still on the short path.

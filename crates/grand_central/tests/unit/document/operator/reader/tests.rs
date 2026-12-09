@@ -618,32 +618,24 @@ fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     );
 }
 
-/// A binding's six blocks are optional, and the key of one with nothing
-/// under it reads as the key left out: in YAML, where the key stands
-/// bare or under `~`, and as a JSON null. The schema file states each
-/// of the six as its block or a null. So an emptied `sessions:` keeps
-/// no session, and no read says so.
+/// The view's routing key and a binding's five blocks are optional, and
+/// the key of one with nothing under it reads as the key left out: in
+/// YAML, where the key stands bare or under `~`, and as a JSON null. The
+/// schema file states each of the six as its block or a null. So an
+/// emptied `sessions:` keeps no session, and no read says so.
 #[test]
-fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
-    const BLOCKS: [&str; 6] = [
-        "overload",
-        "routing_key",
-        "sessions",
-        "shadow",
-        "canary",
-        "admission",
-    ];
-    // One document, its binding with `more` among its keys, in each form.
+fn a_block_with_nothing_under_it_reads_as_the_key_left_out() {
+    const BLOCKS: [&str; 5] = ["overload", "sessions", "shadow", "canary", "admission"];
     let yaml = |more: &str| {
         format!(
             "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n\
                  bindings:\n- match: {{model: m}}\n  profile: default\n{more}"
         )
     };
-    let json = |more: &str| {
+    let json = |binding: &str, view: &str| {
         format!(
             "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
-                 \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{more}}}]}}"
+                 \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{binding}}}]{view}}}"
         )
     };
     // What a document reads as, once its check passed.
@@ -655,14 +647,19 @@ fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
         read
     };
     let left_out = checked(Format::Yaml, yaml(""));
-    assert_eq!(checked(Format::Json, json("")), left_out);
+    assert_eq!(checked(Format::Json, json("", "")), left_out);
     for block in BLOCKS {
         for bare in [format!("  {block}:\n"), format!("  {block}: ~\n")] {
             assert_eq!(checked(Format::Yaml, yaml(&bare)), left_out, "{block}");
         }
         let null = format!(",\"{block}\":null");
-        assert_eq!(checked(Format::Json, json(&null)), left_out, "{block}");
+        assert_eq!(checked(Format::Json, json(&null, "")), left_out, "{block}");
     }
+    for bare in ["view:\n  routing_key:\n", "view:\n  routing_key: ~\n"] {
+        assert_eq!(checked(Format::Yaml, yaml(bare)), left_out);
+    }
+    let null = json("", r#","view":{"routing_key":null}"#);
+    assert_eq!(checked(Format::Json, null), left_out);
 }
 
 /// A whole number past 64 bits reads as a fraction where one stands, as

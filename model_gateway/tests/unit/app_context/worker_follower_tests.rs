@@ -4321,8 +4321,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
 
 /// A spec that reads the worker a request names, by its number, from the
 /// header `x-smg-target-worker`. Its one profile scores by the hash ring,
-/// as a binding with a target entry asks.
-const READS_THE_NAMED_WORKER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  routing_key:\n    sources:\n    - header: x-smg-routing-key\n    - header: x-smg-target-worker\n      target: true\n";
+/// and the view names the target header.
+const READS_THE_NAMED_WORKER: &str = "apiVersion: smg.policy/v1\nview:\n  routing_key:\n    sources:\n    - header: x-smg-routing-key\n    - header: x-smg-target-worker\n      target: true\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: \"*\"}\n  profile: default\n";
 
 /// A request whose named worker cannot take it is answered under a
 /// controller as it is in process. The spec sheds a request whose number
@@ -4649,7 +4649,7 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
 /// A spec whose one profile is the plain hash ring. A request's routing
 /// key is the value of its `x-smg-routing-key` header, and the ring places
 /// the request by where that text stands on it.
-const KEYED_BY_THE_RING: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: sample-model}\n  profile: default\n  routing_key: {sources: [{header: x-smg-routing-key}]}\n";
+const KEYED_BY_THE_RING: &str = "apiVersion: smg.policy/v1\nview:\n  routing_key: {sources: [{header: x-smg-routing-key}]}\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: sample-model}\n  profile: default\n";
 
 /// A routing key has one worker in a gateway's own process and under its
 /// controller. The controller's spec places a request by the plain hash

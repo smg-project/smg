@@ -3,12 +3,11 @@
 //! pair one worker a side, and an encode request the workers of its pair
 //! as a pair does: its number names no encoder.
 //!
-//! The document says which header names it: the target source of the
-//! request's binding ([`KeySourceSpec::target`]). The number counts, from
-//! 0 and in the order of the list the caller lends, the workers the
-//! request can be sent to when the call reads them: those that meet the
-//! request's hard demands ([`PlaceRequest::demands`]), are available by
-//! the worker's own test, and are taken by the route's rule
+//! The spec's target source names the header a bound request reads
+//! ([`KeySourceSpec::target`]). The number counts from 0 in the order of
+//! the list the caller lends. Each worker counted meets the request's
+//! hard demands ([`PlaceRequest::demands`]), is available by its own
+//! test and is taken by the route's rule
 //! ([`PlaceRequest::admits`]). The call reads the header once, ahead of
 //! its one decision, counts, and holds that decision to the place of the
 //! worker the number reaches ([`Constraints::places`]). The decision then
@@ -22,11 +21,18 @@
 //! The request's binding is the one that takes the request ([`number`]):
 //! the one binding that answers for its model, or, under a document one of
 //! whose bindings matches by a fact of the request, the binding the
-//! request's own facts find. That binding's key answers the number. For a
-//! pair its two profiles say which sides read it, and its rule for workers
-//! that are all vetoed counts it. No other binding of the model answers
-//! any of them: a request whose own binding names no target source names
-//! no worker.
+//! request's own facts find. A request that finds no binding reads no
+//! source and names no worker. The binding's profiles say whether the
+//! number holds the request ([`holds_under`]): a single request names
+//! its worker where its binding's own profile uses the plain hash ring,
+//! and for a pair the binding's two profiles say which sides read the
+//! number. Where a binding's canary alone uses that ring, the requests
+//! the canary takes name their workers: by tenants or by a header those
+//! are told ahead of the request's decision ([`taken_ahead`]), and by a
+//! share they are drawn inside it, so there every request of the binding
+//! names its worker. A request of any other profile carries the header
+//! for nothing, and a pair neither of whose sides reads it does too. The
+//! binding's rule for workers that are all vetoed counts the number.
 //!
 //! Where no worker of the list can be sent to, there is no worker to
 //! count. The request then leaves its worker's hold and is placed by the
@@ -35,11 +41,10 @@
 //! worker a request names outranks its routing value, so that value keeps
 //! no worker over a veto.
 //!
-//! **A pair** ([`pair`]). A pair's binding names one list of sources for
-//! its two sides, and its target source is the side's whose profile is the
-//! hash ring keyed by no prefix
-//! ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)):
-//! the one profile whose policy in a gateway reads that header. The
+//! **A pair** ([`pair`]). Both sides share the spec's target header.
+//! A side reads its number where its profile uses the plain hash ring
+//! ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
+//! That is the policy that reads the header in a gateway. The
 //! prefill's number counts the prefills that can be sent to and have a
 //! partner that can, at the places their host states for the side. A
 //! worker at a place a standing veto of that host masks
@@ -77,9 +82,9 @@
 //! it is. A request that names a worker and that the encode pass is not
 //! laid for is its pair's alone, and answered as a pair is, by the pair's
 //! own entry. One that names no worker is placed as under any other
-//! document: a target source its binding names costs it one lookup of
-//! its header. Where the decode's side alone is the ring's, the call
-//! lends the places of the decodes that can be sent to, as a pair's
+//! document. A bound request reads the spec's target header once where
+//! the view names one. Where the decode's side alone is the ring's, the
+//! call lends the places of the decodes that can be sent to, as a pair's
 //! does, and each of its decisions counts the decode's number among
 //! those its encode pass admits, over the partners of the prefill it
 //! picks: a decode that takes no images takes no number of a request
@@ -101,7 +106,7 @@
 //! [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
 //! [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target
 
-use std::{iter, sync::Arc};
+use std::{convert::Infallible, iter, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
@@ -109,11 +114,13 @@ use super::{admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
+    document::spec::AppliedSpec,
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         decision_engine::DecisionRefused,
-        framework::{EncodeItems, ShedOver},
+        framework::{Canary, EncodeItems, NumberHolds, ShedOver},
         in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
+        view::Phase,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -371,12 +378,14 @@ pub(crate) fn reached(
     reached.map_or(Reached::NoWorker, Reached::Place)
 }
 
-/// One call for a single request over `list`, under a document one of
-/// whose bindings names a target source
+/// One call for a single request over `list`, under a document that
+/// names a target source
 /// ([`AppliedSpec::names_target`](crate::document::spec::AppliedSpec::names_target)).
 /// A request that names no worker is placed as under any other document
-/// ([`super::single`]): its binding has no such source, or it carries no
-/// text under the header.
+/// ([`super::single`]). It reads no source if no binding takes it.
+/// A bound request names no worker where its target header holds no
+/// text, and where its profile is not the plain hash ring
+/// ([`holds_under`]).
 ///
 /// One that names a worker has the list walked once, as far as the worker
 /// its number reaches: each worker on the way is read by its own test of
@@ -457,18 +466,10 @@ pub(super) fn single<'a>(
 /// model's own lookup answered.
 pub(super) type Named = (Option<u32>, Option<u32>);
 
-/// The number `request` names its worker by, read once in its headers
-/// under the target source of the binding that takes it under the
-/// engine's document: `None` where it names none
-/// ([`KeySources::target`](crate::document::KeySources::target)).
-///
-/// The model's own lookup answers for the binding first, and a lookup that
-/// finds one runs nothing else. Where it finds none, under a document a
-/// binding of which matches by a fact of the request, no one binding
-/// answers for the model: the number is read off the key of the binding
-/// that takes the request ([`taken`]), and off no other binding's. A
-/// request that binding names no target source for names no worker,
-/// whatever another binding of its model names.
+/// The number `request` names its worker by, read once from the spec's
+/// target header when a binding takes it. `None` where it names none:
+/// the number would not hold it under its binding's profiles
+/// ([`holds_under`]), or it carries no number ([`carried`]).
 ///
 /// # Errors
 ///
@@ -479,17 +480,170 @@ pub(super) fn number(
     request: &PlaceRequest<'_>,
 ) -> Result<Option<Named>, DecisionRefused> {
     let spec = &engine.document.spec;
-    let bindings = spec.engine();
-    let (sources, taken) = match bindings.binding_position(request.model, request.phase()) {
-        Some(at) => (spec.key_sources_at(at), None),
-        None if bindings.matches_requests() => {
-            let at = taken(engine, request)?;
-            (at.and_then(|at| spec.key_sources_at(at)), at)
-        }
-        None => (None, None),
+    let Some((at, taken)) = bound(engine, request)? else {
+        return Ok(None);
     };
-    let named = sources.and_then(|sources| sources.target_by(&super::ByKeptName::of(request)));
+    let named = named_under(spec, at, request, |canary| {
+        taken_ahead(engine, request, canary)
+    })?;
     Ok(named.map(|number| (number, taken)))
+}
+
+/// Whether `canary`, the canary of the binding that takes `request`, takes
+/// the request, asked ahead of the request's making: what [`number`]
+/// answers the binding's word by for a request that carries a number,
+/// where the canary's profile alone reads it ([`NumberHolds::Taken`]).
+/// The canary reads the request's tenant or a header of the view, as the
+/// facts stated with no request made hold them (`Made::taken_by`), so the
+/// request's decision asks it the same and is answered the same.
+///
+/// # Errors
+///
+/// A fault of the header's read, counted as a decision's is.
+///
+/// Cold and out of line: a request of any other binding runs none of it.
+#[cold]
+#[inline(never)]
+fn taken_ahead(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    canary: &Canary,
+) -> Result<bool, DecisionRefused> {
+    let maker = Made::new(engine.object, request, &[]);
+    engine.caught(|| Ok(maker.taken_by(&engine.document.spec, canary)))
+}
+
+/// [`number`] as the frame of a request that asks a controller states it
+/// (`InProcess::place_asked`): the number the request carries
+/// ([`carried`]), whatever profile decides it. The controller that
+/// decides the frame says whether the number holds the request, by the
+/// profile of the document it decides under, as it says which sides of
+/// a pair read it. So a request that names its profile is judged by
+/// the document held for that name, on this road as in the host's own
+/// call.
+///
+/// # Errors
+///
+/// Those of [`number`].
+#[cfg(feature = "follower")]
+pub(super) fn stated(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+) -> Result<Option<Named>, DecisionRefused> {
+    let spec = &engine.document.spec;
+    let Some((at, taken)) = bound(engine, request)? else {
+        return Ok(None);
+    };
+    Ok(carried(spec, at, request).map(|number| (number, taken)))
+}
+
+/// The place of the binding that takes `request`, and that place again
+/// where the request's own facts found it ([`Named`]). `None` where no
+/// binding takes the request: it reads no source.
+///
+/// The model's own lookup answers for the binding first, and a lookup that
+/// finds one runs nothing else. Where it finds none, under a document a
+/// binding of which matches by a fact of the request, no one binding
+/// answers for the model. The request's facts find its binding
+/// ([`taken`]).
+///
+/// # Errors
+///
+/// A fault of the lookup by the request ([`taken`]), counted as a
+/// decision's is.
+fn bound(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+) -> Result<Option<(u32, Option<u32>)>, DecisionRefused> {
+    let bindings = engine.document.spec.engine();
+    let found = match bindings.binding_position(request.model, request.phase()) {
+        Some(at) => Some((at, None)),
+        None if bindings.matches_requests() => taken(engine, request)?.map(|at| (at, Some(at))),
+        None => None,
+    };
+    Ok(found)
+}
+
+/// What `request` carries under the spec's target header
+/// ([`KeySources::target`](crate::document::KeySources::target)), read
+/// once under the binding at `at`: the number, `None` where the header's
+/// text is no number. `None` where the binding reads no target source,
+/// and where the request carries no text under the header.
+fn carried(spec: &AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
+    let sources = spec.key_sources_at(at)?;
+    sources.target_by(&super::ByKeptName::of(request))
+}
+
+/// Which requests of the binding at `at` a number they carry holds, as
+/// `request` is asked. The spec states its target source once, for every
+/// binding. The number holds a single request where the profile that
+/// reads it for the request is the hash ring keyed by no prefix
+/// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)).
+/// It holds a pair, and an encode request's pair, where a side of the
+/// binding is that ring's
+/// ([`Engine::names_worker_at`](crate::engine::framework::Engine::names_worker_at)):
+/// a pair's word follows its sides as a single request's follows its
+/// profile. Under any other profile the header is carried for nothing:
+/// the request names no worker, takes its estimate and is placed by its
+/// profile's pick. The engine's own call asks this ahead of the header's
+/// read, so such a request reads no header.
+fn holds_under<'s>(spec: &'s AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> NumberHolds<'s> {
+    let bindings = spec.engine();
+    if request.phase() == Phase::Single {
+        return bindings.names_worker_alone_at(at, Phase::Single);
+    }
+    if bindings.names_worker_at(at) == [false; 2] {
+        NumberHolds::No
+    } else {
+        NumberHolds::Every
+    }
+}
+
+/// The number `request` names its worker by under the binding at `at`:
+/// what it carries under the spec's target source ([`carried`]), where a
+/// number holds it ([`holds_under`]). The estimate's test asks by the
+/// place it found (`Made::carries_number`).
+///
+/// `taken` says whether the binding's canary takes the request. It is
+/// asked only where the canary's profile alone reads the number and each
+/// request tells whether the canary takes it ([`NumberHolds::Taken`]),
+/// and behind the header's read: a request that carries no number asks
+/// the canary nothing.
+///
+/// # Errors
+///
+/// What `taken` answers in the canary's stead.
+pub(in crate::engine::in_process) fn named_under<E>(
+    spec: &AppliedSpec,
+    at: u32,
+    request: &PlaceRequest<'_>,
+    taken: impl FnOnce(&Canary) -> Result<bool, E>,
+) -> Result<Option<Option<u32>>, E> {
+    match holds_under(spec, at, request) {
+        NumberHolds::No => Ok(None),
+        NumberHolds::Every => Ok(carried(spec, at, request)),
+        NumberHolds::Taken(canary) => {
+            let Some(number) = carried(spec, at, request) else {
+                return Ok(None);
+            };
+            Ok(taken(canary)?.then_some(number))
+        }
+    }
+}
+
+/// Whether `request` names its worker by a number under the binding at
+/// `at` ([`named_under`]), for a caller that stands under the engine's
+/// catch already: `taken` answers with no fault of its own.
+pub(in crate::engine::in_process) fn numbered_under(
+    spec: &AppliedSpec,
+    at: u32,
+    request: &PlaceRequest<'_>,
+    taken: impl FnOnce(&Canary) -> bool,
+) -> bool {
+    let named = named_under(spec, at, request, |canary| {
+        Ok::<_, Infallible>(taken(canary))
+    });
+    matches!(named, Ok(Some(_)))
 }
 
 /// The place of the binding that takes `request` under the engine's
@@ -503,12 +657,13 @@ pub(super) fn number(
 /// No estimate is taken here. Under a document a binding of which matches
 /// by a request's estimated uncached tokens the number is read ahead of
 /// the call's one estimate, off the key of the binding that the request's
-/// whole prompt finds. A request that carries the number takes no estimate
+/// whole prompt finds. A request that names its worker takes no estimate
 /// behind this lookup either (`Made::held_blocks`): each statement of its
-/// call states its whole prompt, so that binding decides it. A request
-/// that carries none is decided by its one estimate. The validator refuses
-/// a target source on a binding that the estimate can give a request whose
-/// whole prompt finds a binding that does not name the same one.
+/// call states its whole prompt, so that binding decides it. Where
+/// [`number`] answers none, the request takes its one estimate, which
+/// may give it to another binding. The validator refuses the spec's
+/// target source where that binding would read the number and the one
+/// found here reads none.
 ///
 /// Cold and out of line: a request whose model one binding takes whole
 /// never comes here.
@@ -523,37 +678,70 @@ fn taken(
 }
 
 /// What holds a pair to the workers its request names: the number
-/// ([`number`]), which sides of the pair read it, the prefill's and then
+/// ([`carried`]), which sides of the pair read it, the prefill's and then
 /// the decode's
 /// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)),
 /// and the place of the request's binding where the request found it
-/// ([`Named`]). A request that names no worker has none ([`held_sides`]):
-/// its binding has no target source, it carries no text under the header,
-/// or neither side of its pair is a plain hash ring's. The sides are
-/// looked up for a request that carries the header alone.
+/// ([`Named`]). A request that finds no binding reads no source.
+/// It also names no worker if the spec names no target source, it brings
+/// no text under the header, or neither side uses the plain hash ring
+/// ([`held_sides`]). The header is read only where a side reads the
+/// number.
 type Held = (Option<u32>, [bool; 2], Option<u32>);
 
 /// What holds the pair of `request` to the workers it names ([`Held`]):
-/// one read of the header, and one lookup of the sides that read it, off
-/// the binding the number was read under.
+/// one lookup of the sides that read the number, off the request's
+/// binding, and one read of the header where a side reads it.
 ///
 /// # Errors
 ///
-/// Those of [`number`].
+/// A fault of the lookup by the request ([`taken`]), counted as a
+/// decision's is.
 #[inline]
 fn held_sides(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
 ) -> Result<Option<Held>, DecisionRefused> {
-    let Some((named, taken)) = number(engine, request)? else {
+    let Some((at, taken)) = bound(engine, request)? else {
         return Ok(None);
     };
+    let sides = sides_reading(engine, request, taken);
+    if sides == [false; 2] {
+        return Ok(None);
+    }
+    let named = carried(&engine.document.spec, at, request);
+    Ok(named.map(|named| (named, sides, taken)))
+}
+
+/// Which sides of the pair of `request` read a number it carries, the
+/// prefill's and then the decode's: off the request's binding, the
+/// model's own where `taken` is `None`
+/// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
+fn sides_reading(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+) -> [bool; 2] {
     let bindings = engine.document.spec.engine();
-    let sides = match taken {
+    match taken {
         None => bindings.names_worker_on(request.model),
         Some(at) => bindings.names_worker_at(at),
-    };
-    Ok((sides != [false; 2]).then_some((named, sides, taken)))
+    }
+}
+
+/// Whether a side of the pair of `request` reads the number the request
+/// carries ([`sides_reading`]): the host's own engine holds such a pair
+/// to the workers it names ([`held_sides`]). `taken` is the place
+/// [`stated`] answered beside the number. The call that asks a
+/// controller asks it of an encode request with items: one that a side
+/// reads the number of stays with its host.
+#[cfg(feature = "follower")]
+pub(super) fn a_side_reads(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+) -> bool {
+    sides_reading(engine, request, taken) != [false; 2]
 }
 
 /// What a pair's count reads of one side beside its list: the places it
@@ -617,11 +805,11 @@ fn taking(
     places
 }
 
-/// One call for a pair over `lists`, under a document one of whose
-/// bindings names a target source. A pair that names no worker is placed
-/// as under any other document ([`super::pair::place`]): its binding has no such
-/// source, it carries no text under the header, or neither of its sides
-/// is a plain hash ring's
+/// One call for a pair over `lists`, under a document that names a
+/// target source. A pair that names no worker is placed as under any
+/// other document ([`super::pair::place`]). No binding takes it, it
+/// carries no text under the header, or neither side uses the plain
+/// hash ring
 /// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
 /// One whose decode side alone is such a ring's has its decode counted
 /// inside each decision ([`decode_alone`]).
@@ -727,14 +915,12 @@ pub(super) fn pair<'a>(
 }
 
 /// One call for an encode request over its three `lists`, under a document
-/// one of whose bindings names a target source. The number names the
-/// pair's sides and no encoder: an item's encoder is picked for its key,
-/// among those that serve the prefill its pair is held to.
+/// that names a target source. The number names the pair's sides. An
+/// item's key picks its encoder among those that serve the held prefill.
 ///
 /// A request that names no worker ([`held_sides`]) is placed as under any
 /// other document ([`super::encode::three`]), whatever it states of its
-/// items. A target source its binding names costs it one lookup of the
-/// header, and changes nothing else of its answer.
+/// items. Only a request that finds a binding reads the target header.
 ///
 /// One that names a worker and that the encode pass is not laid for
 /// (`EncodeItems::lays_a_pass`, the pass's own test) is its pair's alone:

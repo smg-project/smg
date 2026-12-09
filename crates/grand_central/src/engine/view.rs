@@ -1369,7 +1369,7 @@ pub struct RequestFacts<'a> {
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
     /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
+    /// of the spec's `view.routing_key` block, and no header. The prefix
     /// form of a ring places no request by such a key. It names the
     /// session alone: a sessions rule pins it, and the ring places the
     /// request by its prompt, as one that carries no routing key. The

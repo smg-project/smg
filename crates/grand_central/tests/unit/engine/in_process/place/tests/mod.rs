@@ -390,7 +390,7 @@ fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
     ((kept != [NO_PLACE]).then_some(kept), answer)
 }
 
-/// A document whose binding reads a routing value from a header, then from
+/// A document whose view reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
@@ -403,7 +403,7 @@ fn keyed() -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![
             header("x-conversation", false),
             rid,
@@ -994,7 +994,7 @@ impl LentRing for Headless {
     }
 }
 
-/// The `prefix_hash` preset over a view of `boundaries`, whose binding
+/// The `prefix_hash` preset over a view of `boundaries`, whose view
 /// reads a routing value from the header `x-smg-routing-key` and then from
 /// the request's own id, the turn and retry suffixes off: the sources a
 /// gateway's sticky override names. The view lists the header, so its
@@ -1012,8 +1012,7 @@ fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    let binding = &mut document.bindings[0];
-    binding.routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header, rid],
         strip_lineage: true,
     });

@@ -31,7 +31,7 @@ The record writer and its tests are 3,354 more.
 
 | Part | Mark | What is missing |
 |---|---|---|
-| The policy document: profiles, bindings by model, plans, a binding's shed word (`overload.shed_when_all_vetoed`) and its refusal of an overload number, routing key, sessions | **[built]** | |
+| The policy document: profiles, bindings by model, plans, a binding's shed word (`overload.shed_when_all_vetoed`) and its refusal of an overload number, `view.routing_key`, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to its `labels` | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -63,7 +63,13 @@ The record writer and its tests are 3,354 more.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source that an estimate its host states could choose for a request whose whole prompt finds no binding that names the same one, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+- Bindings can match a request's `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` or `match.header`.
+  A second profile that reads a ring must be named by a binding or a request.
+  No shadow may name a profile that reads who holds a prompt.
+  A target source beside `match.uncached_tokens` is refused where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
+  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target`.
+  Profiles that read who holds a prompt for one model's requests must read the same rows.
+  A host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`) can instead keep each profile's own table of holders.
   two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by the profile that decides its request;
   what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places by the profile that decides its request, a controller reads them by that profile too, and a shadow of another rule than its live profile is lent no ring;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
@@ -78,10 +84,15 @@ The record writer and its tests are 3,354 more.
   a `pd-pair` binding's shadow and an `epd` binding's stand there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding;
   a document that states such a field beside what is not built there is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
-  over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of any plan may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
-  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), two of them that name two keys are refused by the later binding's `sessions` path, with the earlier binding's place, and a routing key by its own path;
-  a shadow stands there on a binding of one profile, under every catalog, and decides behind the binding the request's decision finds;
-  the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose bindings name two keys and whose first binding asks such a fact, so no request of that model is pinned;
+  Every catalog takes `view.routing_key` beside a request match under any plan.
+  A later decode and an encode request's pass read the key sources of the binding that takes each request.
+  With `StageRegistry::keying_by_binding`, sessions rules can give different sources to bindings that can take the same request.
+  Other catalogs require the sources to agree, so `AppliedSpec::key_sources_for` can answer by model.
+  The validator refuses a difference at `bindings[N].sessions` on the later binding and names the earlier one.
+  The gateway says `keying_by_binding` through `StageRegistry::asking_by_placing_calls`, and the stock controller takes the key its client's frame states.
+  A client that reads by model states no key if the first binding asks a request fact and the bindings read different sources.
+  The controller then pins no request of that model.
+  A shadow stands there on a binding of one profile under every catalog and runs behind the binding the request finds.
   `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant and the band, with its priority scheduler on or off, of a single request, of a pair and of an encode request
 
 - A binding that holds its workers to its `labels`: built for a binding of every plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it;
@@ -116,7 +127,8 @@ The record writer and its tests are 3,354 more.
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3)
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
+  the stock controller refuses the word, as not in this build, on a binding that matches by `match.uncached_tokens` and on a later binding that can take the same request
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
@@ -132,14 +144,15 @@ The record writer and its tests are 3,354 more.
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.
   Classic asks no policy for such a request.
   Cases of the crate hold that, and no sheet's line.
-  Four corners stay under `round-robin`.
+  Three corners stay under `round-robin`.
   A ruled pair that names its worker by number is held to no rule's workers where that number is not read.
   Where its rule alone left nobody to count, its first decision takes no turn of a list, and a decision behind it that places the pair takes one, as classic does.
   Where the fleet's state did, its first decision is made over the lists whole: a pair that names its decode where no decode can be sent to takes its prefill by the list's turn, whatever its rule takes.
   A side that its binding's sessions rule or its picker's assignment places reads no word of the first decision: a keyed pair nobody can take, whose key the rule leaves to the rotation, takes that list's turn.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
-  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
+  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is held to its rule's workers too, by the word of its own binding's profile: 600 such requests go 300 and 300 over three workers with the first refused, as under a document that states no such fact.
+  A ruled single request is held where the profile of its binding's canary holds one too, on both roads: under an own profile that draws beside a canary whose picker takes turns, 600 requests the canary takes go 300 and 300.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
@@ -179,11 +192,14 @@ The record writer and its tests are 3,354 more.
   the 23 lines of a pair that names its worker (`pair_named`) replay through the engine's one call for a host in process
 
 - Encode-prefill-decode on that engine: `InProcess::decide_encode_at` decides it over a host's three lists and issues the pair's lease, and `place` places it;
-  the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items
+  the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items;
+  no sessions rule places an item, so an encode profile whose picker places by the `sessions` rule is refused as not in this build;
+  [What works where](what-works-where.md) names each feature that is not yet proved on an `epd` binding
 
 - The host contract of section 8.2 (`place`, `Placement`): `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes;
   an encode request's header for a target holds its pair on each side that reads it, also where the decode's side alone does (section 8.2);
-  a controller's served decision holds an encode request's frame by the same count (section 10.1)
+  a controller's served decision holds an encode request's frame by the same count (section 10.1);
+  the engine's start takes no worker lists yet: a host hands them beside it (`InProcess::set_lists`)
 
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;

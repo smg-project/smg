@@ -1197,7 +1197,7 @@ async fn a_host_reads_why_its_controller_gave_no_answer() {
 /// whatever it says and whether or not a target of it holds. Neither does
 /// a request the call asks no controller of by its own rule, whatever the
 /// link's state: a request over no list, and an encode request with items
-/// that names its worker.
+/// that names its worker, under a pair whose sides read the number.
 #[tokio::test(start_paused = true)]
 async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     let mut old = Peer::speaking(1, 1);
@@ -1252,6 +1252,21 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     // The call's own rule states no cause, with a session and with none.
     let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
     assert!(host.ask(&no_list).await.unavailable().is_none());
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
+
+    peer.end_session().await;
+    let asked = host.ask(&host.request()).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    assert!(host.ask(&no_list).await.unavailable().is_none());
+
+    // An encode request with items names its worker where a side of its
+    // pair reads the number: here both sides are the plain hash ring's.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    let pair = PairHost::of(engine_of(&document), 2, 2, &peer);
+    let host = &pair.host;
     let three = EncodeLists::of(
         pair.lists(&Open),
         pair.encoders.lent(),
@@ -1270,15 +1285,8 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
     assert!(host.ask(&naming).await.unavailable().is_none());
-    assert!(
-        poll(pin!(peer.requests.next())).is_pending(),
-        "neither left"
-    );
-
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
     peer.end_session().await;
-    let asked = host.ask(&host.request()).await;
-    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
-    assert!(host.ask(&no_list).await.unavailable().is_none());
     assert!(host.ask(&naming).await.unavailable().is_none());
     // The same items under no number are a request the call asks.
     let no_header: [(&str, &str); 0] = [];

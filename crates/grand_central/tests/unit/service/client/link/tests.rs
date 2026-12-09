@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod asked_again;
+mod counts;
 mod documents;
 mod sessions;
 mod tells;
@@ -88,6 +89,23 @@ impl Peer {
         Self::session(link, Endpoint::from_static(NOWHERE), welcome(window, GRACE))
     }
 
+    /// A patient peer of a build before the count of gateways: neither its
+    /// welcome nor a frame it sends by [`Self::plain`] states a count at
+    /// all.
+    pub(crate) fn older(window: u32) -> Self {
+        let link = Link {
+            shared: Shared::new(),
+        };
+        let told = welcome(window, GRACE);
+        let offered = told.protocol;
+        Self::stating(link, Endpoint::from_static(NOWHERE), told, offered, None)
+    }
+
+    /// The grace period that a patient peer's welcome tells.
+    pub(crate) fn grace() -> Duration {
+        GRACE
+    }
+
     fn over(window: u32, endpoint: Endpoint) -> Self {
         let link = Link {
             shared: Shared::new(),
@@ -106,7 +124,22 @@ impl Peer {
     /// As [`Self::session`], at a replica whose `Leader` answer offers the
     /// protocol version `offered` as its newest, whatever its welcome
     /// picks: behind one address the two can be replicas of two builds.
+    /// The welcome states a count of 0, as a controller that holds none
+    /// yet writes it.
     pub(crate) fn offered(link: Link, endpoint: Endpoint, told: Welcome, offered: u32) -> Self {
+        Self::stating(link, endpoint, told, offered, Some(0))
+    }
+
+    /// As [`Self::offered`], under a welcome whose envelope states
+    /// `gateways`: a count that can be 0, or no count at all, as a
+    /// controller of a build before the field writes it.
+    fn stating(
+        link: Link,
+        endpoint: Endpoint,
+        told: Welcome,
+        offered: u32,
+        gateways: Option<u32>,
+    ) -> Self {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (controller, session) = mpsc::unbounded_channel();
@@ -117,6 +150,7 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
+        shared.welcomed(number, WELCOME_TERM.max(floor), gateways);
         let readers = shared
             .start(
                 number,
@@ -194,11 +228,34 @@ impl Peer {
     }
 
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
+        self.counting(term, 0, frame);
+    }
+
+    /// [`Self::controller`], where the frame's envelope states `gateways`
+    /// as the controller's count of them. The peer writes the field on
+    /// every frame, a 0 too, as a controller that states its count does.
+    pub(crate) fn counting(
+        &self,
+        term: u64,
+        gateways: u32,
+        frame: Option<controller_frame::Frame>,
+    ) {
+        self.framed(term, Some(gateways), frame);
+    }
+
+    /// [`Self::controller`] as a controller of a build before the count of
+    /// gateways writes the frame: its envelope states no count at all.
+    pub(crate) fn plain(&self, term: u64, frame: Option<controller_frame::Frame>) {
+        self.framed(term, None, frame);
+    }
+
+    fn framed(&self, term: u64, gateways: Option<u32>, frame: Option<controller_frame::Frame>) {
         self.controller
             .as_ref()
             .expect("the controller stream is open")
             .send(Ok(ControllerFrame {
                 term,
+                gateways,
                 frame,
                 ..ControllerFrame::default()
             }))

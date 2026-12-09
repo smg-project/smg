@@ -106,8 +106,8 @@ pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<K
 
 /// The policy's target source: the header a request names its one worker
 /// under, by a number that counts the workers of the request's list
-/// ([`KeySourceSpec::target`]). The gateway's policy of this name alone
-/// reads that header, so no other policy's document names it.
+/// ([`KeySourceSpec::target`]). This policy supplies that header for the
+/// whole spec when the gateway's settings ask it to read a request's key.
 pub(crate) fn target_source() -> KeySourceSpec {
     KeySourceSpec {
         header: Some("x-smg-target-worker".to_string()),

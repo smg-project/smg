@@ -1195,6 +1195,12 @@ impl AppContextBuilder {
     /// A document that is refused ends the start with the refusal's own
     /// words, before a store is opened and before the gateway listens.
     ///
+    /// The priority scheduler's switch is held first, ahead of the
+    /// document's read. Beside a pair that this gateway's flags make wait
+    /// it is refused by the validator's rule, for a configuration that was
+    /// never validated too
+    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
+    ///
     /// A document that reads a request's priority band ends the start too
     /// where the priority scheduler's settings are not read, with that
     /// scheduler on or off. An admission that is on and states a load limit
@@ -1256,6 +1262,8 @@ impl AppContextBuilder {
         if !config.grand_central {
             return Ok(None);
         }
+        ConfigValidator::validate_scheduler_beside_a_waiting_pair(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !config.engine_decides() {
             info!(
                 "Grand Central on and placing no request: mode = {} places its requests by no routing policy",
@@ -3666,6 +3674,12 @@ pub(crate) mod worker_follower_tests;
 #[cfg(test)]
 #[path = "../tests/unit/app_context/spec_file_watch_tests.rs"]
 mod spec_file_watch_tests;
+
+// The cases of the priority scheduler's switch beside a pair that waits,
+// at the start, at the check of a policy spec and at an edit's check.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
 
 // The cases of per-InferencePool BackendTLSPolicy lookup and mTLS registration.
 #[cfg(test)]

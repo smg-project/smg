@@ -442,7 +442,7 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
 
 /// A request that names its worker is answered that worker over a link, by
 /// the number its host states at the door's ask. Under the stock hash ring
-/// document, whose binding names a target source, each number of a fleet of
+/// document, whose view names a target source, each number of a fleet of
 /// three is answered one worker and no alternate, the same at each ask
 /// whatever the request's id, and the three numbers are answered the three
 /// workers in the order they registered. A number past the fleet and a text

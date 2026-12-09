@@ -454,6 +454,12 @@ pub fn dry_run_against(
 /// fault held. Nothing is applied, held or counted. It answers the
 /// generation the document validated into, none where it is the standing
 /// document again, and the document as read under its number.
+///
+/// One standing document is a change under its own digest: one whose
+/// `share: auto` stands as one host alone, where `stages` state a count of
+/// hosts ([`StageRegistry::stating_hosts`]). Under them its `auto` follows
+/// the count, so it validates into the next number. A host that started
+/// under its controller's document takes that document's first push so.
 #[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,
@@ -464,7 +470,9 @@ pub(crate) fn pushed_against(
 ) -> Result<(Option<AppliedSpec>, PolicySpec), SpecRejected> {
     let validator: (Validate, &StageRegistry, &[&str]) =
         (AppliedSpec::validate_digested, stages, denied_headers);
-    let stands = (standing.generation(), standing.digest());
+    let admitted = standing.engine().admitted();
+    let alone = stages.states_hosts() && admitted.is_some_and(|admitted| admitted.alone());
+    let stands = (standing.generation(), standing.digest().filter(|_| !alone));
     let (checked, read) =
         holding(|| check_keeping(validator, stands, document, format, Line::Pushed))?;
     Ok((checked.next, read))

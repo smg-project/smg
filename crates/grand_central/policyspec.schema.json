@@ -197,6 +197,17 @@
           "maxItems": 64,
           "uniqueItems": true
         },
+        "routing_key": {
+          "description": "Where a request's routing key is read from: one definition for the\nspec, and every binding's requests read their key by it. Absent, a\nsessions rule's own headers are the sources of its binding's\nrequests, and a request under a binding with no rule carries no key.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutingKeySpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "engines": {
           "description": "The first name of `runtimes`, still read for one release, as that list. A document writes the list under one of the two keys.",
           "type": "array",
@@ -216,6 +227,67 @@
           "engines"
         ]
       }
+    },
+    "RoutingKeySpec": {
+      "description": "Where a spec's requests take their routing key from, written once under\n`view.routing_key`: the sources a host reads in order, and the first\nthat holds a value is the key. A ring places by the key and a sessions\nrule pins it. In a gateway's own process a ring's prefix form places by\na header's key alone. No value enters a view, so the list is not held\nto `view.headers`.",
+      "type": "object",
+      "properties": {
+        "sources": {
+          "description": "The sources, read in order: one to eight, each named once, with up\nto four client sources and one target source beside them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeySourceSpec"
+          },
+          "minItems": 1,
+          "maxItems": 13,
+          "uniqueItems": true
+        },
+        "strip_lineage": {
+          "description": "Take the turn and retry suffixes off a key, so every turn of a\nconversation shares one (`conv_t2_r1` keys as `conv`); default\nfalse.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sources"
+      ]
+    },
+    "KeySourceSpec": {
+      "description": "One source of a routing key: exactly one of `header` and `rid`.",
+      "type": "object",
+      "properties": {
+        "header": {
+          "description": "A request header, lowercase. A credential header is refused, as on\n`view.headers`; `cookie` is not. A key from a header `view.headers`\ndoes not list leaves as its fingerprint alone.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+        },
+        "rid": {
+          "description": "The request's own id, the `rid` of its body: `true` names it. Under\na ring's prefix form (`prefix_tokens`) its key names the session\nalone: a sessions rule pins it, and the ring places the request by\nits prompt. The plain ring places by it, and so does a controller's\nprefix ring where its host's frame does not say the id handed it.",
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "description": "The most bytes of a value this source hands, 8192 at most (default\n128). A longer value is passed over and the next source is read. A\nheader is measured as sent, and the request's own id after the\nblock's `strip_lineage` took its suffixes off.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "client": {
+          "description": "A source that tells one client from another, not one session: a\nheader a proxy or a browser sets. Its key places a request that\ncarries no session key on a ring. It lifts no overload veto, pins\nno session and is counted under no key. Of the block's client\nsources, the first whose header a request carries is the one read,\nand a value it cannot hand ends the read. The value is read whole\nand leaves as its fingerprint alone, so `rid` and `max_bytes` are\nrefused beside it. A header may be named both ways: capped as a\nsession's source, and whole as a client's where that read handed no\nkey. Default false.",
+          "type": "boolean"
+        },
+        "target": {
+          "description": "A source that names the one worker the request goes to, and hands\nno key. The header's value is a number that counts, from 0 and in\nthe order of the request's list of workers, the workers that can\ntake the request when it arrives: so a number names another worker\nwhile one ahead of it is down. A request that names a worker by it\ngoes to that worker and to no other. Where the value is no number, or\nfewer workers can take the request, it is shed under\n`target-worker`. Where no worker at all can take it, it is placed\nas a request that names none: a single request then carries no\nkey, and a pair keeps its own. A header that is absent, empty or\nnot text names no worker. One entry a block,\nbeside the eight and never without one of them: a header alone,\nso `rid`, `max_bytes` and `client` are refused beside it. It is\nread for a request a program places in process, where the profile\nthat decides it scores by `consistent-hash` with no\n`prefix_tokens`: a single request, and a pair under the `pd-pair`\nplan on each side whose profile scores so. Under any other\nprofile the header is carried for nothing. A pair's\nprefill is counted among the prefills that have a decode to pair\nwith. Its decode is counted among the partners of its prefill: the\none the request names, or the one the prefill's own profile picks.\nA request under the `epd` plan names the workers of its pair so,\non each side that scores so, and no encoder. Where its decode's\nside alone scores so, a request that carries an item or needs a\ndecode that takes images goes to the decode at its number, behind\nthe prefill its profile picks.\nDefault false.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "IndexSpec": {
       "description": "A model's prefix-index settings. They are per model, never per profile,\nso two profiles bound to one model never carry two settings.\nTwo keys matching one model resolve by specificity, see\n[`PolicySpec::index_for`].",
@@ -1362,12 +1434,12 @@
       "type": "object",
       "properties": {
         "sticky_header": {
-          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where a binding that names the rule names its key's sources\nunder `routing_key`: a binding names them once.",
+          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where the spec names the key's sources under\n`view.routing_key`: a spec names them once.",
           "type": "string",
           "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
         },
         "headers": {
-          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
+          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `view.routing_key` too.",
           "type": "array",
           "items": {
             "type": "string",
@@ -2063,17 +2135,6 @@
             }
           ]
         },
-        "routing_key": {
-          "description": "Where the binding's requests take their routing key from. Absent, a\nsessions rule's own headers are the sources, and a binding with no\nrule names none.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RoutingKeySpec"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "sessions": {
           "description": "The sticky rule the binding's requests follow: the name of a rule\nthe document lists under `sessions`. Left out, no rule pins them.",
           "type": [
@@ -2293,67 +2354,6 @@
           "description": "Shed with a 503 when every usable worker is vetoed, instead of\nfalling back to the least-vetoed one. The same word decides what a\nsession key does while its own worker is vetoed, where the ring\nalone places the request: under the single plan, in a profile whose\nonly scorer is `consistent-hash` with no `prefix_tokens` and no\n`bounded_load`, picked by `best` with no parameters, under no\nsessions rule or one that delegates. A rule with an in-flight cap\nkeeps the key only under a host that counts the key's requests, as\nthe controller's own service does. A rule with\n`inflight_cap: 65535` has no cap. Set, the key moves on: under a\nsessions rule to its next routable pin, and to the ring's next\nworker where no pin stands or no rule does. Unset, the key stays\non its worker over the veto. Everywhere else a keyed request\nkeeps the veto. The word is the overload veto's alone: a worker\nthe liveness check doubts still takes a request no other worker\ncan, unless it is over its thresholds too.",
           "type": "boolean",
           "default": false
-        }
-      },
-      "additionalProperties": false
-    },
-    "RoutingKeySpec": {
-      "description": "Where a binding's requests take their routing key from: the sources a\nhost reads in order, and the first that holds a value is the key. A ring\nplaces by the key and a sessions rule pins it. In a gateway's own\nprocess a ring's prefix form places by a header's key alone. No value\nenters a view, so the list is not held to `view.headers`.",
-      "type": "object",
-      "properties": {
-        "sources": {
-          "description": "The sources, read in order: one to eight, each named once, with up\nto four client sources and one target source beside them.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/KeySourceSpec"
-          },
-          "minItems": 1,
-          "maxItems": 13,
-          "uniqueItems": true
-        },
-        "strip_lineage": {
-          "description": "Take the turn and retry suffixes off a key, so every turn of a\nconversation shares one (`conv_t2_r1` keys as `conv`); default\nfalse.",
-          "type": "boolean"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "sources"
-      ]
-    },
-    "KeySourceSpec": {
-      "description": "One source of a routing key: exactly one of `header` and `rid`.",
-      "type": "object",
-      "properties": {
-        "header": {
-          "description": "A request header, lowercase. A credential header is refused, as on\n`view.headers`; `cookie` is not. A key from a header `view.headers`\ndoes not list leaves as its fingerprint alone.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
-        },
-        "rid": {
-          "description": "The request's own id, the `rid` of its body: `true` names it. Under\na ring's prefix form (`prefix_tokens`) its key names the session\nalone: a sessions rule pins it, and the ring places the request by\nits prompt. The plain ring places by it, and so does a controller's\nprefix ring where its host's frame does not say the id handed it.",
-          "type": "boolean"
-        },
-        "max_bytes": {
-          "description": "The most bytes of a value this source hands, 8192 at most (default\n128). A longer value is passed over and the next source is read. A\nheader is measured as sent, and the request's own id after the\nblock's `strip_lineage` took its suffixes off.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1,
-          "maximum": 8192
-        },
-        "client": {
-          "description": "A source that tells one client from another, not one session: a\nheader a proxy or a browser sets. Its key places a request that\ncarries no session key on a ring. It lifts no overload veto, pins\nno session and is counted under no key. Of a binding's client\nsources, the first whose header a request carries is the one read,\nand a value it cannot hand ends the read. The value is read whole\nand leaves as its fingerprint alone, so `rid` and `max_bytes` are\nrefused beside it. A header may be named both ways: capped as a\nsession's source, and whole as a client's where that read handed no\nkey. Default false.",
-          "type": "boolean"
-        },
-        "target": {
-          "description": "A source that names the one worker the request goes to, and hands\nno key. The header's value is a number that counts, from 0 and in\nthe order of the request's list of workers, the workers that can\ntake the request when it arrives: so a number names another worker\nwhile one ahead of it is down. A request that carries it goes to\nthat worker and to no other. Where the value is no number, or\nfewer workers can take the request, it is shed under\n`target-worker`. Where no worker at all can take it, it is placed\nas a request that names none: a single request then carries no\nkey, and a pair keeps its own. A header that is absent, empty or\nnot text names no worker. One entry a block,\nbeside the eight and never without one of them: a header alone,\nso `rid`, `max_bytes` and `client` are refused beside it. It is\nread for a request a program places in process: a single request,\nand a pair under the `pd-pair` plan, on each side whose profile\nscores by `consistent-hash` with no `prefix_tokens`. A pair's\nprefill is counted among the prefills that have a decode to pair\nwith. Its decode is counted among the partners of its prefill: the\none the request names, or the one the prefill's own profile picks.\nA request under the `epd` plan names the workers of its pair so,\non each side that scores so, and no encoder. Where its decode's\nside alone scores so, a request that carries an item or needs a\ndecode that takes images goes to the decode at its number, behind\nthe prefill its profile picks.\nDefault false.",
-          "type": "boolean"
         }
       },
       "additionalProperties": false
