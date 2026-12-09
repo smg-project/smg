@@ -269,6 +269,8 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     drop(direct);
     build("fifth").unwrap();
     assert_eq!((open().commit.as_str(), builds()), ("fifth", 1));
+    // Each build took a number over every one that stood: none that was named came again.
+    assert!(open().dir.ends_with("3"), "{}", open().dir.display());
     // No folder but a build's own went.
     for other in &others {
         assert_eq!(fs::read_to_string(other.join("a file")).unwrap(), "kept\n");
@@ -285,14 +287,53 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     let made = || fs::write(&path, "").unwrap();
     let opened = || File::open(&path).unwrap();
     made();
-    assert!(locked(opened(), &path).is_some());
+    assert!(locked(opened(), &path, false).is_some());
     let early = opened();
     fs::remove_file(&path).unwrap();
-    assert!(locked(early, &path).is_none(), "no file stands there");
+    assert!(
+        locked(early, &path, false).is_none(),
+        "no file stands there"
+    );
     made();
     let early = opened();
     fs::remove_file(&path).unwrap();
     made();
-    assert!(locked(early, &path).is_none(), "another file stands there");
-    assert!(locked(opened(), &path).is_some());
+    assert!(
+        locked(early, &path, false).is_none(),
+        "another file stands there"
+    );
+    assert!(locked(opened(), &path, false).is_some());
+}
+
+/// A build holds its folder alone from the folder's making until the side names it.
+/// Given by its own path meanwhile, the folder is no side, whatever stands in it: its
+/// commit too, the last file ahead of the name. Let go, a folder with its commit is a
+/// side: what a build that was stopped behind that file left.
+#[test]
+fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stage, held) = staged(dir.path()).unwrap();
+    let refused = || format!("{:#}", Side::open("pr", &stage).unwrap_err());
+    assert!(refused().contains("is not whole"));
+    fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
+    assert!(refused().contains("is not whole"));
+    drop(held);
+    assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
+}
+
+/// A build whose name cannot be written leaves nothing of itself: the folder it made
+/// goes under the lock that it held from the start, and the side stands as it was.
+#[test]
+fn a_build_that_cannot_be_named_leaves_no_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    let out = dir.path().join("head");
+    // A folder stands where the side's name goes: no file is renamed onto it.
+    fs::create_dir_all(out.join(CURRENT).join("kept")).unwrap();
+    let target = dir.path().join("target");
+    let error = build_side(&repo, Some(&target), &out, "first").unwrap_err();
+    assert!(format!("{error:#}").contains("naming"), "{error:#}");
+    assert_eq!(fs::read_dir(out.join(BUILDS)).unwrap().count(), 0);
+    assert!(out.join(CURRENT).join("kept").is_dir());
 }

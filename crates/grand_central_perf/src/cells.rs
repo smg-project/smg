@@ -484,17 +484,18 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A cell that is read brings the cell it is read beside, by either side's table,
-    // and that cell brings its own. So a control that the head's table dropped from a
-    // cell it keeps is read on the base still, with what that control is read beside:
-    // a run of named cells leaves no figure beside a control without its rows.
+    // A cell that is read brings the cell it is read beside, and that cell brings its
+    // own. Both sides read a cell beside the control that the head's table names. Where
+    // that table names none for the cell, or has no such cell, the base reads it beside
+    // its own table's. So a control that the head's table dropped from a cell it keeps
+    // is read on the base still, with what that control is read beside, and a control
+    // that the head's table put another in the place of is read by neither side.
     let mut wanted: BTreeSet<&str> = named.iter().map(|cell| cell.name.as_str()).collect();
     let mut walk: Vec<&str> = wanted.iter().copied().collect();
     while let Some(name) = walk.pop() {
-        for table in [head, base] {
-            let control = table.cell(name).and_then(|cell| cell.control.as_deref());
-            walk.extend(control.filter(|&control| wanted.insert(control)));
-        }
+        let mut tables = [head, base].into_iter();
+        let control = tables.find_map(|table| table.cell(name)?.control.as_deref());
+        walk.extend(control.filter(|&control| wanted.insert(control)));
     }
     let read = |cell: &&Cell| wanted.contains(cell.name.as_str());
     let cells: Vec<&Cell> = head.cells.iter().filter(read).collect();

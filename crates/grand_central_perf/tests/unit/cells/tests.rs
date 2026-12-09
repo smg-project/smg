@@ -513,3 +513,42 @@ fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
     assert!(row.is_some_and(|row| row.ends_with("| within |")), "{bars}");
     assert!(bars.contains("### Speed bar: PASS"), "{bars}");
 }
+
+/// A control that the head's table put another in the place of is read by neither side:
+/// both read the cell beside the head's. So a run of that cell leaves the old control
+/// out, where the head's table dropped it too, and no id of it is missing on the head.
+#[test]
+fn a_control_that_the_head_replaced_is_read_by_neither_side() {
+    let plain = cell("plain", "", "");
+    let old = format!(
+        "{plain}{}{}",
+        cell("old", "", ""),
+        cell("turn", "", "control = \"old\"")
+    );
+    let new = format!("{plain}{}", cell("turn", "", "control = \"plain\""));
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &old, &program);
+    let head = side("pr", &dir.path().join("head"), &new, &program);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        cells: vec!["turn".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    run_cells(&asked, None, None).unwrap();
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+    let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
+    for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
+        assert!(!runs[0].keys().any(|id| id.starts_with("old/")), "{side}");
+        // Each side read the cell beside the head's control.
+        let beside = "turn/4/allocation_calls_added_per_decision";
+        assert_eq!(runs[0].get(beside), Some(&0.0), "{side}");
+        assert!(runs[0].contains_key("plain/4/allocation_calls_per_decision"));
+    }
+    let gate = read("gate.md");
+    assert!(
+        !gate.contains("| old/") && !gate.contains("missing"),
+        "{gate}"
+    );
+}

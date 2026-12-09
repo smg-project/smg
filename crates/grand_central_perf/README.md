@@ -27,6 +27,7 @@ A checkout builds one base at a time, from whatever folder of it `base` is run.
 
 Each build goes into a folder of its own under the side's `.builds`, and the side's `current.build` names it once every program of it stands.
 A run keeps the build it opened, whatever is built meanwhile: it may name the side's folder or a build's own.
+A build holds its folder alone until the side names it: named by its own path before that, the folder is no side.
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
@@ -40,7 +41,7 @@ Useful switches of `run`:
 
 | Switch | What it does |
 |---|---|
-| `--cells plain,turn-fifo` | Runs these cells, the cell each is read beside on either side, and what that cell is read beside in turn. |
+| `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |

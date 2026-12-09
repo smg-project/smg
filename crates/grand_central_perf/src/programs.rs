@@ -116,19 +116,27 @@ impl Side {
     }
 }
 
-/// The lock of a build's folder, shared: none where the folder holds no such file, or
-/// where a later build holds the lock alone, to remove the folder.
-fn shared(build: &Path) -> Option<Arc<File>> {
+/// The lock of a build's folder, shared ([`locked`]): none where the folder holds no
+/// such file.
+fn shared(build: &Path, wait: bool) -> Option<Arc<File>> {
     let path = build.join(HELD);
-    locked(File::open(&path).ok()?, &path)
+    locked(File::open(&path).ok()?, &path, wait)
 }
 
-/// `held`, as it was opened at `path`, under its lock, shared: none where a later build
-/// holds the lock alone, and none where the file stands at the path no more. A build
-/// that was removed between the open and the lock leaves a file that no folder holds:
-/// its lock keeps no build.
-fn locked(held: File, path: &Path) -> Option<Arc<File>> {
-    held.try_lock_shared().ok()?;
+/// `held`, as it was opened at `path`, under its lock, shared: none where the file
+/// stands at the path no more. A build that was removed between the open and the lock
+/// leaves a file that no folder holds: its lock keeps no build.
+///
+/// A lock that is held alone is waited for where `wait` says so, and else gives none.
+/// A build that a side's folder names is waited for: its builder lets the lock go
+/// behind the name, and a later build holds it only while it removes the folder. A
+/// build's own folder is not: its builder holds it alone for as long as it builds.
+fn locked(held: File, path: &Path, wait: bool) -> Option<Arc<File>> {
+    if wait {
+        held.lock_shared().ok()?;
+    } else {
+        held.try_lock_shared().ok()?;
+    }
     let (ours, stands) = (held.metadata().ok()?, fs::metadata(path).ok()?);
     (ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held))
 }
@@ -136,8 +144,10 @@ fn locked(held: File, path: &Path) -> Option<Arc<File>> {
 /// The build that a side's folder names ([`CURRENT`]), with the build's lock shared: no
 /// later build removes that folder while the lock is held. A folder that names no
 /// build is its own, as one filled by hand is. A build's own folder, given by its
-/// path, is held as a named build is, and is a side only once it stands whole: its
-/// commit is the last file a build writes ahead of the side's name.
+/// path, is held as a named build is, and is a side only once it stands whole. Its
+/// builder holds its lock alone until the side's folder names it ([`build_side`]), so
+/// no side opens a build that may yet fail. What a build that ended early left has no
+/// commit, the last file a build writes ahead of the name, and is no side either.
 ///
 /// A build is taken only where the folder still names it once its lock is shared: one
 /// that a later build replaced meanwhile is let go, and the name is read again. A
@@ -149,16 +159,15 @@ fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<File>>)> {
             if !dir.join(HELD).exists() {
                 return Ok((dir.to_path_buf(), None));
             }
-            let Some(held) = shared(dir) else {
-                break;
-            };
-            if !dir.join(COMMIT_FILE).exists() {
-                bail!("the build at {} is not whole", dir.display());
+            match shared(dir, false) {
+                Some(held) if dir.join(COMMIT_FILE).exists() => {
+                    return Ok((dir.to_path_buf(), Some(held)));
+                }
+                _ => bail!("the build at {} is not whole", dir.display()),
             }
-            return Ok((dir.to_path_buf(), Some(held)));
         };
         let build = dir.join(name.trim());
-        match shared(&build) {
+        match shared(&build, true) {
             Some(held) if named().as_deref() == Some(name.as_str()) => {
                 return Ok((build, Some(held)));
             }
@@ -234,11 +243,15 @@ fn tree_table(tree: &Path) -> Result<(Table, String)> {
 /// by one rename. A build that fails leaves the side as it was. One build at a time
 /// fills a side's folder: a second is refused. `target` is the build's target
 /// directory, cargo's own where none is given.
+///
+/// The build holds its folder's lock alone from the folder's making until the side
+/// names it, or until what a failed build made is gone. So no run opens the folder by
+/// its own path ahead of the name, and none loses programs to a build that fails.
 pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) -> Result<()> {
     let (table, text) = tree_table(tree)?;
     fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let _one = lock(&out.join(BUILD_LOCK), "another build fills this folder")?;
-    let stage = staged(out)?;
+    let (stage, held) = staged(out)?;
     let whole = programs_into(tree, target, &table, &stage)
         .and_then(|()| publish(out, &stage, &text, commit));
     if whole.is_err() {
@@ -246,24 +259,34 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
         let _ = fs::remove_dir_all(&stage);
         return whole;
     }
+    drop(held);
     superseded(out, &stage);
     Ok(())
 }
 
-/// A new folder for a build among a side's builds ([`BUILDS`]): the first number that
-/// no folder there has. The file that says it is the harness's own goes in as it is
-/// made ([`HELD`]): a later build removes no folder without one.
-fn staged(out: &Path) -> Result<PathBuf> {
+/// A new folder for a build among a side's builds ([`BUILDS`]): one number over the
+/// largest that a folder there has. The newest build stands until a later one is
+/// named, so a number that a side's folder named is given to no later build: a run
+/// that read the name finds that build or none, and waits on no other build's lock.
+/// The file that says the folder is the harness's own goes in as it is made
+/// ([`HELD`]): a later build removes no folder without one. The file comes back under
+/// its lock, held alone: the build's, until the folder is named or gone.
+fn staged(out: &Path) -> Result<(PathBuf, File)> {
     let builds = out.join(BUILDS);
     fs::create_dir_all(&builds).with_context(|| format!("creating {}", builds.display()))?;
-    let mut number = 0u32;
+    let listed = fs::read_dir(&builds).with_context(|| format!("reading {}", builds.display()))?;
+    let numbered = |entry: fs::DirEntry| entry.file_name().to_str()?.parse::<u32>().ok();
+    let last = listed.flatten().filter_map(numbered).max();
+    // The sum is made in 64 bits: no folder's number takes it over the top.
+    let mut number = last.map_or(0, |last| u64::from(last) + 1);
     loop {
         let stage = builds.join(number.to_string());
         match fs::create_dir(&stage) {
             Ok(()) => {
-                let held = stage.join(HELD);
-                File::create(&held).with_context(|| format!("creating {}", held.display()))?;
-                return Ok(stage);
+                let path = stage.join(HELD);
+                let made = File::create(&path).and_then(|held| held.lock().map(|()| held));
+                let held = made.with_context(|| format!("holding {}", path.display()))?;
+                return Ok((stage, held));
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => number += 1,
             Err(err) => return Err(err).with_context(|| format!("creating {}", stage.display())),
