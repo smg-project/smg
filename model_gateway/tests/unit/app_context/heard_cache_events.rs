@@ -347,8 +347,14 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
 /// first, under the admission `cold`, and every other request the second,
 /// under the admission `warm`. Each has room for every request in the
 /// case. Their counts show which binding took a request.
+///
+/// Each admission writes the whole `share`. Under `auto` a gateway's own
+/// engine keeps every request out of a rate limit until it has heard a
+/// first count of gateways, and a controller that was just elected states
+/// none for a while. A request that the gateway decides alone in that time
+/// would be refused.
 fn told_apart_by_the_estimate() -> PolicySpec {
-    let counting = r#"{"rate_limits":[{"requests_per_minute":100000}]}"#;
+    let counting = r#"{"share":1.0,"rate_limits":[{"requests_per_minute":100000}]}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},

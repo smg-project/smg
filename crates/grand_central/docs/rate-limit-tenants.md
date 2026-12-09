@@ -72,6 +72,10 @@ Four words of a limit are gone too: `by`, `mode`, `uncached_tokens_per_minute` a
 A spec that writes one is refused as an unknown field.
 Every limit now refuses: a limit that only counted, under `count-only`, refuses once its `mode` is taken out.
 
+A limit that wrote `by: admission` is each tenant's own budget once `by` is taken out.
+Under a gateway that states tenants, no limit of this build then caps what all of them send together.
+[The target design](design-target-spec.md#rate-limits) adds `shared: true` for that.
+
 Start an SMG gateway with the first example using `--grand-central on --policy-spec FILE`.
 Under a controller, give the spec to the controller as described in [Several gateways](#several-gateways).
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
