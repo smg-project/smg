@@ -603,11 +603,13 @@ fn with_headers(bindings: &str, catalog: &StageRegistry) -> Engine {
 /// with any value where it names none. The header is the one the document
 /// names, found by its place in the view's list. A document that matches
 /// by a header has its host read a request's headers. The stock catalog
-/// takes the field: every host hands a request's headers.
+/// takes the field: every host hands a request's headers. A value is found
+/// wherever the document wrote it: the first binding writes its two out
+/// of the order of their bytes.
 #[test]
 fn a_binding_takes_the_requests_that_carry_its_header() {
     let engine = with_headers(
-        r#"{"match":{"header":{"name":"x-tier","values":["gold","silver"]}},"profile":"first"},
+        r#"{"match":{"header":{"name":"x-tier","values":["silver","gold"]}},"profile":"first"},
            {"match":{"header":{"name":"x-tier"}},"profile":"second"},
            {"match":{"model":"*"},"profile":"third"}"#,
         &StageRegistry::builtin(),
@@ -1375,6 +1377,24 @@ fn two_matches_are_apart_where_no_request_holds_for_both() {
         let short = carrying(0, &[value]);
         assert_eq!(held.apart_from(&short), apart, "the long list and {value}");
         assert_eq!(short.apart_from(&held), apart, "{value} and the long list");
+    }
+    // A request's value is searched among the long list's too: found
+    // wherever the document wrote it, the last value as the first.
+    let asked = held.header.as_ref().expect("the long list's header");
+    for (value, carried) in [
+        ("0", true),
+        ("10", true),
+        ("9", true),
+        ("9999", true),
+        ("10000", false),
+        ("", false),
+    ] {
+        let headers = [Header { name: 0, value }];
+        let facts = RequestFacts {
+            headers: &headers,
+            ..RequestFacts::default()
+        };
+        assert_eq!(asked.carried_by(&facts), carried, "{value:?}");
     }
 }
 

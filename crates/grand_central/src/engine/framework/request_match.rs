@@ -125,8 +125,8 @@ pub(crate) struct HeaderAsked {
 impl HeaderAsked {
     /// The header at the place `at` of the view's list, with the `values`
     /// a document's `match.header` names. The values are sorted here,
-    /// once: a reader asks whether a value is among them, and none asks
-    /// the order a document wrote them in.
+    /// once: a reader asks whether a value is among them, by a search, and
+    /// none asks the order a document wrote them in.
     pub(crate) fn of(at: u8, values: &[String]) -> Self {
         let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
         let mut values: Box<[Box<str>]> = values.collect();
@@ -136,14 +136,19 @@ impl HeaderAsked {
 
     /// Whether the request of `facts` carries the header, with one of the
     /// values where the binding names any. A request's facts hold a header
-    /// whose value is text, and no other.
+    /// whose value is text, and no other. The request's value is searched
+    /// among the sorted values: a long list costs a request one search,
+    /// wherever the document wrote the value that matches.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
         let mut carried = facts.headers.iter();
-        carried
-            .find(|header| header.name == self.at)
-            .is_some_and(|header| {
-                self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
-            })
+        let Some(header) = carried.find(|header| header.name == self.at) else {
+            return false;
+        };
+        let values = &self.values;
+        values.is_empty()
+            || values
+                .binary_search_by(|value| (**value).cmp(header.value))
+                .is_ok()
     }
 
     /// Whether no request carries what both ask: the two name one header,
