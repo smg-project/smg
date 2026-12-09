@@ -1,12 +1,12 @@
 //! The cases of a load limit that reads a reported value across a pushed
 //! spec, fed by the engine's own task.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 
 use super::*;
-use crate::engine::in_process::task::tests::{monitor, settle, spawned};
+use crate::engine::in_process::task::tests::{monitor, spawned};
 
 /// One report a worker of the list, sampled now: the worker at each place
 /// states that many running requests.
@@ -132,67 +132,5 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         "the load limit is full: {waits:?}"
     );
     drop((behind, more, feed));
-    task.abort();
-}
-
-/// A list that entered its load limits on the snapshot before reads the
-/// one at hand at the task's next upkeep. The task tells a snapshot to the
-/// load limits first and keeps it then, so a list first asked between the
-/// two enters them behind that telling, with the reports of the snapshot
-/// before. The case reaches that state by a request that gives the
-/// snapshot before as its own. The load limit then reads as idle two
-/// workers that the task was told are full, and has room. At the task's
-/// next upkeep, with no publication between, the load limits read the
-/// snapshot at hand, and the limit is full.
-#[tokio::test(start_paused = true)]
-async fn a_list_entered_on_the_snapshot_before_reads_the_one_at_hand_at_the_next_upkeep() {
-    // Two workers of two requests each: the load limit's ceiling is four.
-    let engine = hosted(&fresh(holding(
-        stock("round_robin"),
-        1,
-        running_and_sent(),
-        8,
-    )));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    // The snapshot before: no request runs.
-    let (feed, channel) = monitor(&stating(&[0, 0]));
-    let before = Arc::clone(&channel.borrow());
-    engine.set_loads(channel);
-    let task = spawned(engine.run()).await;
-    // The newer one, told and kept ahead of the list's first ask: both
-    // workers are full.
-    feed.publish(&stating(&[2, 2]));
-    settle().await;
-    let asker = Asker {
-        ticket: None,
-        wait_left: None,
-        minted_under: 3 << LeaseId::MINTED_UNDER,
-        holds: true,
-        gateway: GatewayId(7),
-        body_tokens: 0,
-    };
-    let mut first = Asks::of(stated(), Some(&members));
-    first.request.facts.priority = -100;
-    first.loads = Some(before);
-    let in_force = engine.in_force();
-    let front = engine.under(&in_force);
-    let decided = front.decide_without_lease_beside(&first, Some(&asker), Instant::now(), None);
-    let decision = decided.expect("a decision").0;
-    assert!(decision.pick().is_some(), "room by its own snapshot");
-    let place = || {
-        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-        engine.place(&request).map(|_| ())
-    };
-    let room = place();
-    assert!(room.is_ok(), "the list reads the snapshot before: {room:?}");
-    // One upkeep of the task, and no publication.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let waits = place();
-    assert!(
-        matches!(waits, Err(Unplaced::Held(_))),
-        "the load limits read the snapshot at hand: {waits:?}"
-    );
-    drop(feed);
     task.abort();
 }

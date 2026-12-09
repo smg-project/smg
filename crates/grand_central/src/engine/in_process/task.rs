@@ -88,9 +88,8 @@ impl Loads {
     /// engine's snapshot until `tell` has ended. A list first asked
     /// between the telling and the keep enters its workers in its load
     /// limits' pool with the reports of the snapshot before. They read the
-    /// newer reports at the task's next upkeep, within a second
-    /// ([`InProcess::step`]), or at the monitor's next publication where
-    /// that comes first.
+    /// newer reports at the next telling: as a rule the monitor's next
+    /// publication.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&LoadSnapshot)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
@@ -182,11 +181,7 @@ impl InProcess {
     ///   new document ([`Self::apply`]). A decision ahead of that upkeep
     ///   reads the snapshot the task kept last, whatever the document
     ///   before it read. A monitor that ended leaves its last snapshot
-    ///   standing until another is handed. At each upkeep the load limits
-    ///   of an admission that is on read the snapshot at hand once more.
-    ///   So a list of workers first asked while the task told a snapshot,
-    ///   which starts on the reports of the one before, reads the newer
-    ///   ones within a second.
+    ///   standing until another is handed.
     /// - Each worker's new load report told to the stages that keep them
     ///   ([`Lifecycle::keeps_loads`]), ahead of the snapshot that holds it
     ///   being kept at hand: for the workers the task told them as joined,
@@ -363,14 +358,8 @@ impl InProcess {
     /// hand, so the workers the read tells as joined hear their reports at
     /// its upkeep and not at the monitor's next publication. It tells
     /// where the document in force has a use for the snapshot
-    /// ([`Self::uses_loads`]), as a keep does. Every other upkeep under
-    /// such a document has the load limits of an admission that is on
-    /// read the snapshot at hand once more ([`Self::admitted_loads`]),
-    /// under the task's catch, and tells no stage. A list first asked
-    /// while the task told that snapshot entered its load limits with the
-    /// reports of the one before ([`Loads::keep`]), and reads the newer
-    /// ones here. `told` is the row the task keeps for the named values
-    /// of the report a telling tells.
+    /// ([`Self::uses_loads`]), as a keep does. `told` is the row the task
+    /// keeps for the named values of the report a telling tells.
     fn step(
         &self,
         upkeep: &impl Fn(Instant),
@@ -389,15 +378,9 @@ impl InProcess {
         if let Some(handed) = handed {
             (*taken, *feed) = handed;
             self.keep_loads(members, told, feed.as_mut());
-        } else if self.uses_loads() {
+        } else if again && self.uses_loads() {
             if let Some(newest) = self.loads.newest.load_full() {
-                if again {
-                    self.tell_loads(members, told, &newest);
-                } else {
-                    // A list first asked while the task told this snapshot
-                    // holds the reports of the one before.
-                    let _restated = self.held(|| self.admitted_loads(&newest, now));
-                }
+                self.tell_loads(members, told, &newest);
             }
         }
     }
