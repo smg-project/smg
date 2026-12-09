@@ -476,6 +476,7 @@ Each limit's part follows at the engine's next upkeep, and a counter keeps what 
 In a host that states its count, the part is nothing until a first count is stated.
 A rate limit then has room for no request: where it refuses one, the retry hint is one second.
 A load limit then has room for one request at a time, where the room holds it.
+A load limit of `load.max_running` whose counted worker states no window bounds nothing then either.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.

@@ -1515,6 +1515,7 @@ A number keeps its meaning.
 
 - **Until a first count, a host's part is nothing.**
   A load limit then has room for one request at a time, where the room holds it.
+  One whose ceiling is infinite bounds no part then either: it passes every request.
   `InProcess::awaits_hosts` tells a host that it waits, for its readiness.
 
 - **A count that is late errs by one part.**

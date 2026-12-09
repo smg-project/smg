@@ -1055,7 +1055,15 @@ impl LoadLimits {
                     // share where it stands among the others.
                     let (mine, bound, each) = self.own_sides(others, above, sent, top);
                     let bound = if among { bound + each * asked } else { bound };
-                    super::fits(mine, bound) && roomy
+                    // A load limit that no ceiling binds bounds no share
+                    // either. Under the share word 0, ahead of the first
+                    // count of hosts, the share's side is zero times
+                    // infinity, no number, and its test says no: the
+                    // ceiling then says that nothing bounds the host. It
+                    // is read only where the test refuses, so a part that
+                    // the share takes pays nothing for it. A load that is
+                    // no number refuses still: the room's test says no.
+                    (super::fits(mine, bound) || ceiling == f64::INFINITY) && roomy
                 } else {
                     // The whole share: the first test follows from the
                     // second, which stands here alone. No part is

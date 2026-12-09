@@ -2569,7 +2569,8 @@ impl Admitted {
     /// A rate limit then keeps each request out for one second
     /// ([`Limit::following`]), and a load limit passes one request where
     /// its room holds it and the host's own side is empty, as at any
-    /// part.
+    /// part. A load limit that no ceiling binds passes every request
+    /// then too: no share bounds a host under a ceiling of infinity.
     ///
     /// A rate limit's budget turns as a pushed document's does: its
     /// counters are settled at `now` by the amounts that stood, and keep

@@ -9,6 +9,7 @@ use super::*;
 use crate::engine::framework::admission::{
     booked::Measure,
     edges::{Edge, Said},
+    BandTerms,
 };
 
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
@@ -34,6 +35,19 @@ fn worker(place: usize, window: Option<u16>) -> Arc<dyn Worker> {
 /// percent `rest` of each window. Its workers state the windows `stated`
 /// by their registration.
 fn windowed(rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
+    windowed_under(COUNT_ONLY, rule, rest, stated)
+}
+
+/// The words of a hold under `enforce` whose part follows the count of
+/// hosts: the share word reads 0 until the engine's first count.
+const FOLLOWING: Hold = Hold {
+    enforce: true,
+    share: Hold::FOLLOWS,
+    ..COUNT_ONLY
+};
+
+/// [`windowed`], under the words `hold` of its admission.
+fn windowed_under(hold: Hold, rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     let rule = LoadLimitRule {
         capacity: Some(OwnLimit::RunningWindow),
         rest,
@@ -47,7 +61,7 @@ fn windowed(rule: LoadLimitRule, rest: u8, stated: &[Option<u16>]) -> Room {
     Room {
         workers,
         ids,
-        ..room(vec![rule], 0)
+        ..room_holding(hold, |_| vec![rule], 0)
     }
 }
 
@@ -293,4 +307,100 @@ fn an_open_role_is_no_measure_and_its_clearing_states_infinity() {
         .reported(&stating(&room, &[(1, 3, 0)], at), &room.clock, at);
     assert_eq!(room.load_limits.measure(0), Measure::NONE);
     assert_eq!(turns(&room), [Edge::Cleared(15.0, f64::INFINITY)]);
+}
+
+/// A load limit that no ceiling binds bounds no share either. Under a hold
+/// that follows the count of hosts the share word reads 0 until the first
+/// count, and a load limit then books one part at a time: so it does over a
+/// window of 4, and the whole window from the first count on. Over a worker
+/// that states no window the share's side is zero times infinity, no
+/// number, and the load limit books every part: the first and the
+/// hundredth. A load that is no number refuses under a share still.
+#[test]
+fn a_share_bounds_nothing_under_a_ceiling_of_infinity() {
+    let start = Instant::now();
+    let part = Part::of(&request(-100));
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let following = |load: CostTerm, window: Option<u16>| {
+        let rule = load_limit(&[(load, 1.0), (SENT, 1.0)], 1.0, Some(&tally));
+        windowed_under(FOLLOWING, rule, 100, &[window])
+    };
+    let books = |room: &Room| room.load_limits.book(part, FIRST);
+
+    let open = following(RUNNING, None);
+    open.staffed(&stating(&open, &[(0, 0, 0)], start), start);
+    assert!(open.admitted.awaits_hosts(), "no count is stated");
+    assert_eq!(open.first(), (0.0, f64::INFINITY, 1));
+    assert!(
+        (0..100).all(|_| books(&open)),
+        "the first and the hundredth"
+    );
+
+    let bound = following(RUNNING, Some(4));
+    bound.staffed(&stating(&bound, &[(0, 0, 0)], start), start);
+    assert_eq!(bound.first(), (0.0, 4.0, 1));
+    assert!(books(&bound) && !books(&bound), "one part, and no second");
+    bound.admitted.turn(|| 1, &bound.clock, start);
+    assert_eq!((0..4).filter(|_| books(&bound)).count(), 3, "the window");
+
+    // A use that is no number refuses still: the room's own test says no,
+    // under a ceiling of infinity as under any. No report states such a
+    // use: a row holds whole numbers, a ratio that is no number is rounded
+    // to no permille, and a signal's value is finite by rule. So the case
+    // states one to the sums by hand.
+    let unsaid = following(RUNNING, None);
+    unsaid.staffed(&stating(&unsaid, &[(0, 0, 0)], start), start);
+    let sums = &unsaid.load_limits.sums[0];
+    sums.restated(&mut None, Some((f64::NAN, f64::INFINITY, 0.0)));
+    let (used, ceiling, _) = unsaid.first();
+    assert!(used.is_nan() && ceiling == f64::INFINITY);
+    assert!(!books(&unsaid), "a use that is no number");
+}
+
+/// The look for a request to put out lacks by the booking's tests
+/// ([`LoadLimits::put_out`]): a load limit that no ceiling binds lacks
+/// nothing there either. Two load limits stand here under a hold that
+/// follows the count of hosts, ahead of the first count. One holds four
+/// requests a worker, and the report states four. The other holds the
+/// worker's own running window, and the worker states none. An arrival
+/// lacks one request of the first, and a listed request serves it: the
+/// open load limit, whose share's side is zero times infinity, asks no
+/// victim of any size.
+#[test]
+fn an_open_load_limit_asks_no_victim_of_an_arrival() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // Two entries, the higher first: its bands may put a request out.
+    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+        bands,
+        ..BandTerms::default()
+    });
+    let hold = Hold {
+        entries: BandEntries::of(entries).putting_out([true, false]),
+        ..FOLLOWING
+    };
+    let terms = [(RUNNING, 1.0), (SENT, 1.0)];
+    let full = load_limit(&terms, 4.0, Some(&tally));
+    let open = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        ..load_limit(&terms, 1.0, Some(&tally))
+    };
+    let workers: Arc<[_]> = [worker(0, None)].into();
+    let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
+    let room = Room {
+        workers,
+        ids,
+        ..room_holding(hold, |_| vec![full, open], 0)
+    };
+    room.staffed(&stating(&room, &[(0, 4, 0)], start), start);
+    assert!(room.admitted.awaits_hosts(), "no count is stated");
+    let sums = &room.load_limits.sums;
+    assert_eq!(sums[0].whole(), (4.0, 4.0), "four of four");
+    assert_eq!(sums[1].whole(), (4.0, f64::INFINITY), "four of no window");
+
+    let part = Part::of(&request(-100));
+    let list = room.load_limits.put_out_list().expect("a right is stated");
+    assert!(list.list(part, FIRST, -50).is_some(), "listed");
+    assert_eq!(room.load_limits.put_out(part, FIRST, 0), Some(-50));
+    assert_eq!(list.held(), (1, 0));
 }

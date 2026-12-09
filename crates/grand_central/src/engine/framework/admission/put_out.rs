@@ -707,9 +707,12 @@ impl Lack {
     }
 
     /// Whether the end of a request that adds `freed` to the load limit
-    /// leaves the arrival its room.
+    /// leaves the arrival its room. Under a ceiling of infinity no share
+    /// bounds the host, as the booking judges it: the share's side is zero
+    /// times infinity ahead of the first count of hosts, and the ceiling
+    /// is read where that test refuses.
     fn ends_with(self, freed: f64) -> bool {
-        fits(self.mine, self.share + self.each * freed)
+        (fits(self.mine, self.share + self.each * freed) || self.ceiling == f64::INFINITY)
             && under(self.used, self.ceiling + freed)
             && fits(self.total, self.bound + freed)
     }
