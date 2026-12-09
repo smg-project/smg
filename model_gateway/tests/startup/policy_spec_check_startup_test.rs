@@ -43,7 +43,7 @@ bindings:
 "#;
 
 /// A spec that a start's engine warns of twice where it takes it. Its
-/// first binding names no source of a routing key for its hash ring, and
+/// first binding reads no source of a routing key for its hash ring, and
 /// matches by a request's estimated uncached tokens under the view's
 /// default depth.
 const WARNED: &str = r#"apiVersion: smg.policy/v1
@@ -178,7 +178,7 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
 fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     const OF_DEPTH: &str = "a binding's match or an admission's load limit reads a request's \
                             estimated uncached tokens";
-    const OF_RING: &str = "a binding names no source of a routing key";
+    const OF_RING: &str = "a binding reads no source of a routing key";
     let file = file_of(WARNED).expect("a spec file");
     let path = file.path().to_str().expect("a UTF-8 path");
     // Both ports are held: a start of this line logs its warnings, then
