@@ -126,9 +126,10 @@ fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> {
 /// scheduler's. A place that writes no block, and one that the admission
 /// does not have, answers by the place's own status and no header.
 ///
-/// A host that asks a controller reads the block of the binding that its
-/// own estimate of a request's uncached tokens finds, where the document
-/// matches by that estimate. So two bindings that the estimate tells apart
+/// A host that asks a controller reads the block of the binding that a
+/// request's whole prompt finds in its own copy of the document, and the
+/// controller refused by the binding that its estimate of the request's
+/// uncached tokens found. So two bindings that the estimate tells apart
 /// are held to this under a controller.
 pub(super) fn answer_apart(one: Option<&Admission>, other: Option<&Admission>) -> bool {
     type Answer<'a> = (u16, &'a BTreeMap<String, String>);

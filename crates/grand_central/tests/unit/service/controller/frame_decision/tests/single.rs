@@ -1068,9 +1068,10 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 }
 
 /// A controller answers no request. The gateway that asked answers a
-/// refusal by the `refusal` block of the binding that its own estimate
-/// finds, in its own copy of the document. So a controller holds each two
-/// bindings that the estimate tells apart to one answer of a refusal: a
+/// refusal by the `refusal` block of the binding that the request's whole
+/// prompt finds, in its own copy of the document. So a controller holds
+/// each two bindings that the estimate tells apart to one answer of a
+/// refusal: a
 /// rate limit's, by each amount that a limit in `enforce` of either
 /// states, and the scheduler's. Two that answer apart are refused by the
 /// later binding's `admission`, with the place of the earlier one. A block
@@ -1079,6 +1080,11 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 /// does the end where no binding takes the request: a binding whose
 /// estimate leaves a request to none is refused a written block by its own
 /// `admission`.
+///
+/// Two bindings that a stated fact of the request tells apart, here two
+/// ranges of the priority band that share no value, take no request in
+/// common by any estimate: each answers by its own block. Two ranges that
+/// share a band are held to one answer as before.
 #[test]
 fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_one_answer_of_a_refusal() {
     // A document of two admissions, each of one limit of requests in
@@ -1138,6 +1144,17 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_one_answer_of_a_re
     assert_eq!(checked([none, busy], upper, ""), Ok(()));
     let alone = Err(("bindings[0].admission".to_owned(), what, None));
     assert_eq!(checked([busy, none], upper, ""), alone);
+
+    // The first binding takes the bands up to 0 alone. A binding behind it
+    // that takes the bands from 1 shares no request with it, and one that
+    // takes the bands from 0 shares the requests of band 0.
+    let low = r#"{ "min": 4096 }, "priority": { "max": 0 }"#;
+    let banded = |least: i32| {
+        let matched = format!(r#"{{ "model": "m", "priority": {{ "min": {least} }} }}"#);
+        format!(r#"{{ "match": {matched}, "profile": "p", "admission": "second" }},"#)
+    };
+    assert_eq!(checked([busy, none], low, &banded(1)), Ok(()));
+    assert_eq!(checked([busy, none], low, &banded(0)), apart());
 }
 
 /// A request's whole prompt may find no binding where its frame is made: a

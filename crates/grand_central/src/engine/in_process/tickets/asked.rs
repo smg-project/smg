@@ -417,6 +417,13 @@ impl InProcess {
     /// ticket ends it at once too ([`Link::holds`]): one told since the
     /// wait before this one ended.
     ///
+    /// Beside the ticket stands the name of its admission, where this file
+    /// minted the ticket itself ([`Own`]): the placing call names the
+    /// scheduler's `refusal` block by that name, as the mint did, so a
+    /// request that no binding of the document takes keeps the block of
+    /// the admission that holds it. A controller's ticket states no name:
+    /// its answer named no admission.
+    ///
     /// `None` for a ticket that is on file no more, for one of the
     /// engine's own file, and behind the close: the host's engine decides
     /// such a request.
@@ -424,7 +431,7 @@ impl InProcess {
         &self,
         id: u64,
         again: Again,
-    ) -> Option<Ticket> {
+    ) -> Option<(Ticket, Option<Arc<str>>)> {
         if !asked(id) {
             return None;
         }
@@ -435,12 +442,13 @@ impl InProcess {
             Again::Room(pause) => (Some(pause), !wired(id)),
         };
         let now = Instant::now();
-        let (waiter, link, left) = {
+        let (waiter, link, left, minted_under) = {
             let mut file = self.tickets.asked.file.lock();
             if file.closed {
                 return None;
             }
             let held = file.held.get_mut(&id)?;
+            let minted_under = held.own.as_ref().map(|own| Arc::clone(&own.admission));
             let paused = pause.and_then(|pause| now.checked_add(pause));
             let ends = paused.map_or(held.until, |paused| paused.min(held.until));
             held.waiter = waiter_until(ends, held.waiter.seed, held.waiter.terms);
@@ -450,17 +458,19 @@ impl InProcess {
                 held.link.holds(id, &held.waiter);
             }
             let left = held.until.saturating_duration_since(now);
-            (Arc::clone(&held.waiter), held.link.clone(), left)
+            let (waiter, link) = (Arc::clone(&held.waiter), held.link.clone());
+            (waiter, link, left, minted_under)
         };
         // The ask found no session. One that stood since told the
         // waiters it found, and not this one.
         if pause.is_none() && link.stands() {
             waiter.turned();
         }
-        Some(Ticket {
+        let ticket = Ticket {
             id,
             max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
-        })
+        };
+        Some((ticket, minted_under))
     }
 
     /// The host's own ticket for `request`, whose first ask got no answer
@@ -515,8 +525,9 @@ impl InProcess {
     /// engine files a request: for the wait that runs out, and for the
     /// full queue. The close's shed is no refusal of the scheduler's, and
     /// names none. A later ask that keeps the ticket names the block
-    /// again, off the document in force at that call (the asked placing
-    /// call says it, behind [`Self::asked_kept`]).
+    /// again, off the document in force at that call and by the name of
+    /// the admission that the ticket keeps (the asked placing call says
+    /// it, behind [`Self::asked_kept`]).
     ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by
@@ -646,7 +657,8 @@ impl InProcess {
         };
         // The request asks again as one that kept its ticket. Behind a
         // close that came since, its wait reads the close.
-        Some(Unplaced::Held(self.asked_kept(id, again).unwrap_or(ticket)))
+        let kept = self.asked_kept(id, again);
+        Some(Unplaced::Held(kept.map_or(ticket, |(kept, _)| kept)))
     }
 
     /// The admission that holds `request` for its controller alone under

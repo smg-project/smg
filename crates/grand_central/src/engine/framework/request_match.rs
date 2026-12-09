@@ -143,11 +143,21 @@ impl HeaderAsked {
                 self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
             })
     }
+
+    /// Whether no request carries the header as this binding asks it and
+    /// as `other` does: the two ask one header, each names values, and no
+    /// value is named by both. A request carries one value of a header.
+    fn apart_from(&self, other: &Self) -> bool {
+        let named = !self.values.is_empty() && !other.values.is_empty();
+        let shared = || self.values.iter().any(|value| other.values.contains(value));
+        self.at == other.at && named && !shared()
+    }
 }
 
-// `asks_nothing`, `holds` and, in a build with the engine in process,
-// `sizes_and_bands` each name every field of the struct in one pattern, so
-// a field added later stops the build here until each has answered for it.
+// `asks_nothing`, `apart_by_a_stated_fact`, `holds` and, in a build with
+// the engine in process, `sizes_and_bands` each name every field of the
+// struct in one pattern, so a field added later stops the build here until
+// each has answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
@@ -164,6 +174,36 @@ impl RequestMatch {
             && tenant.is_none()
             && priority.is_none()
             && header.is_none()
+    }
+
+    /// Whether no request holds for this match and for `other`, whatever
+    /// its estimated uncached tokens: the two name two tenants, two ranges
+    /// of the prompt's size or of the priority band that share no value,
+    /// or one header with no value in common. A request states one value
+    /// of each such fact, the same wherever its binding is found. So two
+    /// such bindings take no request in common by any estimate. A field
+    /// that one of the two leaves out tells nothing apart, and neither do
+    /// two headers, or a header that one of the two asks the presence of.
+    pub(crate) fn apart_by_a_stated_fact(&self, other: &Self) -> bool {
+        let Self {
+            prompt_size,
+            uncached: _,
+            tenant,
+            priority,
+            header,
+        } = self;
+        let sizes = (*prompt_size)
+            .zip(other.prompt_size)
+            .is_some_and(|((least, most), (from, to))| most < from || to < least);
+        let bands = (*priority)
+            .zip(other.priority)
+            .is_some_and(|((least, most), (from, to))| most < from || to < least);
+        let tenants = tenant.as_ref().zip(other.tenant.as_ref());
+        let headers = header.as_ref().zip(other.header.as_ref());
+        sizes
+            || bands
+            || tenants.is_some_and(|(one, two)| one.hash != two.hash)
+            || headers.is_some_and(|(one, two)| one.apart_from(two))
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's

@@ -1636,9 +1636,12 @@ const REFUSAL_BY_ESTIMATE: &str =
 ///
 /// The two answer a refusal alike too ([`refusal::answer_apart`]). Such a
 /// host answers no request: the host that asked reads the `refusal` block
-/// of the binding that its own estimate finds, in its own copy of the
-/// document. Two that answer apart are refused by the later binding's
-/// `admission`.
+/// of the binding that the request's whole prompt finds, in its own copy
+/// of the document. Two that answer apart are refused by the later
+/// binding's `admission`. Two that a stated fact of the request tells
+/// apart take no request in common by any estimate
+/// ([`RequestMatch::apart_by_a_stated_fact`]): each answers by its own
+/// block. The key's and the ring's rule above read no such fact.
 ///
 /// A request's whole prompt may find no binding at all, where the earlier
 /// one states an upper end of the estimate and no binding takes what it
@@ -1723,7 +1726,11 @@ fn check_estimated_alike(
                 let field = if keyed { "routing_key" } else { "sessions" };
                 return differs(at.field(field), KEY_BY_ESTIMATE);
             }
-            if refusal::answer_apart(admitted(earlier), admitted(later)) {
+            // Two bindings that a stated fact of the request tells apart
+            // share no request: no estimate takes one for the other.
+            let both = asked.get(first).zip(asked.get(second));
+            let apart = both.is_some_and(|(one, other)| one.apart_by_a_stated_fact(other));
+            if !apart && refusal::answer_apart(admitted(earlier), admitted(later)) {
                 return differs(at.field("admission"), REFUSAL_BY_ESTIMATE);
             }
             let (Some(one), Some(other)) = (own_profile(earlier), own_profile(later)) else {

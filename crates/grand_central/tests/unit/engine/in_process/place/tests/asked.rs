@@ -909,6 +909,80 @@ async fn a_controllers_refusal_reads_its_block_off_the_hosts_own_document() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
+/// A controller's refusal reads the block of the binding that the request's
+/// whole prompt finds in its host's document, whatever the host's own
+/// estimate of the prompt's uncached tokens. The host's one binding takes
+/// a request of 512 uncached tokens or more, under an admission whose
+/// limit writes a block. A worker's cache events store the request's
+/// prompt whole, so the host's own estimate of it lies under that bound
+/// and finds no binding. Its controller decided by an estimate of its own
+/// and refused under the limit. The block is the limit's, and not the
+/// kind's own answer of a request that no binding takes.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_refusal_reads_the_block_that_the_whole_prompt_finds() {
+    use kv_index::ChainIndex;
+
+    use super::{prompt_entry, request_match::Hands};
+    use crate::{
+        document::spec::{AppliedSpec, Bounds},
+        engine::RefusalBlock,
+        stages::registry::StageRegistry,
+    };
+
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "tokens" } });
+    let admission = serde_json::json!({ "rate_limits": [
+        { "by": "admission", "tokens_per_minute": 1000, "mode": "enforce", "refusal": written },
+    ]});
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let admission = serde_json::from_value(admission).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let cold = Bounds {
+        min: Some(512),
+        max: None,
+    };
+    document.bindings[0].matcher.uncached_tokens = Some(cold);
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .asking_by_placing_calls()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let index = Arc::new(ChainIndex::new());
+    engine
+        .affinity
+        .set_indexes(Arc::new(Hands(Arc::clone(&index))));
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::of(engine, 2, &peer);
+    let long: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(host.engine, &index, host.workers[0].as_ref(), &long);
+
+    let kept: Cell<Option<RefusalBlock>> = Cell::new(None);
+    let mut request = host.request();
+    request.prompt.tokens = Some(&long);
+    request.refusal_block_kept = Some(&kept);
+    let shed = proto::Shed {
+        reason: proto::ShedReason::FlowLimit.into(),
+        emptied_by: ADMISSION_LIMIT.to_owned(),
+        retry_after_secs: 7,
+        amount: proto::LimitAmount::Tokens.into(),
+        ..proto::Shed::default()
+    };
+    let told = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(shed)),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &request, told).await;
+    assert!(asked.place(&request).is_err(), "a shed");
+    let block = request.refusal_block();
+    let answer = block.map(|block| (block.status().as_u16(), block.headers().len()));
+    assert_eq!(answer, Some((529, 1)), "the limit's block");
+    assert!(silent(&mut peer), "a refusal holds no lease");
+}
+
 /// The word of an answer given up is said of an answer that picked, and
 /// of no other. A controller's shed and its queue, a controller that gave
 /// no answer, a request the call does not ask and one asked while no

@@ -17,6 +17,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
 };
 
+mod apart;
 mod holders;
 mod pairs;
 mod rings;

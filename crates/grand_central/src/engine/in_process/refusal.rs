@@ -383,8 +383,9 @@ pub(super) enum Asked {
 /// the host's own: the block of the admission that the request's binding
 /// names there. The controller's answer carries no block and names no
 /// binding, so the call that asked says it, and the request finds its
-/// binding as a decision of the host's own engine finds it. A request
-/// that lends no cell pays one test of that, in line.
+/// binding by its whole prompt, as the number that it names its worker
+/// by is found. A request that lends no cell pays one test of that, in
+/// line.
 #[cfg(feature = "follower")]
 #[inline(always)]
 pub(super) fn told_asked(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, place: Asked) {
@@ -394,8 +395,18 @@ pub(super) fn told_asked(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, place:
 }
 
 /// [`told_asked`] for a request that lends a cell: the binding is found by
-/// the facts that the request states of itself. Under a document that
+/// the facts that the request states of itself, with its whole prompt
+/// counted as uncached ([`Made::taker_whole`]). Under a document that
 /// writes no block it is not looked up: the kind's own answers.
+///
+/// The host's own estimate of the request's uncached tokens is not read.
+/// The controller found its binding by an estimate of its own, and a
+/// host's estimate may lie on either side of that one. The whole prompt
+/// lies at or over every estimate. So it finds the controller's binding,
+/// or another that the document's check holds to the same answer, or
+/// none past an upper end, which that check holds to the answer of no
+/// block. An estimate under a binding's lower end would find none where
+/// the check holds nothing.
 #[cfg(feature = "follower")]
 #[cold]
 #[inline(never)]
@@ -412,9 +423,7 @@ fn told_asked_lent(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, place: Asked
         } else {
             request
         };
-        let maker = Made::new(own.object, matched, &[]);
-        let facts = maker.matched(spec);
-        spec.engine().binding_position_of(&facts, facts.phase)
+        Made::new(own.object, matched, &[]).taker_whole(spec)
     });
     let block = match place {
         Asked::Limit(amount) => refusals.of_limit(binding.flatten(), amount),

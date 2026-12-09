@@ -622,10 +622,24 @@ fn own<'a>(
 /// admission's cap, named the block where they were made
 /// (`InProcess::asked_own`).
 ///
+/// `minted_under` is the name of the admission of a ticket that the host
+/// minted itself and the request keeps (`InProcess::asked_kept`). The
+/// block is then the scheduler's of that admission, by its name, as the
+/// mint named it ([`refusal::told_scheduler`]): the mint held the request
+/// by its model alone, so the request may be one that no binding takes,
+/// and a lookup of its binding would hand the kind's own answer in the
+/// place of the block that the mint wrote.
+///
 /// [`refusal::told_asked`]: super::super::refusal::told_asked
+/// [`refusal::told_scheduler`]: super::super::refusal::told_scheduler
 #[cold]
 #[inline(never)]
-fn names_block(engine: &'static InProcess, request: &PlaceRequest<'_>, miss: Unplaced) -> Unplaced {
+fn names_block(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'_>,
+    miss: Unplaced,
+    minted_under: Option<&str>,
+) -> Unplaced {
     let scheduler = match miss {
         Unplaced::Held(_) => true,
         Unplaced::Shed { emptied_by, .. } => emptied_by == ADMISSION,
@@ -633,8 +647,14 @@ fn names_block(engine: &'static InProcess, request: &PlaceRequest<'_>, miss: Unp
     };
     if scheduler {
         let document = engine.in_force();
-        let place = super::super::refusal::Asked::Scheduler;
-        super::super::refusal::told_asked(engine.under(&document), request, place);
+        let own = engine.under(&document);
+        match minted_under {
+            Some(admission) => super::super::refusal::told_scheduler(own, request, admission),
+            None => {
+                let place = super::super::refusal::Asked::Scheduler;
+                super::super::refusal::told_asked(own, request, place);
+            }
+        }
     }
     miss
 }
@@ -1563,8 +1583,9 @@ impl<G: Generation> Asked<'_, G> {
                     // Its controller may still hold the ticket the request
                     // states: the request keeps it, and asks again.
                     let kept = again.and_then(|again| engine.asked_kept(stated.id, again));
-                    if let Some(kept) = kept {
-                        return Err(names_block(engine, request, Unplaced::Held(kept)));
+                    if let Some((kept, minted_under)) = kept {
+                        let held = Unplaced::Held(kept);
+                        return Err(names_block(engine, request, held, minted_under.as_deref()));
                     }
                     // A ticket that no later ask would mend is given up
                     // by name, and so is one behind the close. One of the
@@ -1673,7 +1694,9 @@ impl<G: Generation> Asked<'_, G> {
                     }
                     _ => unplaced,
                 };
-                return Err(names_block(engine, request, miss));
+                // A controller's answer names no admission: the request's
+                // binding names the block.
+                return Err(names_block(engine, request, miss, None));
             }
             (Ok(pick), WorkerLists::Single(list)) => {
                 holds(objects, link, request, *list, pick).map(no_item)

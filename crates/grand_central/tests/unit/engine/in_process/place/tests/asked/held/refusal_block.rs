@@ -21,12 +21,24 @@ fn answering() -> InProcess {
 /// [`answering`]'s engine with a queue that holds a request `wait_ms` at
 /// the most.
 fn answering_for(wait_ms: u32) -> InProcess {
+    answering_by(written(wait_ms))
+}
+
+/// The document of [`answering_for`]: its one binding names the admission
+/// whose scheduler writes the block.
+fn written(wait_ms: u32) -> PolicySpec {
     let mut document = admitting("enforce");
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
     scheduler.queues[0].timeout_ms = Some(wait_ms);
     let written = json!({ "status": 529, "headers": { "x-busy": "queue" } });
     scheduler.refusal = serde_json::from_value(written).expect("a well-formed block");
+    document
+}
+
+/// The engine of `document` under a host that holds requests and says that
+/// it answers by the block.
+fn answering_by(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
     let catalog = StageRegistry::builtin()
         .stating_priorities()
@@ -128,6 +140,45 @@ async fn a_later_ask_that_keeps_the_hosts_own_ticket_reads_the_schedulers_block(
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(answering_for(3_000), 2, &peer);
+    // Each ask lends a cell that holds none.
+    let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
+    let mut request = host.request();
+    request.refusal_block_kept = Some(&kept[0]);
+    let own = own_ticket(&host, &mut peer, &request).await;
+    assert_eq!(read(&kept[0]), Some((529, 1)), "beside its own ticket");
+    asks_again_a_second_on(&host, own).await;
+
+    let mut again = PlaceRequest {
+        ticket: Some(own),
+        ..host.request()
+    };
+    again.refusal_block_kept = Some(&kept[1]);
+    let later = kept_by(unanswered(&host, &mut peer, &again).await);
+    assert_eq!(later.id, own.id, "the request keeps its ticket");
+    assert_eq!(read(&kept[1]), Some((529, 1)), "beside the kept ticket");
+}
+
+/// The host's own ticket keeps the name of its admission, and a later ask
+/// that keeps the ticket names the scheduler's block by that name. The
+/// mint holds a request by its model alone, under the admission that every
+/// binding of the model names. So it holds a request that no binding
+/// takes: here the document's one binding takes a prompt of a million
+/// tokens or more, and the request states no prompt. A lookup of the
+/// request's binding at the later ask would find none, and the kind's own
+/// answer would stand in the place of the block that the mint wrote.
+#[tokio::test(start_paused = true)]
+async fn a_kept_ticket_of_the_hosts_own_reads_its_admissions_block_with_no_binding_found() {
+    use crate::document::spec::Bounds;
+
+    let mut document = written(3_000);
+    let long = Bounds {
+        min: Some(1 << 20),
+        max: None,
+    };
+    document.bindings[0].matcher.prompt_tokens = Some(long);
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(answering_by(document), 2, &peer);
     // Each ask lends a cell that holds none.
     let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
     let mut request = host.request();
