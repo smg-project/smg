@@ -1679,12 +1679,12 @@ mod under_a_share_of_auto {
 
     /// A Rust caller's server settings may hold no settings of the router
     /// watch, as `ServerConfig::minimal` leaves them. Under classic such a
-    /// start runs no watch, as it ran none before: the router settings' own
-    /// are read only where the gateway's table promised a standing engine a
-    /// count. So a start with a mesh, a router selector and no engine
-    /// starts no task and writes no line of the watch. The lines are read
-    /// all the same: a start whose server settings name the watch, with no
-    /// mesh, says that it skips it.
+    /// start runs no watch: the router settings' own are read only where
+    /// the gateway's table promised a standing engine a count. So a start
+    /// with a mesh, a router selector and no engine starts no task and
+    /// writes no line of the watch. The lines are read all the same: a
+    /// start whose server settings name the watch, with no mesh, says that
+    /// it skips it.
     #[traced_test]
     #[tokio::test]
     async fn a_start_under_classic_reads_no_router_watch_from_the_router_settings() {

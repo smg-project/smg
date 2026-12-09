@@ -2245,11 +2245,11 @@ pub(crate) async fn start_observability_guarded(
 /// discovery, as `ServerConfig::minimal` leaves them. Where the gateway's
 /// table then promised a standing engine a count, the router settings' own
 /// are read (`RouterConfig::router_watch`), as the command line reads
-/// them, for the count alone: beside a mesh that such a caller runs, the
-/// watch writes no member, as no discovery wrote one before. The table
-/// reads its promise from the same settings, so no start promises a count
-/// that no watch states. With no engine nothing is read there, and such a
-/// start runs no mesh-router discovery.
+/// them, for the count alone. Beside a mesh that such a caller runs, the
+/// watch writes no member: that mesh's peers are its caller's own. The
+/// table reads its promise from the same settings, so no start promises a
+/// count that no watch states. With no engine nothing is read there, and
+/// such a start runs no mesh-router discovery.
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
