@@ -109,7 +109,9 @@
 //! report and no named signal the task tells a snapshot to such a stage
 //! alone, and no decision under it reads the engine's snapshot. The task
 //! keeps the snapshot under every document, told or not: one store at a
-//! publication. A new
+//! publication. While the task holds a snapshot, the host's load monitor
+//! publishes its next one as a copy and edits none in place: under every
+//! document, too. A new
 //! document owes a whole read of the registry ([`InProcess::apply`]),
 //! so each worker's report is told to its stages. Where a stage keeps reports,
 //! a snapshot is at hand for decisions behind its telling: the registry's
