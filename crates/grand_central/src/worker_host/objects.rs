@@ -61,7 +61,7 @@ use super::{
         thresholds, unchecked,
     },
     remainder::RowRemainder,
-    steps::DISCOVERY,
+    DISCOVERY,
 };
 #[cfg(feature = "controller")]
 use crate::document::spec::ViewLists;

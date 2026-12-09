@@ -726,6 +726,25 @@ impl Waits {
             wait
         }
     }
+
+    /// A watch event came at a place: the doubling starts again at
+    /// [`FIRST_RETRY`].
+    fn start_again(&mut self) {
+        self.delay = FIRST_RETRY;
+    }
+
+    /// The wait behind a watch that ended with no place, as the doubling
+    /// makes it.
+    fn doubling(&self) -> Duration {
+        self.delay
+    }
+
+    /// The wait behind a watch that ended with no place ran to its end: the
+    /// doubling goes on from it. A wait that its session's end cut short
+    /// leaves the doubling where it stood.
+    fn double(&mut self) {
+        self.delay = next_delay(self.delay);
+    }
 }
 
 /// The leaders followed at once, one after another, before the watch holds a
@@ -850,11 +869,10 @@ async fn kept<G: Generation>(
 ) -> DialError {
     let mut closed = pin!(link.closed());
     loop {
-        let doubling = &mut waits.delay;
         let error = tokio::select! {
             biased;
             () = &mut closed => break,
-            error = follow(link, watcher, after_event, progress, doubling, followed) => error,
+            error = follow(link, watcher, after_event, progress, waits, followed) => error,
         };
         // A watch the session's end took with it is that end's to tell.
         if !link.stands() {
@@ -901,7 +919,7 @@ async fn follow<G: Generation>(
     watcher: &mut Watcher<G>,
     after_event: &impl Fn(),
     progress: &watch::Sender<bool>,
-    delay: &mut Duration,
+    waits: &mut Waits,
     followed: &mut u32,
 ) -> Error {
     // Whether a stream since the last place brought none and was followed
@@ -940,7 +958,7 @@ async fn follow<G: Generation>(
                 // hear of a fleet.
                 after_event();
                 placed = true;
-                *delay = FIRST_RETRY;
+                waits.start_again();
                 *followed = 0;
                 if !*progress.borrow() {
                     progress.send_replace(true);
@@ -950,8 +968,8 @@ async fn follow<G: Generation>(
         let at_once = opens_at_once(placed, lost_by, told);
         told = !placed && (told || at_once);
         if !at_once {
-            sleep(*delay).await;
-            *delay = next_delay(*delay);
+            sleep(waits.doubling()).await;
+            waits.double();
         }
     }
 }
