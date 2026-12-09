@@ -541,9 +541,9 @@ pub struct RouterConfig {
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
     /// change for existing deployments. Refused where Grand Central places
-    /// this gateway's requests by the document of its own flags and those
-    /// flags make a pair wait
-    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
+    /// this gateway's requests by the document of its own flags (no spec is
+    /// supplied and no controller is followed) and those flags make a pair
+    /// wait (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     #[serde(default)]
     pub priority_scheduler_enabled: bool,
     /// Max priority class applied to tenants not listed in the scheduler
