@@ -1999,12 +1999,15 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        // A drain's mark the row does not tell is cleared: it is a
-        // removal's, pinned to the object laid over. A row its controller
-        // tells draining keeps the shared status as it stands, so no
-        // status is told of it. A next life admitted anew is registered as
-        // another worker: the registry counts its probes anew and lays
-        // pending under the lock of its replacement.
+        // A drain's mark the row does not tell is cleared where another
+        // row's object hands on: it is a removal's, pinned to the object
+        // laid over. Where none hands on it stands: on the row's own
+        // object, and on one the holder holds no entry for. A row its
+        // controller tells draining keeps the shared status as it stands,
+        // so no status is told of it. A next life admitted anew is
+        // registered as another worker: the registry counts its probes
+        // anew, and lays pending under the lock of its replacement unless
+        // such a mark stands.
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed.is_some() && !told_draining;
         let laid_over = Arc::clone(&object);

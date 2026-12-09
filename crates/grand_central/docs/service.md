@@ -2028,7 +2028,9 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
   Another worker's next life starts so, and one behind a drain.
 
 - A watcher's snapshot starts every row that it lays and tells `Pending` so too, under another id or under its own.
-  A drain's mark on a row laid again under its own id stands: the replacement reads `Draining`, and the `Pending` status follows it.
+
+- A drain's mark stands where the standing object is the row's own, or one that another writer of the registry left.
+  The replacement then reads `Draining`, and the `Pending` status follows it.
 
 - A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
 
