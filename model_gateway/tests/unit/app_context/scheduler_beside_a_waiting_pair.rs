@@ -52,22 +52,46 @@ async fn a_start_refuses_the_switch_in_the_validators_words() {
 }
 
 /// The start's step takes the same pair where the rule reads nothing. Its
-/// decode admission is disabled: the pair cannot wait. Or the gateway
-/// follows a controller, with the admission as it was: it starts as it did.
+/// decode admission is disabled, or never waits: the pair cannot wait. Or
+/// the gateway follows a controller, with the admission as it was: it
+/// starts as it did.
 #[test]
 fn the_starts_step_takes_a_pair_that_the_rule_passes() {
     let cannot_wait = RouterConfig {
         disable_pd_admission: true,
         ..a_pair_that_waits_beside_both_switches()
     };
+    let never_waits = RouterConfig {
+        pd_admission_wait_secs: 0,
+        ..a_pair_that_waits_beside_both_switches()
+    };
     let under_a_controller = RouterConfig {
         grand_central_address: Some("controller:30100".to_owned()),
         ..a_pair_that_waits_beside_both_switches()
     };
-    for config in [cannot_wait, under_a_controller] {
+    for config in [cannot_wait, never_waits, under_a_controller] {
         let step = AppContextBuilder::policy_in_force(&config, None);
         assert!(matches!(step, Ok(Some(_))), "the step takes both switches");
     }
+}
+
+/// A configuration that no builder made may hold a spec's path alone: its
+/// document was never loaded, and the start runs the document of the
+/// flags. The start's step refuses the switch there as it does with no
+/// path, in the validator's words: no validator stood ahead of it to say
+/// that the path's document is not loaded.
+#[test]
+fn the_starts_step_refuses_the_switch_beside_a_path_that_was_never_loaded() {
+    let path_alone = RouterConfig {
+        policy_spec_path: Some("routing.yaml".to_owned()),
+        ..a_pair_that_waits_beside_both_switches()
+    };
+    let words = ConfigValidator::validate_scheduler_beside_a_waiting_pair(&path_alone)
+        .expect_err("the validator's refusal");
+    let refused = AppContextBuilder::spec_checked(&path_alone, None)
+        .map(drop)
+        .expect_err("the first step is refused");
+    assert_eq!(refused, format!("Grand Central: {words}"));
 }
 
 /// The check of a spec and the check of an edit both run beside a supplied

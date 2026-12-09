@@ -645,12 +645,16 @@ impl ConfigValidator {
     ///
     /// - Grand Central places this gateway's requests by the document that
     ///   its own flags mean (`RouterConfig::engine_decides`): no policy
-    ///   spec is supplied, and the gateway follows no controller.
+    ///   spec is loaded, and the gateway follows no controller. A path
+    ///   whose document was never loaded runs the flags' document too
+    ///   ([`Self::validate_policy_document`]).
     /// - That document plans a pair: the gateway is in a pair mode, or it
     ///   is one of many routers.
-    /// - A pair can wait: a prefill cap is set, or the decode admission
-    ///   runs. The decode admission runs for a pair over gRPC or ZMQ and in
-    ///   a gateway of many routers, unless `disable_pd_admission` is set.
+    /// - A pair can wait: a pair mode sets a prefill cap, or the decode
+    ///   admission holds a dispatch. It does for a pair over gRPC or ZMQ
+    ///   and in a gateway of many routers, unless `disable_pd_admission` is
+    ///   set or `pd_admission_wait_secs` is zero: with no wait the
+    ///   admission refuses at a full window and holds nobody.
     ///
     /// A request waits in one hold alone, and the scheduler holds it for
     /// its class already: the reason a document's holding admission is
@@ -659,21 +663,23 @@ impl ConfigValidator {
     ///
     /// Every other gateway starts as it did. A gateway of single workers
     /// takes both switches, and so does a pair gateway with no cap and no
-    /// decode admission. Beside a supplied policy spec this rule reads
-    /// nothing, and under a controller's address neither: the controller's
-    /// spec binds there. With Grand Central off it reads nothing either,
-    /// and a prefill cap beside the scheduler keeps the prefill admission's
-    /// own refusal ([`Self::validate_prefill_admission`]). This rule stands
-    /// ahead of that one, so under Grand Central a cap is refused in these
-    /// words.
+    /// decode admission that waits. Beside a loaded policy spec this rule
+    /// reads nothing, and under a controller's address neither: this
+    /// gateway's flags write no document there. Its decode admission still
+    /// runs by its flags beside either, so a request can wait twice there:
+    /// that is no part of this rule. With Grand Central off it reads
+    /// nothing either, and a prefill cap beside the scheduler keeps the
+    /// prefill admission's own refusal
+    /// ([`Self::validate_prefill_admission`]). This rule stands ahead of
+    /// that one, so under Grand Central a pair mode's cap is refused in
+    /// these words.
     pub(crate) fn validate_scheduler_beside_a_waiting_pair(
         config: &RouterConfig,
     ) -> ConfigResult<()> {
-        // Where a spec is supplied, or a controller holds one, the document
-        // of this gateway's own flags is not the one that decides.
-        let from_elsewhere = config.policy_spec.is_some()
-            || config.policy_spec_path.is_some()
-            || config.grand_central_address.is_some();
+        // Where a spec is loaded, or a controller holds one, this gateway's
+        // flags write no document. A path alone leaves the flags' document
+        // in force.
+        let from_elsewhere = config.policy_spec.is_some() || config.grand_central_address.is_some();
         if !config.priority_scheduler_enabled || from_elsewhere || !config.engine_decides() {
             return Ok(());
         }
@@ -685,11 +691,14 @@ impl ConfigValidator {
             return Ok(());
         }
         let decodes_wait = !config.disable_pd_admission
+            && config.pd_admission_wait_secs > 0
             && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
-        let waits = if config.prefill_max_inflight_requests_per_worker > 0 {
+        // A cap outside a pair mode is the prefill admission's own to
+        // refuse: it names no pair's wait.
+        let waits = if pair_mode && config.prefill_max_inflight_requests_per_worker > 0 {
             "--prefill-max-inflight-requests-per-worker sets a prefill cap"
         } else if decodes_wait {
-            "the decode admission runs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"
+            "the decode admission holds a dispatch for --pd-admission-wait-secs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"
         } else {
             return Ok(());
         };
@@ -697,7 +706,7 @@ impl ConfigValidator {
             "priority_scheduler_enabled",
             true,
             format!(
-                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
             ),
         ))
     }
