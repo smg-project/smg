@@ -11,6 +11,7 @@ None of it is built, so this page still states a limit as main has it.
 | [The counter](#the-counter) | The requests of no tenant share one budget. Here such a request passes a limit by tenant uncounted. |
 | [The answer](#the-answer) | A block `refusal` states the answer's status and headers. The status is 429 where a spec writes none. |
 | [Count-only, and what an operator sees](#count-only-and-what-an-operator-sees) | The word `mode` goes: a limit that is written is enforced. |
+| [What can go wrong](#what-can-go-wrong) | Three rows answer with a limit `by: admission`, which goes. What caps all tenants together is an open question of the target design. |
 
 **Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
