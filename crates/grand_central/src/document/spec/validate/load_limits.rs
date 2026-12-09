@@ -304,17 +304,12 @@ pub(super) fn admitted_of(
 ///
 /// The hold keeps one size and one wait of its own, which a held band
 /// reads where no entry names it. A queue that says nothing more than
-/// those two and its own ceiling gives no entry: it does not age, is
-/// `fifo`, states no right to put a request out, its size is the cap and
-/// its wait is the hold's own, the longest among such queues. So a
+/// those two gives no entry: it reads every load limit whole, does not
+/// age, is `fifo`, states no right to put a request out, its size is the
+/// cap and its wait is the hold's own, the longest among such queues. So a
 /// scheduler of one such queue is kept in the forms of a hold with no
 /// entry, and a ticket of its bands reads none. Every other queue gives
 /// one entry, with its own words.
-///
-/// A queue's own ceiling (`limit_percent`) asks no entry: it is a word of
-/// the queue's bands, which a band reads by its level
-/// ([`BandEntries::lowering`]). So the levels are given by every queue,
-/// with an entry or with none.
 ///
 /// A queue's right to put a request out (`can_preempt`) acts where the
 /// admission holds: under `count-only` every request is placed, and nobody
@@ -333,7 +328,8 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let most = retry.and_then(|retry| retry.max).unwrap_or(least);
     let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
     let plain = |queue: &&AdmissionQueue| {
-        queue.starvation_threshold_ms.is_none()
+        queue.limit_percent == AdmissionQueue::WHOLE_LIMIT
+            && queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
@@ -341,19 +337,17 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let waits = |queue: &AdmissionQueue| queue.timeout_ms;
     let own = queues.iter().filter(plain).filter_map(waits).max();
     let longest = queues.iter().filter_map(waits).max();
-    let percent = |queue: &AdmissionQueue| f64::from(queue.limit_percent);
     let entry = |queue: &AdmissionQueue| BandTerms {
         bands: bands_of(queue),
         queue_timeout_ms: queue.timeout_ms.unwrap_or(0),
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
         queue_order: queue.order.unwrap_or_default(),
-        limit_percent: percent(queue),
+        limit_percent: queue.limit_percent,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let enforce = scheduler.mode == AdmissionMode::Enforce;
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
-    let ceilings = queues.iter().map(|queue| (bands_of(queue), percent(queue)));
     let rights = queues.iter().filter(gives_entry);
     let rights = rights.map(|queue| queue.can_preempt && enforce);
     let hold = Hold {
@@ -362,7 +356,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         queue_timeout_ms: own.or(longest).unwrap_or(0),
         queue_size,
         retry_after_s: (least, most.max(least)),
-        entries: entries.lowering(ceilings).putting_out(rights),
+        entries: entries.putting_out(rights),
     };
     (bands, hold)
 }

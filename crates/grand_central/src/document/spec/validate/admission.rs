@@ -596,8 +596,8 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
         // request of the queue would ever pass, and over 100 it would
         // state more than the load limit holds.
         let percent = queue.limit_percent;
-        if !(1..=AdmissionQueue::WHOLE_LIMIT).contains(&percent) {
-            let reason = "a whole number from 1 to 100";
+        if !(percent > 0.0 && percent <= AdmissionQueue::WHOLE_LIMIT) {
+            let reason = "a number above 0, at most 100";
             return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, percent, reason));
         }
         // The right puts a request of the held bands under its queue out:
