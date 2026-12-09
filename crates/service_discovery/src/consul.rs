@@ -575,6 +575,8 @@ impl Entry {
             // Instance metadata carries no pairing protocol: only the one an
             // engine reports about itself applies.
             pairing_protocol: None,
+            transport_tag: None,
+            expected_pool_tls_digest: None,
             compat_labels: BTreeMap::new(),
         })
     }

@@ -18,11 +18,17 @@ use tracing::{debug, error, warn};
 
 use crate::{
     connection::{
-        backend_tls::{build_client_config, BackendTlsPolicyConfig},
+        backend_tls::{build_client_config, BackendTlsPolicyConfig, PoolTlsPolicyGuard},
         client_factory::worker_client_builder,
     },
     worker::HttpPoolConfig,
 };
+
+/// Error message returned when an `https://` `InferencePool` worker's
+/// `BackendTLSPolicy` has rotated or been removed since the worker's TLS client
+/// was built.
+pub const STALE_POOL_TLS_POLICY: &str =
+    "InferencePool BackendTLSPolicy rotated or removed; stale worker TLS client invalidated";
 
 /// Default pool settings for worker-directed HTTP clients.
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
@@ -584,6 +590,10 @@ pub struct LazyHttpClient {
     /// why none built. It stands beside the cell, which holds a client alone,
     /// so the read of a built slot is the cell's one test.
     fallback: OnceLock<Result<Arc<reqwest::Client>, String>>,
+    /// Live freshness guard for `https://` `InferencePool` workers built from
+    /// `PoolBackendTlsRegistry`. When the guard reports stale,
+    /// [`Self::try_client`] refuses to hand out the superseded TLS client.
+    policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
 impl LazyHttpClient {
@@ -595,12 +605,49 @@ impl LazyHttpClient {
         slot
     }
 
+    /// Wrap an already-built `InferencePool` TLS client with a live
+    /// [`PoolTlsPolicyGuard`] that invalidates `Self::try_client` as soon as
+    /// the pool's policy rotates or is removed.
+    pub fn ready_with_policy_guard(
+        client: Arc<reqwest::Client>,
+        guard: PoolTlsPolicyGuard,
+    ) -> Self {
+        let mut slot = Self::ready(client);
+        slot.policy_guard = Some(guard);
+        slot
+    }
+
     /// Defer construction until a caller first asks for the client.
     pub fn deferred() -> Self {
         Self {
             cell: OnceLock::new(),
             fallback: OnceLock::new(),
+            policy_guard: None,
         }
+    }
+
+    /// Defer HTTP client construction while carrying a live
+    /// [`PoolTlsPolicyGuard`] (for example on a gRPC `InferencePool` worker
+    /// whose policy freshness still gates engine connections).
+    pub fn deferred_with_policy_guard(guard: PoolTlsPolicyGuard) -> Self {
+        Self {
+            cell: OnceLock::new(),
+            fallback: OnceLock::new(),
+            policy_guard: Some(guard),
+        }
+    }
+
+    /// Live `InferencePool` TLS policy guard attached to this slot, if any.
+    pub fn policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
+        self.policy_guard.as_ref()
+    }
+
+    /// Whether this slot's attached `InferencePool` TLS policy (if any) still
+    /// matches the active policy in [`PoolBackendTlsRegistry`](super::backend_tls::PoolBackendTlsRegistry).
+    pub fn is_policy_current(&self) -> bool {
+        self.policy_guard
+            .as_ref()
+            .is_none_or(PoolTlsPolicyGuard::is_current)
     }
 
     /// A deferred slot no client builds for: its one build has run and
@@ -648,6 +695,9 @@ impl LazyHttpClient {
     /// a worker that holds this slot reaches [`Self::client`] there, and one
     /// that holds a client of its own reaches neither.
     pub(crate) fn try_client(&self) -> Result<&reqwest::Client, &str> {
+        if !self.is_policy_current() {
+            return Err(STALE_POOL_TLS_POLICY);
+        }
         self.try_init(fallback_client)
     }
 

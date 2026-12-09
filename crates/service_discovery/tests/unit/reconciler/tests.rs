@@ -27,6 +27,8 @@ fn published(url: &str, discovery_id: &str) -> DiscoveredWorker {
         kv_role: None,
         kv_engine_id: None,
         pairing_protocol: None,
+        transport_tag: None,
+        expected_pool_tls_digest: None,
         compat_labels: BTreeMap::new(),
     }
 }
@@ -828,13 +830,9 @@ fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
             )
             .build(),
     ));
-    // Mesh-imported worker even if carrying inference-pool label -> foreign, dropped.
-    let mesh_worker = BasicWorkerBuilder::new("http://10.0.0.4:8000")
-        .label(
-            DISCOVERY_PROVIDER_LABEL,
-            DiscoveryKind::InferencePool.as_label(),
-        )
-        .build();
+    // Mesh-imported worker -> foreign, dropped. (InferencePool-labeled workers
+    // are refused at mesh import itself, so use a regular mesh worker here.)
+    let mesh_worker = BasicWorkerBuilder::new("http://10.0.0.4:8000").build();
     host.registry.on_remote_worker_state(&RemoteWorkerState {
         worker_id: "peer-w4".to_owned(),
         model_id: "llama-3".to_owned(),

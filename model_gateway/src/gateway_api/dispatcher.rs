@@ -10,6 +10,7 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
+    ops::Bound,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -914,6 +915,19 @@ impl GatewayApiDispatcher {
             );
         };
 
+        if has_section_scoped_pool_tls_policy(state, namespace, name) {
+            warn!(
+                %gateway_key,
+                namespace,
+                name,
+                "failing closed on unsupported per-port (sectionName) BackendTLSPolicy for InferencePool"
+            );
+            return status_response(
+                StatusCode::BAD_GATEWAY,
+                "unsupported per-port backend TLS policy",
+            );
+        }
+
         let tls_key = BackendTlsTargetKey::inference_pool(namespace, name, None);
         let pool_tls = match state.backend_tls_for(gateway_key, &tls_key) {
             BackendTlsResolution::Invalid(reason) => {
@@ -1217,6 +1231,31 @@ fn cached_for<T: Clone>(
         return Ok(guard.entries.entry(digest).or_insert(built).clone());
     }
     Ok(built)
+}
+
+/// Whether `state` contains any per-port (`sectionName`) `BackendTLSPolicy`
+/// targeting the `InferencePool` `(namespace, name)`.
+///
+/// Per-port (`sectionName`) `BackendTLSPolicy` on `InferencePool` is not yet
+/// supported; both discovery planning and request dispatch check this
+/// predicate to fail closed rather than falling back to plaintext.
+pub(crate) fn has_section_scoped_pool_tls_policy(
+    state: &CompiledGatewayState,
+    namespace: &str,
+    name: &str,
+) -> bool {
+    let base = BackendTlsTargetKey::inference_pool(namespace, name, None);
+    state
+        .backend_tls
+        .range((Bound::Excluded(&base), Bound::Unbounded))
+        .next()
+        .is_some_and(|(key, _)| {
+            key.group == base.group
+                && key.kind == base.kind
+                && key.namespace == base.namespace
+                && key.name == base.name
+                && key.section_name.is_some()
+        })
 }
 
 /// Converts a compiled Gateway API [`CompiledBackendTls`] policy into a worker

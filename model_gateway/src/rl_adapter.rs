@@ -15,7 +15,9 @@ use smg_rl::{
     RlWorkerView,
 };
 use smg_worker::{
-    connection::http_client::WorkerHttpClientCache, identity::basic::Worker, registry::WorkerId,
+    connection::http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
+    identity::basic::{is_tls_policy_current, try_http_client, Worker},
+    registry::WorkerId,
 };
 use tracing::warn;
 
@@ -106,13 +108,22 @@ impl RegistryRlView {
     ) {
         let spec = &worker.metadata().spec;
         if *worker.connection_mode() == ConnectionMode::Http {
-            let client = worker
-                .http_client_handle_if_initialized()
-                .unwrap_or_else(|| Arc::new(worker.http_client().clone()));
+            let client = if is_tls_policy_current(worker.as_ref()) {
+                worker.http_client_handle_if_initialized().map_or_else(
+                    || {
+                        try_http_client(worker.as_ref())
+                            .map(|c| Arc::new(c.clone()))
+                            .map_err(str::to_owned)
+                    },
+                    Ok,
+                )
+            } else {
+                Err(STALE_POOL_TLS_POLICY.to_string())
+            };
             let base = worker.base_url();
             let http_base = worker.http_base_url();
             let dial_url = (http_base != base).then(|| http_base.to_string());
-            return (Some(base.to_string()), dial_url, Ok(client));
+            return (Some(base.to_string()), dial_url, client);
         }
         let url = spec
             .labels
@@ -120,7 +131,12 @@ impl RegistryRlView {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
             .map(|advertised| resolve_control_url(advertised, worker.base_url()));
-        (url, None, self.control_client(&spec.http_pool))
+        let client = if is_tls_policy_current(worker.as_ref()) {
+            self.control_client(&spec.http_pool)
+        } else {
+            Err(STALE_POOL_TLS_POLICY.to_string())
+        };
+        (url, None, client)
     }
 
     fn info(&self, worker: &Arc<dyn Worker>) -> Option<RlWorkerInfo> {

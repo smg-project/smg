@@ -11,11 +11,14 @@ use wfaas::{WorkflowError, WorkflowResult};
 
 use crate::{
     connection::{
-        backend_tls::BackendTlsPolicyConfig, engine::EngineConnector,
+        backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        engine::EngineConnector,
         http_client::WorkerHttpClientCache,
     },
-    inference_pool::{InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
-    labels::DISCOVERY_PROVIDER_LABEL,
+    inference_pool::{
+        is_https_inference_pool_spec, is_inference_pool_spec, InferencePoolKey,
+        INFERENCE_POOL_LABEL,
+    },
     registry::{Generation, WorkerRegistry},
     settings::RegistrationSettings,
     worker::WorkerSpec,
@@ -55,23 +58,94 @@ pub trait WorkflowHost: Send + Sync + 'static {
     ///
     /// Scheme (`https://`), discovery-provider, and pool-label gating are
     /// enforced centrally by `registration_client`; hosts only look up `key`.
-    fn pool_backend_tls(&self, _key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+    fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.pool_backend_tls_registry()
+            .and_then(|registry| registry.get(key))
+    }
+
+    /// Process-local [`PoolBackendTlsRegistry`] backing `InferencePool`
+    /// backend TLS policies, when present on the host.
+    ///
+    /// Used to attach a live [`PoolTlsPolicyGuard`] to registered `https://`
+    /// pool workers so policy rotation or removal immediately invalidates
+    /// stale worker clients.
+    fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
         None
     }
 }
 
-/// Resolved HTTP client and optional SNI-origin dial base URL for a worker
-/// registration and its subsequent health/admin/metrics requests.
+/// Resolved HTTP client, optional SNI-origin dial base URL, and optional live
+/// `InferencePool` TLS policy guard for a worker registration and its
+/// subsequent health/admin/metrics requests.
 #[derive(Debug)]
 pub(crate) struct RegistrationHttpTarget {
     pub(crate) client: Arc<reqwest::Client>,
     pub(crate) request_base_url: Option<String>,
+    pub(crate) policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
 /// Whether `url` starts with `https://`, matched ASCII case-insensitively.
 pub(crate) fn is_https_url(url: &str) -> bool {
     url.get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+/// Error marker included when an `InferencePool` registration is rejected
+/// because its `BackendTLSPolicy` changed (or became required/removed) while
+/// the registration job was queued or running.
+///
+/// Registration steps match this marker via [`is_pool_tls_superseded`] so
+/// superseded registrations terminate immediately instead of retrying and
+/// blocking the URL from fresh discovery reconciliation.
+pub(crate) const POOL_TLS_SUPERSEDED: &str = "rotated while registration was queued";
+
+/// Whether `error` indicates a superseded `InferencePool` TLS/transport guard
+/// that must not be retried by registration steps.
+pub(crate) fn is_pool_tls_superseded(error: &WorkflowError) -> bool {
+    matches!(
+        error,
+        WorkflowError::StepFailed { message, .. } if message.contains(POOL_TLS_SUPERSEDED)
+    )
+}
+
+/// Validate that a discovery-owned plaintext (`http://` or `grpc://`)
+/// `InferencePool` worker is explicitly allowed to use plaintext transport in
+/// the host's [`PoolBackendTlsRegistry`], returning a live plaintext
+/// [`PoolTlsPolicyGuard`] when a registry is attached.
+///
+/// Returns `Ok(None)` for non-`InferencePool` specs. Fails closed with
+/// [`POOL_TLS_SUPERSEDED`] when the pool requires TLS, is invalid/blocked, or
+/// is absent from the registry (e.g. its last route was removed).
+pub(crate) fn check_plaintext_inference_pool<H: WorkflowHost>(
+    host: &H,
+    spec: &WorkerSpec,
+) -> Result<Option<PoolTlsPolicyGuard>, String> {
+    if !is_inference_pool_spec(spec) || is_https_inference_pool_spec(spec) {
+        return Ok(None);
+    }
+    let key = spec
+        .labels
+        .get(INFERENCE_POOL_LABEL)
+        .ok_or_else(|| format!("missing {INFERENCE_POOL_LABEL} label for InferencePool worker"))
+        .and_then(|raw| {
+            InferencePoolKey::parse(raw).map_err(|err| {
+                format!(
+                    "invalid {INFERENCE_POOL_LABEL} label {raw:?} for InferencePool worker: {err}"
+                )
+            })
+        })?;
+    let registry = host.pool_backend_tls_registry();
+    let tls_required_or_not_plaintext =
+        registry.as_ref().is_some_and(|reg| !reg.is_plaintext(&key))
+            || host.pool_backend_tls(&key).is_some();
+    if tls_required_or_not_plaintext {
+        return Err(format!(
+            "InferencePool {key} is not explicitly plaintext in the current transport \
+             snapshot (TLS required, policy invalid or unsupported, or pool no longer \
+             routed); refusing plaintext registration ({POOL_TLS_SUPERSEDED})"
+        ));
+    }
+    Ok(registry.map(|reg| PoolTlsPolicyGuard::plaintext(reg, key)))
 }
 
 /// Build or fetch the worker-directed HTTP client (and optional SNI-origin
@@ -96,16 +170,11 @@ pub(crate) fn registration_client<H: WorkflowHost>(
     host: &H,
     spec: &WorkerSpec,
     http2: bool,
+    expected_pool_tls_digest: Option<[u8; 32]>,
 ) -> Result<RegistrationHttpTarget, String> {
     let cache = host.worker_client_cache();
-    let is_https = is_https_url(&spec.url);
-    let is_inference_pool = spec
-        .labels
-        .get(DISCOVERY_PROVIDER_LABEL)
-        .map(String::as_str)
-        == Some(INFERENCE_POOL_DISCOVERY_PROVIDER);
 
-    if is_https && is_inference_pool {
+    if is_https_inference_pool_spec(spec) {
         let key = spec
             .labels
             .get(INFERENCE_POOL_LABEL)
@@ -119,15 +188,39 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                     )
                 })
             })?;
-        let Some(policy) = host.pool_backend_tls(&key) else {
-            return Err(format!("no BackendTLSPolicy for InferencePool {key}"));
+        let registry = host.pool_backend_tls_registry();
+        let resolved = registry
+            .as_ref()
+            .and_then(|reg| reg.get_with_digest(&key))
+            .or_else(|| {
+                host.pool_backend_tls(&key).map(|policy| {
+                    let digest = policy.digest();
+                    (policy, digest)
+                })
+            });
+        let Some((policy, actual_digest)) = resolved else {
+            return Err(if expected_pool_tls_digest.is_some() {
+                format!("no BackendTLSPolicy for InferencePool {key} ({POOL_TLS_SUPERSEDED})")
+            } else {
+                format!("no BackendTLSPolicy for InferencePool {key}")
+            });
         };
+        if let Some(expected) = expected_pool_tls_digest {
+            if actual_digest != expected {
+                return Err(format!(
+                    "BackendTLSPolicy for InferencePool {key} {POOL_TLS_SUPERSEDED}; \
+                     deferring registration for discovery retry"
+                ));
+            }
+        }
+        let policy_guard =
+            registry.map(|reg| PoolTlsPolicyGuard::new(reg, key.clone(), actual_digest));
         let parsed = Url::parse(&spec.url)
             .map_err(|err| format!("invalid https InferencePool worker URL: {err}"))?;
         let port = parsed
             .port_or_known_default()
             .ok_or_else(|| "missing port on https InferencePool worker URL".to_owned())?;
-        return match parsed.host() {
+        let mut target = match parsed.host() {
             Some(Host::Ipv4(ip)) => {
                 build_ip_tls_target(cache, spec, http2, &policy, IpAddr::V4(ip), port, &parsed)
             }
@@ -146,16 +239,30 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                 Ok(RegistrationHttpTarget {
                     client,
                     request_base_url: None,
+                    policy_guard: None,
                 })
             }
             None => Err("missing host on https InferencePool worker URL".to_owned()),
-        };
+        }?;
+        target.policy_guard = policy_guard;
+        return Ok(target);
+    }
+
+    if is_inference_pool_spec(spec) {
+        let policy_guard = check_plaintext_inference_pool(host, spec)?;
+        let client = cache.get(&spec.http_pool, http2)?;
+        return Ok(RegistrationHttpTarget {
+            client,
+            request_base_url: None,
+            policy_guard,
+        });
     }
 
     let client = cache.get(&spec.http_pool, http2)?;
     Ok(RegistrationHttpTarget {
         client,
         request_base_url: None,
+        policy_guard: None,
     })
 }
 
@@ -177,12 +284,14 @@ fn build_ip_tls_target(
         Ok(RegistrationHttpTarget {
             client,
             request_base_url,
+            policy_guard: None,
         })
     } else {
         let client = cache.get_or_build_with_tls(&spec.http_pool, http2, policy)?;
         Ok(RegistrationHttpTarget {
             client,
             request_base_url: None,
+            policy_guard: None,
         })
     }
 }
@@ -351,6 +460,10 @@ pub(crate) mod testing {
 
         fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
             self.pool_backend_tls.get(key)
+        }
+
+        fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+            Some(Arc::clone(&self.pool_backend_tls))
         }
     }
 

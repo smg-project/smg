@@ -600,3 +600,118 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
         Some(format!("https://pool-backend.internal:{}", addr.port()).as_str())
     );
 }
+
+#[tokio::test]
+async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
+    use std::collections::HashMap;
+
+    use crate::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        workflow::{
+            detect_runtime::DetectRuntimeStep, discover_dp::DiscoverDpInfoStep,
+            discover_metadata::DiscoverMetadataStep, host::testing::ProbingHost,
+        },
+    };
+
+    let is_retryable = |error: &WorkflowError| {
+        <DetectConnectionModeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+            &DetectConnectionModeStep,
+            error,
+        )
+    };
+    let host = host(false);
+    let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
+    let policy_b = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-b".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    host.pool_backend_tls()
+        .replace(HashMap::from([(pool_key, Arc::clone(&policy_b))]));
+
+    // 1. Queued https:// registration stamped for an old digest fails with a
+    //    non-retryable error so discovery can immediately enqueue the new policy.
+    let mut https_spec = WorkerSpec::new("https://127.0.0.1:9");
+    https_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    https_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut https_ctx = local_context(Arc::clone(&host), https_spec);
+    https_ctx.data.expected_pool_tls_digest = Some([0x11; 32]);
+    let err = DetectConnectionModeStep
+        .execute(&mut https_ctx)
+        .await
+        .expect_err("superseded digest must fail closed");
+    assert!(
+        !is_retryable(&err),
+        "superseded digest error must be non-retryable: {err:?}"
+    );
+
+    // 2. Queued plaintext http:// InferencePool registration is refused with a
+    //    non-retryable error once the pool requires TLS (never dials plaintext).
+    let mut http_spec = WorkerSpec::new("http://127.0.0.1:9");
+    http_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut http_ctx = local_context(Arc::clone(&host), http_spec);
+    let plain_err = DetectConnectionModeStep
+        .execute(&mut http_ctx)
+        .await
+        .expect_err("plaintext InferencePool probe must fail closed when pool requires TLS");
+    assert!(
+        !is_retryable(&plain_err),
+        "plaintext-refused-under-TLS error must be non-retryable: {plain_err:?}"
+    );
+
+    // 3. Queued plaintext grpc:// InferencePool registration is also refused
+    //    with a non-retryable error when the pool is not explicitly plaintext.
+    let mut grpc_spec = WorkerSpec::new("grpc://127.0.0.1:9");
+    grpc_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    grpc_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut grpc_ctx = local_context(Arc::clone(&host), grpc_spec);
+    let grpc_err = DetectConnectionModeStep
+        .execute(&mut grpc_ctx)
+        .await
+        .expect_err(
+            "plaintext gRPC InferencePool probe must fail closed when pool is not plaintext",
+        );
+    assert!(
+        !is_retryable(&grpc_err),
+        "gRPC plaintext-refused error must be non-retryable: {grpc_err:?}"
+    );
+
+    // 4. Down-pipeline steps (DetectRuntimeStep, DiscoverMetadataStep,
+    //    DiscoverDpInfoStep) also treat superseded guard errors as non-retryable.
+    assert!(!<DetectRuntimeStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DetectRuntimeStep, &err));
+    assert!(!<DiscoverMetadataStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverMetadataStep, &err));
+    assert!(!<DiscoverDpInfoStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverDpInfoStep, &err));
+
+    // 5. Transient probe failures remain retryable.
+    let transient = WorkflowError::StepFailed {
+        step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+        message: "HTTP health check failed: connection refused".to_string(),
+    };
+    assert!(is_retryable(&transient));
+}

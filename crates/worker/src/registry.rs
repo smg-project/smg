@@ -3609,6 +3609,21 @@ impl<G: Generation> WorkerRegistry<G> {
                     );
                     return PublishedSpec::HostLocal;
                 }
+                // Discovery-owned InferencePool workers (both plaintext and
+                // TLS) rely on process-local `PoolBackendTlsRegistry` guards
+                // and `BackendTLSPolicy` material that never travel in
+                // `WorkerSpec`. Importing them without the peer's live guard
+                // would allow stale plaintext or default-client probes/traffic
+                // and block local InferencePool discovery as a mesh-owned
+                // address; keep all InferencePool workers host-local so each
+                // node registers them against its own policy registry.
+                if crate::inference_pool::is_inference_pool_spec(&spec) {
+                    tracing::debug!(
+                        url = %Endpoint::redacted_str(&state.url),
+                        "Ignoring mesh state for host-local InferencePool worker"
+                    );
+                    return PublishedSpec::HostLocal;
+                }
                 PublishedSpec::Spec(Box::new(spec))
             }
             Err(err) => PublishedSpec::Undecodable(err),

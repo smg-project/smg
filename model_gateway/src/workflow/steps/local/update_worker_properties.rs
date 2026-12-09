@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
@@ -298,6 +299,31 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             // a client it will never use built for the replacement.
             if let Some(client) = worker.http_client_handle_if_initialized() {
                 builder = builder.http_client(client);
+            }
+            if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+                if let Some(base_url) = previous.http_request_base_url() {
+                    builder = builder.http_request_base_url(base_url.to_string());
+                }
+                if let Some(guard) = previous.http_client_policy_guard() {
+                    if !guard.is_current() {
+                        if refresh {
+                            debug!(
+                                worker_url = %worker.redacted_url(),
+                                "InferencePool BackendTLSPolicy changed during label refresh; \
+                                 skipping stale rebuild"
+                            );
+                            continue;
+                        }
+                        return Err(WorkflowError::StepFailed {
+                            step_id: StepId::new("update_worker_properties"),
+                            message: format!(
+                                "worker {} {STALE_POOL_TLS_POLICY}",
+                                worker.redacted_url(),
+                            ),
+                        });
+                    }
+                    builder = builder.http_client_policy_guard(guard.clone());
+                }
             }
 
             if let Some(ref api_key) = updated_api_key {

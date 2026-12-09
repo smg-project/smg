@@ -68,6 +68,12 @@ pub trait WorkerRegistrationData: WorkflowData {
     fn registration_mode(&self) -> WorkerRegistrationMode {
         WorkerRegistrationMode::Upsert
     }
+
+    /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for a
+    /// discovery-queued `https://` pool registration, if any.
+    fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 // ============================================================================
@@ -111,6 +117,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn registration_mode(&self) -> WorkerRegistrationMode {
         self.registration_mode.clone()
+    }
+
+    fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
+        self.expected_pool_tls_digest
     }
 }
 

@@ -344,6 +344,10 @@ impl WorkflowHost for AppContext {
     fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
         self.pool_backend_tls.get(key)
     }
+
+    fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+        Some(Arc::clone(&self.pool_backend_tls))
+    }
 }
 
 impl AppContext {

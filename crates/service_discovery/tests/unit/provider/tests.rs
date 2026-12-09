@@ -34,6 +34,8 @@ fn worker_at(url: &str) -> DiscoveredWorker {
         kv_role: None,
         kv_engine_id: None,
         pairing_protocol: None,
+        transport_tag: None,
+        expected_pool_tls_digest: None,
         compat_labels: BTreeMap::new(),
     }
 }
@@ -96,6 +98,26 @@ fn every_configuration_field_moves_the_fingerprint() {
         // Stated and empty is not the same answer as not stated.
         DiscoveredWorker {
             pairing_protocol: Some(String::new()),
+            ..base.clone()
+        },
+        // Out-of-band transport digest tag moves the fingerprint so TLS CA or
+        // client-cert rotation triggers an in-place upsert.
+        DiscoveredWorker {
+            transport_tag: Some("0123456789abcdef0123456789abcdef".to_string()),
+            ..base.clone()
+        },
+        DiscoveredWorker {
+            transport_tag: Some("fedcba9876543210fedcba9876543210".to_string()),
+            ..base.clone()
+        },
+        // Same value as pairing_protocol must not collide across field tags.
+        DiscoveredWorker {
+            transport_tag: Some("p".to_string()),
+            ..base.clone()
+        },
+        // Stated and empty transport_tag differs from absent.
+        DiscoveredWorker {
+            transport_tag: Some(String::new()),
             ..base.clone()
         },
     ];

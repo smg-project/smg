@@ -21,10 +21,11 @@ use tracing::info;
 
 use crate::{
     calls::{route_answer, CallFailure, RlControlCalls},
-    discovery::enum_str,
+    discovery::{enum_str, merged_labels},
     error::RlError,
     metrics::{op_label, record_control_call},
     path::{passthrough_query, validate_engine_path},
+    selector::Selector,
     state::RlState,
     view::RlWorkerInfo,
 };
@@ -128,6 +129,21 @@ fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     }
 }
 
+fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
+    selected.url == live.url
+        && selected.base_url == live.base_url
+        && selected.api_key == live.api_key
+        && selected.model_id == live.model_id
+        && selected.runtime == live.runtime
+        && selected.worker_type == live.worker_type
+        && selected.connection_mode == live.connection_mode
+        && selected.is_dp_aware == live.is_dp_aware
+        && selected.dp_size == live.dp_size
+        && selected.labels == live.labels
+        && selected.control_url == live.control_url
+        && selected.control_dial_url == live.control_dial_url
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -135,6 +151,45 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
+    call_worker_matching(state, worker, req, None).await
+}
+
+/// [`call_worker`] with an optional fan-out [`Selector`] re-evaluated against
+/// the live worker at concurrency-slot admission so selector-dependent health
+/// transitions (such as `health=ready` -> `draining`) are rejected while
+/// unrelated health changes on non-health selectors (such as `engine=sglang`
+/// moving `NotReady` -> `Ready`) still succeed.
+pub(crate) async fn call_worker_matching(
+    state: &RlState,
+    worker: &RlWorkerInfo,
+    req: &ProxyRequest,
+    selector: Option<&Selector>,
+) -> Result<RlCallOutcome, RlError> {
+    // Re-read the worker from the live view at concurrency-slot admission so
+    // queued fan-out calls never send through a stale TLS policy or redirect
+    // to a worker whose endpoint, labels, or selector match changed while
+    // waiting in line.
+    let live = state.view.get(&worker.id).ok_or_else(|| {
+        no_control_endpoint(
+            worker,
+            "worker was removed from the registry before the control call started",
+        )
+    })?;
+    if !same_selected_target(worker, &live) {
+        return Err(no_control_endpoint(
+            worker,
+            "worker configuration or labels changed while the control call was queued",
+        ));
+    }
+    if let Some(sel) = selector {
+        if !sel.matches(&merged_labels(&live)) {
+            return Err(no_control_endpoint(
+                worker,
+                "worker no longer matches the fan-out selector",
+            ));
+        }
+    }
+    let worker = &live;
     // Control is independent of the data transport: what matters is that the
     // gateway knows an HTTP control endpoint and has a client to reach it, or,
     // without one, that the worker's engine connection carries the calls.

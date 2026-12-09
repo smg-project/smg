@@ -23,6 +23,7 @@ pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 pub use crate::worker::ConnectionMode;
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             EngineConnection, EngineConnectionCache, EngineConnector, LoadSource, ZmqLink,
             NO_ENGINE_CONNECTOR,
@@ -31,7 +32,7 @@ use crate::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
             PROFILE_HTTP_TIMEOUT,
         },
-        http_client::LazyHttpClient,
+        http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
@@ -1051,7 +1052,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
 /// A worker's HTTP client for an ask that can answer a failure: the client,
 /// or why the host built none for the worker. It is the slot's own ask
-/// ([`LazyHttpClient::try_client`], whose doc says who takes which) for a
+/// (`LazyHttpClient::try_client`, whose doc says who takes which) for a
 /// worker behind its trait, where [`Worker::http_client`] panics.
 ///
 /// The slot is a [`BasicWorker`]'s. The object itself is asked for its
@@ -1062,7 +1063,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 /// Any other implementation is asked by the trait, as before. One that
 /// forwards its accessor to a [`BasicWorker`] whose slot built no client
 /// still panics there.
-pub(crate) fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
+pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
     let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
         .then(|| worker.as_any().downcast_ref::<BasicWorker>())
         .flatten();
@@ -1070,6 +1071,27 @@ pub(crate) fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest
         Some(basic) => basic.http_client.try_client(),
         None => Ok(worker.http_client()),
     }
+}
+
+/// Whether `worker`'s attached `InferencePool` TLS policy guard (if any) still
+/// matches the active policy in [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry).
+pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    match own {
+        Some(basic) => basic.http_client.is_policy_current(),
+        None => true,
+    }
+}
+
+/// Return a clone of `worker`'s attached live `InferencePool` TLS policy guard,
+/// if any.
+pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyGuard> {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    own.and_then(|basic| basic.http_client.policy_guard().cloned())
 }
 
 /// The client of an HTTP worker's admin post, or the post's failure where
@@ -1637,6 +1659,17 @@ impl BasicWorker {
         false
     }
 
+    /// The explicit HTTP request base URL override (e.g. SNI origin), if set.
+    pub fn http_request_base_url(&self) -> Option<&str> {
+        self.http_request_base_url.as_deref()
+    }
+
+    /// Live `InferencePool` TLS policy guard attached to this worker's HTTP
+    /// client, if any.
+    pub fn http_client_policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
+        self.http_client.policy_guard()
+    }
+
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
@@ -2148,6 +2181,9 @@ impl Worker for BasicWorker {
     }
 
     fn engine_connection_if_initialized(&self) -> Option<Arc<dyn EngineConnection>> {
+        if !self.http_client.is_policy_current() {
+            return None;
+        }
         self.engine_connection.load_full().get().cloned()
     }
 
@@ -2208,6 +2244,13 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                let stale_err = || WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: STALE_POOL_TLS_POLICY.to_string(),
+                };
+                if !self.http_client.is_policy_current() {
+                    return Err(stale_err());
+                }
                 // OnceCell provides lock-free reads after initialization.
                 // get_or_try_init only acquires internal lock on first call.
                 // The initializer's future is boxed: this method's own future
@@ -2226,6 +2269,9 @@ impl Worker for BasicWorker {
                 let client = cell
                     .get_or_try_init(|| {
                         Box::pin(async {
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
                                 reason: format!("Failed to connect to gRPC server: {e}"),
@@ -2253,6 +2299,9 @@ impl Worker for BasicWorker {
                                 }
                                 None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
                             match connected {
                                 Ok(client) => {
                                     tracing::info!(
@@ -2274,6 +2323,9 @@ impl Worker for BasicWorker {
                         })
                     })
                     .await?;
+                if !self.http_client.is_policy_current() {
+                    return Err(stale_err());
+                }
                 Ok(Some(Arc::clone(client)))
             }
             ConnectionMode::Zmq => {
