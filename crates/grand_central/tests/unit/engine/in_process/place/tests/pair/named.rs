@@ -150,9 +150,10 @@ fn a_pair_that_names_its_worker_goes_to_that_worker_on_each_side() {
 /// the one named and the decode takes its turns. Under a round robin
 /// prefill beside a ring decode the prefill takes its turns and the decode
 /// is the one named, whatever the request's routing value
-/// ([`decode_alone`]). A pair none of whose sides is the ring is read for
-/// no target, though the view names a target source. Under a document
-/// that names no target source the header is never read.
+/// ([`decode_alone`]). A pair none of whose sides is the ring never reads
+/// the header, though the view names a target source: its sides are
+/// asked ahead of the read. Under a document that names no target source
+/// the header is never read either.
 ///
 /// The classic router holds the side whose own policy reads the header and
 /// no other: the prefill alone (`P:3695`, its second half), the decode
@@ -195,7 +196,7 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert_eq!(prefills.len(), 3, "the prefill takes its turns");
     assert_eq!(
         (decodes, reads),
-        (named, once.clone()),
+        (named, once),
         "the decode is the one named"
     );
 
@@ -206,12 +207,12 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert!(no_ring.spec().names_target());
     let ([prefills, decodes], reads) = six(no_ring);
     assert_eq!((prefills.len(), decodes.len()), (3, 3), "no side is held");
-    assert_eq!(reads, once);
+    let never = BTreeSet::from([0_u32]);
+    assert_eq!(reads, never, "no read where no side reads the number");
 
     let unnamed = stock("round_robin", "round_robin");
     assert!(!unnamed.spec().names_target());
     let (_, reads) = six(unnamed);
-    let never = BTreeSet::from([0_u32]);
     assert_eq!(reads, never, "no read under a document that names none");
 }
 
