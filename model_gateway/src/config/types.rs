@@ -27,7 +27,7 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigResult};
+use super::{validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
@@ -644,13 +644,23 @@ pub struct RouterConfig {
     /// Server TLS certificate (PEM)
     #[serde(skip)]
     pub server_cert: Option<Vec<u8>>,
+    /// Path the server TLS certificate was read from, used by
+    /// `--secrets-auto-reload` to watch and reload the certificate in place
+    #[serde(skip)]
+    pub server_cert_path: Option<Box<str>>,
     /// Server TLS private key (PEM)
     #[serde(skip)]
     pub server_key: Option<Vec<u8>>,
     /// Path the server TLS private key was read from: the start-up check of
-    /// who else can read that file names it (the key itself is `server_key`)
+    /// who else can read that file names it (the key itself is `server_key`),
+    /// and `--secrets-auto-reload` watches it for rotation
     #[serde(skip)]
     pub server_key_path: Option<String>,
+    /// Inbound client certificate authentication (mTLS) configuration for the
+    /// server HTTPS listener, boxed to keep `RouterConfig` compact inside
+    /// startup futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
     /// Path the mTLS client private key was read from, for the same check
     /// (the key itself is in `client_identity`)
     #[serde(skip)]
@@ -2153,9 +2163,73 @@ impl Default for RouterConfig {
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
+            server_cert_path: None,
             server_key: None,
             server_key_path: None,
+            server_client_tls: None,
             client_key_path: None,
+        }
+    }
+}
+
+/// Inbound client certificate authentication (mTLS) configuration for the
+/// server HTTPS listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerClientTlsConfig {
+    /// Paths to CA certificate bundles (PEM) for verifying inbound client TLS
+    /// certificates, watched under `--secrets-auto-reload`.
+    #[serde(skip)]
+    pub ca_paths: Vec<String>,
+    /// Inbound client CA certificates (PEM), loaded from `--tls-client-ca-paths`.
+    #[serde(default)]
+    pub ca_certs: Vec<Vec<u8>>,
+    /// Inbound client certificate verification mode when `ca_certs` is
+    /// non-empty (`required` by default when client CAs are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<TlsClientAuthMode>,
+}
+
+/// Client certificate verification mode for inbound HTTPS listeners (mTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsClientAuthMode {
+    /// Require every client to present a certificate chain verified against
+    /// the configured client CA bundle (`--tls-client-ca-paths`).
+    Required,
+    /// Verify a client certificate if presented, and allow connections
+    /// without a client certificate. A certificate that fails verification
+    /// is still rejected.
+    Optional,
+}
+
+impl TlsClientAuthMode {
+    /// Canonical lowercase CLI/config spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsClientAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TlsClientAuthMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "required" => Ok(Self::Required),
+            "optional" => Ok(Self::Optional),
+            other => Err(ConfigError::invalid_value(
+                "tls_client_auth",
+                other,
+                "expected 'required' or 'optional'",
+            )),
         }
     }
 }
@@ -2179,6 +2253,33 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Effective inbound client certificate verification mode: `None` when no
+    /// client CAs are configured, otherwise the explicit mode or
+    /// [`TlsClientAuthMode::Required`] by default.
+    pub fn effective_server_client_auth(&self) -> Option<TlsClientAuthMode> {
+        let client_tls = self.server_client_tls.as_deref()?;
+        if client_tls.ca_certs.is_empty() {
+            None
+        } else {
+            Some(client_tls.auth_mode.unwrap_or(TlsClientAuthMode::Required))
+        }
+    }
+
+    /// Configured inbound client CA PEM bundles (empty when mTLS is off).
+    pub fn server_client_ca_certs(&self) -> &[Vec<u8>] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_certs.as_slice())
+    }
+
+    /// Configured inbound client CA file paths (empty when mTLS is off or
+    /// configured in-memory).
+    pub fn server_client_ca_paths(&self) -> &[String] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_paths.as_slice())
     }
 
     /// The load monitor's interval: `load_monitor_interval_ms` where it is

@@ -1423,6 +1423,14 @@ impl CliArgs {
             .maybe_server_cert_and_key(
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
+            )
+            .add_server_client_ca_paths(self.integrations.tls_client_ca_paths.clone())
+            .maybe_server_client_auth(
+                self.integrations
+                    .tls_client_auth
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()?,
             );
         #[cfg(feature = "gateway-api")]
         let builder = builder.gateway_api(self.gateway_api.to_config());

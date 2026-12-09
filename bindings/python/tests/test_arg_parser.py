@@ -1466,6 +1466,12 @@ class TestParseRouterArgs:
                 "/ca/one.pem",
                 "--ca-cert-paths",
                 "/ca/two.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/one.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/two.pem",
+                "--tls-client-auth",
+                "optional",
                 "--mesh-peer-urls",
                 "peer1:39527",
                 "--mesh-peer-urls",
@@ -1501,6 +1507,8 @@ class TestParseRouterArgs:
         assert router_args.request_id_headers == ["x-request-id", "x-trace-id"]
         assert router_args.cors_allowed_origins == ["http://a", "http://b"]
         assert router_args.ca_cert_paths == ["/ca/one.pem", "/ca/two.pem"]
+        assert router_args.tls_client_ca_paths == ["/client-ca/one.pem", "/client-ca/two.pem"]
+        assert router_args.tls_client_auth == "optional"
         assert router_args.mesh_peer_urls == ["peer1:39527", "peer2:39527"]
         assert router_args.prometheus_duration_buckets == [0.1, 0.5]
         assert router_args.control_plane_api_keys == [
@@ -1538,9 +1546,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""

@@ -1937,6 +1937,21 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_key_path: Option<String>,
 
+    /// CA certificates (PEM) inbound client TLS certificates are verified
+    /// against (mTLS); several paths per flag, and the flag repeats. Requires
+    /// --tls-cert-path and --tls-key-path
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
+    tls_client_ca_paths: Vec<String>,
+
+    /// Inbound client certificate verification mode when --tls-client-ca-paths
+    /// is set: required (default when CAs are given) or optional
+    #[arg(
+        long,
+        value_parser = ["required", "optional"],
+        help_heading = "TLS/mTLS Security"
+    )]
+    tls_client_auth: Option<String>,
+
     /// Client certificate (PEM) presented to workers for mTLS; with
     /// --client-key-path, both or neither
     #[arg(long, help_heading = "TLS/mTLS Security")]
@@ -2068,10 +2083,11 @@ struct IntegrationArgs {
     secret_files: SecretFiles,
 
     /// Watch the key files (`--api-key-file`, `--tenant-api-keys-file`,
-    /// `--control-plane-api-keys-file`) and put a changed file's keys in
-    /// force, as `POST /secrets/reload` does: a mounted secret rotated in
-    /// place takes effect without a restart. Off by default; a start with no
-    /// key file has nothing to watch and says so.
+    /// `--control-plane-api-keys-file`) and server TLS files (`--tls-cert-path`,
+    /// `--tls-key-path`, `--tls-client-ca-paths`) and put changed files in
+    /// force without a restart: a mounted secret or certificate rotated in
+    /// place takes effect automatically. Off by default; a start with no
+    /// watched file has nothing to watch and says so.
     #[arg(
         long,
         default_value_t = false,
@@ -3367,6 +3383,83 @@ mod tests {
             "no flags, no client identity"
         );
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
+    }
+
+    #[test]
+    fn server_tls_client_auth_flags_parse_and_validate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let ca1 = dir.path().join("ca1.pem");
+        let ca2 = dir.path().join("ca2.pem");
+        std::fs::write(&cert, b"cert-pem").expect("write cert");
+        std::fs::write(&key, b"key-pem").expect("write key");
+        std::fs::write(&ca1, b"ca1-pem").expect("write ca1");
+        std::fs::write(&ca2, b"ca2-pem").expect("write ca2");
+        let cert_s = cert.to_str().expect("utf8");
+        let key_s = key.to_str().expect("utf8");
+        let ca1_s = ca1.to_str().expect("utf8");
+        let ca2_s = ca2.to_str().expect("utf8");
+
+        // Repeatable --tls-client-ca-paths defaults to required client auth
+        let cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-ca-paths",
+            ca2_s,
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("repeatable client CA paths build");
+        assert_eq!(cfg.server_client_ca_certs().len(), 2);
+        assert_eq!(cfg.server_client_ca_paths(), &[ca1_s, ca2_s]);
+        assert_eq!(
+            cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Required)
+        );
+
+        // Explicit --tls-client-auth optional
+        let opt_cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-auth",
+            "optional",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("optional client auth builds");
+        assert_eq!(
+            opt_cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Optional)
+        );
+
+        // --tls-client-ca-paths without server cert/key is refused
+        let err = cli_args_from(&["--tls-client-ca-paths", ca1_s])
+            .to_router_config(vec![], vec![])
+            .expect_err("client CAs without server TLS refused");
+        assert!(err.to_string().contains("--tls-cert-path"), "{err}");
+
+        // --tls-client-auth without --tls-client-ca-paths is refused
+        let err = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-auth",
+            "required",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect_err("client auth without CAs refused");
+        assert!(err.to_string().contains("--tls-client-ca-paths"), "{err}");
+
+        // Invalid --tls-client-auth value is rejected by clap
+        assert!(CliArgs::try_parse_from(["smg", "--tls-client-auth", "invalid"]).is_err());
     }
 
     #[test]
