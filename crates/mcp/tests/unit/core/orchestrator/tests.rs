@@ -14,6 +14,11 @@ use crate::{
     },
 };
 
+/// What the crate adds to one tool call: an ignored measurement, run in
+/// release by its name.
+#[path = "tool_call_cost.rs"]
+mod tool_call_cost;
+
 fn create_test_tool(name: &str) -> McpTool {
     use std::sync::Arc;
 
