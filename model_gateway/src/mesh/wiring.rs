@@ -249,20 +249,43 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         applied
     }
 
+    fn is_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) -> bool {
+        let mut saw_policy = false;
+        let mut all_seeded = true;
+        self.for_each_cache_aware(model_id, |policy| {
+            saw_policy = true;
+            if !policy.is_tree_seeded(model_id, tree_kind) {
+                all_seeded = false;
+            }
+        });
+        saw_policy && all_seeded
+    }
+
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) {
+        self.for_each_cache_aware(model_id, |policy| {
+            policy.mark_tree_seeded(model_id, tree_kind);
+        });
+    }
+
     fn lookup_repair_entry(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
         node_hash: u64,
     ) -> Option<RepairEntry> {
-        let mut found = None;
+        // Merge tenant sets across all cache-aware policies that hold the same
+        // path for `node_hash` so PD/EPD deployments keep both prefill and
+        // decode workers without duplicating path bytes on the wire.
+        let mut merged: Option<RepairEntry> = None;
         self.for_each_cache_aware(model_id, |policy| {
-            if found.is_some() {
-                return;
+            if let Some(entry) = policy.lookup_repair_entry(model_id, tree_kind, node_hash) {
+                match &mut merged {
+                    Some(dst) => merge_repair_entry(dst, entry),
+                    None => merged = Some(entry),
+                }
             }
-            found = policy.lookup_repair_entry(model_id, tree_kind, node_hash);
         });
-        found
+        merged
     }
 
     fn open_repair_stream(
@@ -296,6 +319,43 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         });
         total
     }
+}
+
+fn merge_repair_entry(dst: &mut RepairEntry, src: RepairEntry) {
+    match (dst, src) {
+        (
+            RepairEntry::String {
+                path: dst_path,
+                tenants: dst_tenants,
+            },
+            RepairEntry::String {
+                path: src_path,
+                tenants: src_tenants,
+            },
+        ) if *dst_path == src_path => merge_repair_tenants(dst_tenants, src_tenants),
+        (
+            RepairEntry::Token {
+                tokens: dst_tokens,
+                tenants: dst_tenants,
+            },
+            RepairEntry::Token {
+                tokens: src_tokens,
+                tenants: src_tenants,
+            },
+        ) if *dst_tokens == src_tokens => merge_repair_tenants(dst_tenants, src_tenants),
+        _ => {}
+    }
+}
+
+fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)>) {
+    for (tenant, epoch) in src {
+        if let Some((_, existing)) = dst.iter_mut().find(|(t, _)| *t == tenant) {
+            *existing = (*existing).max(epoch);
+        } else {
+            dst.push((tenant, epoch));
+        }
+    }
+    dst.sort_by(|a, b| a.0.cmp(&b.0));
 }
 
 #[cfg(test)]

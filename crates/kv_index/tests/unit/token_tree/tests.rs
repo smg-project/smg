@@ -1491,6 +1491,48 @@ fn test_iter_entries_pre_order_lex_sorted() {
     assert!(pos_a < pos_b, "page-key 0..16 < 100..116");
 }
 
+#[test]
+fn test_iter_entries_reconstructs_full_token_path_after_mid_walk_split() {
+    let tree = TokenTree::new();
+    let prefix_a: Vec<TokenId> = (0..16).collect();
+    let mut prefix_b: Vec<TokenId> = (100..116).collect();
+    prefix_b.extend(200..216);
+    tree.insert_tokens(&prefix_a, "w0");
+    tree.insert_tokens(&prefix_b, "w1");
+
+    let mut iter = tree.iter_entries();
+    // Advance past root (if any) and prefix_a while prefix_b is queued.
+    let mut seen_a = false;
+    for (p, _) in iter.by_ref() {
+        if p == prefix_a {
+            seen_a = true;
+            break;
+        }
+    }
+    assert!(seen_a, "must reach prefix_a before splitting prefix_b");
+
+    // Split `prefix_b` into shared `[100..116]` -> suffix `[200..216]` by
+    // inserting `[100..116, 300..316]`.
+    let mut split_sibling: Vec<TokenId> = (100..116).collect();
+    split_sibling.extend(300..316);
+    tree.insert_tokens(&split_sibling, "w2");
+
+    let remaining: Vec<(Vec<TokenId>, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    let suffix_only: Vec<TokenId> = (200..216).collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == &prefix_b && ts == &["w1"]),
+        "resumed token walk must emit complete prefix_b after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == &suffix_only),
+        "resumed token walk must never emit contracted suffix alone, got: {remaining:?}"
+    );
+}
+
 /// Build the same sequence of operations two ways — `match_prefix_with_counts`
 /// + `insert_tokens` (the legacy pair) vs the fused `match_and_insert` — and
 /// assert the returned match results and the resulting per-tenant token

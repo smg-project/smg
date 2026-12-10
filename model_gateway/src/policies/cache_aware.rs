@@ -284,6 +284,10 @@ pub struct CacheAwarePolicy {
     /// at startup); `None` when mesh is disabled, in which case
     /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
+    /// `(model_id, tree_kind)` trees that have completed a cold-start full
+    /// mesh repair into this policy instance. Lives on the policy so replacing
+    /// or re-registering the policy automatically clears seeded state.
+    seeded_trees: RwLock<HashSet<(String, TreeKind)>>,
     /// Hash-mode placement index (`cache_index = hash`): model →
     /// (boundary, head hash) → live holders, in the index crate's store
     /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
@@ -442,6 +446,7 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
+            seeded_trees: RwLock::new(HashSet::new()),
             placement_index,
         }
     }
@@ -869,6 +874,18 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
+    /// Whether the local `(model_id, tree_kind)` tree instance has completed a
+    /// cold-start full repair and may use targeted hash lookups for subsequent
+    /// unknown deltas. Defaults to `false` so unseeded or newly registered
+    /// trees run a windowed full sync first.
+    fn is_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind) -> bool {
+        false
+    }
+
+    /// Record that the local `(model_id, tree_kind)` tree instance has
+    /// completed a cold-start full repair.
+    fn mark_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind) {}
+
     /// Look up one [`RepairEntry`] by its `node_hash` in O(1) without walking
     /// the tree. Implementations without a hash index (or tests with canned
     /// full streams) inherit the `None` default, signaling the adapter to fall
@@ -927,6 +944,20 @@ impl TreeHandle for CacheAwarePolicy {
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
             }
         }
+    }
+
+    fn is_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) -> bool {
+        let model_id = normalize_model_key(model_id);
+        self.seeded_trees
+            .read()
+            .contains(&(model_id.to_owned(), tree_kind))
+    }
+
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) {
+        let model_id = normalize_model_key(model_id);
+        self.seeded_trees
+            .write()
+            .insert((model_id.to_owned(), tree_kind));
     }
 
     fn lookup_repair_entry(

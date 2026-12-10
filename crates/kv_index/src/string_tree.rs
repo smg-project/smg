@@ -640,20 +640,7 @@ impl Tree {
     /// The root-to-node text, read upward edge by edge; `None` when an
     /// ancestor is gone, that is, the node left the tree with it.
     fn path_of(&self, node: &NodeRef) -> Option<String> {
-        let mut edges: Vec<String> = Vec::new();
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, &self.root) {
-            let text = current.text.read();
-            let parent = current.parent.read().as_ref().and_then(Weak::upgrade)?;
-            edges.push(text.as_str().to_string());
-            drop(text);
-            current = parent;
-        }
-        let mut path = String::with_capacity(edges.iter().map(String::len).sum());
-        for edge in edges.iter().rev() {
-            path.push_str(edge);
-        }
-        Some(path)
+        path_from_root(&self.root, node)
     }
 
     /// Apply `naming` at `node`, the end of an inserted path. The two named
@@ -2064,18 +2051,39 @@ impl Tree {
     }
 }
 
+/// Reconstruct the complete path from `root` to `node` by walking parent
+/// pointers while holding each node's `text` read guard. Holding `text` across
+/// the `parent` read matches the split lock order (`text.write()` then
+/// `parent.write()`), so a concurrent split between iterator steps always
+/// produces the full prefix rather than a contracted suffix, and detached nodes
+/// return `None`.
+fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<String> {
+    let mut edges: Vec<String> = Vec::new();
+    let mut current = Arc::clone(node);
+    while !Arc::ptr_eq(&current, root) {
+        let text = current.text.read();
+        let parent = current.parent.read().as_ref().and_then(Weak::upgrade)?;
+        edges.push(text.as_str().to_string());
+        drop(text);
+        current = parent;
+    }
+    let mut path = String::with_capacity(edges.iter().map(String::len).sum());
+    for edge in edges.iter().rev() {
+        path.push_str(edge);
+    }
+    Some(path)
+}
+
 /// Iterator yielded by [`Tree::iter_entries`]. Owns `Arc<Node>`
 /// clones for the path it's currently inside so it survives
 /// across awaits or any temporary release of `&Tree`.
 pub struct EntriesIter {
+    root: NodeRef,
     /// DFS frame stack. The top frame's `remaining_children` is
     /// the queue of children we still have to visit at the
     /// current depth. Frames are pushed when descending, popped
     /// when their children exhaust.
     stack: Vec<EntryFrame>,
-    /// Mutable accumulated path-from-root. Pushed when descending
-    /// into a child, truncated when popping a frame.
-    path: String,
     /// Pre-staged emission. Set when a node with tenants is
     /// entered; consumed by the next `next()` call before
     /// continuing the walk.
@@ -2084,11 +2092,6 @@ pub struct EntriesIter {
 
 struct EntryFrame {
     remaining_children: std::vec::IntoIter<NodeRef>,
-    /// Byte length of this frame's edge text — used to truncate
-    /// the path buffer in O(1) when popping. Each descent pushes
-    /// a complete `&str` of this length, so popping the same
-    /// byte count always lands on a UTF-8 char boundary.
-    edge_byte_len: usize,
 }
 
 impl EntriesIter {
@@ -2096,11 +2099,10 @@ impl EntriesIter {
         let root_tenants = snapshot_tenants(&tree.root);
         let pending = (!root_tenants.is_empty()).then(|| (String::new(), root_tenants));
         Self {
+            root: Arc::clone(&tree.root),
             stack: vec![EntryFrame {
                 remaining_children: collect_sorted_children(&tree.root).into_iter(),
-                edge_byte_len: 0,
             }],
-            path: String::new(),
             pending,
         }
     }
@@ -2116,31 +2118,19 @@ impl Iterator for EntriesIter {
         loop {
             let frame = self.stack.last_mut()?;
             if let Some(child) = frame.remaining_children.next() {
-                // Push the edge directly through the lock guard —
-                // no intermediate clone — and capture its byte
-                // length so we can truncate atomically on pop.
-                let edge_byte_len = {
-                    let guard = child.text.read();
-                    let s = guard.as_str();
-                    self.path.push_str(s);
-                    s.len()
-                };
-
                 let tenants = snapshot_tenants(&child);
                 self.stack.push(EntryFrame {
                     remaining_children: collect_sorted_children(&child).into_iter(),
-                    edge_byte_len,
                 });
                 if !tenants.is_empty() {
-                    return Some((self.path.clone(), tenants));
+                    if let Some(path) = path_from_root(&self.root, &child) {
+                        return Some((path, tenants));
+                    }
                 }
-                // Empty tenants → loop continues, descending into
-                // this child's children on the next iteration.
+                // Empty tenants or detached node → loop continues, descending
+                // into any remaining live children on the next iteration.
             } else {
-                let edge_byte_len = frame.edge_byte_len;
                 self.stack.pop();
-                let new_len = self.path.len().saturating_sub(edge_byte_len);
-                self.path.truncate(new_len);
             }
         }
     }

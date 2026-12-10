@@ -1663,6 +1663,40 @@ fn test_iter_entries_preserves_utf8_paths() {
     assert_eq!(paths, vec!["", "你好", "你好世界", "你好朋友"]);
 }
 
+#[test]
+fn test_iter_entries_reconstructs_full_path_after_mid_walk_split() {
+    // Pause after yielding the root entry while `hello` is still queued as an
+    // unvisited root child, then split `hello` into `hel` -> `lo` by inserting
+    // `help`. Resuming the parked iterator must emit `"hello"` intact rather
+    // than the contracted suffix `"lo"`.
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w0");
+    tree.insert_text("hello", "w1");
+
+    let mut iter = tree.iter_entries();
+    let first = iter.next().expect("root entry");
+    assert_eq!(first.0, "");
+    let second = iter.next().expect("alpha entry");
+    assert_eq!(second.0, "alpha");
+
+    // Split `hello` while it is queued on the root frame of `iter`.
+    tree.insert_text("help", "w2");
+
+    let remaining: Vec<(String, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == "hello" && ts == &["w1"]),
+        "resumed walk must emit full 'hello' path after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == "lo"),
+        "resumed walk must never emit contracted edge suffix 'lo', got: {remaining:?}"
+    );
+}
+
 /// Run the same op sequence two ways — `match_prefix_with_counts` +
 /// `insert_text` (legacy pair) vs the fused `match_and_insert` — and assert
 /// the match counts and resulting per-tenant char counts agree. Timestamps

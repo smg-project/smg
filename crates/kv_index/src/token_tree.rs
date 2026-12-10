@@ -619,20 +619,7 @@ impl TokenTree {
     /// The root-to-node tokens, read upward edge by edge; `None` when an
     /// ancestor is gone, that is, the node left the tree with it.
     fn path_of(&self, node: &NodeRef) -> Option<Vec<TokenId>> {
-        let mut edges: Vec<Vec<TokenId>> = Vec::new();
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, &self.root) {
-            let tokens = current.tokens.read();
-            let parent = current.parent.read().upgrade()?;
-            edges.push(tokens.clone());
-            drop(tokens);
-            current = parent;
-        }
-        let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
-        for edge in edges.iter().rev() {
-            path.extend_from_slice(edge);
-        }
-        Some(path)
+        path_from_root(&self.root, node)
     }
 
     /// Apply `naming` at `node`, the end of an inserted path. The two named
@@ -2126,18 +2113,39 @@ impl TokenTree {
     }
 }
 
+/// Reconstruct the complete token path from `root` to `node` by walking parent
+/// pointers while holding each node's `tokens` read guard. Holding `tokens`
+/// across the `parent` read matches the split lock order (`tokens.write()` then
+/// `parent.write()`), so a concurrent split between iterator steps always
+/// produces the full prefix rather than a contracted suffix, and detached nodes
+/// return `None`.
+fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
+    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+    let mut current = Arc::clone(node);
+    while !Arc::ptr_eq(&current, root) {
+        let tokens = current.tokens.read();
+        let parent = current.parent.read().upgrade()?;
+        edges.push(tokens.clone());
+        drop(tokens);
+        current = parent;
+    }
+    let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
+    for edge in edges.iter().rev() {
+        path.extend_from_slice(edge);
+    }
+    Some(path)
+}
+
 /// Iterator yielded by [`TokenTree::iter_entries`]. Owns
 /// `Arc<Node>` clones for the path it's currently inside so it
 /// survives across awaits or temporary releases of `&TokenTree`.
 pub struct EntriesIter {
+    root: NodeRef,
     /// DFS frame stack. The top frame's `remaining_children` is
     /// the queue of children we still have to visit at the
     /// current depth. Frames are pushed when descending, popped
     /// when their children exhaust.
     stack: Vec<EntryFrame>,
-    /// Mutable accumulated path-from-root tokens. Pushed when
-    /// descending into a child, truncated when popping a frame.
-    path: Vec<TokenId>,
     /// Pre-staged emission. Set when a node with tenants is
     /// entered; consumed by the next `next()` call before
     /// continuing the walk.
@@ -2149,9 +2157,6 @@ pub type EntryItem = (Vec<TokenId>, Vec<(TenantId, u64)>);
 
 struct EntryFrame {
     remaining_children: std::vec::IntoIter<NodeRef>,
-    /// Number of tokens contributed by this frame's edge — used
-    /// to truncate the path buffer correctly when popping.
-    edge_token_count: usize,
 }
 
 impl EntriesIter {
@@ -2159,11 +2164,10 @@ impl EntriesIter {
         let root_tenants = snapshot_tenants(&tree.root);
         let pending = (!root_tenants.is_empty()).then(|| (Vec::<TokenId>::new(), root_tenants));
         Self {
+            root: Arc::clone(&tree.root),
             stack: vec![EntryFrame {
                 remaining_children: collect_sorted_children(&tree.root).into_iter(),
-                edge_token_count: 0,
             }],
-            path: Vec::new(),
             pending,
         }
     }
@@ -2179,29 +2183,19 @@ impl Iterator for EntriesIter {
         loop {
             let frame = self.stack.last_mut()?;
             if let Some(child) = frame.remaining_children.next() {
-                // Extend the path directly through the lock guard
-                // — no intermediate Vec<TokenId> clone.
-                let edge_token_count = {
-                    let guard = child.tokens.read();
-                    self.path.extend_from_slice(&guard);
-                    guard.len()
-                };
-
                 let tenants = snapshot_tenants(&child);
                 self.stack.push(EntryFrame {
                     remaining_children: collect_sorted_children(&child).into_iter(),
-                    edge_token_count,
                 });
                 if !tenants.is_empty() {
-                    return Some((self.path.clone(), tenants));
+                    if let Some(path) = path_from_root(&self.root, &child) {
+                        return Some((path, tenants));
+                    }
                 }
-                // Empty tenants → loop continues, descending into
-                // this child's children on the next iteration.
+                // Empty tenants or detached node → loop continues, descending
+                // into any remaining live children on the next iteration.
             } else {
-                let edge_token_count = frame.edge_token_count;
                 self.stack.pop();
-                let new_len = self.path.len().saturating_sub(edge_token_count);
-                self.path.truncate(new_len);
             }
         }
     }
