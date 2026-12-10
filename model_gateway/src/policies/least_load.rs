@@ -181,6 +181,24 @@ impl SincePollDispatch {
     }
 }
 
+/// Read-only guard over [`LeastLoadPolicy`]'s since-poll dispatch tally,
+/// allowing sibling policies to read post-sample dispatches across a pool
+/// under one shared read lock.
+pub(super) struct TallyReadGuard<'a>(
+    std::sync::RwLockReadGuard<'a, FxHashMap<String, SincePollDispatch>>,
+);
+
+impl TallyReadGuard<'_> {
+    /// Token-work and request count dispatched to `url` after `sampled_at`.
+    #[inline]
+    pub(super) fn credit_after(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
+        self.0.get(url).map_or((0, 0), |dispatch| {
+            let (tokens, requests, _) = dispatch.credit_after(Some(sampled_at));
+            (tokens, usize::try_from(requests).unwrap_or(usize::MAX))
+        })
+    }
+}
+
 /// Least-(token-)work routing — route to the worker with the lowest estimated
 /// time-to-drain plus a convex KV-pressure barrier (argmin, lower is better):
 ///
@@ -480,6 +498,24 @@ impl LeastLoadPolicy {
             self.mean_prefill_tokens,
             self.default_throughput,
         )
+    }
+
+    /// Acquire a shared read guard over the since-poll dispatch tally for one
+    /// decision's gather pass. Callers must drop the guard before invoking
+    /// selection, which takes the tally's write lock.
+    pub(super) fn read_tally(&self) -> TallyReadGuard<'_> {
+        TallyReadGuard(
+            self.tally
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Token-work and request count dispatched to `url` after `sampled_at`.
+    #[inline]
+    pub(super) fn since_poll_credit(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
+        let tally = self.read_tally();
+        tally.credit_after(url, sampled_at)
     }
 
     /// The feed's current snapshot: one `Arc` clone, no guard held afterwards.

@@ -1129,7 +1129,7 @@ fn rows() -> Vec<Row> {
         "events-under-a-decay-one-backlog-on-every-holder-decays-nobody",
         Events,
         decayed(0.5),
-        waiting(&[(0, Some(4096)), (0, Some(4096)), (0, Some(0)), (0, Some(0))]),
+        waiting(&[(0, Some(512)), (0, Some(512)), (0, Some(0)), (0, Some(0))]),
         two_depths.clone(),
     ));
     // A holder with no report is not decayed: its three blocks stand
@@ -1289,7 +1289,7 @@ fn rows() -> Vec<Row> {
         deeper,
     ));
     // A booking takes no decay: the worker booked the whole prompt leads
-    // a hundred request's sizes behind, over three blocks the index holds
+    // sixteen request's sizes behind, over three blocks the index holds
     // for a worker with an empty queue.
     rows.push(sequence_row(
         "events-inside-an-accounting-time-a-booking-takes-no-decay",
@@ -1306,7 +1306,7 @@ fn rows() -> Vec<Row> {
             Step::Reports(vec![
                 Some(usage(100)),
                 Some(Report {
-                    waiting_tokens: 6_400,
+                    waiting_tokens: 1_024,
                     ..usage(100)
                 }),
                 Some(usage(100)),

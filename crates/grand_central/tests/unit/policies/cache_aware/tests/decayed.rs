@@ -76,13 +76,13 @@ fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     // every holder decays nobody, whatever a row that holds nothing waits
     // on.
     let level = [
-        waiting(0, 0, 8, 4_096),
-        waiting(1, 0, 6, 4_096),
+        waiting(0, 0, 8, 512),
+        waiting(1, 0, 6, 512),
         waiting(2, 0, 0, 0),
     ];
     assert_eq!(scores(&half, &request, &level), [1.0, 0.5, 0.5]);
     // A lone holder is its own floor.
-    let lone = [waiting(0, 0, 8, u32::MAX), waiting(1, 0, 0, 0)];
+    let lone = [waiting(0, 0, 8, 1_024), waiting(1, 0, 0, 0)];
     assert_eq!(
         scores(&decayed(8.0, None, None), &request, &lone),
         [1.0, 0.5]

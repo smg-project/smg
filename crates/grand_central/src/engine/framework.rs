@@ -45,8 +45,8 @@ use crate::{
         explain::shadow::SHADOW_FLOOR,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
-            spill_stats_with, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
-            PoolFacts, RequestFacts, Session, WorkerId,
+            spill_cutoff, spill_stats_with, with_spill_sends, AffinityRows, Candidate, Constraints,
+            LoadReportCutoff, Phase, PoolFacts, RequestFacts, Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -640,10 +640,18 @@ pub trait Scorer: Lifecycle + Debug {
     }
 
     /// Maximum backend load-report age this scorer accepts, in milliseconds.
-    /// `None` (the default) imposes no age limit. The engine reads it behind
-    /// a draw so drawn spill statistics drop the same stale reports the
-    /// wrapped scorer drops.
+    /// `None` (the default) imposes no age limit. The engine precomputes it
+    /// per profile when built so drawn spill statistics drop the same stale
+    /// reports the wrapped scorer drops.
     fn load_report_max_age_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// The profile's post-sample dispatch credit, when this scorer holds a
+    /// handle to it. The engine precomputes it per profile so drawn spill
+    /// statistics include post-sample local dispatches without repeating a
+    /// dynamic scan over scorers on every decision.
+    fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
         None
     }
 
@@ -2438,9 +2446,10 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: Option<LoadReportCutoff>,
+        cutoff: LoadReportCutoff,
+        sent: Option<&DispatchCredit>,
     ) -> (f32, u64) {
-        join_named_with_cutoff(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_named_with_cutoff(facts, named, candidates, keep, &mut self.kept, cutoff, sent)
     }
 
     /// [`Self::join_named`] for a host that may ask to be asked again
@@ -2452,9 +2461,10 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: Option<LoadReportCutoff>,
+        cutoff: LoadReportCutoff,
+        sent: Option<&DispatchCredit>,
     ) -> Option<(f32, u64)> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff, sent)
     }
 
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
@@ -5555,21 +5565,30 @@ fn join_named(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> (f32, u64) {
-    join_named_with_cutoff(facts, named, candidates, keep, kept, None)
+    join_named_with_cutoff(
+        facts,
+        named,
+        candidates,
+        keep,
+        kept,
+        spill_cutoff(facts.now_micros, None),
+        None,
+    )
 }
 
 /// Joins the host-named rows behind the drawn rows in `kept`, returning the
-/// drawn rows' `(mean_effective_load, min_backlog)` under `cutoff`.
+/// drawn rows' `(mean_effective_load, min_backlog)` under `cutoff` and `sent`.
 fn join_named_with_cutoff(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: Option<LoadReportCutoff>,
+    cutoff: LoadReportCutoff,
+    sent: Option<&DispatchCredit>,
 ) -> (f32, u64) {
-    let stats = spill_stats_with(facts, candidates, kept, |c| {
-        cutoff.map_or(c.load.as_ref(), |cut| cut.load(c))
+    let stats = with_spill_sends(sent, facts, |sends| {
+        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
@@ -5596,10 +5615,11 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: Option<LoadReportCutoff>,
+    cutoff: LoadReportCutoff,
+    sent: Option<&DispatchCredit>,
 ) -> Option<(f32, u64)> {
-    let stats = spill_stats_with(facts, candidates, kept, |c| {
-        cutoff.map_or(c.load.as_ref(), |cut| cut.load(c))
+    let stats = with_spill_sends(sent, facts, |sends| {
+        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
     let drawn = kept.len();
     for holder in named.holders {
@@ -5702,9 +5722,41 @@ fn taken_up(
 /// target handed out: the filters kept no holder of a full naming. The
 /// word is a parameter of the type, so the order of any other draw is the
 /// code it was.
+/// Precomputed per-profile spill-gate inputs read behind a draw so
+/// [`order_joined`] never scans `profile.scorers` on the hot path.
+#[derive(Debug, Clone, Copy)]
+struct SpillMeta {
+    max_age_ms: Option<u64>,
+    sent_scorer: Option<usize>,
+}
+
+impl SpillMeta {
+    /// Extract the report age limit and the scorer index carrying post-sample
+    /// dispatch credit once when the engine is built.
+    fn of(profile: &Profile) -> Self {
+        let max_age_ms = profile
+            .scorers
+            .iter()
+            .find_map(|s| s.scorer.load_report_max_age_ms());
+        let sent_scorer = profile
+            .scorers
+            .iter()
+            .position(|s| s.scorer.dispatch_credit().is_some());
+        Self {
+            max_age_ms,
+            sent_scorer,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal draw-join helper receiving the profile, precomputed spill metadata, named rows and decision scratch"
+)]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
     profile: &Profile,
+    spill_meta: SpillMeta,
     after: &RequestFacts<'_>,
     named: AffinityRows<'_>,
     candidates: &[Candidate],
@@ -5712,18 +5764,18 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let cutoff = profile
-        .scorers
-        .iter()
-        .find_map(|s| s.scorer.load_report_max_age_ms())
-        .map(|max_age_ms| LoadReportCutoff::new(after.now_micros, max_age_ms));
+    let cutoff = spill_cutoff(after.now_micros, spill_meta.max_age_ms);
+    let sent = spill_meta
+        .sent_scorer
+        .and_then(|i| profile.scorers[i].scorer.dispatch_credit())
+        .map(Arc::as_ref);
     let (mean, min_backlog) = if AGAIN {
-        let Some(stats) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
+        let Some(stats) = buf.join_or_none(after, &named, candidates, keep, cutoff, sent) else {
             return;
         };
         stats
     } else {
-        buf.join_named(after, &named, candidates, keep, cutoff)
+        buf.join_named(after, &named, candidates, keep, cutoff, sent)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
@@ -5850,6 +5902,7 @@ fn run_drawn(
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
                 order_joined::<false>(
                     profile,
+                    engine.spill_meta[at],
                     after,
                     named,
                     candidates,
@@ -6533,7 +6586,16 @@ fn run_drawn_written<const AGAIN: bool>(
                     }
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-                order_joined::<AGAIN>(profile, after, named, rows, &mut keep, buf, &mut targets);
+                order_joined::<AGAIN>(
+                    profile,
+                    engine.spill_meta[at],
+                    after,
+                    named,
+                    rows,
+                    &mut keep,
+                    buf,
+                    &mut targets,
+                );
             }
             // No row named joins this picker's draw, so no filter is asked
             // about a holder here: a host that asks to be asked again is
@@ -7690,6 +7752,9 @@ pub struct Engine {
     /// Per profile, what its stages ask of a decision beyond the profile's
     /// own run ([`Marks`]).
     marks: Vec<Marks>,
+    /// Per profile, precomputed spill-gate report cutoff and dispatch credit
+    /// read behind draws ([`SpillMeta`]).
+    spill_meta: Vec<SpillMeta>,
     /// Whether a sessions rule of some binding can stand over a picker that
     /// picks by itself ([`Self::a_rule_overrides`]): said once at the build.
     #[cfg(feature = "in-process")]
@@ -9503,6 +9568,7 @@ impl Engine {
             .zip(&orders)
             .map(|(profile, &order)| Marks::of(profile, order))
             .collect();
+        let spill_meta: Vec<SpillMeta> = profiles.iter().map(SpillMeta::of).collect();
         // The stages say it themselves: a name can be answered by a
         // host's stage that reads a request. A filter is held by the test
         // of a place's filters, where the table is read.
@@ -10037,6 +10103,7 @@ impl Engine {
             sessions,
             assignment: AssignmentStages::default(),
             marks,
+            spill_meta,
             #[cfg(feature = "in-process")]
             rule_overrides,
             #[cfg(feature = "in-process")]

@@ -876,10 +876,15 @@ fn the_cache_aware_preset_decides_by_rank_its_whole_pass_under_mixed_reports() {
                 };
                 let rated = !matches!(mix, 1 | 3) || draw.below(3) != 0;
                 if reports {
+                    let queued = draw.below(4) as u32;
                     row.load = Some(view::LoadRow {
                         running: draw.below(8) as u32,
-                        queued: draw.below(4) as u32,
-                        waiting_uncached_tokens: draw.below(8192) as u32,
+                        queued,
+                        waiting_uncached_tokens: if queued > 0 {
+                            draw.below(8192) as u32
+                        } else {
+                            0
+                        },
                         live_rate: match (rated, row.health.healthy) {
                             (false, _) => 0,
                             (true, true) => 500 + draw.below(4000) as u32,

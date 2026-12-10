@@ -61,6 +61,18 @@ pub(crate) trait ReadsLoad: Scorer {
             ScoreFront::Unsaid,
         )
     }
+
+    /// As [`Scorer::said`], reading each candidate's report through `load`.
+    fn said_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Overlap {
+        let _ = load;
+        self.said(facts, candidates, row)
+    }
 }
 
 #[derive(Debug)]
@@ -162,6 +174,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         Some(self.max_age_ms)
     }
 
+    fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
+        self.stage.dispatch_credit()
+    }
+
     fn row_wise(&self) -> bool {
         self.stage.row_wise()
     }
@@ -230,7 +246,9 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
     }
 
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
-        self.stage.said(facts, candidates, row)
+        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
+        self.stage
+            .said_with(facts, candidates, row, |candidate| cutoff.load(candidate))
     }
 }
 

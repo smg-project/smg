@@ -23,7 +23,10 @@
 //! today. A share-weighted sum cannot hold a deeper holder ahead of a lighter
 //! one, which is the rule the preset keeps.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -41,9 +44,10 @@ use crate::{
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
-            blocks_within, reported_queued_tokens, spill_backlog, spill_load, spill_stats_with,
-            units_within, AffinityFacts, AffinityRows, Candidate, HashKind, LoadRow, Phase,
-            RequestFacts, TreeMatch, WorkerId, TEXT_BYTES_PER_TOKEN,
+            blocks_within, reported_queued_tokens, spill_backlog, spill_cutoff, spill_load,
+            spill_stats_with, units_within, with_spill_sends, AffinityFacts, AffinityRows,
+            Candidate, HashKind, LoadReportCutoff, LoadRow, Phase, RequestFacts, TreeMatch,
+            WorkerId, TEXT_BYTES_PER_TOKEN,
         },
         warm_up::WarmUpRule,
     },
@@ -53,7 +57,7 @@ use crate::{
         pickers::tempered_key,
         scorers::{ReadsLoad, DEFAULT_MEAN_PREFILL_TOKENS},
     },
-    tracking::lease::Membership,
+    tracking::{dispatch_credit::DispatchCredit, lease::Membership},
     Draw,
 };
 
@@ -437,6 +441,16 @@ impl Pass<'_> {
     }
 }
 
+/// Narrows `load` by the spill freshness `cutoff` with a higher-ranked
+/// lifetime bound so callers can pass the closure into `spill_stats` / `rank`.
+#[inline(always)]
+fn fresh_spill_load(
+    load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    cutoff: LoadReportCutoff,
+) -> impl Fn(&Candidate) -> Option<&LoadRow> + Copy {
+    move |c| load(c).filter(|_| cutoff.keeps(c))
+}
+
 /// The mean effective request load and minimum estimated waiting backlog the
 /// spill gate reads: the drawn rows' where the engine set both
 /// ([`AffinityRows::mean_in_flight`], [`AffinityRows::drawn_min_backlog`]),
@@ -451,15 +465,19 @@ fn spill_stats(
     candidates: &[Candidate],
     kept: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    sends: &dyn Fn(&Candidate) -> (u64, u32),
 ) -> (f32, u64) {
     match (drawn_mean, drawn_min_backlog) {
         (Some(avg), Some(min_backlog)) => (avg, min_backlog),
-        (Some(avg), None) => (avg, spill_stats_with(facts, candidates, kept, load).1),
+        (Some(avg), None) => (
+            avg,
+            spill_stats_with(facts, candidates, kept, load, sends).1,
+        ),
         (None, Some(min_backlog)) => (
-            spill_stats_with(facts, candidates, kept, load).0,
+            spill_stats_with(facts, candidates, kept, load, sends).0,
             min_backlog,
         ),
-        (None, None) => spill_stats_with(facts, candidates, kept, load),
+        (None, None) => spill_stats_with(facts, candidates, kept, load, sends),
     }
 }
 
@@ -569,6 +587,10 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     /// ([`PrefixAffinityParams::accounting_time`]): read under `TEMPERED`
     /// alone. The time itself is the engine's to read.
     accounts: bool,
+    /// Shared post-sample dispatch credit, when the profile carries one:
+    /// lets the spill gate include local dispatches made after a worker's
+    /// latest load sample without double counting.
+    sent: Option<Arc<DispatchCredit>>,
 }
 
 impl PrefixAffinity {
@@ -614,7 +636,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // division then stays a number for a holder at the floor.
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
             accounts: params.accounting_time() != 0,
+            sent: None,
         }
+    }
+
+    /// Share the profile's post-sample dispatch credit with the spill gate.
+    pub(crate) fn with_sent(mut self, sent: Arc<DispatchCredit>) -> Self {
+        self.sent = Some(sent);
+        self
     }
 
     /// The match that takes the ceiling under the stage's temperature.
@@ -671,8 +700,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// Leaves what this pass judges by for the word of the pick
     /// ([`keep_prefix_pass`]). The first stage to judge on a thread keeps
     /// the slot, and a later pass of its own writes over it.
-    fn judge(&self, best: u32, mean: f32) {
-        keep_prefix_pass(self.id, best, mean);
+    fn judge(&self, best: u32, mean: f32, min_backlog: u64) {
+        keep_prefix_pass(self.id, best, mean, min_backlog);
     }
 
     /// This pass orders nothing: what an earlier pass of this stage left
@@ -716,7 +745,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// rows. A row's entry is read once: its match rides the row's score
     /// slot to the pass that scores, so `out` holds a slot for every kept
     /// row. The first pass reads each row's count in flight beside its
-    /// entry: the sum is the mean's, as [`mean_in_flight`] takes it, and
+    /// entry: the sum is the mean's, as [`spill_stats_with`] takes it, and
     /// the largest count is tested against the spill gate at no held
     /// prefix, whose margin is the smallest a row is held to. Where it is
     /// not over that gate no row is over its own, and the pool is scored
@@ -733,7 +762,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// count.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal pass helper threading the load-report cutoff closure beside the decision slices"
+        reason = "internal pass helper threading load-report and post-sample dispatch closures beside the decision slices"
     )]
     #[inline(always)]
     fn rank<R: FnMut(u32) -> AffinityFacts>(
@@ -744,6 +773,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         feed: Feed<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
         reads: impl FnOnce() -> R,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
@@ -756,14 +786,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let mut most_queued = 0u64;
         let mut count = |row: u32| {
             let candidate = &candidates[row as usize];
-            let local = facts.in_flight(candidate);
-            let eff = if let Some(report) = load(candidate) {
-                let queued = reported_queued_tokens(Some(report));
-                most_queued = most_queued.max(queued);
-                local.max(report.running.saturating_add(report.queued))
+            let report = load(candidate);
+            let since_reqs = if let Some(report) = report {
+                most_queued = most_queued.max(reported_queued_tokens(Some(report)));
+                sends(candidate).1
             } else {
-                local
+                0
             };
+            let eff = spill_load(facts, candidate, report, since_reqs);
             in_flight += u64::from(eff);
             most = most.max(eff);
         };
@@ -809,13 +839,22 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             0
         } else {
             feed.drawn_min_backlog().unwrap_or_else(|| {
-                kept.iter()
-                    .map(|&i| {
-                        let c = &candidates[i as usize];
-                        spill_backlog(facts, c, load(c))
-                    })
-                    .min()
-                    .unwrap_or(0)
+                let mut min_b = u64::MAX;
+                let mut any_reported = false;
+                for &i in kept {
+                    let c = &candidates[i as usize];
+                    if let Some(report) = load(c) {
+                        let (since_tokens, since_reqs) = sends(c);
+                        min_b =
+                            min_b.min(spill_backlog(facts, c, report, since_tokens, since_reqs));
+                        any_reported = true;
+                    }
+                }
+                if any_reported {
+                    min_b
+                } else {
+                    0
+                }
             })
         };
         // A decode worker prefills nothing again: its held prefix is neither
@@ -826,7 +865,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             self.gates.tokens_of(best, facts)
         };
         let priced_held = if self.priced(facts) {
-            self.judge(best, avg);
+            self.judge(best, avg, min_backlog);
             held_tokens
         } else {
             0.0
@@ -843,7 +882,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
             let report = load(c);
-            let eff = spill_load(facts, c, report) as f32;
+            let since_reqs = if report.is_some() { sends(c).1 } else { 0 };
+            let eff = spill_load(facts, c, report, since_reqs) as f32;
             let queued = reported_queued_tokens(report);
             let over_holder = self.gates.over(eff, avg, priced_held)
                 || over_queue_gate(queued, min_backlog, held_tokens);
@@ -882,6 +922,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// instructions. `FRONT` is the entry that says the stage's word
     /// ([`Self::front_named`]): its pass counts the rows it writes the
     /// ceiling, and the plain entry's pass holds no count.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load-report and post-sample dispatch closures beside the drawn rows"
+    )]
     #[inline(never)]
     fn rank_drawn<const FRONT: bool>(
         &self,
@@ -891,6 +935,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
     ) -> (TieBand, u32) {
         let whole = self.gates.whole(facts);
         // Nobody holding anything, the deepest match is zero without a
@@ -921,6 +966,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             candidates,
             kept,
             load,
+            sends,
         );
         let held_tokens = if facts.phase == Phase::Decode {
             0.0
@@ -928,7 +974,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             self.gates.tokens_of(best, facts)
         };
         let priced_held = if self.priced(facts) {
-            self.judge(best, avg);
+            self.judge(best, avg, min_backlog);
             held_tokens
         } else {
             0.0
@@ -941,7 +987,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let report = load(candidate);
-            let eff = spill_load(facts, candidate, report) as f32;
+            let since_reqs = if report.is_some() {
+                sends(candidate).1
+            } else {
+                0
+            };
+            let eff = spill_load(facts, candidate, report, since_reqs) as f32;
             let queued = reported_queued_tokens(report);
             // A match above zero was read into this slot.
             let deepest = (best > 0) & (o.to_bits() == best);
@@ -995,7 +1046,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// ceiling, as [`Self::rank_drawn`] says.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal pass helper threading the load-report cutoff closure beside the tree match and decision slices"
+        reason = "internal pass helper threading load-report and post-sample dispatch closures beside the tree match"
     )]
     #[inline(never)]
     fn rank_tree<const FRONT: bool>(
@@ -1007,6 +1058,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         named: AffinityRows<'_>,
         tree: TreeMatch,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
         let (avg, min_backlog) = spill_stats(
@@ -1016,6 +1068,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             candidates,
             kept,
             load,
+            sends,
         );
         // A decode worker prefills nothing again: its held prefix is neither
         // priced in the count margin nor weighed against a waiting queue.
@@ -1025,7 +1078,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             price
         };
         let priced_held = if self.priced(facts) {
-            self.judge(units, avg);
+            self.judge(units, avg, min_backlog);
             price
         } else {
             0.0
@@ -1039,7 +1092,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let report = load(candidate);
-            let eff = spill_load(facts, candidate, report) as f32;
+            let since_reqs = if report.is_some() {
+                sends(candidate).1
+            } else {
+                0
+            };
+            let eff = spill_load(facts, candidate, report, since_reqs) as f32;
             let queued = reported_queued_tokens(report);
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
             let own =
@@ -1072,6 +1130,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// Out of line and plain: four passes over the kept rows at most, a
     /// holder's report read in each. A stage with no decay never comes
     /// here.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading decay load, fresh spill load and post-sample dispatch closures"
+    )]
     #[inline(never)]
     fn rank_decayed(
         &self,
@@ -1080,6 +1142,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let feed = facts.feed();
@@ -1177,7 +1241,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             facts,
             candidates,
             kept,
-            &load,
+            spill_report,
+            sends,
         );
         // A decode worker prefills nothing again: its held prefix is neither
         // priced in the count margin nor weighed against a waiting queue.
@@ -1186,8 +1251,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let (mut ceilings, mut deepest) = (0u32, 0u32);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
-            let report = load(candidate);
-            let count = spill_load(facts, candidate, report) as f32;
+            let report = spill_report(candidate);
+            let since_reqs = if report.is_some() {
+                sends(candidate).1
+            } else {
+                0
+            };
+            let count = spill_load(facts, candidate, report, since_reqs) as f32;
             let queued = reported_queued_tokens(report);
             let slot = o.to_bits();
             let matched = slot & !SPARED;
@@ -1219,7 +1289,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         if priced {
             // The deepest match among the holders that lead is the pass's
             // word.
-            self.judge(deepest, avg);
+            self.judge(deepest, avg, min_backlog);
         }
         (TieBand(0.0), ceilings)
     }
@@ -1231,6 +1301,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// [`Self::rank_drawn`] and to [`Self::rank_tree`]. Out of line: see
     /// [`Scorer::score`] of this stage. `FRONT` hands back the count of
     /// the rows written the ceiling, as [`Self::rank_drawn`] says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load-report and post-sample dispatch closures beside the named rows"
+    )]
     #[inline(never)]
     fn rank_named<const FRONT: bool>(
         &self,
@@ -1240,6 +1314,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
     ) -> (TieBand, u32) {
         let (band, ceilings) = self.rank(
             facts,
@@ -1248,6 +1323,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             out,
             Feed::Named(named),
             load,
+            sends,
             || {
                 let mut walk = named.walk();
                 move |i: u32| walk.entry(i)
@@ -1263,6 +1339,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// once, and no cursor is kept. The count of the rows written the
     /// ceiling comes back beside the band where `FRONT`, and zero where
     /// not.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load-report and post-sample dispatch closures beside the named rows"
+    )]
     #[inline(always)]
     fn rank_rows<const FRONT: bool>(
         &self,
@@ -1272,13 +1352,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        sends: &dyn Fn(&Candidate) -> (u64, u32),
     ) -> (TieBand, u32) {
         match named.tree {
-            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree, load),
-            None if named.drawn() => {
-                self.rank_drawn::<FRONT>(facts, candidates, kept, out, named, load)
+            Some(tree) => {
+                self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree, load, sends)
             }
-            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named, load),
+            None if named.drawn() => {
+                self.rank_drawn::<FRONT>(facts, candidates, kept, out, named, load, sends)
+            }
+            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named, load, sends),
         }
     }
 
@@ -1307,12 +1390,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             self.unjudge();
             return (neutral(out), ScoreFront::Unsaid);
         }
-        let (band, ceilings) = if self.decays() {
-            // One pass of its own, whatever feeds the decision.
-            self.rank_decayed(facts, candidates, kept, out, load)
-        } else {
-            self.rank_rows::<true>(facts, candidates, kept, out, named, load)
-        };
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_report = fresh_spill_load(load, spill_cut);
+        let (band, ceilings) = with_spill_sends(self.sent.as_deref(), facts, |sends| {
+            if self.decays() {
+                // One pass of its own, whatever feeds the decision.
+                self.rank_decayed(facts, candidates, kept, out, load, spill_report, sends)
+            } else {
+                self.rank_rows::<true>(facts, candidates, kept, out, named, spill_report, sends)
+            }
+        });
         let said = if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
             ScoreFront::At(ceilings)
         } else {
@@ -1380,6 +1467,10 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         true
     }
 
+    fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
+        self.sent.as_ref()
+    }
+
     /// The row's match by the stage's source, of the request's blocks, and
     /// whether the held prefix's price kept the row in front: it is a
     /// deepest holder of the pass that decided, and at the mean that pass
@@ -1395,38 +1486,7 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     /// ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)), and
     /// any other row of such a request a miss of the request's blocks.
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
-        let held = facts.feed().entry_or_default(row);
-        let tree = facts
-            .named_alone()
-            .and_then(|named| Some((named, named.tree?)));
-        // What the row holds as the pass that decided read it, and that
-        // prefix's price in tokens.
-        let (depth, price) = match tree {
-            Some((named, tree)) if named.names(row) => self.followed(tree, facts.hash_kind),
-            Some(_) => (0, 0.0),
-            None => {
-                let blocks = self.matched(held, self.gates.whole(facts));
-                (blocks, self.gates.tokens_of(blocks, facts))
-            }
-        };
-        // The pass's word is taken whichever row is asked about: it is
-        // the word of one decision.
-        let judged = take_prefix_pass(self.id);
-        let margin_held = depth > 0
-            && judged.is_some_and(|(best, mean)| {
-                best == depth
-                    && candidates.get(row as usize).is_some_and(|candidate| {
-                        let load = spill_load(facts, candidate, candidate.load.as_ref()) as f32;
-                        self.gates.over(load, mean, 0.0) && !self.gates.over(load, mean, price)
-                    })
-            });
-        if let Some((_, tree)) = tree.filter(|_| depth > 0) {
-            return Overlap::in_tree(depth, tree.of, margin_held);
-        }
-        let request_blocks = self.gates.request_blocks(facts);
-        let indexed = self.source != AffinitySource::Predictor && held.overlap_blocks == depth;
-        // In blocks: the source is read from the two block readings.
-        Overlap::of(depth, indexed, request_blocks, margin_held)
+        self.said_with(facts, candidates, row, |c| c.load.as_ref())
     }
 
     fn score_front(
@@ -1476,6 +1536,64 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
 }
 
 impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
+    fn said_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Overlap {
+        let held = facts.feed().entry_or_default(row);
+        let tree = facts
+            .named_alone()
+            .and_then(|named| Some((named, named.tree?)));
+        // What the row holds as the pass that decided read it, and that
+        // prefix's price in tokens.
+        let (depth, price) = match tree {
+            Some((named, tree)) if named.names(row) => self.followed(tree, facts.hash_kind),
+            Some(_) => (0, 0.0),
+            None => {
+                let blocks = self.matched(held, self.gates.whole(facts));
+                (blocks, self.gates.tokens_of(blocks, facts))
+            }
+        };
+        // The pass's word is taken whichever row is asked about: it is
+        // the word of one decision.
+        let judged = take_prefix_pass(self.id);
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let margin_held = depth > 0
+            && judged.is_some_and(|(best, mean, min_backlog)| {
+                best == depth
+                    && candidates.get(row as usize).is_some_and(|candidate| {
+                        let report = load(candidate).filter(|_| spill_cut.keeps(candidate));
+                        let since_reqs = if report.is_some() {
+                            with_spill_sends(self.sent.as_deref(), facts, |sends| {
+                                sends(candidate).1
+                            })
+                        } else {
+                            0
+                        };
+                        let eff = spill_load(facts, candidate, report, since_reqs) as f32;
+                        let queued = reported_queued_tokens(report);
+                        let held_tokens = if facts.phase == Phase::Decode {
+                            0.0
+                        } else {
+                            price
+                        };
+                        self.gates.over(eff, mean, 0.0)
+                            && !self.gates.over(eff, mean, price)
+                            && !over_queue_gate(queued, min_backlog, held_tokens)
+                    })
+            });
+        if let Some((_, tree)) = tree.filter(|_| depth > 0) {
+            return Overlap::in_tree(depth, tree.of, margin_held);
+        }
+        let request_blocks = self.gates.request_blocks(facts);
+        let indexed = self.source != AffinitySource::Predictor && held.overlap_blocks == depth;
+        // In blocks: the source is read from the two block readings.
+        Overlap::of(depth, indexed, request_blocks, margin_held)
+    }
+
     /// The pass counts the rows it writes the ceiling. Under the fleet's
     /// KV gate every row stands alike. Of the rows a host named the stage
     /// says a count under a decision's targets alone
@@ -1497,19 +1615,24 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
             return (neutral(out), ScoreFront::Alike);
         }
         let column = facts.affinity;
-        let (band, ceilings) = if self.decays() {
-            self.rank_decayed(facts, candidates, asked, out, load)
-        } else {
-            self.rank(
-                facts,
-                candidates,
-                asked,
-                out,
-                Feed::Column(column),
-                load,
-                || |i: u32| column[i as usize],
-            )
-        };
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_report = fresh_spill_load(load, spill_cut);
+        let (band, ceilings) = with_spill_sends(self.sent.as_deref(), facts, |sends| {
+            if self.decays() {
+                self.rank_decayed(facts, candidates, asked, out, load, spill_report, sends)
+            } else {
+                self.rank(
+                    facts,
+                    candidates,
+                    asked,
+                    out,
+                    Feed::Column(column),
+                    spill_report,
+                    sends,
+                    || |i: u32| column[i as usize],
+                )
+            }
+        });
         // The values are the ceiling, a half and nothing: every row not
         // counted stands a level or more under the rows that are.
         let said = if ceilings as usize == out.len() {
@@ -1536,30 +1659,37 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
             self.unjudge();
             return neutral(out);
         }
-        if self.decays() {
-            // One pass of its own, whatever feeds the decision.
-            return self.rank_decayed(facts, candidates, kept, out, load).0;
-        }
-        // What the rows hold is taken once a pass: a read by index tests
-        // the feed and its bound for every row. The rows a host named
-        // answer out of line, so a pass over a column keeps the code it
-        // had: one entry a candidate, and a kept row reads its own.
-        if let Some(named) = facts.named_alone() {
-            return self
-                .rank_rows::<false>(facts, candidates, kept, out, named, load)
-                .0;
-        }
-        let column = facts.affinity;
-        self.rank(
-            facts,
-            candidates,
-            kept,
-            out,
-            Feed::Column(column),
-            load,
-            || |i: u32| column[i as usize],
-        )
-        .0
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_report = fresh_spill_load(load, spill_cut);
+        with_spill_sends(self.sent.as_deref(), facts, |sends| {
+            if self.decays() {
+                // One pass of its own, whatever feeds the decision.
+                return self
+                    .rank_decayed(facts, candidates, kept, out, load, spill_report, sends)
+                    .0;
+            }
+            // What the rows hold is taken once a pass: a read by index tests
+            // the feed and its bound for every row. The rows a host named
+            // answer out of line, so a pass over a column keeps the code it
+            // had: one entry a candidate, and a kept row reads its own.
+            if let Some(named) = facts.named_alone() {
+                return self
+                    .rank_rows::<false>(facts, candidates, kept, out, named, spill_report, sends)
+                    .0;
+            }
+            let column = facts.affinity;
+            self.rank(
+                facts,
+                candidates,
+                kept,
+                out,
+                Feed::Column(column),
+                spill_report,
+                sends,
+                || |i: u32| column[i as usize],
+            )
+            .0
+        })
     }
 }
 
@@ -1648,6 +1778,8 @@ pub struct WarmupSlice {
     divert_until: Mutex<FxHashMap<WorkerId, u64>>,
     /// The fleet's index sizes, for the level: one buffer, reused.
     sizes: Mutex<Vec<u32>>,
+    /// Shared post-sample dispatch credit, when the profile carries one.
+    sent: Option<Arc<DispatchCredit>>,
 }
 
 impl WarmupSlice {
@@ -1670,7 +1802,14 @@ impl WarmupSlice {
             shallow_seen: AtomicBool::new(false),
             divert_until: Mutex::new(FxHashMap::default()),
             sizes: Mutex::new(Vec::new()),
+            sent: None,
         }
+    }
+
+    /// Share the profile's post-sample dispatch credit with the spill gate.
+    pub(crate) fn with_sent(mut self, sent: Arc<DispatchCredit>) -> Self {
+        self.sent = Some(sent);
+        self
     }
 
     /// The stage's ruling of who warms, as a host enters it.
@@ -1883,24 +2022,30 @@ impl WarmupSlice {
         pass: &mut Pass<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> Option<usize> {
-        let (avg, min_backlog) = spill_stats(
-            pass.feed.drawn_mean(),
-            pass.feed.drawn_min_backlog(),
-            pass.facts,
-            pass.candidates,
-            pass.kept,
-            load,
-        );
-        let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
-        let facts = pass.facts;
-        let slot = pass.least_loaded(|i, c, _| {
-            if !warming(i) {
-                return false;
-            }
-            let report = load(c);
-            let eff = spill_load(facts, c, report) as f32;
-            let queued = reported_queued_tokens(report);
-            !self.gates.over(eff, avg, 0.0) && !over_queue_gate(queued, min_backlog, 0.0)
+        let spill_cut = spill_cutoff(pass.facts.now_micros, None);
+        let spill_report = fresh_spill_load(load, spill_cut);
+        let slot = with_spill_sends(self.sent.as_deref(), pass.facts, |sends| {
+            let (avg, min_backlog) = spill_stats(
+                pass.feed.drawn_mean(),
+                pass.feed.drawn_min_backlog(),
+                pass.facts,
+                pass.candidates,
+                pass.kept,
+                spill_report,
+                sends,
+            );
+            let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
+            let facts = pass.facts;
+            pass.least_loaded(|i, c, _| {
+                if !warming(i) {
+                    return false;
+                }
+                let report = spill_report(c);
+                let since_reqs = if report.is_some() { sends(c).1 } else { 0 };
+                let eff = spill_load(facts, c, report, since_reqs) as f32;
+                let queued = reported_queued_tokens(report);
+                !self.gates.over(eff, avg, 0.0) && !over_queue_gate(queued, min_backlog, 0.0)
+            })
         })?;
         let seen = self.misses.fetch_add(1, Ordering::Relaxed);
         seen.is_multiple_of(self.period()).then_some(slot)
@@ -2059,6 +2204,10 @@ impl Scorer for WarmupSlice {
 
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
         Some(self.rule())
+    }
+
+    fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
+        self.sent.as_ref()
     }
 }
 

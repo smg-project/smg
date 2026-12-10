@@ -899,7 +899,7 @@ fn string_tree_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let cached = "alpha unique cached prompt";
     seed_string_tenants(&policy, &workers, cached, &["http://w1:8000"]);
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let hit = SelectWorkerInfo {
         request_text: Some(cached),
@@ -1021,7 +1021,7 @@ fn token_tree_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let cached: Vec<u32> = (0..8).collect();
     seed_token_tenants(&policy, &workers, &cached, &["http://w1:8000"]);
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let hit = SelectWorkerInfo {
         tokens: Some(&cached),
@@ -3115,7 +3115,7 @@ fn an_event_driven_decision_observes_its_match_ratio() {
 fn event_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let (policy, workers) = initialised_pair();
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let monitor = Arc::new(KvEventMonitor::new());
     let indexer = setup_indexer_with_blocks("http://w1:8000", &[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
@@ -4435,7 +4435,7 @@ fn hash_unique_hit_keeps_affinity_and_credits_expected_wait() {
         Instant::now(),
     );
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     assert_eq!(route_tokens(&policy, &workers, &cached), 0);
     assert_only_final_worker_credited(&policy, &workers, 0, 16);
@@ -5798,7 +5798,7 @@ fn two_lists(held: [&[u32]; 8], busy: usize) -> (CacheAwarePolicy, Vec<Arc<dyn W
     let workers = make_workers(&refs);
     policy.init_workers(&workers);
     let mut queued = [0; 8];
-    queued[busy] = 10_000;
+    queued[busy] = 1_000;
     update_expected_wait_loads(&policy, &workers, &queued);
     let indexer = Arc::new(KvIndex::chain());
     for (i, url) in urls.iter().enumerate() {
@@ -5856,7 +5856,7 @@ fn a_second_models_pool_at_the_first_models_address_keeps_its_own_holder() {
     // misses it is placed by load on another.
     let both: Vec<Arc<dyn Worker>> = a.iter().chain(&b).cloned().collect();
     policy.init_workers(&both);
-    update_expected_wait_loads(&policy, &both, &[0, 0, 0, 0, 0, 10_000, 0, 0]);
+    update_expected_wait_loads(&policy, &both, &[0, 0, 0, 0, 0, 1_000, 0, 0]);
     // An index numbers its workers as their first batches arrive: here in
     // opposite orders. Worker 1 of each model holds the prompt.
     for (model, workers, order) in [("a", &a, [0, 1, 2, 3]), ("b", &b, [3, 2, 1, 0])] {
@@ -5986,7 +5986,7 @@ fn mixed_primaries() -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>, [Vec<u32>; 2]) 
         .map(|(i, model)| ready_worker(&format!("http://w{i}:8000"), model))
         .collect();
     policy.init_workers(&workers);
-    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 10_000]);
+    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 1_000]);
     let prompts: [Vec<u32>; 2] = [(1..=16).collect(), (101..=116).collect()];
     let monitor = Arc::new(KvEventMonitor::new());
     for (model, members, holder, prompt) in
@@ -6153,7 +6153,7 @@ fn a_named_list_has_one_table_whatever_part_of_it_is_open() {
     } = fleet_with_holders(8);
     // Worker 5 reports a queue: only its own prompt's affinity places a
     // request on it.
-    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 0, 0, 10_000, 0, 0]);
+    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 0, 0, 1_000, 0, 0]);
     let list: Arc<[Arc<dyn Worker>]> = workers.into();
     for positions in [&[0, 1, 2][..], &[0, 3, 5, 7], &[0]] {
         assert_eq!(
@@ -6190,7 +6190,7 @@ fn a_holder_outside_the_open_set_is_skipped_not_misplaced() {
         heads,
         ..
     } = fleet_with_holders(8);
-    update_expected_wait_loads(&policy, &workers, &[0, 10_000, 0, 0, 0, 0, 0, 0]);
+    update_expected_wait_loads(&policy, &workers, &[0, 1_000, 0, 0, 0, 0, 0, 0]);
     let list: Arc<[Arc<dyn Worker>]> = workers.into();
     assert_eq!(
         route_named(&policy, &list, &[0, 1, 2], &heads[1]),
@@ -6599,6 +6599,7 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
         &SelectWorkerInfo::default(),
         SpillPoolContext {
             loads: None,
+            now: None,
             avg_load: 0.0,
             min_backlog: 0,
         },
@@ -7085,7 +7086,10 @@ fn a_sampled_large_pool_spills_from_backend_waiting_queue() {
         .iter()
         .map(|u| worker_of(u, WorkerType::Prefill))
         .collect();
-    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..launcher_defaults()
+    });
     let model = normalize_model_key(workers[0].model_id()).to_string();
     let tokens: Vec<u32> = (0..1_024).collect();
     let monitor = Arc::new(KvEventMonitor::new());
@@ -7100,7 +7104,6 @@ fn a_sampled_large_pool_spills_from_backend_waiting_queue() {
         .iter()
         .map(|u| (u.clone(), backend_queue_load(0, 0, 0)))
         .collect();
-    loads.insert(urls[0].clone(), backend_queue_load(1, 2, 32_768));
     feed.publish(&loads);
 
     let info = SelectWorkerInfo {
@@ -7108,9 +7111,185 @@ fn a_sampled_large_pool_spills_from_backend_waiting_queue() {
         role: WorkerRole::Prefill,
         ..Default::default()
     };
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "idle holder must win the cache hit before queueing"
+    );
+
+    loads.insert(urls[0].clone(), backend_queue_load(1, 2, 32_768));
+    feed.publish(&loads);
     let picked = policy.select_worker(&workers, &info).unwrap();
     assert_ne!(
         picked, 0,
         "sampled large pools must spill a queueing holder using backend load reports"
+    );
+}
+
+#[test]
+fn a_local_burst_between_polls_spills_even_when_reported_concurrency_exceeds_local() {
+    // Twelve workers each report 10 running requests from other replicas.
+    // Sending 10 new local requests to prefix holder 0 between polls must
+    // raise its effective load to 20 (10 reported + 10 since-poll), tripping
+    // the count gate against the pool mean (~10.8) instead of staying hidden
+    // under max(local=10, reported=10).
+    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
+    let workers: Vec<Arc<dyn Worker>> = urls
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let holder = policy.select_worker(&workers, &info).unwrap();
+
+    // Every worker reports 10 running requests sampled after the warmup pick.
+    std::thread::sleep(Duration::from_millis(2));
+    let loads: HashMap<String, WorkerLoadResponse> = urls
+        .iter()
+        .map(|u| (u.clone(), backend_queue_load(10, 0, 0)))
+        .collect();
+    feed.publish(&loads);
+
+    let mut spilled = false;
+    for _ in 0..10 {
+        let picked = policy.select_worker(&workers, &info).unwrap();
+        workers[picked].increment_load();
+        if picked != holder {
+            spilled = true;
+            break;
+        }
+    }
+    assert!(
+        spilled,
+        "post-sample local dispatches must stack on top of reported concurrency so bursts spill"
+    );
+}
+
+#[test]
+fn a_missing_report_does_not_pull_down_the_reporting_pools_queue_baseline() {
+    // Reporting workers all carry 8,192 queued tokens; one peer missed its
+    // poll with zero local load. That missing report must not pull min_backlog
+    // down to 0 and spill short-prefix holders exclusively onto the dark peer.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000", "http://p2:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    // Warm prefix on worker 0 while workers 1 and 2 are busier locally.
+    workers[1].increment_load();
+    workers[2].increment_load();
+    let prompt: Vec<u32> = (0..256).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+    workers[2].decrement_load();
+
+    // Workers 0 and 1 report identical 8,192-token queues; worker 2 has no report.
+    std::thread::sleep(Duration::from_millis(2));
+    feed.publish(&HashMap::from([
+        (
+            workers[0].url().to_string(),
+            backend_queue_load(1, 1, 8_192),
+        ),
+        (
+            workers[1].url().to_string(),
+            backend_queue_load(1, 1, 8_192),
+        ),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "a peer missing its report must not drop the reporting pool's queue baseline to zero"
+    );
+}
+
+#[test]
+fn a_waiting_token_report_without_waiting_request_count_still_spills() {
+    // Before vLLM's first scheduler sample, unreported_entry publishes positive
+    // num_waiting_uncached_tokens while num_waiting_reqs is still 0.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..256).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    std::thread::sleep(Duration::from_millis(2));
+    feed.publish(&HashMap::from([
+        (
+            workers[0].url().to_string(),
+            backend_queue_load(0, 0, 8_192),
+        ),
+        (workers[1].url().to_string(), backend_queue_load(0, 0, 0)),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(1),
+        "positive waiting_uncached_tokens must spill even when waiting_reqs is 0"
+    );
+}
+
+#[test]
+fn a_stale_backend_report_is_ignored_by_the_spill_gate() {
+    // Under slow polling (e.g. default 10s HTTP poll), a report older than
+    // SPILL_REPORT_MAX_AGE must fall back to local in-flight count so an idle
+    // holder does not lose cache hits on stale busy numbers.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    let stale_at = Instant::now() - Duration::from_secs(5);
+    let mut busy_stale = backend_queue_load(2, 2, 16_384);
+    busy_stale.sampled_at = Some(stale_at);
+    let mut idle_stale = backend_queue_load(0, 0, 0);
+    idle_stale.sampled_at = Some(stale_at);
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), busy_stale),
+        (workers[1].url().to_string(), idle_stale),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "stale backend reports must not spill hits off an idle holder"
     );
 }

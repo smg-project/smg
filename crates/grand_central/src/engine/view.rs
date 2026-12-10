@@ -11,7 +11,13 @@ use std::sync::atomic::AtomicU64;
 
 use super::demands::DemandFacts;
 use crate::{
-    load::signals, policies::consistent_hashing::LentRing, stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    load::signals,
+    policies::consistent_hashing::LentRing,
+    stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    tracking::{
+        dispatch_credit::{DispatchCredit, ReportedSends},
+        rank_credit::SentCredit,
+    },
 };
 
 /// The identity of a candidate, as its host states it. A controller's
@@ -1094,6 +1100,11 @@ impl LoadReportCutoff {
             .as_ref()
             .filter(|_| row.load_sampled_at_micros >= self.0)
     }
+
+    #[inline(always)]
+    pub(crate) fn keeps(self, row: &Candidate) -> bool {
+        row.load_sampled_at_micros >= self.0
+    }
 }
 
 /// Media on the request: counts and bytes, for workers that take media.
@@ -1135,80 +1146,166 @@ pub struct Header<'a> {
     pub value: &'a str,
 }
 
-/// Request load the spill gate reads for `row`: the larger of the router's
-/// local in-flight count and the engine's reported concurrency
-/// (`running + queued`), so multi-replica routers see the engine's real
-/// concurrency while local bursts between polls still show up immediately.
+/// Maximum age (in milliseconds) of a backend load report consumed by the
+/// per-candidate spill gate. Matches the classic gateway's 2 s bound so stale
+/// slow-poll reports or failed-fetch carry-over fall back to local in-flight
+/// counts instead of spilling hits off an idle holder.
+pub(crate) const SPILL_REPORT_MAX_AGE_MS: u64 = 2_000;
+
+/// Freshness cutoff the spill gate applies to backend reports: the stricter of
+/// any profile-configured `max_age_ms` and [`SPILL_REPORT_MAX_AGE_MS`].
 #[inline(always)]
-pub(crate) fn spill_load(facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> u32 {
+pub(crate) fn spill_cutoff(now_micros: u64, max_age_ms: Option<u64>) -> LoadReportCutoff {
+    let ms = max_age_ms.map_or(SPILL_REPORT_MAX_AGE_MS, |ms| {
+        ms.min(SPILL_REPORT_MAX_AGE_MS)
+    });
+    LoadReportCutoff::new(now_micros, ms)
+}
+
+/// Execute `body` with a read-only post-sample dispatch lookup backed by
+/// `sent` (returning `(since_poll_tokens, since_poll_reqs)` for a reporting
+/// candidate). Allocates nothing; when `sent` is `None`, yields zeroes.
+#[inline(always)]
+pub(crate) fn with_spill_sends<R>(
+    sent: Option<&DispatchCredit>,
+    facts: &RequestFacts<'_>,
+    body: impl FnOnce(&dyn Fn(&Candidate) -> (u64, u32)) -> R,
+) -> R {
+    let mean = u64::from(DEFAULT_MEAN_PREFILL_TOKENS);
+    let unpack = |credit: SentCredit| {
+        let tokens = credit
+            .tokens
+            .saturating_add(u64::from(credit.unsized_requests).saturating_mul(mean));
+        (tokens, credit.requests)
+    };
+    match sent {
+        None => body(&|_| (0, 0)),
+        Some(credit) if credit.limited() => {
+            let pass = credit.pass(facts);
+            let rows = pass.rows();
+            body(&|c| unpack(rows.reported(c)))
+        }
+        Some(credit) => {
+            let pass = credit.reads_unlimited();
+            let rows = pass.rows();
+            body(&|c| unpack(rows.reported(c)))
+        }
+    }
+}
+
+/// Request load the spill gate reads for `row`: when a fresh backend report
+/// is present, the larger of the router's local in-flight count and
+/// `running + queued + since_poll_reqs.min(local)`, so multi-replica routers
+/// see the engine's real concurrency and concurrent local bursts between
+/// samples still show up immediately, while short requests that already
+/// completed before the next sample do not inflate concurrency.
+#[inline(always)]
+pub(crate) fn spill_load(
+    facts: &RequestFacts<'_>,
+    row: &Candidate,
+    load: Option<&LoadRow>,
+    since_poll_reqs: u32,
+) -> u32 {
     let local = facts.in_flight(row);
     match load {
-        Some(report) => local.max(report.running.saturating_add(report.queued)),
+        Some(report) => local.max(
+            report
+                .running
+                .saturating_add(report.queued)
+                .saturating_add(since_poll_reqs.min(local)),
+        ),
         None => local,
     }
 }
 
-/// Queued token-work stated by a backend report when the worker is actively
-/// queueing (`queued > 0`): `waiting_uncached_tokens` when positive, else
-/// `queued * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only backends. Zero when
-/// no report is present or no request is queued.
+/// Queued token-work stated by a backend report: `waiting_uncached_tokens`
+/// whenever positive (including engines that publish pending token-work before
+/// their first request-count sample), else `queued * DEFAULT_MEAN_PREFILL_TOKENS`
+/// for reqs-only backends. Zero when no report is present or no queue is stated.
 #[inline(always)]
 pub(crate) fn reported_queued_tokens(load: Option<&LoadRow>) -> u64 {
     let Some(report) = load else {
         return 0;
     };
-    if report.queued == 0 {
-        return 0;
-    }
     if report.waiting_uncached_tokens > 0 {
-        u64::from(report.waiting_uncached_tokens)
-    } else {
+        return u64::from(report.waiting_uncached_tokens);
+    }
+    if report.queued > 0 {
         u64::from(report.queued).saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    } else {
+        0
     }
 }
 
-/// Estimated waiting backlog in tokens for `row`'s pool baseline: reported
-/// queued token-work plus any local in-flight requests not yet reflected in
-/// the report, priced at `DEFAULT_MEAN_PREFILL_TOKENS`.
+/// Estimated waiting backlog in tokens for a reporting row's pool baseline:
+/// reported queued token-work plus active post-sample dispatches (capped by
+/// `local` so completed requests between samples do not inflate the baseline)
+/// and any local in-flight requests accounted for by neither, priced at
+/// `DEFAULT_MEAN_PREFILL_TOKENS`.
 #[inline(always)]
 pub(crate) fn spill_backlog(
     facts: &RequestFacts<'_>,
     row: &Candidate,
-    load: Option<&LoadRow>,
+    report: &LoadRow,
+    since_poll_tokens: u64,
+    since_poll_reqs: u32,
 ) -> u64 {
-    let local = u64::from(facts.in_flight(row));
-    let (reported_reqs, queued) = match load {
-        Some(report) => (
-            u64::from(report.running).saturating_add(u64::from(report.queued)),
-            reported_queued_tokens(Some(report)),
-        ),
-        None => (0, 0),
+    let local = facts.in_flight(row);
+    let active_since_reqs = since_poll_reqs.min(local);
+    let active_since_tokens = if active_since_reqs == 0 || since_poll_reqs == 0 {
+        0
+    } else if active_since_reqs == since_poll_reqs {
+        since_poll_tokens
+    } else {
+        since_poll_tokens.saturating_mul(u64::from(active_since_reqs)) / u64::from(since_poll_reqs)
     };
-    let unaccounted = local.saturating_sub(reported_reqs);
-    queued.saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
+    let accounted = u64::from(report.running)
+        .saturating_add(u64::from(report.queued))
+        .saturating_add(u64::from(active_since_reqs));
+    let unaccounted = u64::from(local).saturating_sub(accounted);
+    reported_queued_tokens(Some(report))
+        .saturating_add(active_since_tokens)
+        .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
 }
 
-/// The mean effective request load and minimum estimated waiting backlog of
-/// `rows` of `candidates` in one pass; `(0.0, 0)` over no row.
+/// The mean effective request load across `rows` and the minimum estimated
+/// waiting backlog across the rows that carry a fresh report, in one pass.
+/// Returns `(0.0, 0)` over no row, and `min_backlog = 0` when no row reports.
 #[inline(always)]
 pub(crate) fn spill_stats_with(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     rows: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    sends: &dyn Fn(&Candidate) -> (u64, u32),
 ) -> (f32, u64) {
     if rows.is_empty() {
         return (0.0, 0);
     }
     let mut sum = 0u64;
     let mut min_backlog = u64::MAX;
+    let mut any_reported = false;
     for &i in rows {
         let candidate = &candidates[i as usize];
-        let report = load(candidate);
-        sum += u64::from(spill_load(facts, candidate, report));
-        min_backlog = min_backlog.min(spill_backlog(facts, candidate, report));
+        if let Some(report) = load(candidate) {
+            let (since_tokens, since_reqs) = sends(candidate);
+            sum += u64::from(spill_load(facts, candidate, Some(report), since_reqs));
+            min_backlog = min_backlog.min(spill_backlog(
+                facts,
+                candidate,
+                report,
+                since_tokens,
+                since_reqs,
+            ));
+            any_reported = true;
+        } else {
+            sum += u64::from(facts.in_flight(candidate));
+        }
     }
-    (sum as f32 / rows.len() as f32, min_backlog)
+    (
+        sum as f32 / rows.len() as f32,
+        if any_reported { min_backlog } else { 0 },
+    )
 }
 
 /// The mean effective request load of `rows` of `candidates`; zero over no row.
@@ -1221,7 +1318,8 @@ pub(crate) fn mean_in_flight(
     candidates: &[Candidate],
     rows: &[u32],
 ) -> f32 {
-    spill_stats_with(facts, candidates, rows, |c| c.load.as_ref()).0
+    let cut = spill_cutoff(facts.now_micros, None);
+    spill_stats_with(facts, candidates, rows, |c| cut.load(c), &|_| (0, 0)).0
 }
 
 /// Where a worker's object counts the requests of a request's session

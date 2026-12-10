@@ -34,6 +34,7 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
         &mut out,
         feed,
         |c| c.load.as_ref(),
+        &|_| (0, 0),
         || {
             |i: u32| {
                 reads.set(reads.get() + 1);
@@ -911,5 +912,242 @@ fn a_queueing_holder_spills_when_excess_waiting_work_beats_its_held_prefix() {
         scores(&stage, &facts(32), &in_transit),
         [1.0, 0.5],
         "unaccounted local in-flight work on a peer floors the pool backlog"
+    );
+}
+
+/// Local dispatches recorded after a worker's latest load sample add to its
+/// reported concurrency so a local burst still spills even when
+/// `reported >= local`.
+#[test]
+fn a_local_burst_between_polls_spills_when_dispatch_credit_is_shared() {
+    use std::sync::Arc;
+
+    use crate::{
+        engine::decision::Target,
+        tracking::{
+            dispatch_credit::{DispatchCredit, SentSettings},
+            lease::{Lease, Side},
+        },
+    };
+
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let stage = PrefixAffinity::new(&PrefixAffinityParams::default(), Gates::default())
+        .with_sent(Arc::clone(&sent));
+    let mut pool: Vec<(Candidate, AffinityFacts)> = (0..12)
+        .map(|row| {
+            let mut item = candidate(
+                row,
+                if row == 0 { 10 } else { 0 },
+                if row == 0 { 16 } else { 0 },
+            );
+            item.0.load_sampled_at_micros = 1_000_000;
+            item.0.load = Some(LoadRow {
+                running: 10,
+                ..LoadRow::default()
+            });
+            item
+        })
+        .collect();
+    let target = Target {
+        position: 0,
+        id: pool[0].0.id,
+        dp_rank: 0,
+        pair: None,
+    };
+    let lease = Lease {
+        issued_micros: 1_100_000,
+        tokens: 1_024,
+        ..Lease::default()
+    };
+    for _ in 0..10 {
+        sent.dispatched(&lease, &target, Side::Single, 0, || true);
+    }
+    let req = RequestFacts {
+        now_micros: 1_200_000,
+        ..facts(16)
+    };
+    let scored = scores(&stage, &req, &pool);
+    assert_eq!(
+        scored[0], 0.0,
+        "10 post-sample local dispatches atop 10 reported must spill: {scored:?}"
+    );
+    assert!(scored[1..].iter().all(|&s| s == 0.5));
+
+    // Completed local dispatches before the next sample do not keep inflating
+    // concurrency once local in-flight drops to zero.
+    pool[0].0.in_flight = 0;
+    let drained = scores(&stage, &req, &pool);
+    assert_eq!(
+        drained[0], 1.0,
+        "completed dispatches between samples must not falsely spill"
+    );
+
+    // Once the worker's sample catches up past the burst, the credit clears
+    // and no double counting happens even if new local requests are active.
+    pool[0].0.in_flight = 10;
+    pool[0].0.load_sampled_at_micros = 1_200_000;
+    let settled = scores(&stage, &req, &pool);
+    assert_eq!(settled[0], 1.0, "post-sample credit retires once sampled");
+}
+
+/// An unreported worker must not pull `min_backlog` down to zero when every
+/// reporting worker carries the same waiting queue.
+#[test]
+fn a_missing_report_does_not_pull_down_the_reporting_pools_queue_baseline() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 1, 64), candidate(1, 1, 0), candidate(2, 0, 0)];
+    let saturated = Some(LoadRow {
+        running: 2,
+        queued: 2,
+        waiting_uncached_tokens: 8_192,
+        ..LoadRow::default()
+    });
+    pool[0].0.load = saturated;
+    pool[1].0.load = saturated;
+    pool[2].0.load = None;
+    assert_eq!(
+        scores(&stage, &facts(64), &pool),
+        [1.0, 0.5, 0.5],
+        "missing report must not make reporting workers spill against a fake zero baseline"
+    );
+}
+
+/// Positive `waiting_uncached_tokens` triggers the queue gate even when
+/// `queued == 0` (matching engines that publish pending token-work before
+/// their first request-count sample).
+#[test]
+fn a_waiting_token_report_without_waiting_request_count_spills() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 1, 16), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        running: 1,
+        queued: 0,
+        waiting_uncached_tokens: 8_192,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow::default());
+    assert_eq!(
+        scores(&stage, &facts(16), &pool),
+        [0.0, 0.5],
+        "positive waiting_uncached_tokens must spill even when queued == 0"
+    );
+}
+
+/// Stale backend load reports older than the spill freshness bound fall back
+/// to local in-flight counts instead of spilling an idle holder.
+#[test]
+fn a_stale_backend_report_is_ignored_by_the_spill_gate() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 1, 16), candidate(1, 0, 0)];
+    pool[0].0.load_sampled_at_micros = 5_000_000;
+    pool[0].0.load = Some(LoadRow {
+        running: 10,
+        queued: 4,
+        waiting_uncached_tokens: 32_768,
+        ..LoadRow::default()
+    });
+    pool[1].0.load_sampled_at_micros = 9_900_000;
+    pool[1].0.load = Some(LoadRow::default());
+
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        [1.0, 0.5],
+        "5s-old report must be ignored by the spill gate"
+    );
+
+    pool[0].0.load_sampled_at_micros = 9_500_000;
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        [0.0, 0.5],
+        "fresh 500ms report must trip the spill gate"
+    );
+}
+
+/// `said` respects both `WithLoadReportAgeLimit` cutoffs and the queue spill
+/// gate when reporting `prefix_margin_held`.
+#[test]
+fn said_respects_load_report_age_limit_and_queue_gate() {
+    use crate::stages::scorers::with_load_report_age_limit;
+
+    let priced = PrefixAffinity::new(
+        &PrefixAffinityParams::default(),
+        Gates {
+            prefix_margin_tokens: 128,
+            ..Gates::default()
+        },
+    );
+    let wrapped = with_load_report_age_limit(priced, Some(500));
+
+    // Case 1: 1s-old report is within the 2s spill limit but past the 500ms
+    // profile age limit; local load is 0, so margin was not needed.
+    let mut aged = [candidate(0, 0, 64), candidate(1, 0, 0)];
+    aged[0].0.load_sampled_at_micros = 9_000_000;
+    aged[0].0.load = Some(LoadRow {
+        running: 6,
+        ..LoadRow::default()
+    });
+    aged[1].0.load_sampled_at_micros = 9_900_000;
+    aged[1].0.load = Some(LoadRow::default());
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        ..facts(64)
+    };
+    let (cands, aff) = (rows(&aged), column(&aged));
+    let req = RequestFacts {
+        affinity: &aff,
+        ..req
+    };
+    let mut out = [0.0; 2];
+    wrapped.score(&req, &cands, &[0, 1], &mut out);
+    assert_eq!(out, [1.0, 0.5]);
+    assert!(
+        !wrapped.said(&req, &cands, 0).margin_held,
+        "stale-for-profile report must not mark margin_held"
+    );
+
+    // Case 2: fresh report has running=12 (mean=6, swing=5 -> 12 > 11 over
+    // swing margin, and priced margin for 1,024 held tokens is 8 -> 12 <= 14)
+    // AND a large waiting queue that actually spills the holder -> margin_held
+    // must be false.
+    let mut queued = aged;
+    queued[0].0.load_sampled_at_micros = 9_900_000;
+    queued[0].0.load = Some(LoadRow {
+        running: 12,
+        queued: 2,
+        waiting_uncached_tokens: 32_768,
+        ..LoadRow::default()
+    });
+    let (cands, aff) = (rows(&queued), column(&queued));
+    let req = RequestFacts {
+        affinity: &aff,
+        ..req
+    };
+    wrapped.score(&req, &cands, &[0, 1], &mut out);
+    assert_eq!(out, [0.0, 0.5], "queue gate spilled the holder");
+    assert!(
+        !wrapped.said(&req, &cands, 0).margin_held,
+        "spilled holder must not report margin_held"
+    );
+
+    // Case 3: clearing the waiting queue keeps the holder via the priced count
+    // margin -> margin_held must be true.
+    queued[0].0.load = Some(LoadRow {
+        running: 12,
+        ..LoadRow::default()
+    });
+    let (cands, aff) = (rows(&queued), column(&queued));
+    let req = RequestFacts {
+        affinity: &aff,
+        ..req
+    };
+    wrapped.score(&req, &cands, &[0, 1], &mut out);
+    assert_eq!(out, [1.0, 0.5]);
+    assert!(
+        wrapped.said(&req, &cands, 0).margin_held,
+        "holder kept by priced margin must report margin_held"
     );
 }
