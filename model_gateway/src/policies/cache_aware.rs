@@ -869,17 +869,17 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
-    /// Look up specific [`RepairEntry`] items by their `node_hash` in O(1) per
-    /// hash without walking the entire tree. Implementations without a hash
-    /// index (or tests with canned full streams) inherit the empty default,
-    /// signaling the adapter to fall back to [`Self::open_repair_stream`].
-    fn lookup_repair_entries(
+    /// Look up one [`RepairEntry`] by its `node_hash` in O(1) without walking
+    /// the tree. Implementations without a hash index (or tests with canned
+    /// full streams) inherit the `None` default, signaling the adapter to fall
+    /// back to [`Self::open_repair_stream`].
+    fn lookup_repair_entry(
         &self,
         _model_id: &str,
         _tree_kind: TreeKind,
-        _hashes: &[u64],
-    ) -> Vec<RepairEntry> {
-        Vec::new()
+        _node_hash: u64,
+    ) -> Option<RepairEntry> {
+        None
     }
 
     /// Open a stream of `RepairEntry` for one `(model_id,
@@ -929,37 +929,24 @@ impl TreeHandle for CacheAwarePolicy {
         }
     }
 
-    fn lookup_repair_entries(
+    fn lookup_repair_entry(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-        hashes: &[u64],
-    ) -> Vec<RepairEntry> {
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
         let model_id = normalize_model_key(model_id);
-        let mut entries = Vec::new();
         match tree_kind {
             TreeKind::String => {
-                let Some(tree) = self.trees.string_tree(model_id) else {
-                    return entries;
-                };
-                for &hash in hashes {
-                    if let Some((path, tenants)) = tree.entry_by_hash(hash) {
-                        entries.push(RepairEntry::String { path, tenants });
-                    }
-                }
+                let (path, tenants) = self.trees.string_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::String { path, tenants })
             }
             TreeKind::Token => {
-                let Some(tree) = self.trees.token_tree(model_id) else {
-                    return entries;
-                };
-                for &hash in hashes {
-                    if let Some((tokens, tenants)) = tree.entry_by_hash(hash) {
-                        entries.push(RepairEntry::Token { tokens, tenants });
-                    }
-                }
+                let (tokens, tenants) =
+                    self.trees.token_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::Token { tokens, tenants })
             }
         }
-        entries
     }
 
     fn open_repair_stream(

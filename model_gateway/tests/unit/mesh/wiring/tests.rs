@@ -375,7 +375,7 @@ async fn bridge_dispatches_through_default_policy() {
 }
 
 #[tokio::test]
-async fn bridge_lookup_repair_entries_resolves_hashed_path() {
+async fn bridge_lookup_repair_entry_resolves_hashed_path() {
     use kv_index::hash_token_path;
 
     use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};
@@ -401,11 +401,15 @@ async fn bridge_lookup_repair_entries_resolves_hashed_path() {
     assert_eq!(cache_aware.apply_repair_page(&seed), 1);
 
     let handle = PolicyRegistryTreeHandle::new(policy_registry);
-    let entries = handle.lookup_repair_entries("glm-5", TreeKind::Token, &[path_hash, 12345]);
-    assert_eq!(entries.len(), 1);
+    let entry = handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, path_hash)
+        .expect("hashed path resolves through bridge");
     assert!(matches!(
-        &entries[0],
+        entry,
         RepairEntry::Token { tokens: found, tenants }
-            if found == &tokens && tenants.len() == 1 && tenants[0].0.as_ref() == "http://p0:8000"
+            if found == tokens && tenants.len() == 1 && tenants[0].0.as_ref() == "http://p0:8000"
     ));
+    assert!(handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, 12345)
+        .is_none());
 }

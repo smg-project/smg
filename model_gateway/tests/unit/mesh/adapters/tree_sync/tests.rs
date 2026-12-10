@@ -57,11 +57,11 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 #[derive(Debug, Default)]
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
-    applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
+    applied: Mutex<Vec<(String, TreeKind, u64, String)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     /// Pages received via `apply_repair_page` (d-2c). Tests
     /// use this to assert what the receiver actually applied.
-    applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
+    applied_pages: Mutex<Vec<TreeRepairPage>>,
 }
 
 impl MockTreeHandle {
@@ -139,13 +139,13 @@ fn empty_handle() -> Arc<MockTreeHandle> {
 /// Test-only [`PeerList`] returning a fixed list of peers.
 #[derive(Debug, Default)]
 struct MockPeerList {
-    peers: parking_lot::Mutex<Vec<String>>,
+    peers: Mutex<Vec<String>>,
 }
 
 impl MockPeerList {
     fn with(peers: &[&str]) -> Arc<Self> {
         Arc::new(Self {
-            peers: parking_lot::Mutex::new(peers.iter().map(|s| (*s).into()).collect()),
+            peers: Mutex::new(peers.iter().map(|s| (*s).into()).collect()),
         })
     }
 }
@@ -303,8 +303,7 @@ async fn start_registers_drain_with_mesh_round_collector() {
     adapter.on_local_insert("model-2", delta(20, "http://w2"));
 
     let round = mesh.collect_round_batch();
-    let keys: std::collections::HashSet<String> =
-        round.drain_entries.iter().map(|(k, _)| k.clone()).collect();
+    let keys: HashSet<String> = round.drain_entries.iter().map(|(k, _)| k.clone()).collect();
     assert!(keys.contains("td:model-1"));
     assert!(keys.contains("td:model-2"));
 }
@@ -581,7 +580,11 @@ async fn unknown_hash_publishes_repair_request_to_alive_peer() {
     assert_eq!(request.model_id, "model-1");
     assert_eq!(request.tree_kind, TreeKind::String);
     assert_eq!(request.reason, RepairReason::UnknownHash(99));
-    assert!(request.cursor.is_none());
+    assert_eq!(
+        decode_cursor(request.cursor.as_deref()),
+        0,
+        "initial repair starts at offset 0 for legacy and v2 responders alike"
+    );
 
     // Outstanding-session bookkeeping records the in-flight key.
     assert!(adapter
@@ -1696,7 +1699,7 @@ struct WalkGate {
     started: AtomicUsize,
     waiting: AtomicUsize,
     ended: AtomicUsize,
-    let_go: parking_lot::Mutex<usize>,
+    let_go: Mutex<usize>,
     wake: parking_lot::Condvar,
 }
 
@@ -1975,20 +1978,15 @@ impl TreeHandle for TargetedLookupTree {
         false
     }
 
-    fn lookup_repair_entries(
+    fn lookup_repair_entry(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-        hashes: &[u64],
-    ) -> Vec<RepairEntry> {
-        hashes
-            .iter()
-            .filter_map(|&h| {
-                self.by_hash
-                    .get(&(model_id.to_string(), tree_kind, h))
-                    .map(|e| e.value().clone())
-            })
-            .collect()
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        self.by_hash
+            .get(&(model_id.to_string(), tree_kind, node_hash))
+            .map(|e| e.value().clone())
     }
 
     fn open_repair_stream(
@@ -2025,8 +2023,11 @@ async fn responder_serves_targeted_hash_lookup_without_walking_full_tree() {
         target_peer_id: "router-0".into(),
         model_id: "glm-5".into(),
         tree_kind: TreeKind::Token,
-        cursor: None,
-        reason: RepairReason::UnknownHashes(vec![77, 88]),
+        cursor: Some(encode_v2_cursor(
+            0,
+            &RepairStreamMode::Targeted(vec![77, 88]),
+        )),
+        reason: RepairReason::UnknownHash(77),
     };
     adapter.respond_to_repair_request(request, || true);
 
@@ -2041,6 +2042,243 @@ async fn responder_serves_targeted_hash_lookup_without_walking_full_tree() {
     assert!(page.is_last);
     assert!(page.next_cursor.is_none());
     assert_eq!(page.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn fresh_requester_runs_cold_start_full_sync_before_targeted_lookups() {
+    let mesh = MeshKV::new("router-1".into());
+    let adapter = adapter_over(&mesh, empty_handle(), MockPeerList::with(&["router-0"]));
+
+    // First unknown delta on an unseeded tree must request a full sync.
+    let first = vec![delta(11, "http://p0")];
+    adapter.handle_incoming_batch_from(
+        Some("router-0"),
+        "glm-5",
+        &[Bytes::from(bincode::serialize(&first).unwrap())],
+    );
+    let reqs = drain_repair_publishes(&mesh);
+    assert_eq!(reqs.len(), 1);
+    let cold_req: TreeRepairRequest = bincode::deserialize(&reqs[0].2).unwrap();
+    assert!(matches!(
+        parse_cursor(cold_req.cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 0,
+            mode: RepairStreamMode::Full
+        }
+    ));
+
+    // Complete the cold-start full sync.
+    let ack = make_page(
+        cold_req.session_id,
+        "glm-5",
+        TreeKind::String,
+        0,
+        vec![string_entry("seed", &[("http://p0", 1)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&ack)]);
+    assert!(adapter.outstanding_repairs.is_empty());
+
+    // Subsequent unknown hashes must use targeted lookup rather than full sync.
+    let next = vec![delta(22, "http://p0"), delta(33, "http://p0")];
+    adapter.handle_incoming_batch_from(
+        Some("router-0"),
+        "glm-5",
+        &[Bytes::from(bincode::serialize(&next).unwrap())],
+    );
+    let reqs2 = drain_repair_publishes(&mesh);
+    assert_eq!(reqs2.len(), 1);
+    let warm_req: TreeRepairRequest = bincode::deserialize(&reqs2[0].2).unwrap();
+    assert!(matches!(
+        parse_cursor(warm_req.cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 0,
+            mode: RepairStreamMode::Targeted(ref hashes)
+        } if hashes == &[22, 33]
+    ));
+}
+
+#[tokio::test]
+async fn rolling_upgrade_cursor_negotiation_handles_legacy_responders_and_requesters() {
+    // New requester -> legacy responder: v2 cursor prefix decodes as legacy u64 offset.
+    let v2 = encode_v2_cursor(42, &RepairStreamMode::Full);
+    assert_eq!(
+        decode_cursor(Some(&v2)),
+        42,
+        "legacy responders reading bincode u64 must see the exact entry offset"
+    );
+
+    // Legacy requester (cursor=None) -> new responder: emits unwindowed legacy pages
+    // whose terminal page always has next_cursor=None.
+    let mesh = MeshKV::new("router-0".into());
+    let td = td_namespace(&mesh);
+    let req_ns = req_namespace(&mesh);
+    let page_ns = mesh.configure_stream_prefix(
+        REPAIR_PAGE_PREFIX,
+        StreamConfig {
+            max_buffer_bytes: 16 * 1024 * 1024,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
+    let canned: Vec<RepairEntry> = (0..4)
+        .map(|i| {
+            string_entry(
+                &format!("legacy-{i}-{}", "y".repeat(half_page)),
+                &[("http://p0", i)],
+            )
+        })
+        .collect();
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.set_repair_stream("model-1", TreeKind::String, canned.clone());
+    let responder = TreeSyncAdapter::new(
+        td,
+        req_ns,
+        page_ns,
+        tree,
+        MockPeerList::with(&["legacy-peer"]),
+        "router-0".into(),
+    );
+
+    let legacy_req = make_request(
+        Uuid::now_v7(),
+        "router-0",
+        "legacy-peer",
+        "model-1",
+        TreeKind::String,
+        None,
+    );
+    responder.respond_to_repair_request(legacy_req, || true);
+
+    let pages: Vec<TreeRepairPage> = drain_page_publishes(&mesh)
+        .into_iter()
+        .map(|(_, _, p)| bincode::deserialize(&p).unwrap())
+        .collect();
+    assert_eq!(
+        pages.len(),
+        4,
+        "legacy requester receives all 4 pages in one pass"
+    );
+    for (idx, page) in pages.iter().enumerate() {
+        let is_last = idx == pages.len() - 1;
+        assert_eq!(page.is_last, is_last);
+        assert_eq!(page.next_cursor.is_none(), is_last);
+    }
+}
+
+#[tokio::test]
+async fn windowed_paging_accounts_for_oversized_deferred_entry_size() {
+    // Two 3 MiB entries (each valid as a sole-entry oversized page > 2 MiB
+    // soft cap, < 9.9 MiB wire ceiling) under a 4 MiB window budget must be
+    // split into two 1-page windows rather than emitted together as a 6 MiB window.
+    let oversized_len = TREE_REPAIR_PAGE_BYTE_CAP + 1024 * 1024; // ~3 MiB
+    let entries = vec![
+        string_entry(&"a".repeat(oversized_len), &[("w1", 1)]),
+        string_entry(&"b".repeat(oversized_len), &[("w1", 2)]),
+    ];
+    let pager = PagingIter::new(
+        Box::new(entries.into_iter()),
+        Uuid::now_v7(),
+        "m".into(),
+        TreeKind::String,
+        TREE_REPAIR_PAGE_BYTE_CAP,
+        0,
+        &|| true,
+    )
+    .with_window(8, 4 * 1024 * 1024, RepairStreamMode::Full);
+
+    let pages: Vec<TreeRepairPage> = pager.collect();
+    assert_eq!(
+        pages.len(),
+        1,
+        "second 3 MiB oversized entry must defer to the next window instead of exceeding 4 MiB"
+    );
+    assert!(pages[0].is_last);
+    assert!(pages[0].next_cursor.is_some());
+}
+
+#[tokio::test]
+async fn responder_resumes_parked_iterator_across_windows_without_reopening_tree() {
+    let responder_mesh = MeshKV::new("router-0".into());
+    let responder_td = td_namespace(&responder_mesh);
+    let responder_req = req_namespace(&responder_mesh);
+    let responder_pages = responder_mesh.configure_stream_prefix(
+        REPAIR_PAGE_PREFIX,
+        StreamConfig {
+            max_buffer_bytes: 4 * 1024 * 1024,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    #[derive(Debug)]
+    struct CountingOpenTree {
+        opens: Arc<AtomicUsize>,
+        entries: Vec<RepairEntry>,
+    }
+    impl TreeHandle for CountingOpenTree {
+        fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+            false
+        }
+        fn open_repair_stream(
+            &self,
+            _: &str,
+            _: TreeKind,
+        ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(self.entries.clone().into_iter()))
+        }
+        fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+            0
+        }
+    }
+    let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
+    let canned: Vec<RepairEntry> = (0..4)
+        .map(|i| string_entry(&format!("p{i}-{}", "z".repeat(half_page)), &[("w1", i)]))
+        .collect();
+    let responder = TreeSyncAdapter::new(
+        responder_td,
+        responder_req,
+        responder_pages,
+        Arc::new(CountingOpenTree {
+            opens: Arc::clone(&open_calls),
+            entries: canned.clone(),
+        }),
+        MockPeerList::with(&["router-1"]),
+        "router-0".into(),
+    );
+
+    let mut cursor = Some(encode_v2_cursor(0, &RepairStreamMode::Full));
+    let mut received = Vec::new();
+    while let Some(cur) = cursor.take() {
+        let req = TreeRepairRequest {
+            session_id: Uuid::now_v7(),
+            requester_peer_id: "router-1".into(),
+            target_peer_id: "router-0".into(),
+            model_id: "m".into(),
+            tree_kind: TreeKind::String,
+            cursor: Some(cur),
+            reason: RepairReason::UnknownHash(0),
+        };
+        responder.respond_to_repair_request(req, || true);
+        let pages: Vec<TreeRepairPage> = drain_page_publishes(&responder_mesh)
+            .into_iter()
+            .map(|(_, _, p)| bincode::deserialize(&p).unwrap())
+            .collect();
+        for page in pages {
+            received.extend(page.entries);
+            if page.is_last {
+                cursor = page.next_cursor;
+            }
+        }
+    }
+
+    assert_eq!(received, canned);
+    assert_eq!(
+        open_calls.load(Ordering::SeqCst),
+        1,
+        "parked iterator must be resumed across windows without reopening the tree"
+    );
 }
 
 #[tokio::test]
@@ -2138,7 +2376,7 @@ async fn unknown_hashes_arriving_mid_repair_flush_to_origin_peer_after_completio
         MockPeerList::with(&["router-0", "router-2"]),
     );
 
-    // Start an initial repair targeted at router-0.
+    // Start an initial cold-start repair targeted at router-0.
     let first = vec![delta(10, "http://p0")];
     adapter.handle_incoming_batch_from(
         Some("router-0"),
@@ -2162,7 +2400,7 @@ async fn unknown_hashes_arriving_mid_repair_flush_to_origin_peer_after_completio
         "mid-repair hashes are queued until the active session finishes"
     );
 
-    // Complete the initial session; queued hashes must flush to router-2.
+    // Complete the initial full sync; queued hashes must flush to router-2 as a targeted batch.
     let done = make_page(
         initial_req.session_id,
         "model-1",
@@ -2178,14 +2416,17 @@ async fn unknown_hashes_arriving_mid_repair_flush_to_origin_peer_after_completio
     assert_eq!(followup.len(), 1);
     assert_eq!(followup[0].0, "router-2");
     let followup_req: TreeRepairRequest = bincode::deserialize(&followup[0].2).unwrap();
-    assert_eq!(
-        followup_req.reason,
-        RepairReason::UnknownHashes(vec![20, 21])
-    );
+    assert!(matches!(
+        parse_cursor(followup_req.cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 0,
+            mode: RepairStreamMode::Targeted(ref hashes)
+        } if hashes == &[20, 21]
+    ));
 }
 
 #[tokio::test]
-async fn retry_inside_continuation_window_preserves_base_cursor() {
+async fn retry_exhaustion_dispatches_next_queued_producer_instead_of_dropping_it() {
     let mesh = MeshKV::new("router-1".into());
     let adapter = adapter_over(
         &mesh,
@@ -2193,25 +2434,112 @@ async fn retry_inside_continuation_window_preserves_base_cursor() {
         MockPeerList::with(&["router-0", "router-2"]),
     );
 
-    let cursor_10 = bincode::serialize(&10u64).unwrap();
+    let mut progress = RepairProgress::new(
+        Uuid::now_v7(),
+        "router-0".into(),
+        Instant::now() - Duration::from_secs(60),
+    );
+    progress.retry_count = 3; // at max retries
+    progress.pending.push(&[55, 66], false, Some("router-2"));
+    adapter
+        .outstanding_repairs
+        .insert(("model-1".into(), TreeKind::String), progress);
+    adapter
+        .seeded_trees
+        .insert(("model-1".into(), TreeKind::String));
+
+    adapter.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
+
+    let publishes = drain_repair_publishes(&mesh);
+    assert_eq!(
+        publishes.len(),
+        1,
+        "queued healthy producer must be dispatched when the active session exhausts retries"
+    );
+    assert_eq!(publishes[0].0, "router-2");
+    let req: TreeRepairRequest = bincode::deserialize(&publishes[0].2).unwrap();
+    assert!(matches!(
+        parse_cursor(req.cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 0,
+            mode: RepairStreamMode::Targeted(ref hashes)
+        } if hashes == &[55, 66]
+    ));
+    let active = adapter
+        .outstanding_repairs
+        .get(&("model-1".into(), TreeKind::String))
+        .expect("follow-up session active");
+    assert_eq!(
+        active.retry_count, 0,
+        "follow-up session gets a fresh retry budget"
+    );
+}
+
+#[tokio::test]
+async fn pending_queue_overflow_preserves_each_contributing_producer() {
+    let mut pending = PendingRepair::default();
+    let batch_a: Vec<u64> = (1..=200).collect();
+    let batch_b: Vec<u64> = (201..=300).collect();
+    pending.push(&batch_a, false, Some("router-0"));
+    pending.push(&batch_b, false, Some("router-2"));
+
+    let mut drained = Vec::new();
+    while let Some(item) = pending.pop_next() {
+        drained.push(item);
+    }
+    assert_eq!(
+        drained.len(),
+        2,
+        "both contributing producers must be retained"
+    );
+    assert!(drained.contains(&(Some("router-0".into()), PendingPeerWork::FullSync)));
+    assert!(drained.contains(&(Some("router-2".into()), PendingPeerWork::FullSync)));
+}
+
+#[tokio::test]
+async fn retry_inside_continuation_window_preserves_base_cursor_and_resets_on_peer_switch() {
+    let mesh = MeshKV::new("router-1".into());
+    let adapter = adapter_over(
+        &mesh,
+        empty_handle(),
+        MockPeerList::with(&["router-0", "router-2"]),
+    );
+
+    let cursor_10 = encode_v2_cursor(10, &RepairStreamMode::Full);
     let progress = RepairProgress::with_request(
         Uuid::now_v7(),
         "router-0".into(),
         Instant::now() - Duration::from_secs(10),
         Some(cursor_10.clone()),
-        RepairReason::FullSync,
+        0,
+        true,
+        PendingRepair::default(),
     );
     adapter
         .outstanding_repairs
         .insert(("model-1".into(), TreeKind::String), progress);
 
-    // Even with zero pages applied in this window (page 0 lost), retry must
-    // resume from base_cursor=10 instead of rewinding to 0.
+    // First timeout with progress on router-0 retries router-0 at cursor 10.
     adapter.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
-
     let publishes = drain_repair_publishes(&mesh);
     assert_eq!(publishes.len(), 1);
-    let request: TreeRepairRequest = bincode::deserialize(&publishes[0].2).unwrap();
-    assert_eq!(request.cursor, Some(cursor_10));
-    assert_eq!(request.reason, RepairReason::FullSync);
+    assert_eq!(publishes[0].0, "router-0");
+    let first_retry: TreeRepairRequest = bincode::deserialize(&publishes[0].2).unwrap();
+    assert_eq!(first_retry.cursor, Some(cursor_10));
+
+    // Second timeout switches to replacement peer router-2 and restarts at offset 0.
+    adapter.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(5),
+        3,
+    );
+    let publishes2 = drain_repair_publishes(&mesh);
+    assert_eq!(publishes2.len(), 1);
+    assert_eq!(publishes2[0].0, "router-2");
+    let second_retry: TreeRepairRequest = bincode::deserialize(&publishes2[0].2).unwrap();
+    assert_eq!(
+        decode_cursor(second_retry.cursor.as_deref()),
+        0,
+        "switching to a different peer must restart at offset 0"
+    );
 }

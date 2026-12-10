@@ -38,10 +38,10 @@ const TD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// reason enum) so this stays modest.
 const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Buffer budget for the targeted repair-page namespace. Each windowed repair
-/// response caps itself to at most half this budget (clamped to 16 MiB), so
-/// 64 MiB holds up to four concurrent full-tree repair windows without FIFO
-/// eviction before the next gossip round drains the buffer.
+/// Buffer budget for the targeted repair-page namespace. Each per-session
+/// windowed repair response caps itself to at most half this budget (clamped to
+/// 16 MiB), so 64 MiB holds up to four concurrent 16 MiB per-session windows
+/// before the next gossip round drains the buffer.
 const REPAIR_PAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Owns the started mesh sync adapters. Mesh on means every adapter here is
@@ -249,17 +249,20 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         applied
     }
 
-    fn lookup_repair_entries(
+    fn lookup_repair_entry(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-        hashes: &[u64],
-    ) -> Vec<RepairEntry> {
-        let mut entries = Vec::new();
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        let mut found = None;
         self.for_each_cache_aware(model_id, |policy| {
-            entries.extend(policy.lookup_repair_entries(model_id, tree_kind, hashes));
+            if found.is_some() {
+                return;
+            }
+            found = policy.lookup_repair_entry(model_id, tree_kind, node_hash);
         });
-        entries
+        found
     }
 
     fn open_repair_stream(
