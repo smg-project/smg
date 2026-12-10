@@ -69,6 +69,8 @@ struct Seen {
     profile: Mutex<Option<common::StartProfileRequest>>,
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
+    /// Plain TokenSpeed generation requests as received over gRPC.
+    tokenspeed_generated: Mutex<Vec<tokenspeed_proto::GenerateRequest>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +173,56 @@ async fn engines(health: &'static str) -> (String, Arc<Seen>) {
     )]
     tokio::spawn(router.serve_with_incoming(TcpListenerStream::new(listener)));
     (format!("http://{addr}"), seen)
+}
+
+/// Without a rank-expanded worker or a sticky placement override, the plain
+/// request's pin reaches the scheduler intact, on both gRPC sending paths.
+#[tokio::test]
+async fn plain_tokenspeed_generate_keeps_the_clients_dp_rank_on_the_wire() {
+    use futures::StreamExt;
+    use openai_protocol::generate::GenerateRequest;
+    use serde_json::json;
+    use smg_grpc_client::TokenSpeedSchedulerClient;
+
+    let (url, seen) = engines(READY).await;
+    let client = TokenSpeedSchedulerClient::connect(&url)
+        .await
+        .expect("connect the TokenSpeed scheduler");
+    for framed in [false, true] {
+        for stream in [false, true] {
+            for rank in [None, Some(0), Some(7)] {
+                let body: GenerateRequest = serde_json::from_value(json!({
+                    "model": MODEL, "input_ids": [1, 2, 3], "stream": stream,
+                    "data_parallel_rank": rank
+                }))
+                .expect("plain request");
+                let request = TokenSpeedSchedulerClient::build_plain_generate_request(
+                    format!("plain-{framed}-{stream}-{rank:?}"),
+                    &body,
+                    None,
+                    vec![1, 2, 3],
+                )
+                .expect("build TokenSpeed request");
+                let mut response = if framed {
+                    client.generate_framed(request).await
+                } else {
+                    client.generate(request).await
+                }
+                .expect("scheduler took the request");
+                assert!(response.next().await.is_none(), "a clean scripted end");
+                let received = lock(&seen.tokenspeed_generated)
+                    .last()
+                    .cloned()
+                    .expect("scheduler recorded the request");
+                assert_eq!(received.stream, stream);
+                assert_eq!(
+                    received.data_parallel_rank, rank,
+                    "framed={framed}, stream={stream}"
+                );
+            }
+        }
+    }
+    assert_eq!(lock(&seen.tokenspeed_generated).len(), 12);
 }
 
 /// The port of `runtime`'s family at `url`.
@@ -740,9 +792,12 @@ impl tokenspeed_proto::token_speed_scheduler_server::TokenSpeedScheduler for Eng
 
     async fn generate(
         &self,
-        _request: Request<tokenspeed_proto::GenerateRequest>,
+        request: Request<tokenspeed_proto::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        Err(Status::unimplemented("not scripted"))
+        self.note("tokenspeed Generate");
+        lock(&self.seen.tokenspeed_generated).push(request.into_inner());
+        let (_tx, rx) = mpsc::channel(1);
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn health_check(

@@ -1623,6 +1623,63 @@ async fn spawn_recording_engine(
     serve_on_loopback(router).await.0.port()
 }
 
+/// A grouped scheduler with no selected rank receives the plain client's
+/// pin; a rank-expanded worker retains its existing dispatch authority.
+#[tokio::test]
+async fn plain_generate_forwards_dp_rank_unless_the_selected_worker_has_one() {
+    for selected_rank in [None, Some(2)] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        register_tokenizer_for(&ctx, "plain-rank-model", CHAT_TEMPLATE, ("Hello", 11)).await;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let port = spawn_recording_engine(Arc::clone(&seen), None).await;
+        let builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("plain-rank-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            });
+        let builder = match selected_rank {
+            Some(rank) => builder.dp_config(rank, 8),
+            None => builder.zmq_engine_group(8),
+        };
+        ctx.worker_registry
+            .register(Arc::new(builder.build()))
+            .expect("register scheduler");
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for stream in [false, true] {
+            for rank in [None, Some(0), Some(7)] {
+                let request = serde_json::from_value(json!({
+                    "model": "plain-rank-model", "input_ids": [1, 2, 3],
+                    "stream": stream, "data_parallel_rank": rank
+                }))
+                .expect("plain generate body");
+                let response = router
+                    .route_generate(None, &tenant, request, "plain-rank-model")
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("consume the response");
+                let received = seen
+                    .lock()
+                    .expect("recorded request")
+                    .take()
+                    .expect("the scheduler received a request");
+                assert_eq!(received.stream, stream);
+                assert_eq!(
+                    received.data_parallel_rank,
+                    selected_rank.map(|rank| rank as i32).or(rank),
+                    "selected={selected_rank:?}, body={rank:?}, stream={stream}"
+                );
+            }
+        }
+    }
+}
+
 /// A multimodal item with an inline tensor of `len` bytes.
 fn inline_tensor_item(fill: u8, len: usize) -> ts::MultimodalItem {
     ts::MultimodalItem {
