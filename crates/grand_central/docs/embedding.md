@@ -263,7 +263,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   Load limits over a list of workers first named between the two read the snapshot before until the next publication.
   A spec that stands has this window at every publication.
 
-- An engine whose task was never spawned keeps no snapshot, and reads no report.
+- An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 
 **Reading the spec in force.**
 
