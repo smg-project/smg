@@ -30,5 +30,14 @@
     "versions": {
       "tiktoken-rs": "0.12.1"
     }
+  },
+  "gigatoken": {
+    "adapter": "harness/gigatoken-tok",
+    "repository": "https://github.com/marcelroed/gigatoken",
+    "commit": "cd5ee648c6202f9e51ac75a2bf9d86cb68d9ba67",
+    "crate": ".",
+    "versions": {
+      "gigatoken": "0.11.0"
+    }
   }
 }

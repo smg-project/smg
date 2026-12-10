@@ -1,0 +1,17 @@
+deepseek-v4.1-flash: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+deepseek-v3.2: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+llama-3.2-1b: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+llama-4-scout: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+gpt-oss-20b: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tiktoken-rs 3482 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+qwen3.6-27b: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3487 of 3489; v1 3487 of 3489
+glm-5.3-flash: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+minimax-m3: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3487 of 3489
+mimo-v2.6-flash-rl: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3487 of 3489
+mistral-tekken: 3489 strings, smg failed on 0; fastokens 3483 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+gemma-3-1b-it: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+gemma-4-e2b-it: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+llama-2-bytefallback: 3489 strings, smg failed on 0; fastokens 3104 of 3489; tokenizers 3104 of 3489; v1 3489 of 3489
+kimi-k3: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tiktoken-rs 3484 of 3489; tokenizers did not load; v1 3489 of 3489; exit status not 0: tokenizers 1
+bert-base-uncased: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+t5-small: 3489 strings, smg failed on 0; fastokens 3489 of 3489; tokenizers 3489 of 3489; v1 3489 of 3489
+TOTAL SAME: fastokens 55433 of 55824; tokenizers 51948 of 52335; v1 55818 of 55824; tiktoken-rs 6966 of 6978

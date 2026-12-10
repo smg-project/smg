@@ -41,13 +41,24 @@ COLUMNS = {
     "tokenizers": ("hf-tok", []),
     "tiktoken-rs": ("tt-tok", []),
 }
+# Columns that `prepare` builds only when --columns names them.
+OPTIONAL = {"gigatoken": ("gigatoken-tok", [])}
+# gigatoken enables `portable_simd` and sets `rustflags` in a profile: on the pinned release
+# toolchain its build needs these two variables (harness/gigatoken-tok/Cargo.toml).
+BUILD_ENVIRONMENT = {
+    "gigatoken-tok": {"RUSTC_BOOTSTRAP": "1", "CARGO_UNSTABLE_PROFILE_RUSTFLAGS": "true"}
+}
 # The tiktoken adapter reads a `tiktoken.model` ranks file or the crate's own o200k_harmony ranks,
 # so it runs on the two families that have one of them.
 ONLY = {"tiktoken-rs": ("kimi-k3", "gpt-oss-20b")}
 # Columns that take SLOW_REPS instead of REPS at the two largest classes.
 SLOW = ("tokenizers",)
 # The path dependency each adapter's manifest carries, replaced when a copy is built.
-CRATE_PATHS = {"smg-tok": "../../../..", "fastokens-tok": "../reference/rust/src/tokenizer"}
+CRATE_PATHS = {
+    "smg-tok": "../../../..",
+    "fastokens-tok": "../reference/rust/src/tokenizer",
+    "gigatoken-tok": "../reference-gigatoken",
+}
 CELL_TIMEOUT = 3600
 
 
@@ -102,10 +113,10 @@ def check_corpus(corpus, output, any_corpus):
             path.unlink()
 
 
-def reference_crate(source, output):
-    """A checkout of the fastokens stack at the pinned commit; the path of its tokenizer crate."""
-    reference = REFERENCES["fastokens"]
-    tree = source or output / "src" / "fastokens-stack"
+def reference_crate(source, output, name="fastokens"):
+    """A checkout of a reference at its pinned commit; the path of its tokenizer crate."""
+    reference = REFERENCES[name]
+    tree = source or output / "src" / f"{name}-stack"
     if not tree.exists():
         subprocess.run(["git", "clone", "--no-checkout", reference["repository"], tree], check=True)
         subprocess.run(["git", "-C", tree, "checkout", "--detach", reference["commit"]], check=True)
@@ -147,7 +158,9 @@ def build(column, adapter, features, crate, output, locked):
         command += ["--features", feature]
     # `CARGO_TARGET_DIR` can point at an existing cache; the default is a target under the output.
     target = Path(os.environ.get("CARGO_TARGET_DIR", output / "target")).resolve()
-    environment = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    environment = dict(
+        os.environ, CARGO_TARGET_DIR=str(target), **BUILD_ENVIRONMENT.get(adapter, {})
+    )
     with (output / f"build-{column}.log").open("w") as log:
         # The repository root as the working directory: its toolchain file selects the compiler
         # for every column, so a column of an earlier release differs by the crate alone.
@@ -169,12 +182,14 @@ def prepare(args):
     check_corpus(args.corpus, args.output, args.any_corpus)
     wanted = args.columns or list(COLUMNS)
     for column in wanted:
-        adapter, features = COLUMNS[column]
+        adapter, features = {**COLUMNS, **OPTIONAL}[column]
         crate = None
         if adapter == "smg-tok":
             crate = REPO / "crates" / "tokenizer"
         elif adapter == "fastokens-tok":
             crate = reference_crate(args.fastokens_src, args.output)
+        elif adapter == "gigatoken-tok":
+            crate = reference_crate(args.gigatoken_src, args.output, "gigatoken")
         print(f"built {build(column, adapter, features, crate, args.output, True)}")
     for spec in args.previous:
         column, _, tree = spec.partition("=")
@@ -617,6 +632,9 @@ def main():
     parser.add_argument(
         "--fastokens-src", type=Path, help="prepare: an existing checkout at the pinned commit"
     )
+    parser.add_argument(
+        "--gigatoken-src", type=Path, help="prepare: an existing checkout at the pinned commit"
+    )
     parser.add_argument("--skip-fetch", action="store_true", help="prepare: --models is complete")
     parser.add_argument(
         "--any-corpus", action="store_true", help="prepare: accept texts corpus.json does not list"
@@ -645,7 +663,7 @@ def main():
         parser.error(f"{args.action} needs --corpus")
     if args.edge:
         args.cells = ["encode"]
-    for name in ("corpus", "models", "output", "csv", "fastokens_src"):
+    for name in ("corpus", "models", "output", "csv", "fastokens_src", "gigatoken_src"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve())
     args.output.mkdir(parents=True, exist_ok=True)

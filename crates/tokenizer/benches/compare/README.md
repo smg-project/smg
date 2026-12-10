@@ -101,6 +101,48 @@ lists them. Every binary routes its allocations through a counting allocator (on
 call), which is where the allocator counts come from; an implementation that allocates more pays that
 add more often.
 
+## More columns, more cells, another corpus
+
+Four scripts beside the runner cover what the published tables leave out. None of them changes what
+`run.py` and `tables.py` write for the crate README.
+
+- **`gigatoken` column** (`harness/gigatoken-tok`): gigatoken 0.11.0 as a Rust library, at the commit in
+  `references.json`. `run.py prepare --columns gigatoken` builds it (it is not built by default: the crate
+  needs nightly features, which the runner switches on for the pinned release toolchain). It encodes one
+  document on the calling thread through the library's Hugging Face compatible call. The library has no
+  incremental decoder, no WordPiece or Unigram model and no post-processor, so its `dec` and `stream`
+  cells end at a non-zero status and BERT base and T5 small do not load. Its pretoken cache lives
+  across calls, so its cold cells are warmer than the name says.
+- **`corpus.py`**: assembles a corpus by the recipe above from the XL-Sum parquet files, a git
+  checkout (the code pool), a tree of C sources and the fetched tokenizer files, seeded, with a
+  `manifest.json` of every file's SHA-256. It is not the corpus of `corpus.json`: run on it with
+  `prepare --any-corpus`, and compare its figures with the published tables only as a second experiment.
+- **`ext.py threads`**: the `threads` cell. N threads of one unpinned process encode the texts of a size
+  class on one shared tokenizer; the line holds the aggregate tokens per second and the latency
+  percentiles of one encode. A class holds 33 texts, so with several threads every text is met more
+  than once in a process, and an implementation with a cache shared between threads meets it warm.
+- **`ext.py chat`**: `smg chat` (a cell of the `smg` adapter: the checkpoint's chat template applied to the
+  conversations of `chat_cases.py`, timed as the render alone and as the render with the encode of its
+  prompt) beside `chat_ref.py`, the same conversations through Transformers' `apply_chat_template`.
+  The other crates have no chat template call, so the reference is the Python path, interpreter
+  included. Each record says whether the two prompts and their ids are equal.
+- **`report.py`** reads a run's raw lines with whatever columns it holds and writes `RESULTS.md` and
+  `summary.json`; **`charts.py`** draws the figures from that summary.
+
+```sh
+python crates/tokenizer/benches/compare/corpus.py --news <parquet dir> --repo . --c-source <C tree> \
+    --models <models> --out <corpus>
+python crates/tokenizer/benches/compare/chat_cases.py --corpus <corpus> --out <corpus>/chat.jsonl
+python crates/tokenizer/benches/compare/run.py prepare --corpus <corpus> --any-corpus \
+    --columns smg,v1,fastokens,tokenizers,tiktoken-rs,gigatoken
+python crates/tokenizer/benches/compare/ext.py threads --corpus <corpus> --threads 1,2,4
+python crates/tokenizer/benches/compare/ext.py chat --corpus <corpus>
+python crates/tokenizer/benches/compare/report.py --output <output> --to <directory>
+python crates/tokenizer/benches/compare/charts.py --summary <directory>/summary.json --to <directory>/charts
+```
+
+`runs/` holds such runs, each with its own `README.md` saying what it ran on.
+
 ## Corpus
 
 The texts are test data and are not stored in this repository. `corpus.json` records what the published

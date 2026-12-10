@@ -8,8 +8,10 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 use cells::{Streamer, Tok};
 use llm_tokenizer::{
-    create_tokenizer, encode_path_loads, eos, traits::Tokenizer as TokenizerTrait, Decoder as _,
-    HuggingFaceTokenizer, Sequence,
+    chat_template::ChatTemplateParams,
+    create_tokenizer, encode_path_loads, eos,
+    traits::{PromptEncoding, Tokenizer as TokenizerTrait},
+    Decoder as _, HuggingFaceTokenizer, Sequence,
 };
 use serde_json::{json, Value};
 
@@ -158,6 +160,97 @@ fn factory(dir: &Path, flags: &HashMap<String, String>) -> Result<Box<dyn Tok>, 
     }))
 }
 
+/// `chat <dir> <conversations.jsonl> [--reps N] [--warm N] [--out FILE]`: the chat template of the
+/// checkpoint applied to each conversation (`{"name", "messages", "tools"}` per line), timed as the
+/// render alone and as the render with the encode of its prompt. One JSON line per conversation;
+/// `--out` takes the rendered prompts and their ids, for the comparison with a reference renderer.
+/// No other column has this cell: the other crates have no chat template call.
+fn chat(args: &[String]) {
+    let (pos, flags) = cells::parse_args(args);
+    let reps: usize = flags
+        .get("reps")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let warm: usize = flags.get("warm").and_then(|v| v.parse().ok()).unwrap_or(20);
+    let t0 = std::time::Instant::now();
+    let tok = create_tokenizer(&pos[1]).expect("load");
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let special = tok.get_special_tokens().clone();
+    let text = std::fs::read_to_string(&pos[2]).expect("conversations");
+    let mut written = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let case: Value = serde_json::from_str(line).expect("a conversation");
+        let name = case["name"].as_str().expect("name").to_string();
+        let messages: Vec<Value> = case["messages"].as_array().expect("messages").clone();
+        let tools: Option<Vec<Value>> = case["tools"].as_array().cloned();
+        let params = || ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: tools.as_deref(),
+            special_tokens: Some(&special),
+            ..Default::default()
+        };
+        let first = match tok.apply_chat_template(&messages, params()) {
+            Ok(text) => text,
+            Err(e) => {
+                println!(
+                    "{}",
+                    json!({"cell": "chat", "case": name, "error": format!("{e:#}")})
+                );
+                continue;
+            }
+        };
+        let encode = || -> Vec<u32> {
+            let out = tok
+                .apply_chat_template_with_encoding(&messages, params(), None)
+                .expect("render");
+            match out.encoding {
+                PromptEncoding::FromText => tok
+                    .encode(&out.text, false)
+                    .expect("encode")
+                    .into_token_ids(),
+                PromptEncoding::Deferred(job) => job.run().expect("encode").into_token_ids(),
+            }
+        };
+        let ids = encode();
+        for _ in 0..warm {
+            std::hint::black_box(
+                tok.apply_chat_template(&messages, params())
+                    .expect("render"),
+            );
+            std::hint::black_box(encode());
+        }
+        let mut render = Vec::with_capacity(reps);
+        let mut both = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let t0 = std::time::Instant::now();
+            let text = tok
+                .apply_chat_template(&messages, params())
+                .expect("render");
+            render.push(t0.elapsed().as_nanos() as f64);
+            std::hint::black_box(&text);
+            let t0 = std::time::Instant::now();
+            let ids = encode();
+            both.push(t0.elapsed().as_nanos() as f64);
+            std::hint::black_box(&ids);
+        }
+        println!(
+            "{}",
+            json!({
+                "cell": "chat", "case": name, "messages": messages.len(),
+                "tools": tools.as_ref().map_or(0, Vec::len),
+                "prompt_bytes": first.len(), "prompt_tokens": ids.len(), "reps": reps,
+                "render_ns": cells::stats(&render), "render_encode_ns": cells::stats(&both),
+                "load_ms": load_ms,
+            })
+        );
+        written.push(json!({"name": name, "text": first, "ids": ids}));
+    }
+    if let Some(out) = flags.get("out") {
+        let lines: Vec<String> = written.iter().map(Value::to_string).collect();
+        std::fs::write(out, lines.join("\n") + "\n").expect("write");
+    }
+}
+
 fn main() {
     // SMG_TOK_TRACE=1 with RUST_LOG=info prints the crate's load log (the encode path chosen and the declines).
     if std::env::var_os("SMG_TOK_TRACE").is_some() {
@@ -180,6 +273,10 @@ fn main() {
                 .to_string(false)
                 .expect("serialize")
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("chat") {
+        chat(&args[1..]);
         return;
     }
     cells::run(factory, "smg-tok");

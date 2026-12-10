@@ -1,0 +1,35 @@
+[package]
+name = "gigatoken-tok"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A workspace of its own: every adapter builds one implementation with that implementation's own
+# dependency graph and profile, which the repository's workspace does not carry.
+[workspace]
+
+# gigatoken 0.11.0 (https://github.com/marcelroed/gigatoken, commit
+# cd5ee648c6202f9e51ac75a2bf9d86cb68d9ba67), used as a Rust library (`gigatoken_rs`). The build copies
+# this package with the path below pointed at a checkout of that commit. The crate enables
+# `portable_simd` and its manifest sets `rustflags` in a profile, so it builds on a nightly toolchain, or
+# on the repository's pinned release with `RUSTC_BOOTSTRAP=1` and `CARGO_UNSTABLE_PROFILE_RUSTFLAGS=true`
+# in the environment (the build of the checked-in lock). Its `pyo3` dependency is not optional, so the
+# build runs a Python 3 interpreter (3.10 or later); the binary does not load libpython.
+[dependencies]
+gigatoken = { path = "../reference-gigatoken" }
+# The global pool the library's batch call runs on, built by the adapter with one thread.
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+# The repository's release profile: opt-level 3, fat LTO, one codegen unit. gigatoken's own release
+# profile sets fat LTO alone, which this one contains.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = false
+debug = 0
