@@ -87,8 +87,10 @@ def warmup_inputs(
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
     model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
-    the per-rank running window (``--max-running-requests``, divided by
-    ``attention_dp_width`` when attention DP splits the flag across ranks;
+    the running window (``--max-running-requests``, divided by
+    ``attention_dp_width`` on pinned plans where each rank receives its own
+    decode staircase, and kept whole when ``pins_ranks=False`` because the
+    engine's load balancer spreads one unpinned batch across all ranks;
     unknown when the scheduler sizes it itself), the step budget (the chunk size under chunked prefill,
     else the prefill budget, else the engine's default), the context, and on
     a prefill or decode side the engine's stand-in bootstrap host for the
@@ -131,14 +133,16 @@ def warmup_inputs(
     step = args.chunked_prefill_size or args.max_prefill_tokens or DEFAULT_STEP_TOKENS
     # Under attention DP, SGLang splits --max-running-requests across the
     # attention-DP width so each rank holds max_running_requests // width slots
-    # (ServerArgsSection.attention_dp_width); plain DP runs the full flag per rank.
-    per_rank_window = (
-        max(1, args.max_running_requests // args.attention_dp_width)
-        if args.max_running_requests
-        else 0
-    )
+    # (ServerArgsSection.attention_dp_width). Pinned plans (pins_ranks=True)
+    # run a full decode staircase on every rank, so each rank uses its share;
+    # unpinned plans (pins_ranks=False) collapse to one batch that the engine's
+    # DP load balancer spreads across all ranks, so they keep the full flag.
+    if args.max_running_requests and pins_ranks:
+        window = max(1, args.max_running_requests // args.attention_dp_width)
+    else:
+        window = args.max_running_requests or 0
     return WarmupInputs(
-        max_num_seqs=per_rank_window,
+        max_num_seqs=window,
         max_num_batched_tokens=step,
         max_model_len=args.context_length or int(facts.get("max_context_length") or 0),
         vocab_size=int(facts.get("vocab_size") or 0),

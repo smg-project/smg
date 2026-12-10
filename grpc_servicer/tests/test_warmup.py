@@ -1822,6 +1822,26 @@ def test_sglang_warmup_inputs_divides_running_window_by_attention_dp_width():
     )
     assert unset.max_num_seqs == 0
 
+    # Unpinned plans (pins_ranks=False, Python servicer) collapse to one batch
+    # that the engine's DP load balancer spreads across all ranks, so they keep
+    # the full configured window instead of dividing it twice.
+    unpinned_pinned_args = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=8, enable_dp_attention=True, max_running_requests=128),
+        facts,
+        pins_ranks=False,
+    )
+    assert (unpinned_pinned_args.max_num_seqs, unpinned_pinned_args.data_parallel_size) == (128, 1)
+
+    unpinned_rewritten_args = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=128),
+        facts,
+        pins_ranks=False,
+    )
+    assert (unpinned_rewritten_args.max_num_seqs, unpinned_rewritten_args.data_parallel_size) == (
+        128,
+        1,
+    )
+
 
 def test_the_tokenspeed_inputs_leave_the_engine_its_two_positions_or_its_draft_window():
     facts = {"max_context_length": 8192, "vocab_size": 248320}
