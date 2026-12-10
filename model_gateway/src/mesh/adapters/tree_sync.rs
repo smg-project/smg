@@ -69,6 +69,20 @@ const TREE_REPAIR_MAX_RETRIES: u32 = 3;
 // once `server.rs` wires the adapter, instead of using a const.
 pub const TREE_REPAIR_PAGE_BYTE_CAP: usize = 2 * 1024 * 1024;
 
+/// Maximum pages emitted by a single repair response window. Stays well under
+/// the receiver's 32-slot `tree:page:` subscription channel so a full-tree
+/// sync never drops pages on `try_send`.
+const TREE_REPAIR_WINDOW_MAX_PAGES: u32 = 8;
+
+/// Maximum serialized bytes emitted by a single repair response window.
+/// Combined with `REPAIR_PAGE_BUFFER_BYTES` (64 MiB), up to four concurrent
+/// full-tree repair windows fit in the send buffer without FIFO eviction.
+const TREE_REPAIR_WINDOW_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum unknown hashes batched into one targeted repair request (or queued
+/// while a session is in flight). Exceeding this escalates to [`RepairReason::FullSync`].
+const MAX_TARGETED_REPAIR_HASHES: usize = 256;
+
 /// Reserved budget for the [`TreeRepairPage`] header (everything
 /// other than `entries`). Subtracted from the byte cap so the
 /// assembled page stays under the cap once header bytes are
@@ -128,12 +142,40 @@ pub struct TreeDelta {
     pub epoch: u64,
 }
 
-/// Why a node is asking for repair. Carried on the wire so the
-/// responder can log/diagnose; doesn't change the response shape.
+/// Why a node is asking for repair. Carried on the wire so the responder can
+/// serve targeted hash lookups in O(1) for steady-state deltas and reserve
+/// windowed full-tree walks for cold starts and explicit fallbacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairReason {
-    /// Inbound `TreeDelta` referenced a hash this node didn't know.
+    /// Inbound `TreeDelta` referenced a single hash this node didn't know.
     UnknownHash(u64),
+    /// Inbound `TreeDelta` batch referenced multiple hashes this node didn't know.
+    UnknownHashes(Vec<u64>),
+    /// Full-tree sync (cold-start, overflowed hash batch, or explicit full walk).
+    FullSync,
+}
+
+impl RepairReason {
+    /// Build a repair reason from a deduplicated list of unknown hashes.
+    fn from_unknown_hashes(hashes: Vec<u64>) -> Self {
+        match hashes.len() {
+            0 => Self::FullSync,
+            1 => Self::UnknownHash(hashes[0]),
+            _ if hashes.len() > MAX_TARGETED_REPAIR_HASHES => Self::FullSync,
+            _ => Self::UnknownHashes(hashes),
+        }
+    }
+
+    /// Reason to carry on a cursor-resumed continuation or retry. A single
+    /// `UnknownHash` always fits in one page, so any cursor beyond 0 came from
+    /// a full-stream walk; multi-hash batches keep their hash list so the
+    /// responder continues in the same order.
+    fn for_continuation(self) -> Self {
+        match self {
+            Self::UnknownHashes(hashes) if hashes.len() > 1 => Self::UnknownHashes(hashes),
+            Self::UnknownHash(_) | Self::UnknownHashes(_) | Self::FullSync => Self::FullSync,
+        }
+    }
 }
 
 /// Wire format for a `tree:req:{session_id}` message. Targeted at
@@ -171,10 +213,15 @@ pub enum RepairEntry {
 }
 
 /// One page of tree-repair payload, targeted at the requester
-/// keyed `tree:page:{session_id}:{page_index}`. `next_cursor`
-/// is `None` iff `is_last`; resumed requests echo the cursor
-/// back in [`TreeRepairRequest::cursor`] so the responder skips
-/// already-shipped entries.
+/// keyed `tree:page:{session_id}:{page_index}`.
+///
+/// Window semantics:
+/// - `is_last == false, next_cursor == Some(c)`: more pages follow in this
+///   window.
+/// - `is_last == true, next_cursor == Some(c)`: end of this response window;
+///   more entries remain starting at `c` and the requester immediately pulls
+///   the next window.
+/// - `is_last == true, next_cursor == None`: end of the stream; repair complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRepairPage {
     pub session_id: Uuid,
@@ -209,6 +256,10 @@ struct PagingIter {
     /// `next_cursor` value for the page being built.
     cumulative_consumed: u64,
     page_index: u32,
+    /// Soft caps on one response window (`u32::MAX` / `usize::MAX` = unbounded).
+    window_max_pages: u32,
+    window_max_bytes: usize,
+    window_emitted_bytes: usize,
     finished: bool,
 }
 
@@ -253,8 +304,19 @@ impl PagingIter {
             entry_budget,
             cumulative_consumed: start_skip,
             page_index: 0,
+            window_max_pages: u32::MAX,
+            window_max_bytes: usize::MAX,
+            window_emitted_bytes: 0,
             finished: replaced,
         }
+    }
+
+    /// Cap how many pages and serialized bytes this iterator emits before
+    /// closing the window with `is_last = true` and `next_cursor = Some(...)`.
+    fn with_window(mut self, max_pages: u32, max_bytes: usize) -> Self {
+        self.window_max_pages = max_pages.max(1);
+        self.window_max_bytes = max_bytes.max(self.entry_budget);
+        self
     }
 }
 
@@ -352,14 +414,21 @@ impl Iterator for PagingIter {
             }
         }
 
-        let is_last = !hit_budget;
-        let next_cursor = if is_last {
-            None
-        } else {
+        let has_more = hit_budget;
+        let next_pages = self.page_index + 1;
+        let page_bytes = size.saturating_add(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+        let next_window_bytes = self.window_emitted_bytes.saturating_add(page_bytes);
+        let hit_window = has_more
+            && (next_pages >= self.window_max_pages
+                || next_window_bytes.saturating_add(self.entry_budget) > self.window_max_bytes);
+        let is_last = !has_more || hit_window;
+        let next_cursor = if has_more {
             // u64 always bincode-serializes; if it ever didn't,
             // an empty cursor decodes back to 0 ("start over") —
             // safe best-effort fallback rather than a panic.
             Some(bincode::serialize(&self.cumulative_consumed).unwrap_or_default())
+        } else {
+            None
         };
 
         let page = TreeRepairPage {
@@ -372,7 +441,8 @@ impl Iterator for PagingIter {
             is_last,
         };
 
-        self.page_index += 1;
+        self.page_index = next_pages;
+        self.window_emitted_bytes = next_window_bytes;
         if is_last {
             self.finished = true;
         }
@@ -412,6 +482,12 @@ struct RepairProgress {
     /// Number of times this (model_id, tree_kind) session has
     /// been retried. New session_id is generated on each retry.
     retry_count: u32,
+    /// Cursor this window started from (`None` for the initial request).
+    /// Preserved across retries when page 0 of the current window is lost.
+    base_cursor: Option<Vec<u8>>,
+    /// Reason for this repair request, preserved across window continuations
+    /// and retries.
+    reason: RepairReason,
     /// Pages received and applied, with their `next_cursor`.
     /// BTreeMap so iteration order = page-index order — used
     /// to compute the contiguous-prefix cursor for retry.
@@ -423,13 +499,33 @@ struct RepairProgress {
 }
 
 impl RepairProgress {
+    #[cfg(test)]
     fn new(session_id: Uuid, target_peer_id: String, now: Instant) -> Self {
+        Self::with_request(
+            session_id,
+            target_peer_id,
+            now,
+            None,
+            RepairReason::UnknownHash(0),
+        )
+    }
+
+    /// Create progress tracking for a fresh repair request or continuation window.
+    fn with_request(
+        session_id: Uuid,
+        target_peer_id: String,
+        now: Instant,
+        base_cursor: Option<Vec<u8>>,
+        reason: RepairReason,
+    ) -> Self {
         Self {
             session_id,
             target_peer_id,
             started_at: now,
             last_activity_at: now,
             retry_count: 0,
+            base_cursor,
+            reason,
             applied: BTreeMap::new(),
             terminal_page_index: None,
         }
@@ -448,11 +544,89 @@ impl RepairProgress {
         cursor
     }
 
+    /// Best cursor to resume from on retry: the highest contiguous applied
+    /// page in this window, falling back to this window's `base_cursor`.
+    fn resume_cursor(&self) -> Option<Vec<u8>> {
+        self.contiguous_cursor()
+            .or_else(|| self.base_cursor.clone())
+    }
+
+    /// `next_cursor` carried on the terminal page of this window, if any.
+    /// `Some(c)` means the window finished cleanly and more entries remain at `c`.
+    fn terminal_next_cursor(&self) -> Option<Vec<u8>> {
+        self.terminal_page_index
+            .and_then(|idx| self.applied.get(&idx))
+            .and_then(Clone::clone)
+    }
+
     fn is_contiguously_complete(&self) -> bool {
         let Some(last_page_index) = self.terminal_page_index else {
             return false;
         };
         (0..=last_page_index).all(|idx| self.applied.contains_key(&idx))
+    }
+}
+
+/// Bounded queue of unknown hashes observed while a repair session is already
+/// in flight for `(model_id, tree_kind)`. Preserves per-sender attribution so
+/// each follow-up repair targets the peer that emitted those hashes; escalates
+/// to [`RepairReason::FullSync`] if more than `MAX_TARGETED_REPAIR_HASHES`
+/// hashes accumulate across all peers.
+#[derive(Debug, Default)]
+struct PendingRepair {
+    by_peer: Vec<(Option<String>, Vec<u64>)>,
+    total_hashes: usize,
+    full_sync: bool,
+}
+
+impl PendingRepair {
+    /// Enqueue unknown `hashes` attributed to `source_peer`, escalating to a
+    /// full sync once the total queued hash count exceeds `MAX_TARGETED_REPAIR_HASHES`.
+    fn push(&mut self, hashes: &[u64], source_peer: Option<&str>) {
+        if self.full_sync {
+            return;
+        }
+        let idx = match self
+            .by_peer
+            .iter()
+            .position(|(peer, _)| peer.as_deref() == source_peer)
+        {
+            Some(idx) => idx,
+            None => {
+                self.by_peer
+                    .push((source_peer.map(str::to_owned), Vec::new()));
+                self.by_peer.len() - 1
+            }
+        };
+        for &hash in hashes {
+            if self.by_peer[idx].1.contains(&hash) {
+                continue;
+            }
+            if self.total_hashes >= MAX_TARGETED_REPAIR_HASHES {
+                self.full_sync = true;
+                self.by_peer.clear();
+                self.total_hashes = 0;
+                return;
+            }
+            self.by_peer[idx].1.push(hash);
+            self.total_hashes += 1;
+        }
+    }
+
+    /// Pop the next follow-up repair `(reason, preferred_peer)` to dispatch.
+    fn pop_next(&mut self) -> Option<(RepairReason, Option<String>)> {
+        if self.full_sync {
+            self.full_sync = false;
+            return Some((RepairReason::FullSync, None));
+        }
+        let (peer, hashes) = self.by_peer.pop()?;
+        self.total_hashes = self.total_hashes.saturating_sub(hashes.len());
+        Some((RepairReason::from_unknown_hashes(hashes), peer))
+    }
+
+    /// Whether no follow-up repairs remain queued.
+    fn is_empty(&self) -> bool {
+        !self.full_sync && self.by_peer.is_empty()
     }
 }
 
@@ -483,6 +657,9 @@ pub struct TreeSyncAdapter {
     /// retry count, and completion. Cleared on terminal page
     /// or after `TREE_REPAIR_MAX_RETRIES` failed retries.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
+    /// Bounded queue of unknown hashes observed while a repair session is
+    /// already active for `(model_id, tree_kind)`.
+    pending_repairs: DashMap<(String, TreeKind), PendingRepair>,
     /// The repair walk this node serves last for each (requester,
     /// model_id, kind). A newer ask replaces the walk in flight: the
     /// requester drops the pages of an older session, so the older
@@ -583,6 +760,7 @@ impl TreeSyncAdapter {
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
+            pending_repairs: DashMap::new(),
             serving_repairs: DashMap::new(),
             repair_walks: AtomicU64::new(0),
             node_name,
@@ -616,7 +794,9 @@ impl TreeSyncAdapter {
             PREFIX,
             "tenant-delta",
             |key| key.strip_prefix(PREFIX).filter(|rest| !rest.is_empty()),
-            |this, model_id, fragments| this.handle_incoming_batch(model_id, fragments),
+            |this, source_peer, model_id, fragments| {
+                this.handle_incoming_batch_from(source_peer, model_id, fragments);
+            },
         );
 
         // Responder side of the repair protocol: subscribe to
@@ -628,7 +808,7 @@ impl TreeSyncAdapter {
             REPAIR_REQUEST_PREFIX,
             REPAIR_REQUEST_PREFIX,
             |key| key.strip_prefix(REPAIR_REQUEST_PREFIX),
-            |this, _, fragments| this.handle_incoming_repair_request(fragments),
+            |this, _, _, fragments| this.handle_incoming_repair_request(fragments),
         );
 
         // Receiver side of the repair protocol: subscribe to
@@ -640,7 +820,7 @@ impl TreeSyncAdapter {
             REPAIR_PAGE_PREFIX,
             REPAIR_PAGE_PREFIX,
             |key| key.strip_prefix(REPAIR_PAGE_PREFIX),
-            |this, _, fragments| this.handle_incoming_repair_page(fragments),
+            |this, _, _, fragments| this.handle_incoming_repair_page(fragments),
         );
 
         // Periodic retry/timeout scan: reissues stale repair
@@ -689,16 +869,16 @@ impl TreeSyncAdapter {
         prefix: &'static str,
         label: &'static str,
         key_rest: fn(&str) -> Option<&str>,
-        handle: fn(&Arc<Self>, &str, &[Bytes]),
+        handle: fn(&Arc<Self>, Option<&str>, &str, &[Bytes]),
     ) {
         let owner = Arc::downgrade(self);
-        let mut sub = namespace.subscribe("");
+        let mut sub = namespace.subscribe_with_sender("");
         #[expect(
             clippy::disallowed_methods,
             reason = "subscription task ends automatically when the mesh KV drops and closes the channel; no handle needed"
         )]
         tokio::spawn(async move {
-            while let Some((key, value)) = sub.receiver.recv().await {
+            while let Some((source_peer, key, value)) = sub.receiver.recv().await {
                 let Some(this) = owner.upgrade() else {
                     debug!("TreeSyncAdapter dropped, exiting {label} subscription");
                     break;
@@ -708,7 +888,7 @@ impl TreeSyncAdapter {
                     continue;
                 };
                 match value {
-                    Some(fragments) => handle(&this, rest, &fragments),
+                    Some(fragments) => handle(&this, source_peer.as_deref(), rest, &fragments),
                     None => {
                         debug!(key, "unexpected {prefix} tombstone event");
                     }
@@ -791,7 +971,20 @@ impl TreeSyncAdapter {
         entries
     }
 
+    /// Test helper: process an inbound `td:` batch without sender attribution.
+    #[cfg(test)]
     fn handle_incoming_batch(&self, model_id: &str, fragments: &[Bytes]) {
+        self.handle_incoming_batch_from(None, model_id, fragments);
+    }
+
+    /// Decode an inbound `td:` batch attributed to `source_peer`, applying known
+    /// hashes immediately and requesting targeted repair for unknown hashes.
+    fn handle_incoming_batch_from(
+        &self,
+        source_peer: Option<&str>,
+        model_id: &str,
+        fragments: &[Bytes],
+    ) {
         let Some(batch) = decode::<Vec<TreeDelta>>(fragments, |err| {
             warn!(model_id, %err, "failed to decode tenant-delta batch");
         }) else {
@@ -799,9 +992,12 @@ impl TreeSyncAdapter {
         };
         debug!(
             model_id,
+            source_peer = source_peer.unwrap_or(""),
             count = batch.len(),
             "remote tenant-delta batch received"
         );
+        let mut unknown_string: Vec<u64> = Vec::new();
+        let mut unknown_token: Vec<u64> = Vec::new();
         for delta in &batch {
             if self.tree.apply_known_remote_insert(
                 model_id,
@@ -826,8 +1022,30 @@ impl TreeSyncAdapter {
                     epoch = delta.epoch,
                     "unknown remote tenant delta hash, requesting repair",
                 );
-                self.request_repair_for_unknown_hash(model_id, delta.tree_kind, delta.node_hash);
+                let bucket = match delta.tree_kind {
+                    TreeKind::String => &mut unknown_string,
+                    TreeKind::Token => &mut unknown_token,
+                };
+                if !bucket.contains(&delta.node_hash) {
+                    bucket.push(delta.node_hash);
+                }
             }
+        }
+        if !unknown_string.is_empty() {
+            self.request_repair_for_unknown_hashes(
+                model_id,
+                TreeKind::String,
+                unknown_string,
+                source_peer,
+            );
+        }
+        if !unknown_token.is_empty() {
+            self.request_repair_for_unknown_hashes(
+                model_id,
+                TreeKind::Token,
+                unknown_token,
+                source_peer,
+            );
         }
     }
 
@@ -886,12 +1104,32 @@ impl TreeSyncAdapter {
             );
             return;
         }
-        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = self
-            .tree
-            .open_repair_stream(&request.model_id, request.tree_kind)
-            .unwrap_or_else(|| Box::new(std::iter::empty()));
-
         let start_skip = decode_cursor(request.cursor.as_deref());
+        let targeted = match &request.reason {
+            RepairReason::UnknownHash(h) if *h != 0 => self.tree.lookup_repair_entries(
+                &request.model_id,
+                request.tree_kind,
+                std::slice::from_ref(h),
+            ),
+            RepairReason::UnknownHashes(hashes) if !hashes.is_empty() => self
+                .tree
+                .lookup_repair_entries(&request.model_id, request.tree_kind, hashes),
+            RepairReason::UnknownHash(_)
+            | RepairReason::UnknownHashes(_)
+            | RepairReason::FullSync => Vec::new(),
+        };
+
+        let stream: Box<dyn Iterator<Item = RepairEntry> + Send> =
+            if !targeted.is_empty() && (start_skip as usize) < targeted.len() {
+                Box::new(targeted.into_iter())
+            } else {
+                self.tree
+                    .open_repair_stream(&request.model_id, request.tree_kind)
+                    .unwrap_or_else(|| Box::new(std::iter::empty()))
+            };
+
+        let window_byte_cap = (self.tree_repair_pages.max_buffer_bytes() / 2)
+            .clamp(TREE_REPAIR_PAGE_BYTE_CAP, TREE_REPAIR_WINDOW_MAX_BYTES);
         let mut pager = PagingIter::new(
             stream,
             request.session_id,
@@ -900,7 +1138,8 @@ impl TreeSyncAdapter {
             TREE_REPAIR_PAGE_BYTE_CAP,
             start_skip,
             &holds_key,
-        );
+        )
+        .with_window(TREE_REPAIR_WINDOW_MAX_PAGES, window_byte_cap);
 
         let mut pages_sent: u32 = 0;
         loop {
@@ -948,73 +1187,222 @@ impl TreeSyncAdapter {
         );
     }
 
-    /// Issue a `tree:req:{session_id}` repair request for an
-    /// unknown hash, targeted at a random ALIVE peer. Coalesces
-    /// duplicates: while a session is already in flight for the
-    /// same `(model_id, tree_kind)`, subsequent unknown-hash
-    /// callbacks are dropped — the in-flight request asks for the
-    /// whole tree (`cursor=None`), so it'll cover the new hash
-    /// when the response lands (slice 5d).
-    fn request_repair_for_unknown_hash(&self, model_id: &str, tree_kind: TreeKind, node_hash: u64) {
+    /// Choose an ALIVE peer to send a repair request to. Prefers `preferred`
+    /// (the delta producer or current window responder) when present and alive,
+    /// avoids `avoid` (the previous failed target) on retry when alternatives
+    /// exist, and falls back to a random alive peer otherwise.
+    fn pick_repair_peer(&self, preferred: Option<&str>, avoid: Option<&str>) -> Option<String> {
+        let mut alive = self.peers.alive_peers();
+        if let Some(pref) = preferred.filter(|p| !p.is_empty() && *p != self.node_name) {
+            if alive.iter().any(|peer| peer == pref) {
+                return Some(pref.to_owned());
+            }
+        }
+        if let Some(prev) = avoid {
+            let mut others = alive.clone();
+            others.retain(|peer| peer != prev);
+            if !others.is_empty() {
+                alive = others;
+            }
+        }
+        alive.choose(&mut rand::rng()).cloned()
+    }
+
+    /// Issue a `tree:req:{session_id}` repair request for a batch of unknown
+    /// hashes, preferring the peer that produced the `td:` batch. When a
+    /// repair session is already in flight for `(model_id, tree_kind)`, queues
+    /// the new hashes in `pending_repairs` (bounded by
+    /// `MAX_TARGETED_REPAIR_HASHES`, escalating to [`RepairReason::FullSync`]
+    /// on overflow) so steady-state turns arriving mid-repair are not dropped.
+    fn request_repair_for_unknown_hashes(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        hashes: Vec<u64>,
+        source_peer: Option<&str>,
+    ) {
         let key = (model_id.to_string(), tree_kind);
         if self.outstanding_repairs.contains_key(&key) {
             trace!(
                 model_id,
                 kind = ?tree_kind,
-                hash = node_hash,
-                "repair already in flight, coalescing unknown-hash trigger",
+                count = hashes.len(),
+                "repair already in flight, queuing unknown hashes for follow-up",
             );
+            self.pending_repairs
+                .entry(key)
+                .or_default()
+                .push(&hashes, source_peer);
             return;
         }
 
-        let alive = self.peers.alive_peers();
-        let Some(target) = alive.choose(&mut rand::rng()) else {
+        let reason = RepairReason::from_unknown_hashes(hashes);
+        self.start_repair_session(key, reason, source_peer);
+    }
+
+    /// Encode a [`TreeRepairRequest`] for `key` addressed to `target`, logging
+    /// a single warning and returning `None` if serialization fails.
+    fn encode_repair_request(
+        &self,
+        session_id: Uuid,
+        target: &str,
+        key: &(String, TreeKind),
+        cursor: Option<Vec<u8>>,
+        reason: RepairReason,
+        label: &str,
+    ) -> Option<Bytes> {
+        let request = TreeRepairRequest {
+            session_id,
+            requester_peer_id: self.node_name.clone(),
+            target_peer_id: target.to_owned(),
+            model_id: key.0.clone(),
+            tree_kind: key.1,
+            cursor,
+            reason,
+        };
+        encode(&request, |err| {
+            warn!(model_id = %key.0, %err, "failed to serialize {label}");
+        })
+    }
+
+    /// Publish an encoded repair request for `session_id` to `target`.
+    fn publish_repair_request(&self, target: &str, session_id: Uuid, bytes: Bytes) {
+        let stream_key = format!("{REPAIR_REQUEST_PREFIX}{session_id}");
+        self.tree_repair_requests
+            .publish_to(target, &stream_key, bytes);
+    }
+
+    /// Start a new repair session for `key` with `reason`, preferring
+    /// `preferred_peer` when alive.
+    fn start_repair_session(
+        &self,
+        key: (String, TreeKind),
+        reason: RepairReason,
+        preferred_peer: Option<&str>,
+    ) {
+        let Some(target) = self.pick_repair_peer(preferred_peer, None) else {
             warn!(
-                model_id,
-                kind = ?tree_kind,
-                hash = node_hash,
+                model_id = %key.0,
+                kind = ?key.1,
                 "no alive peers to request repair from; will retry on next unknown delta",
             );
             return;
         };
 
-        let request = TreeRepairRequest {
-            session_id: Uuid::now_v7(),
-            requester_peer_id: self.node_name.clone(),
-            target_peer_id: target.clone(),
-            model_id: model_id.to_string(),
-            tree_kind,
-            cursor: None,
-            reason: RepairReason::UnknownHash(node_hash),
-        };
-
-        // Schema is fixed-shape — should be unreachable.
-        let Some(bytes) = encode(&request, |err| {
-            warn!(model_id, %err, "failed to serialize tree repair request");
-        }) else {
+        let session_id = Uuid::now_v7();
+        let Some(bytes) = self.encode_repair_request(
+            session_id,
+            &target,
+            &key,
+            None,
+            reason.clone(),
+            "tree repair request",
+        ) else {
             return;
         };
 
-        let stream_key = format!("{REPAIR_REQUEST_PREFIX}{}", request.session_id);
-        self.tree_repair_requests
-            .publish_to(target, &stream_key, bytes);
+        self.publish_repair_request(&target, session_id, bytes);
 
         // Record the in-flight session AFTER publish so a publish
         // that panics on a programming error doesn't leave a
         // ghost entry blocking future requests.
         self.outstanding_repairs.insert(
-            key,
-            RepairProgress::new(request.session_id, target.clone(), Instant::now()),
+            key.clone(),
+            RepairProgress::with_request(session_id, target.clone(), Instant::now(), None, reason),
         );
 
         debug!(
-            model_id,
-            kind = ?tree_kind,
-            hash = node_hash,
+            model_id = %key.0,
+            kind = ?key.1,
             target = %target,
-            session_id = %request.session_id,
+            %session_id,
             "sent tree repair request",
         );
+    }
+
+    /// Advance a completed multi-window repair to its next cursor window
+    /// without resetting progress or burning the retry budget.
+    fn advance_repair_window(
+        &self,
+        key: &(String, TreeKind),
+        completed_session_id: Uuid,
+        prev_target: &str,
+        reason: RepairReason,
+        next_cursor: Vec<u8>,
+    ) {
+        let Some(target) = self.pick_repair_peer(Some(prev_target), None) else {
+            debug!(
+                model_id = %key.0,
+                kind = ?key.1,
+                "no alive peer for next repair window; leaving session for retry scan",
+            );
+            return;
+        };
+
+        let next_reason = reason.for_continuation();
+        let new_session_id = Uuid::now_v7();
+        let Some(bytes) = self.encode_repair_request(
+            new_session_id,
+            &target,
+            key,
+            Some(next_cursor.clone()),
+            next_reason.clone(),
+            "continuation repair request",
+        ) else {
+            return;
+        };
+
+        let now = Instant::now();
+        let advanced = self
+            .outstanding_repairs
+            .get_mut(key)
+            .is_some_and(|mut progress| {
+                if progress.session_id != completed_session_id {
+                    return false;
+                }
+                *progress = RepairProgress::with_request(
+                    new_session_id,
+                    target.clone(),
+                    now,
+                    Some(next_cursor),
+                    next_reason,
+                );
+                true
+            });
+
+        if advanced {
+            self.publish_repair_request(&target, new_session_id, bytes);
+            debug!(
+                model_id = %key.0,
+                kind = ?key.1,
+                target = %target,
+                new_session_id = %new_session_id,
+                "requested next tree repair window",
+            );
+        }
+    }
+
+    /// If unknown hashes arrived while a repair session was in flight, pop the
+    /// next queued origin batch and start a follow-up repair session for it.
+    fn flush_pending_repair(&self, key: &(String, TreeKind)) {
+        let next = self.pending_repairs.get_mut(key).map(|mut pending| {
+            let item = pending.pop_next();
+            let empty = pending.is_empty();
+            (item, empty)
+        });
+        let Some((item, empty)) = next else {
+            return;
+        };
+        if empty {
+            self.pending_repairs
+                .remove_if(key, |_, pending| pending.is_empty());
+        }
+        let Some((reason, source_peer)) = item else {
+            return;
+        };
+        if !self.outstanding_repairs.contains_key(key) {
+            self.start_repair_session(key.clone(), reason, source_peer.as_deref());
+        }
     }
 
     /// Decode an incoming `tree:page:` payload, validate it
@@ -1079,6 +1467,13 @@ impl TreeSyncAdapter {
             entry.terminal_page_index = Some(page.page_index);
         }
         let is_complete = entry.is_contiguously_complete();
+        let continuation = if is_complete {
+            entry
+                .terminal_next_cursor()
+                .map(|cursor| (entry.target_peer_id.clone(), entry.reason.clone(), cursor))
+        } else {
+            None
+        };
 
         debug!(
             model_id = %page.model_id,
@@ -1089,6 +1484,7 @@ impl TreeSyncAdapter {
             entries_applied = applied,
             is_last,
             is_complete,
+            has_more_windows = continuation.is_some(),
             "applied tree:page:",
         );
 
@@ -1097,7 +1493,15 @@ impl TreeSyncAdapter {
         drop(entry);
 
         if is_complete {
-            if self
+            if let Some((prev_target, reason, next_cursor)) = continuation {
+                self.advance_repair_window(
+                    &key,
+                    page.session_id,
+                    &prev_target,
+                    reason,
+                    next_cursor,
+                );
+            } else if self
                 .outstanding_repairs
                 .remove_if(&key, |_, progress| progress.session_id == page.session_id)
                 .is_some()
@@ -1108,6 +1512,7 @@ impl TreeSyncAdapter {
                     session_id = %page.session_id,
                     "repair session complete",
                 );
+                self.flush_pending_repair(&key);
             } else {
                 trace!(
                     model_id = %page.model_id,
@@ -1143,18 +1548,26 @@ impl TreeSyncAdapter {
             .collect();
 
         for key in stale_keys {
-            let (session_id, cursor, retry_count, prev_target, started_at, last_activity_at) =
-                match self.outstanding_repairs.get(&key) {
-                    Some(p) => (
-                        p.session_id,
-                        p.contiguous_cursor(),
-                        p.retry_count,
-                        p.target_peer_id.clone(),
-                        p.started_at,
-                        p.last_activity_at,
-                    ),
-                    None => continue,
-                };
+            let (
+                session_id,
+                cursor,
+                retry_count,
+                prev_target,
+                started_at,
+                last_activity_at,
+                reason,
+            ) = match self.outstanding_repairs.get(&key) {
+                Some(p) => (
+                    p.session_id,
+                    p.resume_cursor(),
+                    p.retry_count,
+                    p.target_peer_id.clone(),
+                    p.started_at,
+                    p.last_activity_at,
+                    p.reason.clone(),
+                ),
+                None => continue,
+            };
             if now.duration_since(last_activity_at) < retry_timeout {
                 continue;
             }
@@ -1170,6 +1583,7 @@ impl TreeSyncAdapter {
                     })
                     .is_some()
                 {
+                    self.pending_repairs.remove(&key);
                     error!(
                         model_id = %key.0,
                         kind = ?key.1,
@@ -1184,12 +1598,7 @@ impl TreeSyncAdapter {
 
             // Prefer a different peer on retry; fall back to the
             // full alive set if `prev_target` was the only peer.
-            let mut alive = self.peers.alive_peers();
-            alive.retain(|p| p != &prev_target);
-            if alive.is_empty() {
-                alive = self.peers.alive_peers();
-            }
-            let Some(target) = alive.choose(&mut rand::rng()) else {
+            let Some(target) = self.pick_repair_peer(None, Some(&prev_target)) else {
                 debug!(
                     model_id = %key.0,
                     kind = ?key.1,
@@ -1198,20 +1607,20 @@ impl TreeSyncAdapter {
                 continue;
             };
 
-            let new_session_id = Uuid::now_v7();
-            let request = TreeRepairRequest {
-                session_id: new_session_id,
-                requester_peer_id: self.node_name.clone(),
-                target_peer_id: target.clone(),
-                model_id: key.0.clone(),
-                tree_kind: key.1,
-                cursor,
-                reason: RepairReason::UnknownHash(0),
+            let retry_reason = if cursor.is_some() {
+                reason.for_continuation()
+            } else {
+                reason
             };
-
-            let Some(bytes) = encode(&request, |err| {
-                warn!(model_id = %key.0, %err, "failed to serialize retry repair request");
-            }) else {
+            let new_session_id = Uuid::now_v7();
+            let Some(bytes) = self.encode_repair_request(
+                new_session_id,
+                &target,
+                &key,
+                cursor.clone(),
+                retry_reason.clone(),
+                "retry repair request",
+            ) else {
                 continue;
             };
             // Replace progress only if the same stale session is
@@ -1236,6 +1645,8 @@ impl TreeSyncAdapter {
                         started_at: now,
                         last_activity_at: now,
                         retry_count: retry_count + 1,
+                        base_cursor: cursor,
+                        reason: retry_reason,
                         applied: BTreeMap::new(),
                         terminal_page_index: None,
                     };
@@ -1243,9 +1654,7 @@ impl TreeSyncAdapter {
                 });
 
             if replaced {
-                let stream_key = format!("{REPAIR_REQUEST_PREFIX}{new_session_id}");
-                self.tree_repair_requests
-                    .publish_to(target, &stream_key, bytes);
+                self.publish_repair_request(&target, new_session_id, bytes);
                 debug!(
                     model_id = %key.0,
                     kind = ?key.1,

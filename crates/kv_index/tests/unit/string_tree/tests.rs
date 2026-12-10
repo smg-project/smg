@@ -3050,3 +3050,19 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = Tree::new();
+    let text = "hello prefix path";
+    let hash = crate::hash_node_path(text);
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_text_with_hash(text, "http://w1:8000", hash);
+    let (found_text, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_text, text);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+}

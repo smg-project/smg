@@ -869,6 +869,19 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
+    /// Look up specific [`RepairEntry`] items by their `node_hash` in O(1) per
+    /// hash without walking the entire tree. Implementations without a hash
+    /// index (or tests with canned full streams) inherit the empty default,
+    /// signaling the adapter to fall back to [`Self::open_repair_stream`].
+    fn lookup_repair_entries(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+        _hashes: &[u64],
+    ) -> Vec<RepairEntry> {
+        Vec::new()
+    }
+
     /// Open a stream of `RepairEntry` for one `(model_id,
     /// tree_kind)`, in the deterministic pre-order produced by
     /// the underlying tree's `iter_entries`. Returns `None` if
@@ -914,6 +927,39 @@ impl TreeHandle for CacheAwarePolicy {
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
             }
         }
+    }
+
+    fn lookup_repair_entries(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        hashes: &[u64],
+    ) -> Vec<RepairEntry> {
+        let model_id = normalize_model_key(model_id);
+        let mut entries = Vec::new();
+        match tree_kind {
+            TreeKind::String => {
+                let Some(tree) = self.trees.string_tree(model_id) else {
+                    return entries;
+                };
+                for &hash in hashes {
+                    if let Some((path, tenants)) = tree.entry_by_hash(hash) {
+                        entries.push(RepairEntry::String { path, tenants });
+                    }
+                }
+            }
+            TreeKind::Token => {
+                let Some(tree) = self.trees.token_tree(model_id) else {
+                    return entries;
+                };
+                for &hash in hashes {
+                    if let Some((tokens, tenants)) = tree.entry_by_hash(hash) {
+                        entries.push(RepairEntry::Token { tokens, tenants });
+                    }
+                }
+            }
+        }
+        entries
     }
 
     fn open_repair_stream(

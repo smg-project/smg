@@ -615,6 +615,23 @@ impl Tree {
         true
     }
 
+    /// Look up the root-to-node text path and live `(tenant, epoch)` pairs for
+    /// a hashed path without walking the tree. Returns `None` if no live node
+    /// carries `path_hash`, its ancestor chain was detached, or it holds no
+    /// tenants.
+    pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
+        let node = self
+            .hashed
+            .get(&path_hash)
+            .and_then(|entry| entry.value().upgrade())?;
+        let tenants = snapshot_tenants(&node);
+        if tenants.is_empty() {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        Some((path, tenants))
+    }
+
     /// How many paths a hash names (the size of the mesh lookup).
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()

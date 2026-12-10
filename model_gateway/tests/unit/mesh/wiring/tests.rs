@@ -373,3 +373,39 @@ async fn bridge_dispatches_through_default_policy() {
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
 }
+
+#[tokio::test]
+async fn bridge_lookup_repair_entries_resolves_hashed_path() {
+    use kv_index::hash_token_path;
+
+    use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};
+
+    let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let default_policy = policy_registry.get_default_policy();
+    let cache_aware =
+        as_cache_aware(default_policy.as_ref()).expect("default policy is cache-aware");
+    let tokens: Vec<u32> = (0..32).collect();
+    let path_hash = hash_token_path(&tokens);
+    let seed = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens.clone(),
+            tenants: vec![(Arc::from("http://p0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(cache_aware.apply_repair_page(&seed), 1);
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let entries = handle.lookup_repair_entries("glm-5", TreeKind::Token, &[path_hash, 12345]);
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        &entries[0],
+        RepairEntry::Token { tokens: found, tenants }
+            if found == &tokens && tenants.len() == 1 && tenants[0].0.as_ref() == "http://p0:8000"
+    ));
+}

@@ -3168,3 +3168,19 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    let hash = crate::hash_token_path(&tokens);
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_tokens_with_hash(&tokens, "http://w1:8000", hash);
+    let (found_tokens, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_tokens, tokens);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+}
