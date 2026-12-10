@@ -34,6 +34,7 @@ use crate::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool,
     },
+    profile::ProviderProfile,
 };
 
 /// Fields of a custom tool definition the public API accepts that the typed
@@ -76,10 +77,11 @@ fn validate_thinking_budget(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
 ) -> Result<(), ValidationError> {
-    let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &req.thinking else {
+    let Some(budget_tokens) = validate_thinking_budget_shape(&req.model, req.thinking.as_ref())?
+    else {
         return Ok(());
     };
-    if betas.interleaved_thinking() || *budget_tokens < req.max_tokens {
+    if betas.interleaved_thinking() || budget_tokens < req.max_tokens {
         Ok(())
     } else {
         Err(invalid(
@@ -544,19 +546,48 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
     Ok(())
 }
 
-/// `enabled` needs a budget of at least 1024 tokens (that it stays under
+/// The non-DeepSeek budget shape that deserialization previously enforced:
+/// required and representable as u32. DeepSeek's compatibility field is
+/// optional, nullable and ignored. Its nonnegative integer type is still
+/// enforced by deserialization. Count requests retain only this shape rule.
+pub(crate) fn validate_thinking_budget_shape(
+    model: &str,
+    thinking: Option<&ThinkingConfig>,
+) -> Result<Option<u32>, ValidationError> {
+    let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = thinking else {
+        return Ok(None);
+    };
+    if ProviderProfile::for_model(model) == ProviderProfile::DeepSeek {
+        return Ok(None);
+    }
+    let budget = budget_tokens.ok_or_else(|| {
+        invalid(
+            "thinking_budget_required",
+            "thinking.enabled.budget_tokens: Field required",
+        )
+    })?;
+    u32::try_from(budget).map(Some).map_err(|_| {
+        invalid(
+            "thinking_budget_out_of_range",
+            "thinking.enabled.budget_tokens: Input should be less than or equal to 4294967295",
+        )
+    })
+}
+
+/// Non-DeepSeek `enabled` needs a budget of at least 1024 tokens (that it stays under
 /// `max_tokens` depends on the betas, the rule of [`validate_with_betas`]);
 /// `between_tools` takes `type` alone (the public API refuses `display`,
 /// `budget_tokens` or `block_binding` sent with it).
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
+    if validate_thinking_budget_shape(&req.model, req.thinking.as_ref())?
+        .is_some_and(|budget| budget < 1024)
+    {
+        return Err(invalid(
+            "thinking_budget_too_small",
+            "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024",
+        ));
+    }
     match &req.thinking {
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
-            Err(invalid(
-                "thinking_budget_too_small",
-                "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
-                    .to_owned(),
-            ))
-        }
         Some(ThinkingConfig::BetweenTools { other }) if !other.is_empty() => {
             let mut fields: Vec<&str> = other.keys().map(String::as_str).collect();
             fields.sort_unstable();
