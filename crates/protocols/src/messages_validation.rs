@@ -34,6 +34,7 @@ use crate::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool,
     },
+    profile::ProviderProfile,
 };
 
 /// Fields of a custom tool definition the public API accepts that the typed
@@ -50,7 +51,7 @@ pub(crate) fn validate(req: &CreateMessageRequest) -> Result<(), ValidationError
     validate_sampling(req)?;
     validate_message_contents(&req.messages)?;
     validate_thread(req)?;
-    validate_stop_sequences(req.stop_sequences.as_deref())?;
+    validate_stop_sequences(req)?;
     validate_tools(req.tools.as_deref())?;
     validate_output_format(req)?;
     validate_thinking(req)
@@ -429,14 +430,18 @@ const MAX_STOP_SEQUENCES: usize = 64;
 
 /// A stop sequence is matched against generated text, so it needs text; the
 /// stop matcher of a request holds every one, so their count and the length
-/// of each are bounded.
-fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    let sequences = sequences.unwrap_or_default();
-    if sequences.len() > MAX_STOP_SEQUENCES {
+/// of each are bounded. DeepSeek's Messages contract narrows these limits
+/// to 16 stops of 512 UTF-8 bytes each; registered aliases share the served
+/// model's provider contract, without changing other providers' limits.
+fn validate_stop_sequences(req: &CreateMessageRequest) -> Result<(), ValidationError> {
+    let sequences = req.stop_sequences.as_deref().unwrap_or_default();
+    let deepseek = ProviderProfile::for_model(&req.model) == ProviderProfile::DeepSeek;
+    let max_count = if deepseek { 16 } else { MAX_STOP_SEQUENCES };
+    if sequences.len() > max_count {
         return Err(invalid(
             "too_many_stop_sequences",
             format!(
-                "stop_sequences: at most {MAX_STOP_SEQUENCES} stop sequences are allowed, but \
+                "stop_sequences: at most {max_count} stop sequences are allowed, but \
                  the request has {}",
                 sequences.len()
             ),
@@ -447,6 +452,18 @@ fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), Validatio
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
         ));
+    }
+    if deepseek {
+        if let Some(sequence) = sequences.iter().find(|sequence| sequence.len() > 512) {
+            return Err(invalid(
+                "stop_sequence_too_long",
+                format!(
+                    "Invalid 'stop_sequences': each stop sequence must be at most \
+                     512 bytes (UTF-8), but one is {} bytes.",
+                    sequence.len()
+                ),
+            ));
+        }
     }
     sequences
         .iter()
