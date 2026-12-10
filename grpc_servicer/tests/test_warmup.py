@@ -1704,9 +1704,7 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
     assert not any(s.kind == "media" for s in plan_warmup(lone, level).steps)
 
 
-def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_small_steps(
-    monkeypatch,
-):
+def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_small_steps():
     # On a 4,096-token context/step/KV-pool boundary, the default prefill-only
     # plan sends only the 8-token request so stand-in KV stays at 8 slots;
     # opting in adds the context-clamped admission step (4,089 tokens).
@@ -1760,6 +1758,9 @@ def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_smal
                 for s in plan.steps
                 for r in s.requests
             )
+
+
+def test_the_prefill_step_knob_reads_on_or_off_and_names_itself_on_anything_else(monkeypatch):
     # SGLang prefill-step knob parses off/on and names the variable on error.
     for off_text in (None, "", "off", "0", "false", "no", "none", "  OFF "):
         assert sglang_warmup.parse_prefill_step(off_text) is False
@@ -1792,12 +1793,13 @@ def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_smal
         assert {r.prompt_tokens for r in step.requests} == {expected_tokens}
         assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
     # On decode or single roles, prefill_step leaves prefill_only_step False.
-    decode = sglang_warmup.warmup_inputs(
-        SimpleNamespace(disaggregation_mode="decode", chunked_prefill_size=4096),
-        facts,
-        prefill_step=True,
-    )
-    assert decode.prefill_only is False and decode.prefill_only_step is False
+    for role in ("decode", "null"):
+        other = sglang_warmup.warmup_inputs(
+            SimpleNamespace(disaggregation_mode=role, chunked_prefill_size=4096),
+            facts,
+            prefill_step=True,
+        )
+        assert other.prefill_only is False and other.prefill_only_step is False
 
 
 def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypatch, caplog):

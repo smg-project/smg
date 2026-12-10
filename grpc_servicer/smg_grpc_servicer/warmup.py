@@ -240,6 +240,12 @@ class WarmupInputs:
     #: for one. Setting :attr:`prefill_only_step` adds one admission-step
     #: shape per rank on releases known to free stand-in KV slots.
     prefill_only: bool = False
+    #: Whether the plan carries one request with one media item through the
+    #: engine's media path (after the second pass, before the chunk
+    #: remainders): an engine module sets it for a worker whose first media
+    #: request pays a first-use cost no text request reaches, and its wire
+    #: builds that request.
+    media_leg: bool = False
     #: Whether a :attr:`prefill_only` plan appends a second prefill shape at
     #: the admission step (clamped to the usable context, omitted when it
     #: fits the smallest shape): off by default so engine releases that retain
@@ -248,12 +254,6 @@ class WarmupInputs:
     #: (the eager large-chunk path when the step sits above the engine's
     #: prefill graph-capture cap) before SERVING.
     prefill_only_step: bool = False
-    #: Whether the plan carries one request with one media item through the
-    #: engine's media path (after the second pass, before the chunk
-    #: remainders): an engine module sets it for a worker whose first media
-    #: request pays a first-use cost no text request reaches, and its wire
-    #: builds that request.
-    media_leg: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
