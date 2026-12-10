@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
@@ -54,7 +54,7 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 /// `true`) iff the hash is in the known set. `streams` lets
 /// d-2b tests pre-load `RepairEntry` sequences for
 /// `open_repair_stream` lookups.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
     applied: Mutex<Vec<(String, TreeKind, u64, String)>>,
@@ -63,6 +63,22 @@ struct MockTreeHandle {
     /// use this to assert what the receiver actually applied.
     applied_pages: Mutex<Vec<TreeRepairPage>>,
     seeded: Mutex<HashSet<(String, TreeKind)>>,
+    no_policy: AtomicBool,
+    generation: AtomicU64,
+}
+
+impl Default for MockTreeHandle {
+    fn default() -> Self {
+        Self {
+            known: DashMap::new(),
+            applied: Mutex::new(Vec::new()),
+            streams: DashMap::new(),
+            applied_pages: Mutex::new(Vec::new()),
+            seeded: Mutex::new(HashSet::new()),
+            no_policy: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+        }
+    }
 }
 
 impl MockTreeHandle {
@@ -132,14 +148,29 @@ impl TreeHandle for MockTreeHandle {
         applied
     }
 
-    fn is_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) -> bool {
-        self.seeded
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        if self.no_policy.load(Ordering::Relaxed) {
+            return TreeSeedState::NoPolicy;
+        }
+        let gen = self.generation.load(Ordering::Relaxed);
+        if self
+            .seeded
             .lock()
             .contains(&(model_id.to_owned(), tree_kind))
+        {
+            TreeSeedState::Seeded(gen)
+        } else {
+            TreeSeedState::Unseeded(gen)
+        }
     }
 
-    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) {
-        self.seeded.lock().insert((model_id.to_owned(), tree_kind));
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
+        if self.no_policy.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.generation.load(Ordering::Relaxed) == expected_generation {
+            self.seeded.lock().insert((model_id.to_owned(), tree_kind));
+        }
     }
 }
 
@@ -2442,7 +2473,7 @@ async fn unknown_hashes_arriving_mid_repair_flush_to_origin_peer_after_completio
 async fn retry_exhaustion_dispatches_next_queued_producer_instead_of_dropping_it() {
     let mesh = MeshKV::new("router-1".into());
     let tree = empty_handle();
-    tree.mark_tree_seeded("model-1", TreeKind::String);
+    tree.mark_tree_seeded("model-1", TreeKind::String, 1);
     let adapter = adapter_over(&mesh, tree, MockPeerList::with(&["router-0", "router-2"]));
 
     let mut progress = RepairProgress::new(
@@ -2621,7 +2652,10 @@ async fn expired_parked_walk_restarts_v2_full_sync_at_offset_zero() {
 async fn targeted_continuation_cursor_stays_under_wire_ceiling() {
     let hashes: Vec<u64> = (1..=MAX_TARGETED_REPAIR_HASHES as u64).collect();
     let mode = RepairStreamMode::Targeted(hashes);
-    let overhead = page_envelope_overhead("model-with-256-targeted-hashes", Some(&mode));
+    let overhead = page_envelope_overhead(
+        "model-with-256-targeted-hashes",
+        CursorOverheadSample::V2(&mode),
+    );
     assert!(
         overhead > 2000,
         "envelope overhead must include the 256-hash cursor ({overhead} bytes)"
@@ -2876,6 +2910,264 @@ async fn targeted_timeout_retries_producer_before_switching_peers() {
     let second = drain_repair_publishes(&mesh);
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].0, "router-2");
+}
+
+#[tokio::test]
+async fn no_policy_skips_mesh_repair_requests() {
+    let mesh = MeshKV::new("router-1".into());
+    let tree = empty_handle();
+    tree.no_policy.store(true, Ordering::Relaxed);
+    let adapter = adapter_over(&mesh, tree, MockPeerList::with(&["router-0"]));
+
+    let batch = bincode::serialize(&vec![delta(999, "http://p0")]).unwrap();
+    adapter.handle_incoming_batch_from(Some("router-0"), "model-random", &[Bytes::from(batch)]);
+
+    assert!(
+        drain_repair_publishes(&mesh).is_empty(),
+        "gateway without a cache-aware policy must skip repair requests"
+    );
+    assert!(adapter.outstanding_repairs.is_empty());
+}
+
+#[tokio::test]
+async fn policy_replacement_mid_full_sync_does_not_mark_new_policy_seeded() {
+    let mesh = MeshKV::new("router-1".into());
+    let tree = empty_handle();
+    let adapter = adapter_over(&mesh, tree.clone(), MockPeerList::with(&["router-0"]));
+
+    let session_id = Uuid::now_v7();
+    let progress = RepairProgress::with_request(
+        session_id,
+        "router-0".into(),
+        Instant::now(),
+        Some(encode_v2_cursor(0, &RepairStreamMode::Full)),
+        0,
+        true,
+        PendingRepair::default(),
+    );
+    adapter
+        .outstanding_repairs
+        .insert(("model-1".into(), TreeKind::String), progress);
+
+    // Page 0 applies to policy generation 1.
+    let p0 = TreeRepairPage {
+        session_id,
+        model_id: "model-1".into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![string_entry("turn-1", &[("http://p0", 1)])],
+        next_cursor: Some(encode_v2_cursor(1, &RepairStreamMode::Full)),
+        is_last: false,
+    };
+    adapter.handle_incoming_repair_page(&[page_bytes(&p0)]);
+
+    // Simulate policy replacement before page 1 arrives.
+    tree.generation.store(2, Ordering::Relaxed);
+
+    let p1 = make_page(
+        session_id,
+        "model-1",
+        TreeKind::String,
+        1,
+        vec![string_entry("turn-2", &[("http://p0", 1)])],
+        None,
+        true,
+    );
+    adapter.handle_incoming_repair_page(&[page_bytes(&p1)]);
+
+    assert_eq!(
+        tree.tree_seed_state("model-1", TreeKind::String),
+        TreeSeedState::Unseeded(2),
+        "replacement policy that missed page 0 must remain Unseeded"
+    );
+}
+
+#[tokio::test]
+async fn cyclic_pager_eviction_retires_session_via_high_water_mark() {
+    let mesh = MeshKV::new("router-1".into());
+    let adapter = adapter_over(
+        &mesh,
+        empty_handle(),
+        MockPeerList::with(&["router-0", "router-2"]),
+    );
+
+    let mut session_id = Uuid::now_v7();
+    let mut progress = RepairProgress::with_request(
+        session_id,
+        "router-0".into(),
+        Instant::now(),
+        Some(encode_v2_cursor(0, &RepairStreamMode::Full)),
+        0,
+        true,
+        PendingRepair::default(),
+    );
+    progress.pending.push(&[42], false, Some("router-2"));
+    adapter
+        .outstanding_repairs
+        .insert(("model-1".into(), TreeKind::String), progress);
+
+    // Reach offset 8, then offset 16 (high-water mark = 16).
+    for offset in [8u64, 16u64] {
+        let page = TreeRepairPage {
+            session_id,
+            model_id: "model-1".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![string_entry("e", &[("http://p0", 1)])],
+            next_cursor: Some(encode_v2_cursor(offset, &RepairStreamMode::Full)),
+            is_last: true,
+        };
+        adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+        let pubs = drain_repair_publishes(&mesh);
+        assert_eq!(pubs.len(), 1);
+        let req: TreeRepairRequest = bincode::deserialize(&pubs[0].2).unwrap();
+        session_id = req.session_id;
+    }
+
+    // Cycle through 8 -> 16 repeatedly as if pager evicts before every third window.
+    let mut retired_to_router2 = false;
+    for _ in 0..8 {
+        for offset in [8u64, 16u64] {
+            let page = TreeRepairPage {
+                session_id,
+                model_id: "model-1".into(),
+                tree_kind: TreeKind::String,
+                page_index: 0,
+                entries: vec![string_entry("e", &[("http://p0", 1)])],
+                next_cursor: Some(encode_v2_cursor(offset, &RepairStreamMode::Full)),
+                is_last: true,
+            };
+            adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
+            let pubs = drain_repair_publishes(&mesh);
+            assert_eq!(pubs.len(), 1);
+            if pubs[0].0 == "router-2" {
+                retired_to_router2 = true;
+                break;
+            }
+            let req: TreeRepairRequest = bincode::deserialize(&pubs[0].2).unwrap();
+            session_id = req.session_id;
+        }
+        if retired_to_router2 {
+            break;
+        }
+    }
+    assert!(
+        retired_to_router2,
+        "cyclic 8 -> 16 -> 8 -> 16 replays must retire the session and dispatch queued router-2"
+    );
+}
+
+#[tokio::test]
+async fn repeated_overflow_bursts_dedup_sweep_and_resweep_resubmitted_peer() {
+    let mut pending = PendingRepair::default();
+    let alive: Vec<String> = (0..=MAX_PENDING_REPAIR_PEERS)
+        .map(|i| format!("router-{i}"))
+        .collect();
+
+    // Fill 64 slots with FullSync, then overflow with router-64.
+    for peer in &alive {
+        pending.push(&[], true, Some(peer));
+    }
+    // Pop one peer (router-63), marking it in `overflow_synced_peers`.
+    let first = pending.pop_next(&alive).expect("first peer");
+    let popped_peer = first.0.clone().expect("named peer");
+
+    // Refill to 64 slots and overflow again with `popped_peer` so its fresh
+    // work invalidates its earlier synced marker.
+    pending.push(&[1], false, Some("router-64"));
+    assert_eq!(pending.by_peer.len(), MAX_PENDING_REPAIR_PEERS);
+    pending.push(&[2], false, Some(&popped_peer));
+
+    // Drain `by_peer` and start the sweep, then simulate a second overflow burst
+    // while `overflow_sweep` still has entries.
+    let mut swept = Vec::new();
+    let mut triggered_second_burst = false;
+    while let Some((peer, work)) = pending.pop_next(&alive) {
+        if work == PendingPeerWork::FullSync {
+            if let Some(p) = peer {
+                swept.push(p);
+            }
+        }
+        if !triggered_second_burst
+            && pending.by_peer.is_empty()
+            && !pending.overflow_sweep.is_empty()
+        {
+            triggered_second_burst = true;
+            let len_before = pending.overflow_sweep.len();
+            for peer in &alive {
+                pending.push(&[99], false, Some(peer));
+            }
+            // Drain the new by_peer back to sweep and verify overflow_sweep
+            // stays bounded by alive.len() without duplicating pending entries.
+            while !pending.by_peer.is_empty() {
+                let _ = pending.pop_next(&alive);
+            }
+            let _ = pending.pop_next(&alive);
+            assert!(
+                pending.overflow_sweep.len() <= alive.len(),
+                "overflow_sweep ({}) must stay bounded by alive peer count ({}), was {len_before}",
+                pending.overflow_sweep.len(),
+                alive.len()
+            );
+        }
+    }
+    assert!(
+        swept.contains(&popped_peer),
+        "producer whose fresh hash overflowed after earlier FullSync must be re-swept"
+    );
+}
+
+#[tokio::test]
+async fn borderline_sole_terminal_targeted_entry_ships_without_dropping() {
+    let hashes: Vec<u64> = (1..=MAX_TARGETED_REPAIR_HASHES as u64).collect();
+    let mode = RepairStreamMode::Targeted(hashes);
+    let cont_overhead = page_envelope_overhead("m", CursorOverheadSample::V2(&mode))
+        .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+    let term_overhead = page_envelope_overhead("m", CursorOverheadSample::None);
+    assert!(
+        cont_overhead > term_overhead + 1500,
+        "256-hash continuation cursor overhead ({cont_overhead}) must exceed terminal overhead ({term_overhead})"
+    );
+
+    // Choose an entry size strictly between the continuation ceiling and the
+    // terminal ceiling: it cannot fit with a 256-hash cursor, but fits cleanly
+    // as the sole terminal entry (`next_cursor = None`).
+    let cont_ceiling = TREE_REPAIR_PAGE_HARD_CEILING - cont_overhead;
+    let term_ceiling = TREE_REPAIR_PAGE_HARD_CEILING - term_overhead;
+    let target_entry_size = cont_ceiling + (term_ceiling - cont_ceiling) / 2;
+    let probe = string_entry("", &[("http://p0", 1)]);
+    let base_entry_bytes = repair_entry_size(&probe);
+    let payload_len = target_entry_size - base_entry_bytes;
+    let borderline = string_entry(&"z".repeat(payload_len), &[("http://p0", 1)]);
+    let actual_entry_size = repair_entry_size(&borderline);
+    assert!(actual_entry_size > cont_ceiling && actual_entry_size <= term_ceiling);
+
+    let pager = PagingIter::new(
+        Box::new(std::iter::once(borderline)),
+        Uuid::now_v7(),
+        "m".into(),
+        TreeKind::String,
+        TREE_REPAIR_PAGE_BYTE_CAP,
+        0,
+        &|| true,
+    )
+    .with_window(
+        TREE_REPAIR_WINDOW_MAX_PAGES,
+        TREE_REPAIR_WINDOW_MAX_BYTES,
+        mode,
+    );
+
+    let pages: Vec<TreeRepairPage> = pager.collect();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(
+        pages[0].entries.len(),
+        1,
+        "borderline sole terminal entry must ship instead of being dropped"
+    );
+    assert!(pages[0].is_last);
+    assert!(pages[0].next_cursor.is_none());
+    let encoded_len = bincode::serialized_size(&pages[0]).unwrap() as usize;
+    assert!(encoded_len <= MAX_STREAM_CHUNK_BYTES);
 }
 
 #[tokio::test]

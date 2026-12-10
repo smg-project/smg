@@ -22,7 +22,9 @@ use super::adapters::{
     WorkerSyncAdapter,
 };
 use crate::{
-    policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind},
+    policies::{
+        as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind, TreeSeedState,
+    },
     routers::common::snapshot::WorkerRegistry,
 };
 
@@ -249,22 +251,40 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         applied
     }
 
-    fn is_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) -> bool {
-        let mut saw_policy = false;
-        let mut all_seeded = true;
-        self.for_each_cache_aware(model_id, |policy| {
-            saw_policy = true;
-            if !policy.is_tree_seeded(model_id, tree_kind) {
-                all_seeded = false;
-            }
-        });
-        saw_policy && all_seeded
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        let policies = self.registry.policies_for_model(model_id);
+        let cache_aware: Vec<&CacheAwarePolicy> = policies
+            .iter()
+            .filter_map(|p| as_cache_aware(p.as_ref()))
+            .collect();
+        if cache_aware.is_empty() {
+            return TreeSeedState::NoPolicy;
+        }
+        let generation = policy_set_generation(&cache_aware);
+        if cache_aware.iter().all(|policy| {
+            matches!(
+                policy.tree_seed_state(model_id, tree_kind),
+                TreeSeedState::Seeded(_)
+            )
+        }) {
+            TreeSeedState::Seeded(generation)
+        } else {
+            TreeSeedState::Unseeded(generation)
+        }
     }
 
-    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind) {
-        self.for_each_cache_aware(model_id, |policy| {
-            policy.mark_tree_seeded(model_id, tree_kind);
-        });
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
+        let policies = self.registry.policies_for_model(model_id);
+        let cache_aware: Vec<&CacheAwarePolicy> = policies
+            .iter()
+            .filter_map(|p| as_cache_aware(p.as_ref()))
+            .collect();
+        if cache_aware.is_empty() || policy_set_generation(&cache_aware) != expected_generation {
+            return;
+        }
+        for policy in cache_aware {
+            policy.mark_tree_seeded(model_id, tree_kind, policy.instance_id());
+        }
     }
 
     fn lookup_repair_entry(
@@ -318,6 +338,21 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             total = total.saturating_add(policy.apply_repair_page(page));
         });
         total
+    }
+}
+
+fn policy_set_generation(policies: &[&CacheAwarePolicy]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for policy in policies {
+        for byte in policy.instance_id().to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
     }
 }
 

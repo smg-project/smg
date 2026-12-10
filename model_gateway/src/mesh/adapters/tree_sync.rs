@@ -38,7 +38,7 @@ use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use crate::policies::{TreeHandle, TreeKind, TreeSeedState};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -349,7 +349,7 @@ pub struct TreeRepairPage {
 /// unless its walk was replaced inside the skip of its start
 /// cursor.
 struct PagingIter {
-    stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
+    stream: std::iter::Peekable<Box<dyn Iterator<Item = RepairEntry> + Send>>,
     /// Entry pulled from the stream that didn't fit in the
     /// previous page's budget; consumed first on the next call.
     deferred: Option<RepairEntry>,
@@ -359,16 +359,21 @@ struct PagingIter {
     /// Soft page byte cap passed to `PagingIter::new`.
     byte_cap: usize,
     /// Actual worst-case bincode envelope bytes (header + `model_id` +
-    /// encoded `next_cursor`) for pages emitted by this iterator.
+    /// encoded `next_cursor`) for non-terminal pages emitted by this iterator.
     header_overhead: usize,
+    /// Exact bincode envelope bytes for a terminal page (`next_cursor = None`).
+    terminal_header_overhead: usize,
     /// Per-page budget for entry bytes (`byte_cap - header_overhead`).
     /// At least one entry always fits per page even if the entry alone exceeds
-    /// the budget (up to `entry_hard_ceiling`).
+    /// the budget (up to `entry_hard_ceiling`, or `terminal_entry_hard_ceiling`
+    /// when it is the final entry in the stream).
     entry_budget: usize,
-    /// Hard per-entry wire ceiling (`TREE_REPAIR_PAGE_HARD_CEILING - header_overhead`)
-    /// so even a sole-entry page carrying a 256-hash targeted continuation
-    /// cursor never exceeds `MAX_STREAM_CHUNK_BYTES`.
+    /// Hard per-entry wire ceiling when a continuation `next_cursor` may follow
+    /// (`TREE_REPAIR_PAGE_HARD_CEILING - header_overhead`).
     entry_hard_ceiling: usize,
+    /// Hard per-entry wire ceiling when the entry closes the stream with
+    /// `next_cursor = None` (`TREE_REPAIR_PAGE_HARD_CEILING - terminal_header_overhead`).
+    terminal_entry_hard_ceiling: usize,
     /// Total entries already consumed across all pages, including
     /// any entries skipped via the start cursor. Used as the
     /// `next_cursor` value for the page being built.
@@ -387,16 +392,26 @@ struct PagingIter {
     finished: bool,
 }
 
+/// Cursor shape used to measure exact [`TreeRepairPage`] envelope overhead.
+enum CursorOverheadSample<'a> {
+    /// Terminal page carrying `next_cursor = None`.
+    None,
+    /// Legacy 8-byte `u64` cursor.
+    Legacy,
+    /// V2 cursor carrying `SMGR2` and the given [`RepairStreamMode`].
+    V2(&'a RepairStreamMode),
+}
+
 /// Compute the exact serialized envelope overhead (header fields + `model_id` +
-/// worst-case `next_cursor`) for a [`TreeRepairPage`], clamped below by
-/// `TREE_REPAIR_PAGE_HEADER_OVERHEAD`. Because bincode encodes `Vec` length as
-/// a fixed 8-byte prefix, `empty_page_size + sum(entry_sizes)` equals the exact
-/// serialized page size.
-fn page_envelope_overhead(model_id: &str, v2_cursor_mode: Option<&RepairStreamMode>) -> usize {
-    let sample_cursor = Some(match v2_cursor_mode {
-        Some(mode) => encode_v2_cursor(u64::MAX, mode),
-        None => bincode::serialize(&u64::MAX).unwrap_or_default(),
-    });
+/// `next_cursor`) for a [`TreeRepairPage`]. Because bincode encodes `Vec` length
+/// as a fixed 8-byte prefix, `empty_page_size + sum(entry_sizes)` equals the
+/// exact serialized page size.
+fn page_envelope_overhead(model_id: &str, sample: CursorOverheadSample<'_>) -> usize {
+    let sample_cursor = match sample {
+        CursorOverheadSample::None => None,
+        CursorOverheadSample::Legacy => Some(bincode::serialize(&u64::MAX).unwrap_or_default()),
+        CursorOverheadSample::V2(mode) => Some(encode_v2_cursor(u64::MAX, mode)),
+    };
     let empty_page = TreeRepairPage {
         session_id: Uuid::nil(),
         model_id: model_id.to_owned(),
@@ -406,14 +421,12 @@ fn page_envelope_overhead(model_id: &str, v2_cursor_mode: Option<&RepairStreamMo
         next_cursor: sample_cursor,
         is_last: true,
     };
-    bincode::serialized_size(&empty_page)
-        .map_or(TREE_REPAIR_PAGE_HEADER_OVERHEAD, |n| n as usize)
-        .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD)
+    bincode::serialized_size(&empty_page).map_or(TREE_REPAIR_PAGE_HEADER_OVERHEAD, |n| n as usize)
 }
 
 impl PagingIter {
     fn new(
-        mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
+        stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
         session_id: Uuid,
         model_id: String,
         tree_kind: TreeKind,
@@ -421,9 +434,15 @@ impl PagingIter {
         start_skip: u64,
         holds_key: &impl Fn() -> bool,
     ) -> Self {
-        let header_overhead = page_envelope_overhead(&model_id, None);
+        let mut stream = stream.peekable();
+        let header_overhead = page_envelope_overhead(&model_id, CursorOverheadSample::Legacy)
+            .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+        let terminal_header_overhead =
+            page_envelope_overhead(&model_id, CursorOverheadSample::None);
         let entry_budget = byte_cap.saturating_sub(header_overhead);
         let entry_hard_ceiling = TREE_REPAIR_PAGE_HARD_CEILING.saturating_sub(header_overhead);
+        let terminal_entry_hard_ceiling =
+            TREE_REPAIR_PAGE_HARD_CEILING.saturating_sub(terminal_header_overhead);
         // Best-effort cursor: skip entries the requester already
         // has. If the tree shrunk between rounds we end early —
         // the final page just has fewer entries. `holds_key` is
@@ -453,8 +472,10 @@ impl PagingIter {
             tree_kind,
             byte_cap,
             header_overhead,
+            terminal_header_overhead,
             entry_budget,
             entry_hard_ceiling,
+            terminal_entry_hard_ceiling,
             cumulative_consumed: start_skip,
             page_index: 0,
             window_max_pages: u32::MAX,
@@ -471,7 +492,9 @@ impl PagingIter {
     /// Recomputes header overhead so even a 256-hash targeted continuation
     /// cursor is accounted for in entry, page, and window budgets.
     fn with_window(mut self, max_pages: u32, max_bytes: usize, mode: RepairStreamMode) -> Self {
-        let header_overhead = page_envelope_overhead(&self.model_id, Some(&mode));
+        let header_overhead =
+            page_envelope_overhead(&self.model_id, CursorOverheadSample::V2(&mode))
+                .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
         self.header_overhead = header_overhead;
         self.entry_budget = self.byte_cap.saturating_sub(header_overhead);
         self.entry_hard_ceiling = TREE_REPAIR_PAGE_HARD_CEILING.saturating_sub(header_overhead);
@@ -502,8 +525,10 @@ impl PagingIter {
     /// (entry was either packed, or dropped above the wire ceiling).
     ///
     /// Four cases:
-    ///   - size > `self.entry_hard_ceiling`: drop with `error!`
-    ///     (multi-chunk path is forbidden for `tree:page:*`).
+    ///   - size exceeds the wire ceiling (using `terminal_entry_hard_ceiling`
+    ///     when this sole entry closes the stream with `next_cursor = None`,
+    ///     and `entry_hard_ceiling` when more entries follow): drop with
+    ///     `error!` (multi-chunk path is forbidden for `tree:page:*`).
     ///   - page non-empty AND would overflow `entry_budget`:
     ///     defer to next page.
     ///   - page empty AND size > `entry_budget`: emit anyway as
@@ -517,10 +542,10 @@ impl PagingIter {
     ) -> Option<RepairEntry> {
         let entry_size = repair_entry_size(&entry);
 
-        if entry_size > self.entry_hard_ceiling {
+        if entry_size > self.terminal_entry_hard_ceiling {
             error!(
                 entry_size,
-                ceiling = self.entry_hard_ceiling,
+                ceiling = self.terminal_entry_hard_ceiling,
                 model_id = %self.model_id,
                 kind = ?self.tree_kind,
                 "RepairEntry exceeds wire-level ceiling; dropping. \
@@ -537,11 +562,31 @@ impl PagingIter {
             return Some(entry);
         }
 
+        let effective_ceiling = if entries.is_empty() && self.stream.peek().is_none() {
+            self.terminal_entry_hard_ceiling
+        } else {
+            self.entry_hard_ceiling
+        };
+        if entry_size > effective_ceiling {
+            error!(
+                entry_size,
+                ceiling = effective_ceiling,
+                model_id = %self.model_id,
+                kind = ?self.tree_kind,
+                "RepairEntry exceeds wire-level ceiling with continuation cursor; dropping. \
+                 Receiver will not learn this prefix via repair until \
+                 direct traffic populates it. See d-2c follow-up for \
+                 entry fragmentation."
+            );
+            self.cumulative_consumed += 1;
+            return None;
+        }
+
         if entries.is_empty() && entry_size > self.entry_budget {
             warn!(
                 entry_size,
                 budget = self.entry_budget,
-                ceiling = self.entry_hard_ceiling,
+                ceiling = effective_ceiling,
                 model_id = %self.model_id,
                 kind = ?self.tree_kind,
                 "tree-repair spec debt: RepairEntry exceeds soft page \
@@ -591,7 +636,11 @@ impl Iterator for PagingIter {
 
         let has_more = hit_budget;
         let next_pages = self.page_index + 1;
-        let page_bytes = size.saturating_add(self.header_overhead);
+        let page_bytes = size.saturating_add(if has_more {
+            self.header_overhead
+        } else {
+            self.terminal_header_overhead
+        });
         let next_window_bytes = self.window_emitted_bytes.saturating_add(page_bytes);
         // Account for the deferred entry's actual serialized size plus full
         // envelope overhead so oversized sole-entry pages or large targeted
@@ -651,6 +700,20 @@ fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
         .unwrap_or(0)
 }
 
+/// Policy-set generation state tracked across a full-sync repair session so a
+/// newly registered replacement policy is never marked seeded after receiving
+/// only trailing pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedGeneration {
+    /// No page of this full-sync session has been applied yet.
+    Pending,
+    /// Every page applied so far observed the same policy-set generation `u64`.
+    Valid(u64),
+    /// The model's cache-aware policy set changed (or disappeared) mid-sync;
+    /// do not mark the resulting policy seeded on completion.
+    Invalidated,
+}
+
 /// Per-session bookkeeping for an in-flight repair request.
 /// Stored in `outstanding_repairs[(model_id, tree_kind)]` —
 /// at most one session per (model_id, tree_kind) at a time
@@ -678,9 +741,19 @@ struct RepairProgress {
     /// Cumulative entries successfully applied by `TreeHandle::apply_repair_page`
     /// across all windows of this logical session.
     applied_entries: usize,
-    /// Consecutive non-advancing window restarts (triggered when a responder's
-    /// parked iterator expired and restarted from offset 0). Bounded by
-    /// `TREE_REPAIR_MAX_RETRIES` to prevent infinite loops under extreme thrash.
+    /// Policy-set generation token captured when the first page of a full-sync
+    /// session was applied. Invalidated (`None`) if the model's cache-aware
+    /// policy set changes mid-sync so a newly registered replacement policy is
+    /// never marked seeded after receiving only trailing pages.
+    seed_generation: SeedGeneration,
+    /// Highest cursor offset reached on `target_peer_id` across the logical
+    /// repair. `window_restarts` and `retry_count` reset only when a window
+    /// strictly exceeds this high-water mark, bounding cyclic pager evictions
+    /// or repeated page loss.
+    max_offset_reached: u64,
+    /// Non-advancing window restarts (triggered when a responder's parked
+    /// iterator expired and restarted from offset 0). Bounded by
+    /// `TREE_REPAIR_MAX_RETRIES`.
     window_restarts: u32,
     /// `true` when a prior session finished (or exhausted retries) with
     /// non-empty `pending` work while no peers were temporarily alive. The slot
@@ -724,6 +797,7 @@ impl RepairProgress {
         is_full_sync: bool,
         pending: PendingRepair,
     ) -> Self {
+        let initial_offset = base_cursor.as_deref().map_or(0, |c| decode_cursor(Some(c)));
         Self {
             session_id,
             target_peer_id,
@@ -734,6 +808,8 @@ impl RepairProgress {
             trigger_hash,
             is_full_sync,
             applied_entries: 0,
+            seed_generation: SeedGeneration::Pending,
+            max_offset_reached: initial_offset,
             window_restarts: 0,
             waiting_for_peer: false,
             applied: BTreeMap::new(),
@@ -756,6 +832,8 @@ impl RepairProgress {
             trigger_hash: 0,
             is_full_sync: false,
             applied_entries: 0,
+            seed_generation: SeedGeneration::Pending,
+            max_offset_reached: 0,
             window_restarts: 0,
             waiting_for_peer: true,
             applied: BTreeMap::new(),
@@ -853,8 +931,13 @@ impl PendingRepair {
                 if self.by_peer.len() >= MAX_PENDING_REPAIR_PEERS {
                     // Keep `by_peer` strictly bounded at 64 while recording
                     // that an overflow sweep across live peers must run once
-                    // the queued peers drain.
+                    // the queued peers drain. Also invalidate any earlier
+                    // synced marker for `source_peer` so its new delta is
+                    // covered by the sweep.
                     self.peer_overflow_full_sync = true;
+                    if let Some(peer) = source_peer {
+                        self.overflow_synced_peers.remove(peer);
+                    }
                     return;
                 }
                 self.by_peer.push((
@@ -911,6 +994,9 @@ impl PendingRepair {
         if self.peer_overflow_full_sync {
             self.peer_overflow_full_sync = false;
             let mut seen = std::mem::take(&mut self.overflow_synced_peers);
+            for existing in &self.overflow_sweep {
+                seen.insert(existing.clone());
+            }
             for peer in alive_peers {
                 if seen.insert(peer.clone()) {
                     self.overflow_sweep.push(peer.clone());
@@ -1662,6 +1748,10 @@ impl TreeSyncAdapter {
                         ),
                     )
                 } else {
+                    // `take_paused_walk` returned `None`: restart from offset 0
+                    // rather than skipping by a resolved-entry count so evicted
+                    // hashes in the targeted batch cannot shift unsent entries
+                    // into a skipped range.
                     Some(
                         PagingIter::new(
                             Box::new(iter),
@@ -1669,7 +1759,7 @@ impl TreeSyncAdapter {
                             request.model_id.clone(),
                             request.tree_kind,
                             TREE_REPAIR_PAGE_BYTE_CAP,
-                            offset,
+                            0,
                             holds_key,
                         )
                         .with_window(
@@ -1778,6 +1868,15 @@ impl TreeSyncAdapter {
         unknown: UnknownBatch,
         source_peer: Option<&str>,
     ) {
+        let seed_state = self.tree.tree_seed_state(model_id, tree_kind);
+        if matches!(seed_state, TreeSeedState::NoPolicy) {
+            trace!(
+                model_id,
+                kind = ?tree_kind,
+                "no local cache-aware policy for model; skipping mesh tree repair",
+            );
+            return;
+        }
         let key = (model_id.to_string(), tree_kind);
         let outbound = match self.outstanding_repairs.entry(key.clone()) {
             DashMapEntry::Occupied(mut occupied) => {
@@ -1809,7 +1908,8 @@ impl TreeSyncAdapter {
                 }
             }
             DashMapEntry::Vacant(vacant) => {
-                let needs_full = unknown.full_sync || !self.tree.is_tree_seeded(&key.0, key.1);
+                let needs_full =
+                    unknown.full_sync || matches!(seed_state, TreeSeedState::Unseeded(_));
                 let mode = if needs_full {
                     RepairStreamMode::Full
                 } else {
@@ -1951,6 +2051,11 @@ impl TreeSyncAdapter {
         if pending.is_empty() {
             return NextPendingOutcome::Empty;
         }
+        let seed_state = self.tree.tree_seed_state(&key.0, key.1);
+        if matches!(seed_state, TreeSeedState::NoPolicy) {
+            *pending = PendingRepair::default();
+            return NextPendingOutcome::Empty;
+        }
         let alive_peers = self.peers.alive_peers();
         if alive_peers.is_empty() {
             debug!(
@@ -1966,7 +2071,7 @@ impl TreeSyncAdapter {
                 PendingPeerWork::Hashes(hashes) if hashes.is_empty() => continue,
                 PendingPeerWork::Hashes(hashes) => {
                     let first = hashes[0];
-                    if self.tree.is_tree_seeded(&key.0, key.1) {
+                    if matches!(seed_state, TreeSeedState::Seeded(_)) {
                         (RepairStreamMode::Targeted(hashes), first)
                     } else {
                         (RepairStreamMode::Full, first)
@@ -2047,7 +2152,31 @@ impl TreeSyncAdapter {
                     return;
                 }
 
+                let before_gen = match self.tree.tree_seed_state(&key.0, key.1) {
+                    TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
+                    TreeSeedState::NoPolicy => None,
+                };
                 let applied = self.tree.apply_repair_page(&page);
+                let after_gen = match self.tree.tree_seed_state(&key.0, key.1) {
+                    TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
+                    TreeSeedState::NoPolicy => None,
+                };
+                if entry.is_full_sync {
+                    entry.seed_generation = match entry.seed_generation {
+                        SeedGeneration::Pending => match (before_gen, after_gen) {
+                            (Some(b), Some(a)) if b == a => SeedGeneration::Valid(b),
+                            _ => SeedGeneration::Invalidated,
+                        },
+                        SeedGeneration::Valid(g) => {
+                            if before_gen == Some(g) && after_gen == Some(g) {
+                                SeedGeneration::Valid(g)
+                            } else {
+                                SeedGeneration::Invalidated
+                            }
+                        }
+                        SeedGeneration::Invalidated => SeedGeneration::Invalidated,
+                    };
+                }
                 entry.applied_entries = entry.applied_entries.saturating_add(applied);
                 entry
                     .applied
@@ -2083,6 +2212,7 @@ impl TreeSyncAdapter {
                         let trigger_hash = entry.trigger_hash;
                         let is_full_sync = entry.is_full_sync;
                         let applied_entries = entry.applied_entries;
+                        let seed_generation = entry.seed_generation;
                         let prev_offset = entry
                             .base_cursor
                             .as_deref()
@@ -2090,19 +2220,40 @@ impl TreeSyncAdapter {
                         let next_offset = decode_cursor(Some(&next_cursor));
                         if let Some(target) = self.pick_repair_peer(Some(&prev_target), None) {
                             let same_peer = target == prev_target;
-                            let next_restarts =
-                                if same_peer && prev_offset > 0 && next_offset <= prev_offset {
-                                    entry.window_restarts.saturating_add(1)
-                                } else {
-                                    0
-                                };
+                            let (next_max_offset, next_restarts, next_retry_count) = if !same_peer {
+                                (0, 0, 0)
+                            } else if next_offset > entry.max_offset_reached {
+                                // Genuine new progress past the high-water mark:
+                                // reset both restart and retry budgets.
+                                (next_offset, 0, 0)
+                            } else if prev_offset > 0 && next_offset <= prev_offset {
+                                // Responder restarted from offset 0 (parked walk
+                                // evicted/expired): charge the restart budget
+                                // and keep the high-water mark so cyclic
+                                // replays (e.g. 8 -> 16 -> 8 -> 16) terminate.
+                                (
+                                    entry.max_offset_reached,
+                                    entry.window_restarts.saturating_add(1),
+                                    entry.retry_count,
+                                )
+                            } else {
+                                // Replaying toward `max_offset_reached`: keep
+                                // restart and retry counters intact until new
+                                // progress exceeds the high-water mark.
+                                (
+                                    entry.max_offset_reached,
+                                    entry.window_restarts,
+                                    entry.retry_count,
+                                )
+                            };
                             if next_restarts > TREE_REPAIR_MAX_RETRIES {
                                 warn!(
                                     model_id = %key.0,
                                     kind = ?key.1,
                                     target = %target,
                                     restarts = next_restarts,
-                                    "repair continuation restarted from offset 0 repeatedly without advancing; retiring session",
+                                    max_offset = next_max_offset,
+                                    "repair continuation restarted from offset 0 repeatedly without advancing past high-water mark; retiring session",
                                 );
                                 match self.prepare_next_pending(&key, &mut entry.pending) {
                                     NextPendingOutcome::Dispatched(next_progress, outbound) => {
@@ -2142,8 +2293,16 @@ impl TreeSyncAdapter {
                                         is_full_sync,
                                         pending,
                                     );
-                                    next_progress.applied_entries = applied_entries;
+                                    next_progress.applied_entries =
+                                        if same_peer { applied_entries } else { 0 };
+                                    next_progress.seed_generation = if same_peer {
+                                        seed_generation
+                                    } else {
+                                        SeedGeneration::Pending
+                                    };
+                                    next_progress.max_offset_reached = next_max_offset;
                                     next_progress.window_restarts = next_restarts;
+                                    next_progress.retry_count = next_retry_count;
                                     *entry = next_progress;
                                     outbound_window = Some(OutboundRepairRequest {
                                         target,
@@ -2161,7 +2320,9 @@ impl TreeSyncAdapter {
                         }
                     } else {
                         if entry.is_full_sync && entry.applied_entries > 0 {
-                            self.tree.mark_tree_seeded(&key.0, key.1);
+                            if let SeedGeneration::Valid(generation) = entry.seed_generation {
+                                self.tree.mark_tree_seeded(&key.0, key.1, generation);
+                            }
                         }
                         debug!(
                             model_id = %page.model_id,
@@ -2299,10 +2460,12 @@ impl TreeSyncAdapter {
                             continue;
                         };
 
-                        // Keep the resume cursor only when retrying the same peer;
-                        // a different peer's tree has a different layout and must
-                        // restart at offset 0.
-                        let retry_cursor = if target == prev_target {
+                        // Keep the resume cursor when retrying the same peer
+                        // (legacy responders skip by its offset; v2 responders
+                        // match a parked walk or restart cleanly from offset 0);
+                        // switching to a different peer always restarts at 0.
+                        let same_peer = target == prev_target;
+                        let retry_cursor = if same_peer {
                             resume_cursor
                         } else {
                             Some(reset_cursor_for_peer_change(resume_cursor.as_deref()))
@@ -2311,11 +2474,17 @@ impl TreeSyncAdapter {
                         let next_retry = progress.retry_count + 1;
                         let trigger_hash = progress.trigger_hash;
                         let is_full_sync = progress.is_full_sync;
-                        let applied_entries = if target == prev_target {
-                            progress.applied_entries
-                        } else {
-                            0
-                        };
+                        let (applied_entries, seed_generation, max_offset_reached, window_restarts) =
+                            if same_peer {
+                                (
+                                    progress.applied_entries,
+                                    progress.seed_generation,
+                                    progress.max_offset_reached,
+                                    progress.window_restarts,
+                                )
+                            } else {
+                                (0, SeedGeneration::Pending, 0, 0)
+                            };
                         if let Some(bytes) = self.encode_repair_request(
                             new_session_id,
                             &target,
@@ -2335,7 +2504,9 @@ impl TreeSyncAdapter {
                                 trigger_hash,
                                 is_full_sync,
                                 applied_entries,
-                                window_restarts: 0,
+                                seed_generation,
+                                max_offset_reached,
+                                window_restarts,
                                 waiting_for_peer: false,
                                 applied: BTreeMap::new(),
                                 terminal_page_index: None,

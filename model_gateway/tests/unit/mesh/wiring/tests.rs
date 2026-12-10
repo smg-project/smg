@@ -477,25 +477,49 @@ async fn bridge_lookup_repair_entry_merges_tenants_across_policies() {
 
 #[tokio::test]
 async fn bridge_seeded_state_clears_when_policy_is_replaced() {
+    use crate::policies::TreeSeedState;
+
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let handle = PolicyRegistryTreeHandle::new(policy_registry.clone());
 
-    // No cache-aware policy yet: must never report seeded.
-    handle.mark_tree_seeded("llama-3", TreeKind::Token);
-    assert!(!handle.is_tree_seeded("llama-3", TreeKind::Token));
+    // No cache-aware policy yet: must report NoPolicy so repairs are skipped.
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::NoPolicy
+    );
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, 1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::NoPolicy
+    );
 
-    // Register a per-model cache-aware policy and mark it seeded.
+    // Register a per-model cache-aware policy and mark it seeded using its
+    // generation token.
     policy_registry.on_worker_added("llama-3", Some("cache_aware"));
-    assert!(!handle.is_tree_seeded("llama-3", TreeKind::Token));
-    handle.mark_tree_seeded("llama-3", TreeKind::Token);
-    assert!(handle.is_tree_seeded("llama-3", TreeKind::Token));
+    let gen1 = match handle.tree_seed_state("llama-3", TreeKind::Token) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("expected Unseeded, got {other:?}"),
+    };
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::Seeded(gen1)
+    );
 
     // Removing and re-registering the model policy creates a fresh tree
-    // instance that must not inherit the old seeded flag.
+    // instance with a new generation token; stale generation marks must be
+    // ignored and the replacement must start unseeded.
     policy_registry.on_model_unserved("llama-3");
     policy_registry.on_worker_added("llama-3", Some("cache_aware"));
-    assert!(
-        !handle.is_tree_seeded("llama-3", TreeKind::Token),
-        "replacement policy instance must start unseeded"
+    let gen2 = match handle.tree_seed_state("llama-3", TreeKind::Token) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("replacement policy instance must start Unseeded, got {other:?}"),
+    };
+    assert_ne!(gen1, gen2);
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::Unseeded(gen2),
+        "stale generation from replaced policy must not mark replacement seeded"
     );
 }
