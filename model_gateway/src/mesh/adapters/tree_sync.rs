@@ -342,6 +342,14 @@ pub struct TreeRepairPage {
     pub is_last: bool,
 }
 
+/// One entry yielded to [`PagingIter`] together with its optional explicit
+/// next cursor offset (`Some(next_hash_index)` for targeted hash lookups;
+/// `None` for full-tree streams where the cursor counts consumed entries).
+struct RepairStreamItem {
+    entry: RepairEntry,
+    next_offset: Option<u64>,
+}
+
 /// Iterator that chunks a stream of [`RepairEntry`] into
 /// byte-capped [`TreeRepairPage`]s. Emits at least one page (even
 /// on an empty stream — the empty page acts as an ACK for the
@@ -349,10 +357,10 @@ pub struct TreeRepairPage {
 /// unless its walk was replaced inside the skip of its start
 /// cursor.
 struct PagingIter {
-    stream: std::iter::Peekable<Box<dyn Iterator<Item = RepairEntry> + Send>>,
+    stream: std::iter::Peekable<Box<dyn Iterator<Item = RepairStreamItem> + Send>>,
     /// Entry pulled from the stream that didn't fit in the
     /// previous page's budget; consumed first on the next call.
-    deferred: Option<RepairEntry>,
+    deferred: Option<RepairStreamItem>,
     session_id: Uuid,
     model_id: String,
     tree_kind: TreeKind,
@@ -424,6 +432,14 @@ fn page_envelope_overhead(model_id: &str, sample: CursorOverheadSample<'_>) -> u
     bincode::serialized_size(&empty_page).map_or(TREE_REPAIR_PAGE_HEADER_OVERHEAD, |n| n as usize)
 }
 
+/// Starting cursor semantics for [`PagingIter::from_items`].
+enum PagingStart {
+    /// Advance `stream` by `n` entries and initialize `cumulative_consumed = n`.
+    Skip(u64),
+    /// Stream is already positioned at index `n` (no skipping needed).
+    Indexed(u64),
+}
+
 impl PagingIter {
     fn new(
         stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
@@ -434,6 +450,59 @@ impl PagingIter {
         start_skip: u64,
         holds_key: &impl Fn() -> bool,
     ) -> Self {
+        let items: Box<dyn Iterator<Item = RepairStreamItem> + Send> =
+            Box::new(stream.map(|entry| RepairStreamItem {
+                entry,
+                next_offset: None,
+            }));
+        Self::from_items(
+            items,
+            session_id,
+            model_id,
+            tree_kind,
+            byte_cap,
+            PagingStart::Skip(start_skip),
+            holds_key,
+        )
+    }
+
+    /// Build a pager over an indexed targeted hash stream starting at
+    /// `start_hash_index` in the original hash list. Because the iterator has
+    /// already sliced to `start_hash_index`, no entry skipping is needed and
+    /// emitted cursors record exact indices into the original hash list.
+    fn from_targeted(
+        stream: Box<dyn Iterator<Item = RepairStreamItem> + Send>,
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        byte_cap: usize,
+        start_hash_index: u64,
+        holds_key: &impl Fn() -> bool,
+    ) -> Self {
+        Self::from_items(
+            stream,
+            session_id,
+            model_id,
+            tree_kind,
+            byte_cap,
+            PagingStart::Indexed(start_hash_index),
+            holds_key,
+        )
+    }
+
+    fn from_items(
+        stream: Box<dyn Iterator<Item = RepairStreamItem> + Send>,
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        byte_cap: usize,
+        start: PagingStart,
+        holds_key: &impl Fn() -> bool,
+    ) -> Self {
+        let (start_skip, initial_consumed) = match start {
+            PagingStart::Skip(n) => (n, n),
+            PagingStart::Indexed(n) => (0, n),
+        };
         let mut stream = stream.peekable();
         let header_overhead = page_envelope_overhead(&model_id, CursorOverheadSample::Legacy)
             .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
@@ -452,10 +521,10 @@ impl PagingIter {
         let mut replaced = false;
         let mut skipped_bytes = 0;
         for _ in 0..start_skip {
-            let Some(entry) = stream.next() else {
+            let Some(item) = stream.next() else {
                 break;
             };
-            skipped_bytes += repair_entry_size(&entry);
+            skipped_bytes += repair_entry_size(&item.entry);
             if skipped_bytes >= entry_budget {
                 if !holds_key() {
                     replaced = true;
@@ -476,7 +545,7 @@ impl PagingIter {
             entry_budget,
             entry_hard_ceiling,
             terminal_entry_hard_ceiling,
-            cumulative_consumed: start_skip,
+            cumulative_consumed: initial_consumed,
             page_index: 0,
             window_max_pages: u32::MAX,
             window_max_bytes: usize::MAX,
@@ -538,9 +607,9 @@ impl PagingIter {
         &mut self,
         entries: &mut Vec<RepairEntry>,
         size: &mut usize,
-        entry: RepairEntry,
-    ) -> Option<RepairEntry> {
-        let entry_size = repair_entry_size(&entry);
+        item: RepairStreamItem,
+    ) -> Option<RepairStreamItem> {
+        let entry_size = repair_entry_size(&item.entry);
 
         if entry_size > self.terminal_entry_hard_ceiling {
             error!(
@@ -554,12 +623,12 @@ impl PagingIter {
                  entry fragmentation."
             );
             // TODO(d-2c): emit a `router_mesh_tree_repair_drops_total{reason=\"oversized_entry\"}` counter.
-            self.cumulative_consumed += 1;
+            self.advance_consumed(item.next_offset);
             return None;
         }
 
         if !entries.is_empty() && *size + entry_size > self.entry_budget {
-            return Some(entry);
+            return Some(item);
         }
 
         let effective_ceiling = if entries.is_empty() && self.stream.peek().is_none() {
@@ -578,7 +647,7 @@ impl PagingIter {
                  direct traffic populates it. See d-2c follow-up for \
                  entry fragmentation."
             );
-            self.cumulative_consumed += 1;
+            self.advance_consumed(item.next_offset);
             return None;
         }
 
@@ -596,10 +665,17 @@ impl PagingIter {
             );
         }
 
-        entries.push(entry);
+        entries.push(item.entry);
         *size += entry_size;
-        self.cumulative_consumed += 1;
+        self.advance_consumed(item.next_offset);
         None
+    }
+
+    fn advance_consumed(&mut self, next_offset: Option<u64>) {
+        match next_offset {
+            Some(next) => self.cumulative_consumed = next,
+            None => self.cumulative_consumed += 1,
+        }
     }
 }
 
@@ -620,14 +696,14 @@ impl Iterator for PagingIter {
         // Pull-then-process avoids holding a `&mut self.stream`
         // borrow across the `&mut self` call to `try_pack_entry`.
         loop {
-            let entry = if let Some(entry) = self.deferred.take() {
-                entry
-            } else if let Some(entry) = self.stream.next() {
-                entry
+            let item = if let Some(item) = self.deferred.take() {
+                item
+            } else if let Some(item) = self.stream.next() {
+                item
             } else {
                 break;
             };
-            if let Some(deferred) = self.try_pack_entry(&mut entries, &mut size, entry) {
+            if let Some(deferred) = self.try_pack_entry(&mut entries, &mut size, item) {
                 self.deferred = Some(deferred);
                 hit_budget = true;
                 break;
@@ -648,8 +724,8 @@ impl Iterator for PagingIter {
         let next_page_min = self
             .deferred
             .as_ref()
-            .map_or(self.entry_budget, |entry| {
-                repair_entry_size(entry).max(self.entry_budget)
+            .map_or(self.entry_budget, |item| {
+                repair_entry_size(&item.entry).max(self.entry_budget)
             })
             .saturating_add(self.header_overhead);
         let hit_window = has_more
@@ -741,10 +817,11 @@ struct RepairProgress {
     /// Cumulative entries successfully applied by `TreeHandle::apply_repair_page`
     /// across all windows of this logical session.
     applied_entries: usize,
-    /// Policy-set generation token captured when the first page of a full-sync
-    /// session was applied. Invalidated (`None`) if the model's cache-aware
-    /// policy set changes mid-sync so a newly registered replacement policy is
-    /// never marked seeded after receiving only trailing pages.
+    /// Policy-set generation observed across every page applied in this
+    /// full-sync session. Becomes `SeedGeneration::Invalidated` if the model's
+    /// cache-aware policy set changes mid-sync, so a newly registered
+    /// replacement policy is never marked seeded after receiving only trailing
+    /// pages. Reset to `Pending` when the session switches responders.
     seed_generation: SeedGeneration,
     /// Highest cursor offset reached on `target_peer_id` across the logical
     /// repair. `window_restarts` and `retry_count` reset only when a window
@@ -1046,24 +1123,31 @@ impl UnknownBatch {
 
 /// Lazy iterator resolving targeted hashes one at a time via
 /// [`TreeHandle::lookup_repair_entry`] so multi-hash requests never materialize
-/// the entire batch into memory before window limits apply.
+/// the entire batch into memory before window limits apply. Carries the exact
+/// next index into the original hash list so retries and continuations resume
+/// in O(1) without shifting when earlier hashes are evicted.
 struct TargetedLookupIter {
     tree: Arc<dyn TreeHandle>,
     model_id: String,
     tree_kind: TreeKind,
-    hashes: std::vec::IntoIter<u64>,
+    hashes: Vec<u64>,
+    next_index: usize,
 }
 
 impl Iterator for TargetedLookupIter {
-    type Item = RepairEntry;
+    type Item = RepairStreamItem;
 
-    fn next(&mut self) -> Option<RepairEntry> {
-        for hash in self.hashes.by_ref() {
+    fn next(&mut self) -> Option<RepairStreamItem> {
+        while let Some(&hash) = self.hashes.get(self.next_index) {
+            self.next_index += 1;
             if let Some(entry) = self
                 .tree
                 .lookup_repair_entry(&self.model_id, self.tree_kind, hash)
             {
-                return Some(entry);
+                return Some(RepairStreamItem {
+                    entry,
+                    next_offset: Some(self.next_index as u64),
+                });
             }
         }
         None
@@ -1716,11 +1800,15 @@ impl TreeSyncAdapter {
                 offset,
                 mode: RepairStreamMode::Targeted(hashes),
             } => {
+                let start_index = usize::try_from(offset)
+                    .unwrap_or(hashes.len())
+                    .min(hashes.len());
                 let mut iter = TargetedLookupIter {
                     tree: Arc::clone(&self.tree),
                     model_id: request.model_id.clone(),
                     tree_kind: request.tree_kind,
-                    hashes: hashes.clone().into_iter(),
+                    hashes: hashes.clone(),
+                    next_index: start_index,
                 }
                 .peekable();
                 if offset == 0 && iter.peek().is_none() {
@@ -1748,18 +1836,17 @@ impl TreeSyncAdapter {
                         ),
                     )
                 } else {
-                    // `take_paused_walk` returned `None`: restart from offset 0
-                    // rather than skipping by a resolved-entry count so evicted
-                    // hashes in the targeted batch cannot shift unsent entries
-                    // into a skipped range.
+                    // Resume directly at `start_index` in the original hash
+                    // list: O(1) without replaying already-delivered pages and
+                    // immune to earlier hashes being evicted between rounds.
                     Some(
-                        PagingIter::new(
+                        PagingIter::from_targeted(
                             Box::new(iter),
                             request.session_id,
                             request.model_id.clone(),
                             request.tree_kind,
                             TREE_REPAIR_PAGE_BYTE_CAP,
-                            0,
+                            start_index as u64,
                             holds_key,
                         )
                         .with_window(
@@ -1868,66 +1955,82 @@ impl TreeSyncAdapter {
         unknown: UnknownBatch,
         source_peer: Option<&str>,
     ) {
-        let seed_state = self.tree.tree_seed_state(model_id, tree_kind);
-        if matches!(seed_state, TreeSeedState::NoPolicy) {
-            trace!(
-                model_id,
-                kind = ?tree_kind,
-                "no local cache-aware policy for model; skipping mesh tree repair",
-            );
-            return;
-        }
         let key = (model_id.to_string(), tree_kind);
         let outbound = match self.outstanding_repairs.entry(key.clone()) {
             DashMapEntry::Occupied(mut occupied) => {
-                trace!(
-                    model_id,
-                    kind = ?tree_kind,
-                    count = unknown.hashes.len(),
-                    full_sync = unknown.full_sync,
-                    "repair already in flight, queuing unknown hashes for follow-up",
-                );
-                let entry = occupied.get_mut();
-                entry
-                    .pending
-                    .push(&unknown.hashes, unknown.full_sync, source_peer);
-                if entry.waiting_for_peer {
-                    match self.prepare_next_pending(&key, &mut entry.pending) {
-                        NextPendingOutcome::Dispatched(next_progress, next_outbound) => {
-                            *entry = *next_progress;
-                            Some(next_outbound)
-                        }
-                        NextPendingOutcome::Deferred => None,
-                        NextPendingOutcome::Empty => {
-                            occupied.remove();
-                            None
-                        }
-                    }
-                } else {
+                if matches!(
+                    self.tree.tree_seed_state(model_id, tree_kind),
+                    TreeSeedState::NoPolicy
+                ) {
+                    trace!(
+                        model_id,
+                        kind = ?tree_kind,
+                        "no local cache-aware policy for model; skipping mesh tree repair",
+                    );
                     None
+                } else {
+                    trace!(
+                        model_id,
+                        kind = ?tree_kind,
+                        count = unknown.hashes.len(),
+                        full_sync = unknown.full_sync,
+                        "repair already in flight, queuing unknown hashes for follow-up",
+                    );
+                    let entry = occupied.get_mut();
+                    entry
+                        .pending
+                        .push(&unknown.hashes, unknown.full_sync, source_peer);
+                    if entry.waiting_for_peer {
+                        match self.prepare_next_pending(&key, &mut entry.pending) {
+                            NextPendingOutcome::Dispatched(next_progress, next_outbound) => {
+                                *entry = *next_progress;
+                                Some(next_outbound)
+                            }
+                            NextPendingOutcome::Deferred => None,
+                            NextPendingOutcome::Empty => {
+                                occupied.remove();
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
                 }
             }
             DashMapEntry::Vacant(vacant) => {
-                let needs_full =
-                    unknown.full_sync || matches!(seed_state, TreeSeedState::Unseeded(_));
-                let mode = if needs_full {
-                    RepairStreamMode::Full
+                // Read seed state while holding the vacant entry lock so a
+                // completing cold-start repair cannot mark the tree seeded and
+                // release the slot between our check and mode selection.
+                let seed_state = self.tree.tree_seed_state(&key.0, key.1);
+                if matches!(seed_state, TreeSeedState::NoPolicy) {
+                    trace!(
+                        model_id,
+                        kind = ?tree_kind,
+                        "no local cache-aware policy for model; skipping mesh tree repair",
+                    );
+                    None
                 } else {
-                    RepairStreamMode::Targeted(unknown.hashes)
-                };
-                match self.prepare_session(
-                    &key,
-                    mode,
-                    unknown.first_hash,
-                    source_peer,
-                    PendingRepair::default(),
-                    "tree repair request",
-                ) {
-                    Some((progress, outbound)) => {
-                        vacant.insert(progress);
-                        Some(outbound)
+                    let needs_full =
+                        unknown.full_sync || matches!(seed_state, TreeSeedState::Unseeded(_));
+                    let mode = if needs_full {
+                        RepairStreamMode::Full
+                    } else {
+                        RepairStreamMode::Targeted(unknown.hashes)
+                    };
+                    match self.prepare_session(
+                        &key,
+                        mode,
+                        unknown.first_hash,
+                        source_peer,
+                        PendingRepair::default(),
+                        "tree repair request",
+                    ) {
+                        Some((progress, outbound)) => {
+                            vacant.insert(progress);
+                            Some(outbound)
+                        }
+                        None => None,
                     }
-                    None => None,
                 }
             }
         };
@@ -2152,15 +2255,19 @@ impl TreeSyncAdapter {
                     return;
                 }
 
-                let before_gen = match self.tree.tree_seed_state(&key.0, key.1) {
+                let gen_of = |tree: &dyn TreeHandle| match tree.tree_seed_state(&key.0, key.1) {
                     TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
                     TreeSeedState::NoPolicy => None,
                 };
+                let before_gen = entry
+                    .is_full_sync
+                    .then(|| gen_of(self.tree.as_ref()))
+                    .flatten();
                 let applied = self.tree.apply_repair_page(&page);
-                let after_gen = match self.tree.tree_seed_state(&key.0, key.1) {
-                    TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
-                    TreeSeedState::NoPolicy => None,
-                };
+                let after_gen = entry
+                    .is_full_sync
+                    .then(|| gen_of(self.tree.as_ref()))
+                    .flatten();
                 if entry.is_full_sync {
                     entry.seed_generation = match entry.seed_generation {
                         SeedGeneration::Pending => match (before_gen, after_gen) {

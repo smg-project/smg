@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -3103,6 +3104,12 @@ async fn repeated_overflow_bursts_dedup_sweep_and_resweep_resubmitted_peer() {
                 let _ = pending.pop_next(&alive);
             }
             let _ = pending.pop_next(&alive);
+            let unique_sweep: HashSet<&String> = pending.overflow_sweep.iter().collect();
+            assert_eq!(
+                unique_sweep.len(),
+                pending.overflow_sweep.len(),
+                "overflow_sweep must not contain duplicate peers across bursts"
+            );
             assert!(
                 pending.overflow_sweep.len() <= alive.len(),
                 "overflow_sweep ({}) must stay bounded by alive peer count ({}), was {len_before}",
@@ -3168,6 +3175,164 @@ async fn borderline_sole_terminal_targeted_entry_ships_without_dropping() {
     assert!(pages[0].next_cursor.is_none());
     let encoded_len = bincode::serialized_size(&pages[0]).unwrap() as usize;
     assert!(encoded_len <= MAX_STREAM_CHUNK_BYTES);
+}
+
+#[tokio::test]
+async fn targeted_retry_after_dropped_final_page_resumes_at_hash_index() {
+    // Responder holds 6 large hashed entries (1 page each). Pages 0..=4 arrive
+    // at the requester, page 5 (the terminal page) is dropped, and earlier
+    // hashes 0..=4 are evicted before the retry. Resuming by index in the
+    // original hash list must deliver hash 5 immediately without replaying
+    // pages 0..=4 or shifting past hash 5.
+    #[derive(Debug)]
+    struct MapLookupHandle {
+        entries: Mutex<HashMap<u64, RepairEntry>>,
+    }
+    impl TreeHandle for MapLookupHandle {
+        fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+            false
+        }
+        fn lookup_repair_entry(&self, _: &str, _: TreeKind, node_hash: u64) -> Option<RepairEntry> {
+            self.entries.lock().get(&node_hash).cloned()
+        }
+        fn open_repair_stream(
+            &self,
+            _: &str,
+            _: TreeKind,
+        ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+            panic!("targeted retry must never fall back to open_repair_stream")
+        }
+        fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+            0
+        }
+    }
+
+    let hashes: Vec<u64> = (100..106).collect();
+    let payload_len = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1024;
+    let mut map = HashMap::new();
+    for (idx, &h) in hashes.iter().enumerate() {
+        map.insert(
+            h,
+            string_entry(
+                &format!("h{idx}-{}", "x".repeat(payload_len)),
+                &[("http://p0", 1)],
+            ),
+        );
+    }
+    let resp_handle = Arc::new(MapLookupHandle {
+        entries: Mutex::new(map),
+    });
+    let resp_mesh = MeshKV::new("router-0".into());
+    let resp_td = td_namespace(&resp_mesh);
+    let resp_req = req_namespace(&resp_mesh);
+    let resp_pages = resp_mesh.configure_stream_prefix(
+        REPAIR_PAGE_PREFIX,
+        StreamConfig {
+            max_buffer_bytes: 32 * 1024 * 1024,
+            routing: StreamRouting::Targeted,
+        },
+    );
+    let responder = TreeSyncAdapter::new(
+        resp_td,
+        resp_req,
+        resp_pages,
+        resp_handle.clone(),
+        MockPeerList::with(&["router-1"]),
+        "router-0".into(),
+    );
+
+    let req_mesh = MeshKV::new("router-1".into());
+    let req_tree = empty_handle();
+    req_tree.mark_tree_seeded("model-1", TreeKind::String, 1);
+    let requester = adapter_over(
+        &req_mesh,
+        req_tree.clone(),
+        MockPeerList::with(&["router-0"]),
+    );
+
+    // Kick off a 6-hash targeted repair session on the requester.
+    let session_id = Uuid::now_v7();
+    let init_cursor = encode_v2_cursor(0, &RepairStreamMode::Targeted(hashes.clone()));
+    requester.outstanding_repairs.insert(
+        ("model-1".into(), TreeKind::String),
+        RepairProgress::with_request(
+            session_id,
+            "router-0".into(),
+            Instant::now() - Duration::from_secs(10),
+            Some(init_cursor.clone()),
+            hashes[0],
+            false,
+            PendingRepair::default(),
+        ),
+    );
+
+    // Responder sends all 6 pages in one window (terminal page => no parked walk).
+    let req_msg = TreeRepairRequest {
+        session_id,
+        requester_peer_id: "router-1".into(),
+        target_peer_id: "router-0".into(),
+        model_id: "model-1".into(),
+        tree_kind: TreeKind::String,
+        cursor: Some(init_cursor),
+        reason: RepairReason::UnknownHash(hashes[0]),
+    };
+    responder.respond_to_repair_request(req_msg, || true);
+    let first_wave = drain_page_publishes(&resp_mesh);
+    assert_eq!(first_wave.len(), 6, "6 entries of >1 MiB emit 6 pages");
+    assert!(
+        responder.paused_walks.lock().is_empty(),
+        "terminal window does not park a walk"
+    );
+
+    // Deliver only pages 0..=4 to requester, dropping the final page (page 5).
+    for (_, _, payload) in &first_wave[..5] {
+        requester.handle_incoming_repair_page(slice::from_ref(payload));
+    }
+
+    // Evict earlier hashes 0..=4 on the responder before retry.
+    for &h in &hashes[..5] {
+        resp_handle.entries.lock().remove(&h);
+    }
+
+    // Trigger retry timeout on requester; must resume at hash index 5.
+    requester.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(5),
+        3,
+    );
+    let retries = drain_repair_publishes(&req_mesh);
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].0, "router-0");
+    let retry_req: TreeRepairRequest = bincode::deserialize(&retries[0].2).unwrap();
+    assert_eq!(
+        parse_cursor(retry_req.cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 5,
+            mode: RepairStreamMode::Targeted(hashes.clone()),
+        },
+        "retry cursor must carry exact next index (5) in the original hash list"
+    );
+
+    // Responder serves the retry in 1 terminal page carrying hash 5.
+    responder.respond_to_repair_request(retry_req, || true);
+    let second_wave = drain_page_publishes(&resp_mesh);
+    assert_eq!(
+        second_wave.len(),
+        1,
+        "retry must deliver only the missing final page without replaying pages 0..=4"
+    );
+    let final_page: TreeRepairPage = bincode::deserialize(&second_wave[0].2).unwrap();
+    assert!(final_page.is_last);
+    assert!(final_page.next_cursor.is_none());
+    assert_eq!(final_page.entries.len(), 1);
+    match &final_page.entries[0] {
+        RepairEntry::String { path, .. } => assert!(path.starts_with("h5-")),
+        other @ RepairEntry::Token { .. } => panic!("expected String entry, got {other:?}"),
+    }
+
+    // Applying the final page completes and clears the session.
+    requester.handle_incoming_repair_page(slice::from_ref(&second_wave[0].2));
+    assert!(requester.outstanding_repairs.is_empty());
 }
 
 #[tokio::test]
