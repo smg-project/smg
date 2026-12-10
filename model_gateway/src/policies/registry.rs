@@ -1456,11 +1456,19 @@ impl PolicyRegistry {
     /// reports and in-flight reconciliation both go there, and the worker's
     /// stream is chosen by what it needs (see `UpdatePoliciesStep`).
     pub(crate) fn policy_for_worker(&self, worker: &dyn Worker) -> Arc<dyn LoadBalancingPolicy> {
-        match worker.worker_type() {
+        self.policy_for_role(worker.model_id(), *worker.worker_type())
+    }
+
+    pub(crate) fn policy_for_role(
+        &self,
+        model_id: &str,
+        role: WorkerType,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        match role {
             WorkerType::Prefill => self.get_prefill_policy(),
             WorkerType::Decode => self.get_decode_policy(),
             WorkerType::Encode => self.get_encode_policy(),
-            WorkerType::Regular => self.get_policy_or_default(worker.model_id()),
+            WorkerType::Regular => self.get_policy_or_default(model_id),
         }
     }
 
