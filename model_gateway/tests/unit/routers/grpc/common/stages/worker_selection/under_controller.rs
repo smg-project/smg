@@ -1,8 +1,7 @@
 //! The encode stage of a gateway under a controller. The controller is
-//! asked for an encode request's pair and its item's encoder ahead of the
-//! stage's admission, and its decision places the request on the gateway's
-//! own objects of them. Where the controller gives no answer, the gateway's
-//! own engine decides the request.
+//! asked for an encode request's pair and its item's encoder. Its decision
+//! places the request on the gateway's own objects of them. Where the
+//! controller gives no answer, the gateway's own engine decides the request.
 //!
 //! Under a spec that picks the decode behind its prefill, the request's
 //! decode is asked of the controller again behind the prefill's answer, as
@@ -418,14 +417,10 @@ fn encode_config(address: Option<SocketAddr>) -> RouterConfig {
 
 /// A gateway of the encode mode that runs the engine, started under the
 /// controller at `address` or under none, with a selection stage over its
-/// own registries and its admission.
+/// own registries. The stage holds no prefill admission: the settings state
+/// none, and a start under a controller refuses one.
 async fn encode_gateway(address: Option<SocketAddr>) -> (Arc<AppContext>, WorkerSelectionStage) {
-    encode_gateway_of(encode_config(address)).await
-}
-
-/// [`encode_gateway`] under `config`.
-async fn encode_gateway_of(config: RouterConfig) -> (Arc<AppContext>, WorkerSelectionStage) {
-    let app = AppContext::from_config(config, 60, None, None)
+    let app = AppContext::from_config(encode_config(address), 60, None, None)
         .await
         .expect("the gateway starts");
     let app = Arc::new(app);
@@ -705,7 +700,7 @@ async fn the_controller_places_by(
 }
 
 /// A gateway under a controller asks it for an encode request's pair and
-/// its item's encoder, ahead of the stage's admission. The controller's
+/// its item's encoder. The gateway holds no prefill admission. The controller's
 /// decision places the request on the gateway's own objects of the three,
 /// and each side tells the controller its end. One ask places the request:
 /// none goes out behind an answer that placed.
@@ -1501,75 +1496,6 @@ async fn an_encode_request_waits_the_wait_for_a_controller_that_hangs_and_is_dec
     assert!(decided.tells_end);
 
     let_go.send(()).expect("the controller's thread waits");
-    served.stopped().await;
-}
-
-/// A controller's answer behind a full prefill. The gateway's admission
-/// lets one request at a time onto a prefill, and the fleet holds one. A
-/// first request is the controller's, and it keeps the prefill's place. The
-/// next request is asked too, and its answer names the prefill that is
-/// full: the pick is given up, and the request waits in the admission's
-/// queue. It is not shed. Once the first request lets go, the selection made
-/// again at the queue's head is the gateway's own engine's: a controller's
-/// answer is placed once, as its request arrives.
-///
-/// An answer that comes behind the wait leaves its request to the gateway's
-/// own engine from the start, and that request reads the same. So the case
-/// takes four rounds: the round whose answer came in time is the one that
-/// holds the answer to its one use.
-#[tokio::test]
-async fn a_controllers_answer_behind_a_full_prefill_is_given_up_and_the_queue_is_decided_here() {
-    let served = served().await;
-    for worker in fleet(9010) {
-        served.tell(worker.as_ref());
-    }
-    let config = RouterConfig {
-        prefill_max_inflight_requests_per_worker: 1,
-        prefill_queue_size: Some(1),
-        prefill_queue_timeout_secs: Some(60),
-        ..encode_config(Some(served.address))
-    };
-    let (app, stage) = encode_gateway_of(config).await;
-    let admission = app.prefill_admission.clone().expect("the admission is on");
-    following(&app, 3).await;
-
-    let image = [vec![7]];
-    for _ in 0..4 {
-        let (first, held) = the_controller_places_held(&stage).await;
-        assert_eq!(first.placed, (1, 0), "the controller's, on the one prefill");
-
-        let second = select_held(&stage, &image, one_image(None), None);
-        let mut second = std::pin::pin!(second);
-        // The request is past its ask once it stands in the admission's
-        // queue. The case waits for that state and for no clock: on a
-        // starved host a request stands ahead of its ask for longer than
-        // any wait, and an answer that comes behind the first request's
-        // end would place it.
-        let queued = async {
-            while admission.queued_requests() == 0 {
-                let polled = tokio::time::timeout(Duration::from_millis(5), second.as_mut());
-                assert!(
-                    polled.await.is_err(),
-                    "the next request waits for the prefill's place"
-                );
-            }
-        };
-        tokio::time::timeout(WITHIN, queued)
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for the next request in the queue"));
-
-        drop(held);
-        let second = tokio::time::timeout(WITHIN, second).await;
-        let second = second.unwrap_or_else(|_| panic!("timed out waiting for the queued request"));
-        let (second, _let_go) = second.expect("the queued request is placed, not shed");
-        assert_eq!(
-            second.placed,
-            (0, 1),
-            "the selection at the queue's head is the gateway's own"
-        );
-    }
-    assert!(stands(&app), "the session stood throughout");
-
     served.stopped().await;
 }
 

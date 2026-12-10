@@ -318,11 +318,14 @@ pub(crate) fn execute_plan<'a>(
         // encode jobs' SHM unclaimed for the duration: under the burst this gate
         // targets, holding it would queue a second scarce resource behind the
         // decode window and throw the finished encode work away on a shed. The
-        // gate abstains when the engine reports no window.
+        // gate abstains when the engine reports no window. Under a spec it
+        // does not run: a load limit of the spec bounds the decode worker
+        // there, and the scheduler's queue is the request's one wait.
         let admission = match ctx
             .workers
             .as_ref()
             .and_then(WorkerSelection::decode_worker)
+            .filter(|_| selection.runs_decode_admission())
         {
             Some(decode) => pd_admission::admit_decode(decode, &ctx.model_id, sub_requests).await?,
             None => None,

@@ -889,16 +889,22 @@ struct WorkerArgs {
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "least_load", "prefix_hash", "consistent_hashing", "manual", "bucket"], help_heading = "PD Disaggregation")]
     decode_policy: Option<String>,
 
-    /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable)
+    /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable).
+    /// Refused beside --policy-spec and under --grand-central-address: a spec writes the cap
+    /// as a load limit of the role `prefill` on `candidate.in_flight`
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "PD Disaggregation")]
     prefill_max_inflight_requests_per_worker: i32,
 
-    /// Maximum number of requests waiting for Prefill admission (default: 100 when enabled)
+    /// Maximum number of requests waiting for Prefill admission (default: 100 when enabled).
+    /// Refused beside --policy-spec and under --grand-central-address: a spec writes the
+    /// bound as a queue's `size`
     #[arg(long, help_heading = "PD Disaggregation")]
     prefill_queue_size: Option<usize>,
 
     /// Maximum time in seconds a request may wait for Prefill admission (default: 60 when enabled);
-    /// in the gRPC router the wait is also held to --queue-timeout-secs, counted from admission
+    /// in the gRPC router the wait is also held to --queue-timeout-secs, counted from admission.
+    /// Refused beside --policy-spec and under --grand-central-address: a spec writes the
+    /// wait as a queue's `timeout_ms`
     #[arg(long, help_heading = "PD Disaggregation")]
     prefill_queue_timeout_secs: Option<u64>,
 
@@ -981,11 +987,14 @@ struct WorkerArgs {
     /// under the engine's bootstrap deadline (120s on TokenSpeed) so a
     /// request that waits still dispatches with the deadline ahead of it. 0
     /// sheds immediately. Engines that report no running window are never
-    /// gated
+    /// gated. Beside --policy-spec and under --grand-central-address any value but the default is
+    /// refused: a spec writes that wait as a queue's `timeout_ms`, under a load limit of `decode`
     #[arg(long, default_value_t = 30, help_heading = "Load Monitoring")]
     pd_admission_wait_secs: u64,
 
     /// Let the decode engine admit PD requests without a gateway limit on its running window.
+    /// Refused beside --policy-spec and under --grand-central-address: the gateway's own
+    /// decode admission does not run under a spec
     #[arg(long, help_heading = "Load Monitoring")]
     disable_pd_admission: bool,
 

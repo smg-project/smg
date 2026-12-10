@@ -745,6 +745,18 @@ impl AppContextBuilder {
             .worker_job_queue
             .ok_or(AppContextBuildError::MissingField("worker_job_queue"))?;
 
+        // Under a spec this gateway makes no admission of its own. A setter
+        // can hand this build another configuration than a start checked, so
+        // the refusal is held here too, of that configuration and its registry.
+        let under_a_spec = router_config.spec_it_runs_under().or_else(|| {
+            policy_registry
+                .runs_supplied_document()
+                .then_some(("under a spec", "The spec"))
+        });
+        if let Some(under) = under_a_spec {
+            ConfigValidator::refuse_own_admissions(&router_config, under)
+                .map_err(|refused| AppContextBuildError::InvalidConfig(refused.to_string()))?;
+        }
         let prefill_admission =
             usize::try_from(router_config.prefill_max_inflight_requests_per_worker)
                 .ok()
@@ -1255,6 +1267,11 @@ impl AppContextBuilder {
     /// here, behind the document's own check and in the same form. Under a
     /// controller each pushed spec sets the shed word again, and the
     /// pairing word with it (`PolicyRegistry::put_pushed`).
+    ///
+    /// This gateway's own admissions are held first, ahead of the
+    /// document's read: under a spec their five options are refused by the
+    /// validator's rule, for a configuration that was never validated too
+    /// (`ConfigValidator::validate_own_admissions_under_a_spec`).
     fn policy_in_force(
         config: &RouterConfig,
         stages: Option<&StageRegistry>,
@@ -1271,6 +1288,8 @@ impl AppContextBuilder {
             );
             return Ok(None);
         }
+        ConfigValidator::validate_own_admissions_under_a_spec(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         // One table for the settings' planner and for the check: the one
         // this start was handed, or the stock one of this gateway. The
         // stock one is made either way: a table's making is a start's cost.
@@ -2853,6 +2872,110 @@ mod tests {
             .await
             .expect_err("the start is refused");
         assert_eq!(refused, format!("Grand Central: {words}"));
+    }
+
+    /// A pair gateway that Grand Central places for, under no spec, with a
+    /// cap of 2 on its prefill requests in flight.
+    fn a_pair_gateway_with_a_prefill_cap() -> RouterConfig {
+        RouterConfig {
+            mode: crate::config::RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            grand_central: true,
+            prefill_max_inflight_requests_per_worker: 2,
+            ..RouterConfig::default()
+        }
+    }
+
+    /// That gateway beside a supplied document: the pair presets.
+    fn beside_a_document(own: &RouterConfig) -> RouterConfig {
+        use smg_grand_central::document::PolicySpec;
+
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+        RouterConfig {
+            policy_spec: Some(presets.expect("the pair presets")),
+            ..own.clone()
+        }
+    }
+
+    /// A start holds a configuration it was handed unvalidated to the
+    /// validator's rule for the gateway's own admissions. Beside a supplied
+    /// document and under a controller's address the start is refused for
+    /// the cap, by its flag and in the validator's words. Under no spec the
+    /// start's step takes the same cap.
+    #[tokio::test]
+    async fn a_start_under_a_spec_refuses_the_gateways_own_prefill_admission() {
+        let own = a_pair_gateway_with_a_prefill_cap();
+        let beside = beside_a_document(&own);
+        let under = RouterConfig {
+            grand_central_address: Some("127.0.0.1:1".to_owned()),
+            ..own.clone()
+        };
+        for config in [beside, under] {
+            let words = config.validate().expect_err("the validator's refusal");
+            let refused = AppContext::from_config(config, 30, None, None)
+                .await
+                .expect_err("the start is refused");
+            assert_eq!(refused, format!("Grand Central: {words}"));
+            assert!(
+                refused.contains("--prefill-max-inflight-requests-per-worker is refused"),
+                "{refused}"
+            );
+        }
+        let step = AppContextBuilder::policy_in_force(&own, None);
+        assert!(matches!(step, Ok(Some(_))), "the cap stands under no spec");
+    }
+
+    /// A build holds the configuration it is handed to the same refusal: a
+    /// setter can hand it another one than a start checked. Beside a
+    /// supplied document the build is refused for the cap, in the
+    /// validator's words. It is refused too where the registry runs a
+    /// supplied document that the configuration does not name. Under no
+    /// spec the cap is taken, and the build goes on to the first field that
+    /// this case leaves out.
+    #[tokio::test]
+    async fn a_build_under_a_spec_refuses_the_gateways_own_prefill_admission() {
+        use std::sync::OnceLock;
+
+        let build = |config: &RouterConfig, policies: PolicyRegistry| {
+            AppContext::builder()
+                .router_config(config.clone())
+                .worker_registry(Arc::new(WorkerRegistry::new()))
+                .policy_registry(Arc::new(policies))
+                .worker_job_queue(Arc::new(OnceLock::new()))
+                .build()
+        };
+        let refusal =
+            |config: &RouterConfig, policies: PolicyRegistry| match build(config, policies) {
+                Err(AppContextBuildError::InvalidConfig(words)) => words,
+                Err(other) => panic!("another refusal: {other}"),
+                Ok(_) => panic!("the build is taken"),
+            };
+        let own = a_pair_gateway_with_a_prefill_cap();
+        let classic = || PolicyRegistry::new(own.policy.clone());
+
+        let beside = beside_a_document(&own);
+        let words = beside.validate().expect_err("the validator's refusal");
+        assert_eq!(refusal(&beside, classic()), words.to_string());
+
+        let no_cap = RouterConfig {
+            prefill_max_inflight_requests_per_worker: 0,
+            ..beside
+        };
+        let under = refusal(&own, PolicyRegistry::of_config(&no_cap));
+        assert!(
+            under.contains("--prefill-max-inflight-requests-per-worker is refused under a spec"),
+            "{under}"
+        );
+
+        let built = build(&own, classic());
+        assert!(
+            matches!(built, Err(AppContextBuildError::MissingField(_))),
+            "the cap stands under no spec"
+        );
     }
 
     /// Under the multi-router setting a provider's mode has the regular

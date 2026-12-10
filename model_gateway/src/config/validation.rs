@@ -535,6 +535,7 @@ impl ConfigValidator {
         Self::validate_policy_document(config)?;
         Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
+        Self::validate_own_admissions_under_a_spec(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
         if let Some(discovery) = &config.discovery {
@@ -755,6 +756,106 @@ impl ConfigValidator {
             ));
         }
 
+        Ok(())
+    }
+
+    /// The refusal of this gateway's own admissions under a spec
+    /// (`RouterConfig::spec_it_runs_under`): the five options of its
+    /// prefill admission and of its decode admission
+    /// ([`Self::refuse_own_admissions`]). Under a spec a cap on a worker is
+    /// a load limit, and a request that must wait is held by the
+    /// scheduler's queue: a line of the gateway's own would hold it a
+    /// second time. A gateway that runs under no spec keeps the five. The
+    /// validator holds a configuration to the refusal ahead of the prefill
+    /// admission's own rules, and so does a start that is handed a
+    /// configuration it never validated.
+    pub(crate) fn validate_own_admissions_under_a_spec(config: &RouterConfig) -> ConfigResult<()> {
+        match config.spec_it_runs_under() {
+            Some(under) => Self::refuse_own_admissions(config, under),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses the first of the five options of this gateway's own
+    /// admissions that `config` states, by its flag, and says in one
+    /// sentence what a spec writes in its place. `place` says where the
+    /// option is refused, and `spec` who writes: a start under a spec
+    /// states its own two, and `--print-policy-spec` the print's. A cap is
+    /// stated where it is above zero, as the prefill admission reads it,
+    /// and the decode wait where it is not the default.
+    pub(crate) fn refuse_own_admissions(
+        config: &RouterConfig,
+        (place, spec): (&str, &str),
+    ) -> ConfigResult<()> {
+        use crate::routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS;
+
+        let refuse = |field: &str, value: String, flag: &str, in_a_spec: &str| {
+            Err(ConfigError::invalid_value(
+                field,
+                value,
+                format!("{flag} is refused {place}. {spec} writes {in_a_spec}"),
+            ))
+        };
+        let cap = config.prefill_max_inflight_requests_per_worker;
+        if cap > 0 {
+            return refuse(
+                "prefill_max_inflight_requests_per_worker",
+                cap.to_string(),
+                "--prefill-max-inflight-requests-per-worker",
+                "that cap as a load limit of the role `prefill` on `candidate.in_flight`",
+            );
+        }
+        if let Some(size) = config.prefill_queue_size {
+            // A bound of zero holds nobody, and is no queue of a scheduler.
+            // A full worker is not an overloaded one, so the filter refuses
+            // by the cap only where the cap is the filter's own limit.
+            let in_a_spec = match size {
+                0 => {
+                    "that bound as `refuse_when_all_overloaded: true` on the filter `has-capacity`, with the cap among that filter's own `limits`"
+                }
+                _ => "that bound as a queue's `size`",
+            };
+            return refuse(
+                "prefill_queue_size",
+                size.to_string(),
+                "--prefill-queue-size",
+                in_a_spec,
+            );
+        }
+        if let Some(secs) = config.prefill_queue_timeout_secs {
+            return refuse(
+                "prefill_queue_timeout_secs",
+                secs.to_string(),
+                "--prefill-queue-timeout-secs",
+                "that wait as a queue's `timeout_ms`, from 1 to 3599999",
+            );
+        }
+        let wait = config.pd_admission_wait_secs;
+        if wait != DEFAULT_PD_ADMISSION_WAIT_SECS {
+            // A wait of zero sheds at once, and no queue holds for no time.
+            let in_a_spec = match wait {
+                0 => {
+                    "a wait of zero as `refuse_when_all_overloaded: true` on the decode profile's filter `has-capacity`, with the decode limit among that filter's own `limits`"
+                }
+                _ => {
+                    "that wait as a queue's `timeout_ms`, from 1 to 3599999, under a load limit of the role `decode` on `candidate.in_flight`"
+                }
+            };
+            return refuse(
+                "pd_admission_wait_secs",
+                wait.to_string(),
+                "--pd-admission-wait-secs",
+                in_a_spec,
+            );
+        }
+        if config.disable_pd_admission {
+            return refuse(
+                "disable_pd_admission",
+                "true".to_string(),
+                "--disable-pd-admission",
+                "nothing in its place: the gateway's own decode admission does not run there",
+            );
+        }
         Ok(())
     }
 
@@ -2335,3 +2436,7 @@ mod scheduler_beside_a_waiting_pair;
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]
 mod grand_central_address;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/own_admissions_under_a_spec.rs"]
+mod own_admissions_under_a_spec;

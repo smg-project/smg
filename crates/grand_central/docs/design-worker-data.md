@@ -48,9 +48,9 @@ The classes are derived once for a `G` and a pairing mode, at the first ask, and
 A controller knows no admission window of a gateway.
 So it reads a pair's admission open (`OpenAdmission`), as the rows its store builds state it.
 It says both sides open at once (`PairAdmission::open_sides`), so a pair's decision over its whole lists asks it of no place.
-The gateway that asks gates capacity when it commits: the HTTP pair router and the gRPC pair stage each place the answer under their own prefill admission's read (section 11).
-The gRPC encode stage places an encode request's answer so too.
-The crate's call for a pair reads that admission where it places the answer: of the target's two places (`Asked::place`).
+A host that asks gates capacity when it commits.
+The gateway holds no prefill admission under a controller, since its start refuses one: its HTTP pair router and its gRPC pair and encode stages place the answer as the pair arrives (section 11).
+The crate's call for a pair reads a host's admission where it places the answer: of the target's two places (`Asked::place`).
 A host that queues a pair at an admission of its own reads the controller's refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no place in that queue.
 
 All of it stands in a build with the `worker-host` and `in-process` features, as a controller's is ([Cargo features](embedding.md#cargo-features) lists the crate's).

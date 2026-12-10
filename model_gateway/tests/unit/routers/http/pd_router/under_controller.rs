@@ -1,6 +1,7 @@
 //! The pair route of a gateway under a controller. The controller is asked
-//! for both workers of a pair ahead of the route's admission, and its
-//! decision places the pair on the gateway's own objects of the two. Where
+//! for both workers of a pair, and its decision places the pair on the
+//! gateway's own objects of the two. The gateway holds no prefill admission
+//! of its own there: its start refuses one. Where
 //! the controller is gone, the gateway's own engine decides the pair.
 //! Under a spec whose bindings facts of the request tell apart, the
 //! controller's answer places a pair by its request's own binding. Where
@@ -523,8 +524,8 @@ async fn held_chats(reply: &'static str) -> HeldChats {
     }
 }
 
-/// A gateway under a controller asks it for a pair's two workers, ahead of
-/// the pair route's admission. The controller's decision places the pair on
+/// A gateway under a controller asks it for a pair's two workers, as the
+/// pair arrives. The controller's decision places the pair on
 /// the gateway's own objects of the two, each side's answer keeps its words
 /// for the controller's lease, and a request through the pair route is
 /// answered by its workers. The controller's store holds the pair's leases
@@ -1144,118 +1145,6 @@ async fn a_canary_by_tenants_of_its_controllers_spec_takes_its_tenants_http_pair
         let asked = chats_until_answered(&router, ANSWERED, others).await;
         each_side_is_shadowed(&page_of(admin).await, ANSWERED, asked);
         assert!(stands(&app), "the session stood throughout");
-        stop.send(()).expect("the controller still serves");
-    };
-    let (served, ()) = tokio::join!(served, gateway);
-    served.expect("the controller stops clean");
-}
-
-/// One pair of [`MODEL`] by the gateway's own selection, through the
-/// route's prefill admission: what the route's selection does where no
-/// controller is asked. The pair's prefill holds its place in the
-/// admission until the answer is dropped.
-async fn own_pair(
-    router: &PDRouter,
-) -> Result<((Arc<dyn Worker>, Placed), PrefillAhead), PrefillAcquireError<Box<PairFailure>>> {
-    let inputs = PlacementInputs::default();
-    let stated = placement::Stated::nothing;
-    acquire_prefill(
-        router.prefill_admission.as_deref(),
-        None,
-        |(prefill, _): &(Placed, Placed)| prefill,
-        |capacity| router.select_pd_pair(MODEL, inputs, capacity, stated, None),
-        |(prefill, decode)| {
-            let (prefill, unsent) = prefill.unsent();
-            ((prefill, decode), unsent)
-        },
-    )
-    .await
-}
-
-/// A pair its controller refused takes no place in the route's prefill
-/// admission. The controller holds a pair's spec and no worker of the
-/// model, so it sheds every pair. The gateway holds a prefill and a decode
-/// its controller was never told, and its admission lets one request
-/// through and queues one: the gateway's own selections take both places.
-/// A pair the controller sheds is then answered by the controller's word
-/// while the admission stands full: the admission asks the selection as a
-/// pair arrives, ahead of its queue's bound, and the answer placed there is
-/// the refusal. A pair whose answer came behind the wait is the gateway's
-/// own selection and meets the admission's word, so the case asks until one
-/// is shed, with a short wait between two asks. The queue's one place
-/// stayed its waiter's: the waiter is admitted once the first pair lets go.
-/// The controller's list is proven from its first lead
-/// ([`proven_from_its_first_lead`]): under an unproven list it would answer
-/// `Busy`, and shed nothing for want of a worker.
-#[tokio::test]
-async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let document = document.expect("the pair presets");
-    let (controller, [address, _], _file) = controller_holding(&document).await;
-    proven_from_its_first_lead(&controller);
-    let mut readiness = controller.readiness();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
-
-    let gateway = async {
-        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        let config = RouterConfig {
-            prefill_max_inflight_requests_per_worker: 1,
-            prefill_queue_size: Some(1),
-            prefill_queue_timeout_secs: Some(60),
-            ..pair_config(Some(address))
-        };
-        let (app, router) = pair_gateway_of(config).await;
-        assert!(router.prefill_admission.is_some(), "the admission is on");
-        until("the session with the controller", || stands(&app)).await;
-        hold_here(&router, "http://prefill.invalid:1", WorkerType::Prefill);
-        hold_here(&router, "http://decode.invalid:1", WorkerType::Decode);
-        assert!(router.pd_pairs(MODEL).can_pair(), "the gateway's own pair");
-
-        // The gateway's own selections fill the admission: one pair holds
-        // the prefill's one place, and one waits in the queue's one place.
-        let first = own_pair(&router).await;
-        let first = first.unwrap_or_else(|_| panic!("the gateway's own pair is placed"));
-        let mut waiter = std::pin::pin!(own_pair(&router));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let waits = std::future::Future::poll(waiter.as_mut(), &mut context).is_pending();
-        assert!(waits, "the second pair waits in the queue");
-
-        let shed = async {
-            loop {
-                let inputs = PlacementInputs::default();
-                let stated = placement::Stated::nothing;
-                let selected =
-                    router.select_pd_pair_with_admission(MODEL, inputs, None, stated, || None);
-                match selected.await.map(drop).map_err(|failure| *failure) {
-                    // The answer came behind the wait: the gateway's own
-                    // selection met the full queue. A selection that asks
-                    // nobody never waits, so the case does between two.
-                    Err(PdSelectionFailure::QueueFull) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    Err(PdSelectionFailure::QueueTimeout) => panic!("a refused pair waited"),
-                    Err(refusal) => break refusal,
-                    Ok(()) => panic!("no pair is placed while the admission is full"),
-                }
-            }
-        };
-        let refusal = tokio::time::timeout(WITHIN, shed)
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for the controller's shed"));
-        assert!(
-            matches!(refusal, PdSelectionFailure::ShedUnder(..)),
-            "the controller's shed: {refusal:?}"
-        );
-
-        // The queue's one place was the waiter's throughout.
-        drop(first);
-        let second = tokio::time::timeout(WITHIN, waiter).await;
-        let second = second.unwrap_or_else(|_| panic!("timed out waiting for the queued pair"));
-        assert!(second.is_ok(), "the queued pair is admitted");
-
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);

@@ -3145,13 +3145,11 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// placement a controller's answer made: the decode the answer named
 /// stands, and its send books it.
 ///
-/// A controller's shed is the pair's answer, whatever the admission reads.
-/// Its queue holds the pair: the route waits on the ticket and asks again
-/// ([`turn`]). A pick holds only where the admission says its prefill
-/// has capacity. An admission hides its capacity from a pair that arrives
-/// while another waits: no target holds then, the answer's lease is given
-/// up as a commit that failed, and the pair is the gateway's own from
-/// there.
+/// A controller's shed is the pair's answer. Its queue holds the pair: the
+/// route waits on the ticket and asks again ([`turn`]). Where no target
+/// holds, the answer's lease is given up as a commit that failed, and the
+/// pair is the gateway's own from there. A gateway under a controller
+/// holds no prefill admission of its own: its start refuses one.
 pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 
 impl AskedPair<'_> {
@@ -3201,13 +3199,10 @@ impl Asking {
     /// once there, and the controller's cell under an engine alone.
     ///
     /// Unlike a single request's ask ([`Self::ask`]), this one's answer is
-    /// not placed where it is awaited. A pair route selects under its
-    /// admission's lock, which no wait may stand in: so the ask goes out
-    /// ahead of the admission, with no admission read and no claim, and
-    /// the admission's first selection places the answer, as the pair
-    /// arrives there. The host's lists, its vetoes, its pair classes and
-    /// its admission cross in no frame of the ask: each is read where the
-    /// answer is placed.
+    /// not placed where it is awaited: the route awaits it, and the route's
+    /// own selection places it, as the pair arrives. The host's lists, its
+    /// vetoes and its pair classes cross in no frame of the ask: each is
+    /// read where the answer is placed.
     ///
     /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
     /// the controller is then asked for the pair and each item's encoder
@@ -4098,8 +4093,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
 ///
 /// The pair that the second ask places books no part of its admission's
 /// load limits ahead of its send: an ask made again is judged against no
-/// admission, as a selection that the prefill admission runs again is.
-/// Its send is counted at its dispatch.
+/// admission. Its send is counted at its dispatch.
 #[cold]
 #[inline(never)]
 fn pair_came_free(

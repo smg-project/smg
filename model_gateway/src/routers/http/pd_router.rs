@@ -3047,7 +3047,8 @@ impl PDRouter {
     }
 
     /// Select a PD pair and take its load. With Prefill admission enabled
-    /// the selection runs at the head of the admission queue. `stated`
+    /// the selection runs at the head of the admission queue. No such
+    /// admission stands under a spec, whose start refuses one. `stated`
     /// states what Grand Central alone reads of the request
     /// ([`placement::Stated`]): the pair placement makes that call where
     /// the engine decides and nowhere else. The call rides with the
@@ -3067,10 +3068,8 @@ impl PDRouter {
         own_id: impl FnOnce() -> Option<String> + Send,
     ) -> Result<(PdPair, PdLoadGuards), Box<PdSelectionFailure>> {
         // Who decides the pair. A gateway under a controller asks it for
-        // the pair here, ahead of the admission, and waits for the answer:
-        // the admission selects under its lock and waits for nobody. The
-        // route keeps its controller's side here until the answer is
-        // placed.
+        // the pair here and waits for the answer. The route keeps its
+        // controller's side here until the answer is placed.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let decider = own.decider(&self.policy_registry);
         // The id an engine is stated is the request's own, as the regular
@@ -3093,10 +3092,7 @@ impl PDRouter {
         };
         // A pair an admission of the spec holds waits for its turn here,
         // whoever decides, and is asked again with its ticket: a controller
-        // is asked at each round. The hold comes first: the prefill
-        // admission asks the engine as the pair arrives, and a held pair
-        // leaves it there, ahead of its queue. A pair that had its turn
-        // takes its slot like any pair.
+        // is asked at each round.
         let lends = own.0.is_some();
         let mut hold = placement::RequestHold::default();
         let ((prefill, decode), prefill_ahead) = loop {
@@ -3120,12 +3116,10 @@ impl PDRouter {
                 sticky_key,
                 |(prefill, _): &(Placed, Placed)| prefill,
                 // The controller's answer is placed once, by the selection's
-                // first call, which takes it out of its slot: the admission
-                // makes that call as the pair arrives, so a controller's
-                // refusal is the pair's answer there, ahead of any queue. A
-                // selection asked again behind a wait for a slot finds the
-                // slot empty and is the gateway's own: it says that it asks
-                // again.
+                // first call, which takes it out of its slot. Under no spec
+                // a selection may be asked again behind a wait for a
+                // prefill's slot: it is the gateway's own, and it says that
+                // it asks again.
                 |capacity| {
                     let inputs = inputs.at_run(&mut ran);
                     self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take())
@@ -3293,8 +3287,7 @@ impl PDRouter {
 
     /// Selects the pair over the pair index as it stands now, with no wire
     /// pinned ([`placement::select_pair`]). `answer` is the controller's
-    /// answer where this call holds one: the admission's first selection of
-    /// a pair its controller was asked for. Every other call hands `None`,
+    /// answer where the route holds one. Every other call hands `None`,
     /// and the gateway decides the pair by itself.
     fn select_pd_pair(
         &self,

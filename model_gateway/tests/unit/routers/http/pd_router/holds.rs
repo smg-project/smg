@@ -1,16 +1,15 @@
 //! The cases of what an admission of the policy spec holds on the pair
-//! route: a token count, and a pair with the prefill admission on. The
-//! count is a single request over the prefill pool. Each waits in its
-//! route for its ticket's turn, with no byte sent. A prefill worker counts
-//! the count then, and both workers answer the pair. A wait that runs out
-//! answers the hold's 429.
+//! route: a token count and a pair. The count is a single request over
+//! the prefill pool. Each waits for its ticket's turn, with no byte sent.
+//! A prefill worker counts the count then, and both workers answer the
+//! pair. A wait that runs out answers the hold's 429.
 
 use std::time::Duration;
 
 use serde_json::json;
 
 use super::{
-    tests::{create_test_pd_router, register_fleet, spawn_recording_stub, Shape, PENDING_ANSWER},
+    tests::{create_test_pd_router, register_fleet, spawn_recording_stub, Shape},
     *,
 };
 use crate::{
@@ -94,17 +93,11 @@ async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// A pair router with the prefill admission on, one seat a prefill worker
-/// and a queue of one, over one prefill worker at `prefill` and one decode
-/// at `decode`. Its engine holds a pair behind one send on a prefill
-/// ([`holding_engine`]). A ticket waits `wait_ms` at the longest, and the
-/// queue's own wait is far past a case's.
+/// A pair router over one prefill worker at `prefill` and one decode at
+/// `decode`. Its engine holds a pair behind one send on the prefill
+/// ([`holding_engine`]). A ticket waits `wait_ms` at the longest.
 fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
-    let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
-    let router = PDRouter {
-        prefill_admission: Some(Arc::new(admission)),
-        ..create_test_pd_router()
-    };
+    let router = create_test_pd_router();
     register_fleet(&router, Shape::Parallel, prefill, &[decode]);
     let engine = holding_engine(&router.worker_registry, wait_ms, true);
     router.policy_registry.set_engine(engine);
@@ -112,8 +105,7 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
 }
 
 /// The pair ahead of a request, by the route's own selection: it takes the
-/// prefill worker's one send and the prefill admission's one seat, and
-/// keeps both until it is dropped.
+/// prefill worker's one send, and keeps it until it is dropped.
 async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
     let selecting = router.select_pd_pair_with_admission(
         UNKNOWN_MODEL_ID,
@@ -138,14 +130,12 @@ fn seen_by<T>(stub: &std::sync::Mutex<Vec<T>>) -> usize {
     stub.lock().map_or(0, |seen| seen.len())
 }
 
-/// A pair that an admission holds waits in its route, with the prefill
-/// admission on. A pair ahead takes the prefill worker's one send and its
-/// one seat. The request takes a ticket and waits by it: it stands in no
-/// queue of the prefill admission, and no byte of it reaches a worker. The
-/// turn comes behind that pair's end, at the engine's upkeep. The request
-/// is asked again with its ticket and takes the seat, and both workers
-/// answer it. The clock is the machine's own: the request reaches two
-/// servers.
+/// A pair that an admission holds waits in its route. A pair ahead takes
+/// the prefill worker's one send. The request waits on its ticket, and no
+/// byte reaches a worker. The turn comes behind that pair's end, at the
+/// engine's upkeep. The request is asked again with its ticket, and both
+/// workers answer it. The clock is the machine's own: the request reaches
+/// two servers.
 #[tokio::test]
 async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
@@ -157,9 +147,6 @@ async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     tokio::pin!(waiting);
     let waits = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
     assert!(waits.is_err(), "the pair waits for its turn");
-    let queue = router.prefill_admission.as_deref();
-    let queued = queue.map(PrefillAdmission::queued_requests);
-    assert_eq!(queued, Some(0), "a held pair leaves the prefill queue");
     assert_eq!(sent(), (0, 0), "a held pair sends no byte");
     drop(ahead);
     let answered = waiting.await;
@@ -168,8 +155,8 @@ async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
 }
 
 /// A held pair whose wait runs out is answered the hold's 429 under its
-/// own code, with the admission's retry hint, with the prefill admission
-/// on. Nothing listens at its workers' addresses: no byte is sent.
+/// own code, with the admission's retry hint. Nothing listens at its
+/// workers' addresses: no byte is sent.
 #[tokio::test(start_paused = true)]
 async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
     let router = holding_pair_router("http://127.0.0.1:9720", DECODE, 50);

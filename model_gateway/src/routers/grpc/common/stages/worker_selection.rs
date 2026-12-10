@@ -249,6 +249,13 @@ impl WorkerSelectionStage {
         self
     }
 
+    /// Whether this gateway's own decode admission runs
+    /// ([`pd_admission::runs_under`]): the dispatch asks it ahead of its
+    /// claim at a decode's gate, and so does a decode's move.
+    pub(crate) fn runs_decode_admission(&self) -> bool {
+        pd_admission::runs_under(&self.policy_registry)
+    }
+
     /// The acceptance stamp this selection is bounded by, taken from the
     /// request's meta once: the first selection of a request takes it, a later
     /// pipeline run of the same request (a Responses tool loop iteration, with
@@ -275,7 +282,7 @@ impl WorkerSelectionStage {
     /// its controller's answer, which is cut at the bound
     /// ([`Self::admit_within_budget`]) and can land right at it. An encode
     /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
-    /// most, stands inside the prefill admission: under its budget, and
+    /// most, stands inside its selection: under that budget, and
     /// ahead of this second check. An ask that states its controller's
     /// ticket waits as long as the ticket has left, and that wait is held
     /// to the bound as any ask's is: a ticket's time on its turn alone is
@@ -944,10 +951,10 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode => {
-                // A pair an admission holds waits for its turn ahead of the
-                // prefill admission, whoever decides, and is asked again
-                // with its ticket. A ticket's time is no part of the queue
-                // bound: the acceptance stamp moves on by it ([`held_turn`]).
+                // A pair an admission holds waits for its turn, whoever
+                // decides, and is asked again with its ticket. A ticket's
+                // time is no part of the queue bound: the acceptance stamp
+                // moves on by it ([`held_turn`]).
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
@@ -1558,7 +1565,8 @@ impl WorkerSelectionStage {
     /// forwards; the gateway holds its client, since a connect behind the
     /// prefill's answer could fail a request the first decode would have
     /// served; and its admission gate takes the request now, by one try
-    /// with no wait ([`pd_admission::try_admit_decode`]). The first decode
+    /// with no wait ([`pd_admission::try_admit_decode`]), where that gate
+    /// runs ([`Self::runs_decode_admission`]). The first decode
     /// holds with no try: its client and its claim stand, and the engine
     /// reads it with the room that claim holds ([`RequestAgain::claimed`]).
     /// A claim tried for a decode the engine then passes over is given back
@@ -1619,10 +1627,11 @@ impl WorkerSelectionStage {
             let Some(client) = connected_backend_client(worker) else {
                 return false;
             };
-            let claim = match pd_admission::try_admit_decode(decode, 1) {
-                Tried::NoWindow => None,
-                Tried::Claimed(claim) => Some(claim),
-                Tried::Full => return false,
+            let tried = self.runs_decode_admission();
+            let claim = match tried.then(|| pd_admission::try_admit_decode(decode, 1)) {
+                None | Some(Tried::NoWindow) => None,
+                Some(Tried::Claimed(claim)) => Some(claim),
+                Some(Tried::Full) => return false,
             };
             *brought = Some(Brought {
                 decode: Arc::clone(decode),
@@ -1713,15 +1722,14 @@ impl WorkerSelectionStage {
     /// request's caller again under the spec in force at that attempt: a
     /// pair's, and an encode request's.
     ///
-    /// Under a controller a pair is asked ahead of the admission
-    /// ([`Self::ask_pd_pair`]), and the wait is awaited here, under no
-    /// lock of the admission. The admission's first pass places the
-    /// answer ([`Self::placed_pd_pair_asked`]), as the pair arrives there:
-    /// a pair that waits for a prefill's slot is the gateway's own. A
-    /// retry, which is pinned to its retained plan's wire, and a first
-    /// attempt its route pins are asked too: the ask states the wire. A
-    /// pair nobody is asked for holds no answer at any pass, behind one
-    /// read of who decides ([`Self::pair_decider`]).
+    /// Under a controller a pair is asked here ([`Self::ask_pd_pair`]),
+    /// and the selection places the answer
+    /// ([`Self::placed_pd_pair_asked`]). No prefill admission stands under
+    /// a spec, whose start refuses one: the selection runs once there, as
+    /// the pair arrives. A retry, which is pinned to its retained plan's
+    /// wire, and a first attempt its route pins are asked too: the ask
+    /// states the wire. A pair nobody is asked for holds no answer at any
+    /// pass, behind one read of who decides ([`Self::pair_decider`]).
     ///
     /// A first selection's wait stands inside the budget its queue bound
     /// leaves it ([`Self::admit_selection_within_budget`]): the bound cuts
@@ -1759,10 +1767,10 @@ impl WorkerSelectionStage {
         // it took a call, and takes the call itself by value: a first
         // selection's is one reference.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
-        // The admission's first pass places the answer, where a controller
-        // gave one. A pair that waits for a slot is the gateway's own: every
-        // later pass runs the selection as it stood, and says that it asks
-        // the engine again.
+        // The first pass places the answer, where a controller gave one.
+        // Under no spec a pair may wait for a prefill's slot: every later
+        // pass runs the selection as it stood, and says that it asks the
+        // engine again.
         let (mut held, mut ran) = (asked, false);
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
@@ -1836,8 +1844,8 @@ impl WorkerSelectionStage {
     /// lists by. Where no one number names them nobody is asked, and the
     /// answer leaves the pair to the gateway's own engine. No rule of this
     /// stage crosses in a frame, and the ask goes out ahead of the
-    /// selection's own narrowing: the admission's selection holds the
-    /// answer to each, over the lists as they stand behind the wait.
+    /// selection's own narrowing: the selection holds the answer to each,
+    /// over the lists as they stand behind the wait.
     /// `None` where the index pairs nothing.
     ///
     /// The encode stage makes this ask for a request that carries no item
@@ -1875,22 +1883,20 @@ impl WorkerSelectionStage {
     /// makes that call where the engine decides, once a pass of the
     /// admission, and a classic selection never makes it.
     ///
-    /// A gateway under a controller asks it here, ahead of the admission,
-    /// and waits for the answer: the admission selects under its lock and
-    /// waits for nobody. A request that carries an item is asked for its
-    /// pair and its items' encoders ([`Self::ask_encode`]). A request with
-    /// no item is its pair alone, and is asked as a pair is
-    /// ([`Self::ask_pd_pair`]). The first selection places the answer, as
-    /// the request arrives there, and a selection made again behind a wait
-    /// for a slot is the gateway's own. A request its route pins to a wire
-    /// is asked too, and its ask states the wire. Who decides is read for
-    /// a request pinned to no wire, and under an engine for a pinned one
-    /// ([`placement::OwnPlacer::decider`]): one cell for a classic
-    /// gateway, and the controller's under an engine. A classic request
-    /// with no item reads that cell once more than its selection does, as
-    /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
-    /// classic request pinned to a wire reads the cell and nothing more of
-    /// who decides.
+    /// A gateway under a controller asks it here and waits for the answer.
+    /// A request that carries an item is asked for its pair and its items'
+    /// encoders ([`Self::ask_encode`]). A request with no item is its pair
+    /// alone, and is asked as a pair is ([`Self::ask_pd_pair`]). The
+    /// selection places the answer, as the request arrives: no prefill
+    /// admission stands under a spec, whose start refuses one. A request
+    /// its route pins to a wire is asked too, and its ask states the wire.
+    /// Who decides is read for a request pinned to no wire, and under an
+    /// engine for a pinned one ([`placement::OwnPlacer::decider`]): one
+    /// cell for a classic gateway, and the controller's under an engine. A
+    /// classic request with no item reads that cell once more than its
+    /// selection does, as a classic pair does at the pair stage
+    /// ([`Self::pair_decider`]). A classic request pinned to a wire reads
+    /// the cell and nothing more of who decides.
     async fn admit_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -3594,7 +3600,7 @@ impl WorkerSelectionStage {
         )
     }
 
-    /// [`Self::placed_pd_pair`] by the controller's answer the admission
+    /// [`Self::placed_pd_pair`] by the controller's answer the stage
     /// holds for the pair ([`placement::AskedPair`]): the placement places
     /// the pair by it, over the same narrowed lists
     /// ([`placement::select_pair`]). `stated` is what the ask stated of the
@@ -3930,8 +3936,8 @@ impl WorkerSelectionStage {
     /// encoder and ask no policy. `stated` states the request to the engine
     /// ([`EncodeStated`]): the call is made where the engine decides, and
     /// nowhere else. `answer` is the gateway's controller's, where the
-    /// route waited for one ahead of its admission
-    /// ([`Self::ask_encode`]): the engine's arm places the request by it.
+    /// route waited for one ([`Self::ask_encode`]): the engine's arm places
+    /// the request by it.
     /// The answer for a request with no item is its pair's
     /// ([`Self::ask_pd_pair`]), and the pair's placement places it.
     ///
@@ -4030,7 +4036,7 @@ impl WorkerSelectionStage {
     /// it, and nobody is asked once more.
     ///
     /// `answer` is the gateway's controller's, where the route waited for
-    /// one ahead of its admission ([`Self::ask_encode`]). It answers the
+    /// one ([`Self::ask_encode`]). It answers the
     /// first ask in the engine's place: the controller's pair and encoders
     /// on the gateway's own objects of them, and the gateway's own engine
     /// where the controller gave no answer in time or none of its targets
@@ -4171,8 +4177,8 @@ impl WorkerSelectionStage {
     /// What an encode request with items adds to its pair's request for
     /// Grand Central ([`placement::EncodeAsk`]). One function states it for
     /// every ask of the request: the engine's arm
-    /// ([`Self::encode_by_engine`]), and the ask of a controller ahead of
-    /// the admission ([`Self::ask_encode`]), which the arm states again
+    /// ([`Self::encode_by_engine`]), and the ask of a controller
+    /// ([`Self::ask_encode`]), which the arm states again
     /// behind the wait. The ask borrows its keys' texts, and its caller
     /// keeps them in `kept` for as long as it reads the ask
     /// ([`EncodeKeys`]). Laid into each caller.
@@ -7294,7 +7300,7 @@ mod tests {
         }
 
         /// A gateway under a controller asks it for both workers of a gRPC
-        /// pair, ahead of the stage's prefill admission. The controller's
+        /// pair. The gateway holds no prefill admission. The controller's
         /// decision places the pair on the gateway's own objects of the two
         /// workers, and the stage counts that selection under the policy
         /// value `controller`. Once the controller is gone the link is cut:
@@ -7585,10 +7591,9 @@ mod tests {
         /// told. The stage answers a pair the controller sheds inside the
         /// wait 503, as it answers a shed of its own engine's: the
         /// gateway's own engine, which would place those two, is not
-        /// asked, and the prefill admission keeps no claim. A pair whose
-        /// answer came behind the wait is decided here and takes those
-        /// two, so the case asks until one is shed, a thousand pairs at
-        /// most. The controller's list is proven from its first lead:
+        /// asked. A pair whose answer came behind the wait takes those two,
+        /// so the case asks until one is shed, a thousand pairs at most.
+        /// The controller's list is proven from its first lead:
         /// under an unproven list it would answer `Busy`, and shed nothing
         /// for want of a worker.
         #[tokio::test]
@@ -7622,13 +7627,7 @@ mod tests {
                     .worker_registry
                     .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
                 let prefill = pool.iter().next().expect("the gateway's own prefill");
-                // One claim a prefill and no queue: a claim a shed pair
-                // kept would refuse the pair behind it.
-                let stage = pd_stage(
-                    Arc::clone(&app.worker_registry),
-                    Arc::clone(&app.policy_registry),
-                    Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
-                );
+                let stage = pair_stage_of(&app);
 
                 let shed = async {
                     for _ in 0..1_000 {
@@ -7662,286 +7661,6 @@ mod tests {
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
-        }
-
-        /// How many requests the gateway's own engine judged against the
-        /// admission `batch`, each at its first ask: the rows of its page
-        /// of series, every band and result.
-        fn counted_as_new(app: &AppContext) -> u64 {
-            let mut page = String::new();
-            let engine = app.policy_registry.engine().expect("the engine runs");
-            engine.render_series(&mut page);
-            let rows = r#"smg_policy_admission_requests_total{admission="batch","#;
-            let counts = page.lines().filter(|line| line.starts_with(rows));
-            counts
-                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
-                .sum()
-        }
-
-        /// The selections a turn of the stage counted under `recorder`:
-        /// those a controller's answer placed, and the gateway's own.
-        fn selections_counted(
-            recorder: &metrics_exporter_prometheus::PrometheusRecorder,
-        ) -> (u64, u64) {
-            let counted = recorder.handle().render();
-            let selections = counted
-                .lines()
-                .filter(|line| line.starts_with("smg_worker_selection_total{"));
-            let mut placed = (0, 0);
-            for line in selections {
-                let count = line.rsplit(' ').next().and_then(|count| count.parse().ok());
-                let count: u64 = count.expect("a series line ends in its count");
-                if line.contains("policy=\"controller\"") {
-                    placed.0 += count;
-                } else {
-                    placed.1 += count;
-                }
-            }
-            placed
-        }
-
-        /// The pair presets under an admission that judges and counts and
-        /// holds nothing, behind a load limit of sends on the prefill pool:
-        /// the spec of the two cases below, and its text. It states no
-        /// `mode`, so the gateway's own engine counts each request it
-        /// judges, at its first ask.
-        fn judging_pair_spec() -> (PolicySpec, String) {
-            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
-            let mut spec = spec.expect("the pair presets");
-            let judging = serde_json::json!({
-                "load_limits": [{
-                    "pool": "prefill",
-                    "used": { "sent.requests": 1 },
-                    "capacity_per_worker": 8,
-                }],
-                "scheduler": {
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [{
-                        "priority": { "min": 0, "max": 0 },
-                        "size": 8,
-                        "timeout_ms": 60000,
-                    }],
-                },
-            });
-            let judging = serde_json::from_value(judging).expect("an admission");
-            spec.admissions.insert("batch".to_owned(), judging);
-            spec.bindings[0].admission = Some("batch".to_owned());
-            let written = serde_json::to_string(&spec).expect("the spec's text");
-            (spec, written)
-        }
-
-        /// The pair stage of `app` once `spec` stands in force there, and
-        /// its admission: one claim a prefill, and one place in its queue.
-        async fn one_pair_at_a_time(
-            app: &AppContext,
-            spec: &PolicySpec,
-        ) -> (WorkerSelectionStage, Arc<PrefillAdmission>) {
-            let pushed = spec.digest().expect("the spec's digest");
-            let engine = app.policy_registry.engine().expect("the engine runs");
-            let held = || engine.spec().digest() == Some(pushed);
-            until("the controller's spec in force", held).await;
-            let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(60)));
-            let stage = pd_stage(
-                Arc::clone(&app.worker_registry),
-                Arc::clone(&app.policy_registry),
-                Arc::clone(&admission),
-            );
-            (stage, admission)
-        }
-
-        /// The pair that arrives behind `first`, which keeps the prefill's
-        /// one place with its context. The pair waits in the admission's
-        /// queue: it is not shed. Once `first` lets go, the selection made
-        /// again at the queue's head is the gateway's own engine's, and it
-        /// says that it asks again, so that engine judges nothing there.
-        /// The answer is how many requests the gateway's own engine judged
-        /// as the pair arrived.
-        async fn judged_behind(
-            app: &AppContext,
-            stage: &WorkerSelectionStage,
-            admission: &PrefillAdmission,
-            first: RequestContext,
-            pair: [&str; 2],
-        ) -> u64 {
-            let before = counted_as_new(app);
-            let mut second = generate_ctx(app);
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let arrived = {
-                let turn = stage.execute(&mut second);
-                let mut turn = std::pin::pin!(turn);
-                let mut polled = std::future::poll_fn(|context| {
-                    metrics::with_local_recorder(&recorder, || Future::poll(turn.as_mut(), context))
-                });
-                // The pair is past its ask once it stands in the
-                // admission's queue. The case waits for that state and for
-                // no clock: on a starved host a pair stands ahead of its
-                // ask for longer than any wait.
-                let queued = async {
-                    while admission.queued_requests() == 0 {
-                        let waits = tokio::time::timeout(Duration::from_millis(5), &mut polled);
-                        assert!(
-                            waits.await.is_err(),
-                            "the next pair waits for the prefill's place"
-                        );
-                    }
-                };
-                tokio::time::timeout(Duration::from_secs(10), queued)
-                    .await
-                    .expect("the next pair in the admission's queue");
-                let arrived = counted_as_new(app);
-
-                drop(first);
-                let placed = tokio::time::timeout(Duration::from_secs(10), &mut polled);
-                let placed = placed.await.expect("the queued pair is decided");
-                placed.expect("the queued pair is placed, not shed");
-                assert_eq!(
-                    counted_as_new(app),
-                    arrived,
-                    "the selection at the queue's head says that it asks again"
-                );
-                arrived
-            };
-            let (asked, own) = selections_counted(&recorder);
-            assert!(
-                asked == 0 && own > 0,
-                "the selection at the queue's head is the gateway's own"
-            );
-            let (prefill, decode) = selected_pair(second.state.workers.take());
-            assert_eq!([prefill.as_str(), decode.url()], pair);
-            arrived - before
-        }
-
-        /// The rounds the case below takes at the most to meet a
-        /// controller's answer that came inside the gateway's wait.
-        const ROUNDS: usize = 32;
-
-        /// A controller's answer for a gRPC pair behind a full prefill. The
-        /// stage's admission lets one pair at a time onto a prefill, and the
-        /// fleet holds one pair. A first pair is the controller's, and it
-        /// keeps the prefill's place with its context. The next pair is
-        /// asked too, and its answer names the prefill that is full: the
-        /// pick is given up, and the pair waits in the admission's queue.
-        /// It is not shed. Once the first pair lets go, the selection made
-        /// again at the queue's head is the gateway's own engine's, and it
-        /// says that it asks again: a controller's answer is placed once,
-        /// as its pair arrives.
-        ///
-        /// The spec turns an admission on that holds no request, so the
-        /// gateway's own engine counts each request it judges, at its
-        /// first ask. Its controller judged the pair whose pick is given
-        /// up, so that engine judges the pair no time: not as the pair
-        /// arrives, and not at the queue's head.
-        ///
-        /// The gateway waits [`placement::CONTROLLER_WAIT`] for an answer,
-        /// and no case holds a served controller to that. An answer that
-        /// comes behind the wait leaves its pair to the gateway's own
-        /// engine from the start, which judges it once: the case below
-        /// holds that. On the gateway only this count tells such a round,
-        /// and it is no fault here, as it is none for the first pair. The
-        /// case takes rounds until one answer came in time, and it holds
-        /// that round: it fails where no round reads no judgment.
-        #[tokio::test]
-        async fn a_controllers_answer_for_a_grpc_pair_behind_a_full_prefill_is_given_up() {
-            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8407", "grpc://127.0.0.1:8408"];
-            let (spec, written) = judging_pair_spec();
-            let (controller, _spec) = controller_holding(&written).await;
-            let address = controller
-                .addresses()
-                .of(Scope::Gateway)
-                .expect("the gateway scope is mounted");
-            let mut readiness = controller.readiness();
-            let (store, holder) = (controller.store(), controller.workers());
-            let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
-
-            let gateway = async {
-                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                tell_pair(&store, &holder, PAIR);
-                let app = gateway_following_a_pair(address, PAIR).await;
-                let (stage, admission) = one_pair_at_a_time(&app, &spec).await;
-
-                let mut in_time = false;
-                for _ in 0..ROUNDS {
-                    // The first pair is the controller's. An answer behind
-                    // the wait leaves a pair to the gateway's own engine,
-                    // which is no fault: the case asks again.
-                    let the_controllers = async {
-                        loop {
-                            let mut ctx = generate_ctx(&app);
-                            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
-                                .build_recorder();
-                            {
-                                let turn = stage.execute(&mut ctx);
-                                let mut turn = std::pin::pin!(turn);
-                                let polled = std::future::poll_fn(|context| {
-                                    metrics::with_local_recorder(&recorder, || {
-                                        Future::poll(turn.as_mut(), context)
-                                    })
-                                });
-                                polled.await.expect("a pair for the model");
-                            }
-                            let (asked, own) = selections_counted(&recorder);
-                            if asked > 0 && own == 0 {
-                                break ctx;
-                            }
-                            drop(ctx);
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    };
-                    let first = tokio::time::timeout(Duration::from_secs(10), the_controllers)
-                        .await
-                        .expect("a pair of the controller's");
-
-                    let judged = judged_behind(&app, &stage, &admission, first, PAIR).await;
-                    if judged == 0 {
-                        in_time = true;
-                        break;
-                    }
-                    // The next pair's answer came behind the wait: that
-                    // pair was the gateway's own engine's from the start.
-                    assert_eq!(judged, 1, "a pair no answer reached in time");
-                }
-                assert!(in_time, "a round whose answer came in time");
-
-                stop.send(()).expect("the controller still serves");
-            };
-            let (served, ()) = tokio::join!(served, gateway);
-            served.expect("the controller stops clean");
-        }
-
-        /// A gRPC pair behind a full prefill that no answer reaches in
-        /// time. The controller's one thread is held still: its session
-        /// stands, and it answers nothing. So no pick is given up, and
-        /// each pair is the gateway's own engine's from the start. That
-        /// engine judges the pair that waits once, as that pair arrives,
-        /// and not again at the queue's head. The case above holds the
-        /// answer that comes in time, behind which the engine judges the
-        /// pair no time.
-        #[tokio::test]
-        async fn a_grpc_pair_behind_a_full_prefill_no_answer_reaches_is_judged_once() {
-            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8419", "grpc://127.0.0.1:8420"];
-            let (spec, written) = judging_pair_spec();
-            let apart = Apart::serving(written.into_bytes()).await;
-            tell_pair(&apart.store, &apart.holder, PAIR);
-            let app = gateway_following_a_pair(apart.address, PAIR).await;
-            let (stage, admission) = one_pair_at_a_time(&app, &spec).await;
-
-            let let_go = apart.held().await;
-            assert!(link(&app).stands());
-            // The first pair is the gateway's own too. It keeps the
-            // prefill's place with its context.
-            let mut first = generate_ctx(&app);
-            stage
-                .execute(&mut first)
-                .await
-                .expect("a pair for the model");
-            let judged = judged_behind(&app, &stage, &admission, first, PAIR).await;
-            assert_eq!(judged, 1, "the pair is judged once, as it arrives");
-
-            let_go.send(()).expect("the controller's thread waits");
-            apart.stopped().await;
         }
 
         /// The policy values a turn's selections of a decode were counted
@@ -8202,23 +7921,20 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
-        /// The wait for a controller's answer to a pair counts against the
-        /// queue bound, inside the budget the pair's admission is held to.
+        /// A pair's wait for its controller counts against the queue bound.
         /// The controller here hangs, so a pair would wait the whole wait,
         /// and the bound ends half-way through it: the pair reaches the
         /// stage inside the bound, and the bound ends on it while it
         /// waits. The stage refuses it as one held past the bound, 503
-        /// under the bound's own code, with no worker selected and no
-        /// claim on the prefill admission. With the wait outside that
-        /// budget the gateway's own engine would place the pair behind the
-        /// wait.
+        /// under the bound's own code, with no worker selected and no load
+        /// on the prefill. With the wait outside that budget the gateway's
+        /// own engine would place the pair behind the wait.
         ///
         /// The controller is served on a thread of its own, which the case
         /// holds still while it asks. A turn refused in less than a quarter
         /// of the wait was refused at the stage's entry, or with little of
         /// its bound left: the case asks again. Once the controller is let
-        /// go the next pair is admitted: with one claim a prefill and no
-        /// queue, a claim a refused pair kept would refuse it.
+        /// go the next pair is admitted.
         #[tokio::test]
         async fn a_pair_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8405", "grpc://127.0.0.1:8406"];
@@ -8258,12 +7974,7 @@ mod tests {
             tell_pair(&store, &holder, PAIR);
             let app = gateway_following_a_pair(address, PAIR).await;
             pair_spec_in_force(&app).await;
-            let stage = pd_stage(
-                Arc::clone(&app.worker_registry),
-                Arc::clone(&app.policy_registry),
-                Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
-            )
-            .with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            let stage = pair_stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
             let pool = app
                 .worker_registry
                 .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
@@ -21516,12 +21227,12 @@ mod tests {
     /// its prefill's send: one prefill and one decode on the KV transport
     /// `connector`, what the hearing stage heard, the selection under the
     /// runtime `runtime_type`, which the dispatch reads its shape from, and
-    /// the prefill's load not yet sent. `decode_vision` is the decode
-    /// worker's `supports_vision` label, none when `None`.
+    /// the prefill's load not yet sent. `decode_label` is one label of the
+    /// decode worker and its value, none when `None`.
     fn a_pair_ahead_of_its_send(
         connector: &str,
         runtime_type: RuntimeType,
-        decode_vision: Option<&str>,
+        decode_label: Option<(&str, &str)>,
     ) -> (placement::tests::Heard, WorkerSelection, PrefillAhead) {
         use crate::routers::common::{
             placement::{
@@ -21544,8 +21255,8 @@ mod tests {
                 .runtime_type(RuntimeType::Vllm)
                 .health_config(no_health_check())
                 .kv_connector(connector);
-            if let (WorkerType::Decode, Some(vision)) = (worker_type, decode_vision) {
-                worker = worker.label(smg_worker::labels::SUPPORTS_VISION_LABEL, vision);
+            if let (WorkerType::Decode, Some((label, value))) = (worker_type, decode_label) {
+                worker = worker.label(label, value);
             }
             registry
                 .register(Arc::new(worker.build()))
@@ -21688,6 +21399,68 @@ mod tests {
         engine.abort();
     }
 
+    /// Under a spec the gateway's own decode admission does not run: a
+    /// dispatch claims no room at its decode's gate, and waits for none. A
+    /// batch of two meets a decode that runs one request at once. Under no
+    /// spec the gate answers as it always did: it sheds the batch with the
+    /// overload 503, ahead of any send. Beside a supplied document the same
+    /// batch passes the gate, and the dispatch goes on to the refusal of a
+    /// runtime with no pair protocol. No room is claimed either way.
+    #[tokio::test]
+    async fn under_a_spec_a_dispatch_claims_no_room_at_its_decodes_gate() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::{
+            config::RouterConfig, routers::grpc::regular::stages::testing::mock_backend_client,
+        };
+
+        let (client, engine) = mock_backend_client("m").await;
+        let under_no_spec = regular_stage(Arc::new(WorkerRegistry::new()));
+        let supplied = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(PolicySpec::preset("round_robin").expect("a preset")),
+            ..RouterConfig::default()
+        };
+        let under_a_spec = WorkerSelectionStage::new(
+            Arc::new(WorkerRegistry::new()),
+            Arc::new(PolicyRegistry::of_config(&supplied)),
+            WorkerSelectionMode::Regular,
+            None,
+        );
+        assert!(under_no_spec.runs_decode_admission());
+        assert!(!under_a_spec.runs_decode_admission());
+        for (stage, code) in [
+            (&under_no_spec, "worker_overload_protection_shed"),
+            (&under_a_spec, "runtime_pd_not_supported"),
+        ] {
+            let window = Some(("max_running_requests", "1"));
+            let (_heard, workers, ahead) =
+                a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Mlx, window);
+            let decode = Arc::clone(workers.decode_worker().expect("a pair's decode"));
+            let mut ctx = an_attempt_over(workers, ahead, &client, RuntimeType::Mlx);
+            let request = || ProtoGenerateRequest::Vllm(Box::default());
+            let plan = ExecutionPlan::Batch {
+                kind: ExecutionPlanKind::PrefillDecode,
+                shared_request_id: "r".to_string(),
+                requests: vec![request(), request()],
+            };
+            let refused =
+                execute_plan(&mut ctx, plan, true, None, GroupedDpSticky::Off, stage).await;
+            let Err(refused) = refused else {
+                panic!("{code}: the plan is refused");
+            };
+            assert_eq!(
+                refused
+                    .headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .unwrap(),
+                code
+            );
+            assert_eq!(decode.pd_admitted(), 0, "{code}: no room is claimed");
+        }
+        engine.abort();
+    }
+
     /// The dispatch decides a pair's decode side by the answer the routing
     /// snapshot keeps: a request with grid tensors, or with media
     /// references, for a language-model-only decode is refused ahead of any
@@ -21724,8 +21497,9 @@ mod tests {
             ),
         ] {
             for reads in [true, false] {
+                let no_vision = Some((smg_worker::labels::SUPPORTS_VISION_LABEL, "false"));
                 let (heard, workers, ahead) =
-                    a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Vllm, Some("false"));
+                    a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Vllm, no_vision);
                 let mut ctx = an_attempt_over(workers, ahead, &client, RuntimeType::Vllm);
                 ctx.routing.language_model_reads_grids = reads;
                 let plan = ExecutionPlan::PrefillDecode(request.clone());

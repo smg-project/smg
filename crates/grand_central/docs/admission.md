@@ -114,7 +114,7 @@ flowchart TD
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
 | A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single`, `prefill` and `decode` sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term on the `prefill` and `decode` sides at a controller; a gateway's case of it on those sides, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
-| The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
+| The gateway's own holds | The priority scheduler and the request queue. Each gateway runs its own. Its prefill admission and its decode admission are refused beside a spec. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
 ## The class
 
@@ -1547,19 +1547,15 @@ Under `--grand-central on`, a spec that holds meets them so:
 | The gateway's mechanism | Under a spec that holds |
 |---|---|
 | The priority scheduler (`--priority-scheduler-enabled`): queues by class for a free slot, in each gateway. | The start refuses the two together. Grand Central is then the one hold of the low bands. |
-| The prefill admission: a slot on a prefill worker, for every request. | It stays the gateway's, as the design says. The hold comes first. A request that had its turn takes its slot like any pair. |
+| The prefill admission and the decode admission: a slot on a prefill worker and a room on a decode worker, for every pair. | The start refuses their five flags beside a spec. A load limit of the role on `candidate.in_flight` bounds each worker, and the scheduler's queue is a request's one wait. |
 | The request queue (`--queue-size`, `--queue-timeout-secs`). | It stays. A held request keeps its permit, one of the gateway's `--max-concurrent-requests` places. The time on a ticket does not count toward the queue timeout. |
 | The tenant rate limiter (`--tenant-rate-limit-config`): a tenant's requests and tokens a minute, in each gateway. | It stays, ahead of the hold. A request is charged in its route, then held. A refusal by the hold keeps that charge, as every later refusal does today. |
 
 - A tenant's charge falls in its request's route, ahead of its ticket.
   So the limiter bounds what a tenant sends, and the load limits guard the pool.
 
-- Write a load limit that closes before the prefill slots are full.
-  A request that waits for a slot stands in that gate's one queue, with every other band.
-
-- A run of the prefill admission behind its first asks the engine again and says so.
-  The request is judged and charged once, and books no part of a load limit at the later run.
-  The gateway's one ask more for a pair whose side came free is such an ask too.
+- The gateway asks its engine once more for a pair whose side came free, and says so.
+  The request is judged and charged once, and books no part of a load limit at the later ask.
 
 - The start refuses a spec whose schedulers' caps do not sum under `--max-concurrent-requests`, where that bound is on.
 
@@ -1623,8 +1619,8 @@ A flag passes three steps, each in a release of its own:
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
-| 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a load limit bounds the pool. | Bound each worker: a load limit sums a pool. Hold a request for one worker's slot. | It stays until a load limit can bound one worker, which is a design of its own. |
-| 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
+| 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | A load limit of the role `prefill` on `candidate.in_flight`, and a queue's `size` and `timeout_ms`. | Nothing. | Step 2 is taken: a gateway refuses the three flags beside a spec. A gateway that runs no spec keeps them until the last step. |
+| 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | A load limit of the role `decode` on `candidate.in_flight`, and a queue's `timeout_ms`. Nothing for `--disable-pd-admission`: that admission does not run under a spec. | Claim a batch's rooms together. A spec lets a request of several sub-requests go where one room is free, so its worker can stand over the limit by the rest. | Step 2 is taken: a gateway refuses the two flags beside a spec. A gateway that runs no spec keeps them until the last step. |
 | 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
@@ -1634,7 +1630,7 @@ A flag passes three steps, each in a release of its own:
 
 - **The first two read one flag.**
   `--queue-timeout-secs` bounds the wait for a permit, and again the time from that permit to worker selection: tokenization, the tenant's charge, a wait for a controller's answer.
-  A pair's wait for a prefill slot is held to what is left.
+  Under no spec a pair's wait for a prefill slot is held to what is left.
 
 - **Each clock has its answer.**
   Past the first: 503 `admission_queue_timeout`.
@@ -1787,7 +1783,6 @@ Log lines come at an edge, and none at a request:
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
-| A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design, once it has sent a byte of its answer. Before that a queue's `can_preempt` may put it out, where its host takes the wait. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |

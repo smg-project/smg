@@ -387,8 +387,7 @@ Its answers may hold 400,000 tokens.
   So it is for a ticket's turn behind a pushed spec, and for a later decision of a turn's call.
 
 - **So it is for an ask made again inside one attempt.**
-  In an SMG gateway the one such request that is trued up is a pair that waited for a prefill slot, under the prefill admission.
-  A single request is asked once.
+  In an SMG gateway no request is trued up so: under a spec a pair waits for no prefill slot, and a single request is asked once.
 
 - **The engine cannot tell that the limits in force charged such a request.**
   A spec may have brought a limit of tokens behind its first decision, and that limit never charged it.

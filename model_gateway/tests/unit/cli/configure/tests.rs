@@ -886,6 +886,59 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
     );
 }
 
+/// The print refuses the gateway's own admissions. A line that states one
+/// of their five options gets no document: a gateway started under the
+/// print would run without that bound. The refusal is a start's under a
+/// spec, with the print named. The same pair prints with none stated.
+#[test]
+fn the_print_refuses_each_option_of_the_gateways_own_admissions() {
+    let pair = |given: &[&'static str]| {
+        let line: Vec<&str> = std::iter::once("smg")
+            .chain(PAIR.iter().copied())
+            .chain(["--print-policy-spec"])
+            .chain(given.iter().copied())
+            .collect();
+        printed(&line)
+    };
+    let printed_whole = pair(&[]);
+    assert_eq!(printed_whole.refusal(), None, "{printed_whole:?}");
+    let options: [(&[&'static str], &str); 5] = [
+        (
+            &["--prefill-max-inflight-requests-per-worker", "4"],
+            "that cap as a load limit of the role `prefill` on `candidate.in_flight`",
+        ),
+        (
+            &["--prefill-queue-size", "50"],
+            "that bound as a queue's `size`",
+        ),
+        (
+            &["--prefill-queue-timeout-secs", "10"],
+            "that wait as a queue's `timeout_ms`, from 1 to 3599999",
+        ),
+        (
+            &["--pd-admission-wait-secs", "10"],
+            "that wait as a queue's `timeout_ms`, from 1 to 3599999, under a load limit of the role \
+             `decode` on `candidate.in_flight`",
+        ),
+        (
+            &["--disable-pd-admission"],
+            "nothing in its place: the gateway's own decode admission does not run there",
+        ),
+    ];
+    for (given, in_a_spec) in options {
+        let answer = pair(given);
+        assert_eq!(answer.document(), None, "{given:?}");
+        let said = format!(
+            "{} is refused beside --print-policy-spec. A spec writes {in_a_spec}",
+            given[0]
+        );
+        assert!(
+            answer.refusal().is_some_and(|words| words.ends_with(&said)),
+            "{answer:?}"
+        );
+    }
+}
+
 /// A policy that compares two workers prints its document with one worker
 /// URL or none: no rule counts the worker URLs a line gives, since a URL
 /// registers one worker per data-parallel rank of its engine.

@@ -631,20 +631,15 @@ The `client` feature turns on `follower` and `controller` together.
 - A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait.
-  It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
+  The answer is read as the pair arrives at the route's selection.
   Each side's dispatch and end are reported on the session.
 
 - Its gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
 
-- A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue.
-  A pick is placed where a target holds and its prefill has a slot.
+- A pair the service refused, by a shed or a queue, is answered there.
+  A pick is placed where a target holds.
 
-- A pair that must wait for a prefill's slot is the gateway's own.
-  The service's pick is given up as a failed commit, and the gateway's own engine decides the pair at the queue's head.
-  That pair tells the service nothing.
-
-- A pair that arrives while another waits finds the admission's capacity hidden, so no pick holds for it.
-  While a queue stands, every pair the service picks for costs it one decision and one release.
+- The gateway holds no prefill admission under the service: its start refuses the three flags of one.
 
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone.
   Behind the prefill's answer the HTTP pair router asks the service for that decode again, with the same wait, and sends the decode the answer names.
@@ -665,7 +660,7 @@ The `client` feature turns on `follower` and `controller` together.
   Under a spec that matches on the request the service finds a pair's binding by them, as it finds a single request's.
 
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
-  It asks ahead of the stage's prefill admission, as the pair router does.
+  The stage's selection runs once, as the request arrives, and places the answer.
 
 - An encode request with no item is its pair alone.
   The stage asks the service for it as the gRPC pair route asks for a pair, and the answer names no encoder.

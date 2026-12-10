@@ -251,7 +251,7 @@ The crate's placing call makes it over a link (section 11), and such a handle ma
 
 - **A named prefill at its admission limit is not waited for.**
   A gateway's own process can wait for it (section 8.2).
-  A controller keeps no gate: its count takes the prefill, and the gateway finds the limit.
+  A controller keeps no gate, and a gateway under it holds none of its own, since its start refuses one: the count takes the prefill.
   It ends when a controller keeps a pair's admission **[planned]**.
 
 - **A later decode is booked at its dispatch.**

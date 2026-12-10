@@ -12,10 +12,18 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::{
-    common::retry::is_retryable_response, error::extract_error_code_from_response,
-    grpc::backend_client::BasicWorkerBuilder,
+use crate::{
+    config::{types::PolicyConfig, RouterConfig},
+    routers::{
+        common::retry::is_retryable_response, error::extract_error_code_from_response,
+        grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+/// The registry of a gateway that runs no spec: the gate runs there.
+fn no_spec() -> PolicyRegistry {
+    PolicyRegistry::new(PolicyConfig::RoundRobin)
+}
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
     let mut labels = std::collections::HashMap::new();
@@ -283,8 +291,15 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
     use crate::observability::metrics::test_support::render_with_recorder;
 
     let rendered = render_with_recorder(|| {
-        announce_decode_window(decode_worker("grpc://127.0.0.1:9907", None).as_ref());
-        announce_decode_window(decode_worker("grpc://127.0.0.1:9908", Some(64)).as_ref());
+        let policies = no_spec();
+        announce_decode_window(
+            decode_worker("grpc://127.0.0.1:9907", None).as_ref(),
+            &policies,
+        );
+        announce_decode_window(
+            decode_worker("grpc://127.0.0.1:9908", Some(64)).as_ref(),
+            &policies,
+        );
     });
     logs.assert(|lines: &[&str]| {
         let warned: Vec<&&str> = lines
@@ -310,6 +325,71 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
     }
 }
 
+/// Under a spec the gate does not run, so a decode worker's window is
+/// published as zero and nothing is said of it: beside a supplied policy
+/// document, and under a controller's address. A worker that reports a
+/// window and one that reports none read alike there. The answer is each
+/// gateway's own: one that runs no spec, with Grand Central off or on,
+/// publishes the window its worker reports.
+#[test]
+fn under_a_spec_a_window_is_published_as_zero_and_nothing_is_said() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let on = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let beside_a_document = RouterConfig {
+        policy_spec: Some(PolicySpec::preset("round_robin").expect("a preset")),
+        ..on.clone()
+    };
+    let under_a_controller = RouterConfig {
+        grand_central_address: Some("controller:30100".to_owned()),
+        ..on.clone()
+    };
+    let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+    let rendered = render_with_recorder(|| {
+        for (config, port) in [(beside_a_document, 9911), (under_a_controller, 9913)] {
+            let policies = PolicyRegistry::of_config(&config);
+            assert!(!runs_under(&policies));
+            announce_decode_window(decode_worker(&url(port), None).as_ref(), &policies);
+            announce_decode_window(decode_worker(&url(port + 1), Some(64)).as_ref(), &policies);
+        }
+        for (config, port) in [(RouterConfig::default(), 9915), (on, 9916)] {
+            let policies = PolicyRegistry::of_config(&config);
+            assert!(runs_under(&policies));
+            announce_decode_window(decode_worker(&url(port), Some(64)).as_ref(), &policies);
+        }
+    });
+    assert!(!logs.contain("PD admission is off"), "nothing is said");
+    let published = |port: u16| {
+        let worker = format!("worker=\"{}\"", url(port));
+        let line = rendered
+            .lines()
+            .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(&worker))
+            .unwrap_or_else(|| panic!("no window gauge for {port}:\n{rendered}"));
+        line.rsplit(' ').next().map(str::to_owned)
+    };
+    for port in 9911..=9914 {
+        assert_eq!(
+            published(port).as_deref(),
+            Some("0"),
+            "{port}: under a spec"
+        );
+    }
+    for port in [9915, 9916] {
+        assert_eq!(
+            published(port).as_deref(),
+            Some("64"),
+            "{port}: under no spec"
+        );
+    }
+}
+
 /// Only decode workers carry the gate's window; a prefill worker without
 /// one is not announced.
 #[test]
@@ -326,7 +406,7 @@ fn only_decode_workers_are_announced() {
             .health_config(no_health_check())
             .build(),
     );
-    let rendered = render_with_recorder(|| announce_decode_window(prefill.as_ref()));
+    let rendered = render_with_recorder(|| announce_decode_window(prefill.as_ref(), &no_spec()));
     assert!(!logs.contain("PD admission is off"));
     assert!(!rendered.contains("smg_pd_admission_window{"), "{rendered}");
 }
