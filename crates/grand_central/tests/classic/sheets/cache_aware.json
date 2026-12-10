@@ -1,5 +1,5 @@
 {
-  "recorded_from": "19220b3fb",
+  "recorded_from": "f9a6c8bb224face2c5a142193ecd30f8bce22b37",
   "policy": "cache_aware",
   "rows": [
     {
@@ -1017,8 +1017,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2993,
-            3007,
+            3055,
+            2945,
             0
           ]
         }
@@ -2000,8 +2000,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2915,
-            3085,
+            2989,
+            3011,
             0
           ]
         }
@@ -2583,8 +2583,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            5821,
-            179,
+            5794,
+            206,
             0,
             0
           ]
@@ -2675,9 +2675,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2991,
-            1889,
-            1120,
+            3061,
+            1873,
+            1066,
             0
           ]
         }
@@ -2767,9 +2767,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3474,
+            3404,
             0,
-            2526,
+            2596,
             0
           ]
         }
@@ -3001,7 +3001,7 @@
             "running": 0,
             "queued": 0,
             "resident_tokens": null,
-            "waiting_tokens": 4096,
+            "waiting_tokens": 512,
             "throughput": 0,
             "kv_usage_permille": 100
           }
@@ -3013,7 +3013,7 @@
             "running": 0,
             "queued": 0,
             "resident_tokens": null,
-            "waiting_tokens": 4096,
+            "waiting_tokens": 512,
             "throughput": 0,
             "kv_usage_permille": 100
           }
@@ -3499,8 +3499,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1592,
-            4408,
+            1641,
+            4359,
             0,
             0
           ]
@@ -4204,7 +4204,7 @@
               "running": 0,
               "queued": 0,
               "resident_tokens": null,
-              "waiting_tokens": 6400,
+              "waiting_tokens": 1024,
               "throughput": 0,
               "kv_usage_permille": 100
             },

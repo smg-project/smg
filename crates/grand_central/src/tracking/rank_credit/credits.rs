@@ -2,8 +2,14 @@
 //! built of one credit a rank and the table that finds a rank's.
 
 #[cfg(feature = "in-process")]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::atomic::AtomicU64;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -98,6 +104,9 @@ impl RankSend {
 #[derive(Debug)]
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
+    /// Fast lock-free indicator that `tally` currently holds at least one
+    /// rank row, so hot-path readers can skip `ArcSwap::load` while idle.
+    has_entries: AtomicBool,
     /// The workers a membership change named, each beside the instant
     /// the next row of a rank of it counts its ended sends behind
     /// ([`Self::forget`]): the newest [`DROPPED_KEPT`] of them, oldest
@@ -123,6 +132,7 @@ impl Default for Credits {
     fn default() -> Self {
         Self {
             tally: ArcSwap::from_pointee(RankTable::default()),
+            has_entries: AtomicBool::new(false),
             dropped: Mutex::default(),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
@@ -131,6 +141,12 @@ impl Default for Credits {
 }
 
 impl Credits {
+    /// Whether the tally currently holds at least one rank row.
+    #[inline(always)]
+    pub(crate) fn has_entries(&self) -> bool {
+        self.has_entries.load(Ordering::Acquire)
+    }
+
     /// Dispatches no report reflects yet on `worker`, over every rank of it.
     pub(crate) fn held(&self, worker: WorkerId) -> usize {
         self.tally
@@ -178,6 +194,7 @@ impl Credits {
             next.insert(rank, Arc::new(row));
             Arc::new(next)
         });
+        self.has_entries.store(true, Ordering::Release);
         drop(dropped);
         self.tally.load().get(&rank).map(Arc::clone)
     }
@@ -230,6 +247,8 @@ impl Credits {
             }
             Arc::new(tally.retained(|rank, _| !gone(rank)))
         });
+        self.has_entries
+            .store(!self.tally.load().is_empty(), Ordering::Release);
         let at_micros = now();
         for (rank, row) in stood.iter().filter(|(rank, _)| gone(rank)) {
             Self::note(&mut dropped, rank.0, row.dropped_at().max(at_micros));
@@ -284,7 +303,10 @@ impl Credits {
     /// ([`DispatchCredit::succeed`](crate::tracking::dispatch_credit::DispatchCredit::succeed)).
     pub(in crate::tracking) fn succeed(&self, standing: &Self) {
         self.take_notes(std::iter::once(standing));
-        self.tally.store(standing.tally.load_full());
+        let table = standing.tally.load_full();
+        let non_empty = !table.is_empty();
+        self.tally.store(table);
+        self.has_entries.store(non_empty, Ordering::Release);
     }
 
     /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
@@ -349,7 +371,9 @@ impl Credits {
                 next.insert(*rank, Arc::new(copy));
             }
         }
+        let non_empty = !next.is_empty();
         self.tally.store(Arc::new(next));
+        self.has_entries.store(non_empty, Ordering::Release);
     }
 
     /// Holds on `copy` a copy of what this tally holds, and marks each

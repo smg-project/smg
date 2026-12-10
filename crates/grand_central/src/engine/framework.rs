@@ -5587,7 +5587,7 @@ fn join_named_with_cutoff(
     cutoff: LoadReportCutoff,
     sent: Option<&DispatchCredit>,
 ) -> (f32, u64) {
-    let stats = with_spill_sends(sent, facts, |sends| {
+    let stats = with_spill_sends!(sent, facts, |sends| {
         spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
     let holders = named.holders.iter().map(|holder| holder.row);
@@ -5618,7 +5618,7 @@ fn join_or_none(
     cutoff: LoadReportCutoff,
     sent: Option<&DispatchCredit>,
 ) -> Option<(f32, u64)> {
-    let stats = with_spill_sends(sent, facts, |sends| {
+    let stats = with_spill_sends!(sent, facts, |sends| {
         spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
     let drawn = kept.len();

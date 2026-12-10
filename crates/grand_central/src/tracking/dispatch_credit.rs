@@ -239,6 +239,12 @@ impl DispatchCredit {
         self.floor
     }
 
+    /// Whether the underlying tally holds any rank row.
+    #[inline(always)]
+    pub(crate) fn has_entries(&self) -> bool {
+        self.credits().has_entries()
+    }
+
     /// The rows' entries every word of this count reads and writes: its
     /// own, or those of the count it follows. One load of the cell, which
     /// a count that follows none answers by its own entries.

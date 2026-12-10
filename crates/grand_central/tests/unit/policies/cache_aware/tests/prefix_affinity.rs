@@ -34,7 +34,7 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
         &mut out,
         feed,
         |c| c.load.as_ref(),
-        &|_| (0, 0),
+        NoSpillSends,
         || {
             |i: u32| {
                 reads.set(reads.get() + 1);

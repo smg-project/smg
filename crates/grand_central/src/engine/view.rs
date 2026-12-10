@@ -11,13 +11,8 @@ use std::sync::atomic::AtomicU64;
 
 use super::demands::DemandFacts;
 use crate::{
-    load::signals,
-    policies::consistent_hashing::LentRing,
-    stages::DEFAULT_MEAN_PREFILL_TOKENS,
-    tracking::{
-        dispatch_credit::{DispatchCredit, ReportedSends},
-        rank_credit::SentCredit,
-    },
+    load::signals, policies::consistent_hashing::LentRing, stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    tracking::dispatch_credit::ReportedSends,
 };
 
 /// The identity of a candidate, as its host states it. A controller's
@@ -1162,36 +1157,86 @@ pub(crate) fn spill_cutoff(now_micros: u64, max_age_ms: Option<u64>) -> LoadRepo
     LoadReportCutoff::new(now_micros, ms)
 }
 
-/// Execute `body` with a read-only post-sample dispatch lookup backed by
-/// `sent` (returning `(since_poll_tokens, since_poll_reqs)` for a reporting
-/// candidate). Allocates nothing; when `sent` is `None`, yields zeroes.
-#[inline(always)]
-pub(crate) fn with_spill_sends<R>(
-    sent: Option<&DispatchCredit>,
-    facts: &RequestFacts<'_>,
-    body: impl FnOnce(&dyn Fn(&Candidate) -> (u64, u32)) -> R,
-) -> R {
-    let mean = u64::from(DEFAULT_MEAN_PREFILL_TOKENS);
-    let unpack = |credit: SentCredit| {
-        let tokens = credit
-            .tokens
-            .saturating_add(u64::from(credit.unsized_requests).saturating_mul(mean));
-        (tokens, credit.requests)
-    };
-    match sent {
-        None => body(&|_| (0, 0)),
-        Some(credit) if credit.limited() => {
-            let pass = credit.pass(facts);
-            let rows = pass.rows();
-            body(&|c| unpack(rows.reported(c)))
-        }
-        Some(credit) => {
-            let pass = credit.reads_unlimited();
-            let rows = pass.rows();
-            body(&|c| unpack(rows.reported(c)))
-        }
+/// Monomorphizable read-only post-sample dispatch lookup for the spill gate:
+/// avoids vtable calls and hash lookups when a profile's dispatch tally is
+/// absent or empty.
+pub(crate) trait SpillSends: Copy {
+    const EMPTY: bool;
+    fn sends(self, row: &Candidate) -> (u64, u32);
+    #[inline(always)]
+    fn reqs(self, row: &Candidate) -> u32 {
+        self.sends(row).1
     }
 }
+
+/// Zero-sized empty dispatch lookup used when no post-sample dispatches are
+/// pending.
+#[derive(Clone, Copy)]
+pub(crate) struct NoSpillSends;
+
+impl SpillSends for NoSpillSends {
+    const EMPTY: bool = true;
+
+    #[inline(always)]
+    fn sends(self, _row: &Candidate) -> (u64, u32) {
+        (0, 0)
+    }
+}
+
+/// Active post-sample dispatch lookup backed by a borrowed `ReportedSends`
+/// pass.
+pub(crate) struct ActiveSpillSends<'a, R: ReportedSends>(pub(crate) &'a R);
+
+impl<R: ReportedSends> Clone for ActiveSpillSends<'_, R> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: ReportedSends> Copy for ActiveSpillSends<'_, R> {}
+
+impl<R: ReportedSends> SpillSends for ActiveSpillSends<'_, R> {
+    const EMPTY: bool = false;
+
+    #[inline(always)]
+    fn sends(self, row: &Candidate) -> (u64, u32) {
+        let credit = self.0.reported(row);
+        let tokens = credit.tokens.saturating_add(
+            u64::from(credit.unsized_requests) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+        );
+        (tokens, credit.requests)
+    }
+}
+
+/// Runs `body` with a monomorphized [`SpillSends`] binding: [`NoSpillSends`]
+/// whenever `sent` is `None` or currently holds zero entries (checked via a
+/// single atomic load without touching `ArcSwap`), else [`ActiveSpillSends`]
+/// over the active dispatch pass. Allocates nothing.
+macro_rules! with_spill_sends {
+    ($sent:expr, $facts:expr, |$sends:ident| $body:expr) => {
+        match $sent {
+            Some(credit) if credit.has_entries() => {
+                if credit.limited() {
+                    let pass = credit.pass($facts);
+                    let rows = pass.rows();
+                    let $sends = $crate::engine::view::ActiveSpillSends(&rows);
+                    $body
+                } else {
+                    let pass = credit.reads_unlimited();
+                    let rows = pass.rows();
+                    let $sends = $crate::engine::view::ActiveSpillSends(&rows);
+                    $body
+                }
+            }
+            _ => {
+                let $sends = $crate::engine::view::NoSpillSends;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_spill_sends;
 
 /// Request load the spill gate reads for `row`: when a fresh backend report
 /// is present, the larger of the router's local in-flight count and
@@ -1218,23 +1263,23 @@ pub(crate) fn spill_load(
     }
 }
 
-/// Queued token-work stated by a backend report: `waiting_uncached_tokens`
-/// whenever positive (including engines that publish pending token-work before
-/// their first request-count sample), else `queued * DEFAULT_MEAN_PREFILL_TOKENS`
-/// for reqs-only backends. Zero when no report is present or no queue is stated.
+/// Queued token-work stated by a non-absent backend report:
+/// `waiting_uncached_tokens` whenever positive (including engines that publish
+/// pending token-work before their first request-count sample), else
+/// `queued * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only backends.
+#[inline(always)]
+pub(crate) fn reported_queued_tokens_of(report: &LoadRow) -> u64 {
+    if report.waiting_uncached_tokens > 0 {
+        u64::from(report.waiting_uncached_tokens)
+    } else {
+        u64::from(report.queued) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS)
+    }
+}
+
+/// Queued token-work stated by an optional backend report; zero when absent.
 #[inline(always)]
 pub(crate) fn reported_queued_tokens(load: Option<&LoadRow>) -> u64 {
-    let Some(report) = load else {
-        return 0;
-    };
-    if report.waiting_uncached_tokens > 0 {
-        return u64::from(report.waiting_uncached_tokens);
-    }
-    if report.queued > 0 {
-        u64::from(report.queued).saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
-    } else {
-        0
-    }
+    load.map_or(0, reported_queued_tokens_of)
 }
 
 /// Estimated waiting backlog in tokens for a reporting row's pool baseline:
@@ -1272,12 +1317,12 @@ pub(crate) fn spill_backlog(
 /// waiting backlog across the rows that carry a fresh report, in one pass.
 /// Returns `(0.0, 0)` over no row, and `min_backlog = 0` when no row reports.
 #[inline(always)]
-pub(crate) fn spill_stats_with(
+pub(crate) fn spill_stats_with<S: SpillSends>(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     rows: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    sends: &dyn Fn(&Candidate) -> (u64, u32),
+    sends: S,
 ) -> (f32, u64) {
     if rows.is_empty() {
         return (0.0, 0);
@@ -1288,15 +1333,26 @@ pub(crate) fn spill_stats_with(
     for &i in rows {
         let candidate = &candidates[i as usize];
         if let Some(report) = load(candidate) {
-            let (since_tokens, since_reqs) = sends(candidate);
-            sum += u64::from(spill_load(facts, candidate, Some(report), since_reqs));
-            min_backlog = min_backlog.min(spill_backlog(
-                facts,
-                candidate,
-                report,
-                since_tokens,
-                since_reqs,
-            ));
+            if S::EMPTY {
+                let local = facts.in_flight(candidate);
+                let rep = report.running.saturating_add(report.queued);
+                let queued = reported_queued_tokens_of(report);
+                let unaccounted = u64::from(local.saturating_sub(rep));
+                sum += u64::from(local.max(rep));
+                min_backlog = min_backlog.min(
+                    queued.saturating_add(unaccounted * u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
+                );
+            } else {
+                let (since_tokens, since_reqs) = sends.sends(candidate);
+                sum += u64::from(spill_load(facts, candidate, Some(report), since_reqs));
+                min_backlog = min_backlog.min(spill_backlog(
+                    facts,
+                    candidate,
+                    report,
+                    since_tokens,
+                    since_reqs,
+                ));
+            }
             any_reported = true;
         } else {
             sum += u64::from(facts.in_flight(candidate));
@@ -1319,7 +1375,7 @@ pub(crate) fn mean_in_flight(
     rows: &[u32],
 ) -> f32 {
     let cut = spill_cutoff(facts.now_micros, None);
-    spill_stats_with(facts, candidates, rows, |c| cut.load(c), &|_| (0, 0)).0
+    spill_stats_with(facts, candidates, rows, |c| cut.load(c), NoSpillSends).0
 }
 
 /// Where a worker's object counts the requests of a request's session
