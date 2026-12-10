@@ -1,7 +1,10 @@
 //! TokenSpeed dialect: proto request → scheduler request translation and
 //! scheduler output → vLLM-proto response mapping.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use engine_zmq_client::{
     codec::tensor::{checked_numel, WireTensor},
@@ -435,6 +438,9 @@ pub(crate) fn translate_request_tokenspeed_for(
     req: tokenspeed_proto::GenerateRequest,
     connection: &TokenSpeedConnection<'_>,
 ) -> Result<TokenizedGenerateReqInput, String> {
+    // This role has no upstream timestamp on its proto. Start its engine
+    // statistics at local translation entry, before admission and dispatch.
+    let created_time = unix_seconds(SystemTime::now());
     let &TokenSpeedConnection {
         grid_tensors,
         max_model_len,
@@ -564,6 +570,7 @@ pub(crate) fn translate_request_tokenspeed_for(
     }
     Ok(TokenizedGenerateReqInput {
         rid: req.request_id,
+        created_time,
         input_ids,
         sampling_params: req
             .sampling_params
@@ -587,11 +594,16 @@ pub(crate) fn translate_request_tokenspeed_for(
         bootstrap_port,
         bootstrap_room,
         data_parallel_rank,
-        // Every other field keeps its neutral default (text requests do not
-        // even emit the fields after `stream`; the engine fills them from
-        // defaults).
+        // Unused fields retain the engine's declared defaults.
         ..TokenizedGenerateReqInput::default()
     })
+}
+
+fn unix_seconds(now: SystemTime) -> f64 {
+    // Clock failure affects statistics only, never request admission. Zero is
+    // the engine's existing sentinel for an unavailable wall-clock origin.
+    now.duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 /// Which logprob columns the connected engines report beside the sampled
@@ -1352,6 +1364,18 @@ mod tests {
     }
 
     #[test]
+    fn request_clock_uses_fractional_unix_seconds_and_falls_back_to_zero() {
+        use std::time::Duration;
+
+        assert_eq!(
+            unix_seconds(UNIX_EPOCH + Duration::from_millis(1_234)),
+            1.234
+        );
+        assert_eq!(unix_seconds(UNIX_EPOCH), 0.0);
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_secs(1)), 0.0);
+    }
+
+    #[test]
     fn mixed_session_capabilities_keep_ordinary_generation_available() {
         use engine_zmq_client::EngineId;
 
@@ -1484,13 +1508,17 @@ mod tests {
     #[tokio::test]
     async fn generate_e2e_translates_and_streams_tokenspeed() {
         use engine_zmq_client::{
-            codec::{decode_msgpack, encode_msgpack},
+            codec::{decode_msgpack, decode_value, encode_msgpack},
             protocol::tokenspeed::{
                 output::BatchTokenIDOutSlim,
                 request::{TokenSpeedRequestType, TokenizedGenerateReqInput},
             },
         };
 
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
         let (client, engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
 
         #[expect(
@@ -1506,6 +1534,20 @@ mod tests {
             );
             let request: TokenizedGenerateReqInput = decode_msgpack(frames[1].as_ref()).unwrap();
             assert_eq!(request.rid, "r1");
+            let raw = decode_value(frames[1].as_ref()).unwrap();
+            let created = raw
+                .as_array()
+                .and_then(|fields| fields.get(15))
+                .and_then(|time| time.as_f64())
+                .unwrap_or(0.0);
+            let received = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64();
+            assert!(
+                created >= before && created <= received,
+                "created_time={created}"
+            );
             assert_eq!(request.input_ids, vec![1, 2, 3]);
             assert_eq!(request.sampling_params.max_new_tokens, Some(2));
             // The adapter always emits the normalized sampling form.
