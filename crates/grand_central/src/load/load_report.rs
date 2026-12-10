@@ -18,12 +18,8 @@ use crate::{
 /// as the policies read it today. A prefill's drain is its measured input
 /// capacity, which only a complete report with every rank's rate states: a
 /// partial report or a rank without a rate leaves it unknown (zero), and
-/// the scorer prices the worker at the fleet's nominal rate. A decode's
-/// drain is always left unknown (zero) because live `gen_throughput` scales
-/// with `num_running_reqs` and would price new prompts lower on busier
-/// decode workers. The scorer drains decode workers at `default_throughput`.
-/// Single and encode roles use the generation rate of the ranks with a
-/// request running.
+/// the scorer prices the worker at the fleet's nominal rate. Any other
+/// role's drain is the generation rate of the ranks with a request running.
 /// A known rate under one token a second reads as one, zero being unknown.
 /// The resident tokens are counted by such a complete report alone: a
 /// rank the report leaves out holds tokens no sum of the others states.
@@ -65,12 +61,8 @@ pub fn load_row(
                     )
                     .map(|(sum, rate)| sum + rate);
             }
-            Role::Decode => {}
-            Role::Single | Role::Encode => {
-                if rank.num_running_reqs > 0 {
-                    live_rate += rank.gen_throughput;
-                }
-            }
+            _ if rank.num_running_reqs > 0 => live_rate += rank.gen_throughput,
+            _ => {}
         }
         resident = resident
             .zip(rank.num_resident_tokens)

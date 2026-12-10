@@ -647,7 +647,7 @@ impl LeastLoadPolicy {
                         * f64::from(self.mean_prefill_tokens);
                 ExpectedWait::new(
                     queued_tokens,
-                    Self::drain_rate(report.live_rate, nominal_throughput),
+                    self.drain_rate_for(worker, report.live_rate, nominal_throughput),
                     report.kv_pressure,
                     self.kv_pressure_weight,
                 )
@@ -659,8 +659,8 @@ impl LeastLoadPolicy {
             // idle, or every request would herd onto the one worker whose
             // report is missing; nor must it be starved.
             None if fleet_has_loads => {
-                peer_baseline
-                    + worker.load() as f64 * self.mean_prefill_tokens as f64 / nominal_throughput
+                let rate = self.drain_rate_for(worker, None, nominal_throughput);
+                peer_baseline + worker.load() as f64 * self.mean_prefill_tokens as f64 / rate
             }
             // Whole fleet dark (cold start, or a backend that never reports
             // loads): join-shortest-queue on live in-flight.
@@ -714,6 +714,22 @@ impl LeastLoadPolicy {
     /// with no live rate anywhere that is the configured default.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
+    }
+
+    /// Effective drain rate for `worker`: decode workers always use
+    /// `default_throughput` even in a mixed slice, while other roles use their
+    /// live rate or `nominal_throughput`.
+    fn drain_rate_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+        live_rate: Option<f64>,
+        nominal_throughput: f64,
+    ) -> f64 {
+        if worker.worker_type() == &WorkerType::Decode {
+            self.default_throughput
+        } else {
+            Self::drain_rate(live_rate, nominal_throughput)
+        }
     }
 
     /// The scoring inputs for one pass over the resolved `candidates`: the
@@ -1104,7 +1120,7 @@ impl LeastLoadPolicy {
                     "kv_pressure": report.map(|report| report.kv_pressure),
                     "resident_token_usage": report.map(|report| report.token_usage),
                     "drain_rate": report.map(|report| {
-                        Self::drain_rate(report.live_rate, inputs.nominal_throughput)
+                        self.drain_rate_for(worker, report.live_rate, inputs.nominal_throughput)
                     }),
                     "since_poll_tokens": candidate.since_poll_tokens,
                     "unaccounted_requests": report.map(|report| {

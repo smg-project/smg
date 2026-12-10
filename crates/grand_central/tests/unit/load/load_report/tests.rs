@@ -131,22 +131,8 @@ fn an_idle_rank_adds_no_generation_rate() {
         rank(0, 0, 0.0, 999.0, None),
         rank(1, 0, 0.1, 40.0, None),
     ]);
-    let row = load_row(&one_idle, Role::Single, now, now, SignalSource::Events);
+    let row = load_row(&one_idle, Role::Decode, now, now, SignalSource::Events);
     assert_eq!(row.live_rate, 40);
-}
-
-#[test]
-fn a_decode_row_leaves_live_rate_unset() {
-    let now = Instant::now();
-    let busy = report(vec![
-        rank(20, 0, 0.5, 600.0, Some(10_000.0)),
-        rank(34, 7, 0.9, 1_020.0, Some(10_000.0)),
-    ]);
-    let row = load_row(&busy, Role::Decode, now, now, SignalSource::Events);
-    assert_eq!(
-        row.live_rate, 0,
-        "decode rows must not carry batch-dependent generation throughput"
-    );
 }
 
 /// Zero is the row's word for no rate, and a scorer drains such a row at
@@ -159,10 +145,9 @@ fn a_rate_under_one_token_a_second_is_a_rate_of_one() {
         let busy = report(vec![rank(1, 0, 0.1, gen, Some(prefill))]);
         load_row(&busy, role, now, now, SignalSource::Poll).live_rate
     };
-    assert_eq!(rate(0.5, 0.0, Role::Single), 1);
+    assert_eq!(rate(0.5, 0.0, Role::Decode), 1);
     assert_eq!(rate(0.0, 0.5, Role::Prefill), 1);
-    assert_eq!(rate(0.0, 0.5, Role::Single), 0, "a stated zero");
-    assert_eq!(rate(0.5, 0.5, Role::Decode), 0, "decode ignores both rates");
+    assert_eq!(rate(0.0, 0.5, Role::Decode), 0, "a stated zero");
 }
 
 #[test]
