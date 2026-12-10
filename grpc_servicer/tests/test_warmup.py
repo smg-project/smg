@@ -1782,6 +1782,47 @@ def test_the_sglang_inputs_cover_every_rank_and_the_tokenspeed_ones_say_when_the
     assert not caplog.records
 
 
+def test_sglang_warmup_inputs_divides_running_window_by_attention_dp_width():
+    """Attention DP splits --max-running-requests across ranks; plain DP keeps the full window."""
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+
+    # Pinned-release attention DP: dp_size=8 with enable_dp_attention=True.
+    pinned = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=8, enable_dp_attention=True, max_running_requests=128), facts
+    )
+    assert (pinned.max_num_seqs, pinned.data_parallel_size) == (16, 8)
+
+    # Newer-release rewritten attention DP: attn_dp_size=8 with dp_size=1.
+    rewritten = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=128), facts
+    )
+    assert (rewritten.max_num_seqs, rewritten.data_parallel_size) == (16, 8)
+
+    # Mixed plain DP + attention DP: window divides by attention_dp_width only.
+    mixed = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=2, attn_dp_size=4, max_running_requests=128), facts
+    )
+    assert (mixed.max_num_seqs, mixed.data_parallel_size) == (32, 8)
+
+    # Plain DP keeps the full configured window on every rank.
+    plain_dp = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=4, enable_dp_attention=False, max_running_requests=64), facts
+    )
+    assert (plain_dp.max_num_seqs, plain_dp.data_parallel_size) == (64, 4)
+
+    # A configured window smaller than attention_dp_width clamps to 1 rather than 0 (DEFAULT_WINDOW).
+    tiny = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=4), facts
+    )
+    assert tiny.max_num_seqs == 1
+
+    # Unset window remains 0 so the planner falls back to DEFAULT_WINDOW.
+    unset = sglang_warmup.warmup_inputs(
+        SimpleNamespace(dp_size=1, attn_dp_size=8, max_running_requests=None), facts
+    )
+    assert unset.max_num_seqs == 0
+
+
 def test_the_tokenspeed_inputs_leave_the_engine_its_two_positions_or_its_draft_window():
     facts = {"max_context_length": 8192, "vocab_size": 248320}
     # The engine's scheduler keeps two positions beyond prompt and output

@@ -1145,16 +1145,81 @@ def test_managed_launcher_serve_wires_warmup_and_respects_off(monkeypatch, tmp_p
     default_enabled = run_once(None)
     assert callable(default_enabled["warmup"])
     assert default_enabled["server"].ready_calls == [False]
-    assert default_enabled["server_kwargs"]["warmup_nonce"]
+    default_nonce = default_enabled["server_kwargs"]["warmup_nonce"]
+    default_plan = default_enabled["warmup"].args[0]
+    assert default_plan.steps
+    assert all(
+        req.request_id.startswith(f"smg-warmup-{default_nonce}-")
+        for step in default_plan.steps
+        for req in step.requests
+    )
 
     enabled = run_once("fast")
     assert callable(enabled["warmup"])
     assert enabled["server"].ready_calls == [False]
-    assert enabled["server_kwargs"]["warmup_nonce"]
+    enabled_nonce = enabled["server_kwargs"]["warmup_nonce"]
+    enabled_plan = enabled["warmup"].args[0]
+    assert enabled_plan.steps
+    assert all(
+        req.request_id.startswith(f"smg-warmup-{enabled_nonce}-")
+        for step in enabled_plan.steps
+        for req in step.requests
+    )
 
     disabled = run_once("off")
     assert disabled["warmup"] is None
     assert disabled["server"].ready_calls == []
+
+
+@pytest.mark.parametrize(
+    "dp_kwargs",
+    [
+        {"dp_size": 8, "enable_dp_attention": True, "attn_dp_size": None},
+        {"dp_size": 1, "enable_dp_attention": False, "attn_dp_size": 8},
+    ],
+    ids=["pinned-dp-attention", "rewritten-attn-dp"],
+)
+def test_managed_decode_attention_dp_scales_per_rank_warmup_window(monkeypatch, dp_kwargs):
+    """Managed decode warmup divides --max-running-requests across attention-DP ranks."""
+    from smg_grpc_servicer.sglang import epd_launcher
+    from smg_grpc_servicer.warmup import plan_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    managed = epd_launcher.launcher({"role": "decode"})
+    args = SimpleNamespace(
+        disaggregation_mode="decode",
+        language_only=True,
+        encoder_only=False,
+        encoder_transfer_backend="mooncake",
+        max_running_requests=128,
+        chunked_prefill_size=2048,
+        max_prefill_tokens=None,
+        context_length=4096,
+        **dp_kwargs,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.max_num_seqs == 16
+    assert inputs.data_parallel_size == 8
+
+    plan = plan_warmup(inputs, level="fast", nonce="abcd1234")
+    decode_steps = [step for step in plan.steps if step.kind == "decode"]
+    assert decode_steps
+    # Each attention-DP rank receives at most its 16-slot share per decode step.
+    for step in decode_steps:
+        per_rank_counts = {}
+        for req in step.requests:
+            per_rank_counts[req.data_parallel_rank] = (
+                per_rank_counts.get(req.data_parallel_rank, 0) + 1
+            )
+        assert max(per_rank_counts.values()) <= 16
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

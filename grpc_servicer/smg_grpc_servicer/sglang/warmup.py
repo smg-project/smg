@@ -36,7 +36,10 @@ fresh worker seconds once; so where that worker's frontend dispatches to the
 encoders, the plan ends its shapes with one image through them
 (:func:`media_warmup`: the prompt the model's own chat template renders around
 one image item, its token ids, and the engine's own minimal warm-up image as a
-data URL), the production path once, before SERVING. A template that renders
+data URL), the production path once, before SERVING. Managed EPD Prefill and
+Decode workers are the carve-out: they have no frontend encoder dispatch and
+their managed fence refuses raw ``mm_inputs``, so they plan the text stand-in
+pass alone. A template that renders
 no image placeholder leaves the media request out, and one the encoders cannot
 serve yet is a logged step, never the end of the start. The encoder-only role takes
 no plan: the engine's entrypoint runs it on its own encoder server, never on a
@@ -84,8 +87,9 @@ def warmup_inputs(
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
     model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
-    the running window (``--max-running-requests``; unknown when the scheduler
-    sizes it itself), the step budget (the chunk size under chunked prefill,
+    the per-rank running window (``--max-running-requests``, divided by
+    ``attention_dp_width`` when attention DP splits the flag across ranks;
+    unknown when the scheduler sizes it itself), the step budget (the chunk size under chunked prefill,
     else the prefill budget, else the engine's default), the context, and on
     a prefill or decode side the engine's stand-in bootstrap host for the
     requests to carry (the prefill side, which runs prefill alone, plans one
@@ -125,8 +129,16 @@ def warmup_inputs(
         )
         ranks = 1
     step = args.chunked_prefill_size or args.max_prefill_tokens or DEFAULT_STEP_TOKENS
+    # Under attention DP, SGLang splits --max-running-requests across the
+    # attention-DP width so each rank holds max_running_requests // width slots
+    # (ServerArgsSection.attention_dp_width); plain DP runs the full flag per rank.
+    per_rank_window = (
+        max(1, args.max_running_requests // args.attention_dp_width)
+        if args.max_running_requests
+        else 0
+    )
     return WarmupInputs(
-        max_num_seqs=args.max_running_requests or 0,
+        max_num_seqs=per_rank_window,
         max_num_batched_tokens=step,
         max_model_len=args.context_length or int(facts.get("max_context_length") or 0),
         vocab_size=int(facts.get("vocab_size") or 0),
