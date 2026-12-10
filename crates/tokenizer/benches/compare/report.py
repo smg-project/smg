@@ -64,6 +64,7 @@ def table(head, rows):
 def encode(raw):
     """(family, class, mode) -> column -> median ns per token; plus the token counts per column."""
     rounds, tokens = defaultdict(lambda: defaultdict(list)), defaultdict(dict)
+    backends = defaultdict(set)
     for record in records(raw / "encode.jsonl"):
         ctx, out = record["ctx"], record["out"]
         if ctx["rc"] != 0 or not out or "ns_per_tok" not in out:
@@ -75,7 +76,84 @@ def encode(raw):
         key = (ctx["family"], out["class"], out["mode"])
         rounds[key][column].append(out["ns_per_tok"]["p50"])
         tokens[key][column] = (out["reps"], out["total_tokens"])
-    return {k: {c: median(v) for c, v in by.items()} for k, by in rounds.items()}, tokens
+        backends[(ctx["family"], column)].add(out["backend"])
+    medians = {k: {c: median(v) for c, v in by.items()} for k, by in rounds.items()}
+    return medians, tokens, rounds, backends
+
+
+def firmness(enc, rounds, backends):
+    """How far the encode figures can be leaned on: the checks a reader would ask for.
+
+    - `delegated`: (family, column) pairs where the column's own encoder declined the file and
+      another crate did the work, so the cell measures that other crate.
+    - per mode, SMG against the fastest column that is not an SMG build: ahead of it by more
+      than the band, inside the band, behind by more than the band.
+    - per mode, the cells where the same column is fastest in every round, and the spread
+      (slowest round / fastest round) of a column's figure on a cell.
+    - per vocabulary group, the geometric mean of reference time / SMG time, with the delegated
+      cells left out.
+    """
+    delegated = sorted(
+        f"{family}|{column}"
+        for (family, column), names in backends.items()
+        if any("declined" in name for name in names)
+    )
+    out = {"delegated": delegated, "modes": {}, "groups": {}}
+    for mode in ("cold", "warm"):
+        cells = {k: by for k, by in enc.items() if k[2] == mode and "smg" in by}
+        ahead = inside = behind = 0
+        for by in cells.values():
+            others = [v for c, v in by.items() if c not in ("smg", "v1")]
+            if not others:
+                continue
+            m = margin(min(others), by["smg"])
+            ahead += m > BAND
+            behind += m < -BAND
+            inside += -BAND <= m <= BAND
+        same = compared = 0
+        spreads = []
+        for key in cells:
+            per = {c: v for c, v in rounds[key].items() if c != "v1"}
+            count = min(len(v) for v in per.values())
+            spreads += [max(v) / min(v) for v in per.values() if len(v) > 1 and min(v) > 0]
+            if count < 2:
+                continue
+            winners = {min(per, key=lambda c: per[c][i]) for i in range(count)}
+            compared += 1
+            same += len(winners) == 1
+        spreads.sort()
+        out["modes"][mode] = {
+            "cells": len(cells),
+            "smg_ahead_of_best_other": ahead,
+            "inside_band_of_best_other": inside,
+            "smg_behind_best_other": behind,
+            "cells_with_rounds": compared,
+            "same_fastest_column_every_round": same,
+            "round_spread_median": spreads[len(spreads) // 2] if spreads else None,
+            "round_spread_p90": spreads[int(len(spreads) * 0.9)] if spreads else None,
+        }
+    for group, members in (
+        ("byte-level BPE", [f for f in ORDER if VOCABULARY[f] == "byte-level BPE"]),
+        ("other vocabularies", [f for f in ORDER if VOCABULARY[f] != "byte-level BPE"]),
+    ):
+        out["groups"][group] = {"families": len(members)}
+        for mode in ("cold", "warm"):
+            for column in REFERENCES:
+                ratios = [
+                    by[column] / by["smg"]
+                    for (family, _cls, m), by in enc.items()
+                    if m == mode
+                    and family in members
+                    and "smg" in by
+                    and column in by
+                    and f"{family}|{column}" not in delegated
+                ]
+                if ratios:
+                    out["groups"][group][f"{mode}|{column}"] = {
+                        "cells": len(ratios),
+                        "geomean_ratio": geomean(ratios),
+                    }
+    return out
 
 
 def decode(raw):
@@ -207,7 +285,7 @@ def main():
     args = parser.parse_args()
     raw = args.output / "raw"
     args.to.mkdir(parents=True, exist_ok=True)
-    enc, tokens = encode(raw)
+    enc, tokens, enc_rounds, enc_backends = encode(raw)
     dec, thr = decode(raw), threads(raw)
     mem, killed = memory(raw)
     chat_cells, chat_same, chat_errors = chat(raw)
@@ -302,6 +380,61 @@ def main():
             rows,
         )
     )
+    # Encode: how firm the figures are.
+    firm = firmness(enc, enc_rounds, enc_backends)
+    summary["encode_firmness"] = firm
+    text.append("\n## Encode: how firm the figures are\n")
+    if firm["delegated"]:
+        names = ", ".join(
+            f"{FAMILY[x.split('|')[0]]} ({x.split('|')[1]})" for x in firm["delegated"]
+        )
+        text.append(
+            f"A column whose own encoder declined the file, so another crate did the work: {names}."
+            " These cells stay in the tables above and are left out of the group means below.\n"
+        )
+    rows = [
+        [
+            mode,
+            v["cells"],
+            v["smg_ahead_of_best_other"],
+            v["inside_band_of_best_other"],
+            v["smg_behind_best_other"],
+            f"{v['same_fastest_column_every_round']} of {v['cells_with_rounds']}",
+            f"{num(v['round_spread_median'], 2)}x / {num(v['round_spread_p90'], 2)}x",
+        ]
+        for mode, v in firm["modes"].items()
+    ]
+    text.append(
+        table(
+            [
+                "mode",
+                "cells",
+                f"SMG ahead of the fastest other implementation by more than {BAND:.0f} %",
+                "inside the band",
+                "SMG behind it by more than the band",
+                "cells with the same fastest column in every round",
+                "a column's slowest round / fastest round on a cell: median / 90th percentile",
+            ],
+            rows,
+        )
+    )
+    text.append("\nGeometric mean of reference time / SMG time by vocabulary group:\n")
+    rows = []
+    for group, v in firm["groups"].items():
+        for column in REFERENCES:
+            cold, warm = v.get(f"cold|{column}"), v.get(f"warm|{column}")
+            if cold or warm:
+                rows.append(
+                    [
+                        group,
+                        column,
+                        (cold or warm)["cells"],
+                        f"{num(cold['geomean_ratio'], 2)}x" if cold else "",
+                        f"{num(warm['geomean_ratio'], 2)}x" if warm else "",
+                    ]
+                )
+    text.append(table(["group", "reference", "cells per mode", "cold", "warm"], rows))
+
     # Token counts: a column that counts another number of tokens on a cell does other work.
     differing = defaultdict(set)
     for (family, cls, mode), by in tokens.items():

@@ -4162,6 +4162,122 @@
    }
   }
  },
+ "encode_firmness": {
+  "delegated": [
+   "bert-base-uncased|fastokens",
+   "t5-small|fastokens"
+  ],
+  "modes": {
+   "cold": {
+    "cells": 96,
+    "smg_ahead_of_best_other": 36,
+    "inside_band_of_best_other": 33,
+    "smg_behind_best_other": 27,
+    "cells_with_rounds": 96,
+    "same_fastest_column_every_round": 66,
+    "round_spread_median": 1.3377962440150022,
+    "round_spread_p90": 1.612131932229103
+   },
+   "warm": {
+    "cells": 96,
+    "smg_ahead_of_best_other": 41,
+    "inside_band_of_best_other": 39,
+    "smg_behind_best_other": 16,
+    "cells_with_rounds": 96,
+    "same_fastest_column_every_round": 48,
+    "round_spread_median": 1.4832650386860808,
+    "round_spread_p90": 1.9208273894436523
+   }
+  },
+  "groups": {
+   "byte-level BPE": {
+    "families": 9,
+    "cold|fastokens": {
+     "cells": 54,
+     "geomean_ratio": 0.8312703506322885
+    },
+    "cold|gigatoken": {
+     "cells": 54,
+     "geomean_ratio": 1.166554229071259
+    },
+    "cold|tokenizers": {
+     "cells": 54,
+     "geomean_ratio": 30.289905695403416
+    },
+    "cold|v1": {
+     "cells": 54,
+     "geomean_ratio": 2.033641768606772
+    },
+    "cold|tiktoken-rs": {
+     "cells": 6,
+     "geomean_ratio": 4.434812639925574
+    },
+    "warm|fastokens": {
+     "cells": 54,
+     "geomean_ratio": 1.078866431430186
+    },
+    "warm|gigatoken": {
+     "cells": 54,
+     "geomean_ratio": 1.0684766653557978
+    },
+    "warm|tokenizers": {
+     "cells": 54,
+     "geomean_ratio": 92.6432907050987
+    },
+    "warm|v1": {
+     "cells": 54,
+     "geomean_ratio": 4.020231055001227
+    },
+    "warm|tiktoken-rs": {
+     "cells": 6,
+     "geomean_ratio": 19.43544028426579
+    }
+   },
+   "other vocabularies": {
+    "families": 7,
+    "cold|fastokens": {
+     "cells": 30,
+     "geomean_ratio": 4.53551378335731
+    },
+    "cold|gigatoken": {
+     "cells": 30,
+     "geomean_ratio": 1.6471855778925382
+    },
+    "cold|tokenizers": {
+     "cells": 36,
+     "geomean_ratio": 14.933741380146033
+    },
+    "cold|v1": {
+     "cells": 18,
+     "geomean_ratio": 5.798702498441065
+    },
+    "cold|tiktoken-rs": {
+     "cells": 6,
+     "geomean_ratio": 6.117277994481927
+    },
+    "warm|fastokens": {
+     "cells": 30,
+     "geomean_ratio": 10.859469360475478
+    },
+    "warm|gigatoken": {
+     "cells": 30,
+     "geomean_ratio": 1.6754343664656464
+    },
+    "warm|tokenizers": {
+     "cells": 36,
+     "geomean_ratio": 42.321979077454074
+    },
+    "warm|v1": {
+     "cells": 18,
+     "geomean_ratio": 4.52754180997597
+    },
+    "warm|tiktoken-rs": {
+     "cells": 6,
+     "geomean_ratio": 16.98480998952969
+    }
+   }
+  }
+ },
  "token_count_differs": {
   "qwen3.6-27b|gigatoken": [
    "128k",

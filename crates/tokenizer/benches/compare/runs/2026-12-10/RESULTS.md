@@ -137,6 +137,27 @@ Written by `report.py` from the raw lines of `run.py run` and `ext.py`; README.m
 | warm | tiktoken-rs | 12 | 12 | 0 | 0 | 18.17x | +976 .. +2633 |
 | warm | **SMG fastest of all columns** | 96 | 53 |  |  |  |  |
 
+## Encode: how firm the figures are
+A column whose own encoder declined the file, so another crate did the work: BERT base (fastokens), T5 small (fastokens). These cells stay in the tables above and are left out of the group means below.
+| mode | cells | SMG ahead of the fastest other implementation by more than 20 % | inside the band | SMG behind it by more than the band | cells with the same fastest column in every round | a column's slowest round / fastest round on a cell: median / 90th percentile |
+|---|---|---|---|---|---|---|
+| cold | 96 | 36 | 33 | 27 | 66 of 96 | 1.34x / 1.61x |
+| warm | 96 | 41 | 39 | 16 | 48 of 96 | 1.48x / 1.92x |
+
+Geometric mean of reference time / SMG time by vocabulary group:
+| group | reference | cells per mode | cold | warm |
+|---|---|---|---|---|
+| byte-level BPE | fastokens | 54 | 0.83x | 1.08x |
+| byte-level BPE | gigatoken | 54 | 1.17x | 1.07x |
+| byte-level BPE | tokenizers | 54 | 30.29x | 92.64x |
+| byte-level BPE | v1 | 54 | 2.03x | 4.02x |
+| byte-level BPE | tiktoken-rs | 6 | 4.43x | 19.44x |
+| other vocabularies | fastokens | 30 | 4.54x | 10.86x |
+| other vocabularies | gigatoken | 30 | 1.65x | 1.68x |
+| other vocabularies | tokenizers | 36 | 14.93x | 42.32x |
+| other vocabularies | v1 | 18 | 5.80x | 4.53x |
+| other vocabularies | tiktoken-rs | 6 | 6.12x | 16.98x |
+
 ## Encode: cells where a column's token count differs from SMG's
 | family | column | classes |
 |---|---|---|
