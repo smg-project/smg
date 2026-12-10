@@ -1095,11 +1095,18 @@ class OwnedBatchSubmitter:
         """Bind the submitter to SGLang's encoder batch scheduler."""
         self.scheduler = scheduler
 
-    async def submit(self, request):
+    async def submit(self, request, *, observe_queue_wait=None):
         """Enqueue ``request`` onto ``pending_queue`` and shield its completion future."""
         from sglang.srt.disaggregation.encoder.runtime import PendingRequest
 
-        pending = PendingRequest(request, asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
+        if observe_queue_wait is None:
+            pending = PendingRequest(request, loop)
+        else:
+            try:
+                pending = PendingRequest(request, loop, observe_queue_wait=observe_queue_wait)
+            except TypeError:
+                pending = PendingRequest(request, loop)
         self.scheduler.pending_queue.put_nowait(pending)
         return await _await_owner(pending.future)
 
@@ -1122,25 +1129,59 @@ def _release_prepared_warmup(prepared):
         release()
 
 
-async def _cleanup_warmup_request(encoder, rid):
-    """Release rank-0 staged state and metadata left by a warmup encode without touching caches."""
+async def _release_rank0_request(
+    encoder,
+    rid,
+    *,
+    after_abandon=None,
+    ignore_abandon_error=False,
+    clear_abandoned_on_error=False,
+):
+    """Release rank-0 staged encoder state and pop recorded per-request item identities.
+
+    Shared by ``NativeEncoder._finish`` and warmup teardown so both follow the same
+    ``abandon_request`` -> ``release_request`` -> ``clear_abandoned_request`` -> identity
+    pop sequence.
+    """
+    req_identities = None
     try:
         abandon = getattr(encoder, "abandon_request", None)
         if callable(abandon):
-            try:
+            if ignore_abandon_error:
+                try:
+                    await abandon(rid)
+                except Exception as error:
+                    logger.warning("Warm-up abandon_request failed for %s: %s", rid, error)
+            else:
                 await abandon(rid)
-            except Exception as error:
-                logger.warning("Warm-up abandon_request failed for %s: %s", rid, error)
+        if after_abandon is not None:
+            await after_abandon()
         release = getattr(encoder, "release_request", None)
         if callable(release):
             await release(rid)
+        if not clear_abandoned_on_error:
+            clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
+            if callable(clear_abandoned):
+                clear_abandoned(rid)
     finally:
-        clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
-        if callable(clear_abandoned):
-            clear_abandoned(rid)
+        if clear_abandoned_on_error:
+            clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
+            if callable(clear_abandoned):
+                clear_abandoned(rid)
         identities_map = getattr(encoder, "_smg_req_item_identities", None)
         if isinstance(identities_map, dict):
-            identities_map.pop(rid, None)
+            req_identities = identities_map.pop(rid, None)
+    return req_identities
+
+
+async def _cleanup_warmup_request(encoder, rid):
+    """Release rank-0 staged state and metadata left by a warmup encode without touching caches."""
+    await _release_rank0_request(
+        encoder,
+        rid,
+        ignore_abandon_error=True,
+        clear_abandoned_on_error=True,
+    )
 
 
 def _build_warmup_native_request(rid, prepared):
@@ -1169,13 +1210,14 @@ def _build_warmup_native_request(rid, prepared):
 async def warmup_encoder(backend, server, setting, pending_tasks=None):
     """Run one dummy image through Rust preprocessing and the encoder forward before readiness.
 
-    Uses ``HEALTH_CHECK``-prefixed request ids so SGLang bypasses embedding caches, global
-    caches, Mooncake MR staging, and Prometheus metrics, while still exercising Rust media
-    preprocessing, TP broadcast, and GPU vision kernels on every rank. Warmup failures or
-    budget expirations are logged and never block startup.
+    Uses ``HEALTH_CHECK``-prefixed request ids (with ``observe_queue_wait=False`` when
+    supported) so SGLang bypasses embedding caches, global caches, Mooncake MR staging, and
+    Prometheus metrics, while still exercising Rust media preprocessing, TP broadcast, and
+    GPU vision kernels on every rank. The budget bounds async waits around preprocessing and
+    scheduling (synchronous forward work on SGLang's event-loop scheduler finishes before
+    control returns). Warmup failures or budget expirations are logged and never block startup.
     """
     from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, WARMUP_IMAGE_PNG_BASE64
-    from smg_grpc_servicer.warmup import REQUEST_TIMEOUT_FLOOR_SECS
 
     if not setting.enabled:
         logger.info("Planned warm-up off (%s=off)", WARMUP_ENV)
@@ -1210,13 +1252,45 @@ async def warmup_encoder(backend, server, setting, pending_tasks=None):
     )
 
     image_url = f"data:image/png;base64,{WARMUP_IMAGE_PNG_BASE64}"
-    preproc_timeout = max(
-        deadline - time.monotonic(), min(setting.budget_secs, REQUEST_TIMEOUT_FLOOR_SECS)
-    )
+
+    def _run_prepare():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("warmup preprocessing budget exhausted before executor start")
+        return prepare(image_url, rem)
+
+    def _release_late_prepare(task):
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is None:
+                _release_prepared_warmup(task.result())
+
+    prepare_task = asyncio.create_task(asyncio.to_thread(_run_prepare))
     try:
-        prepared = await asyncio.to_thread(prepare, image_url, preproc_timeout)
+        done_prep, _ = await asyncio.wait(
+            (prepare_task,), timeout=max(deadline - time.monotonic(), 0.0)
+        )
     except asyncio.CancelledError:
+        prepare_task.add_done_callback(_release_late_prepare)
+        prepare_task.cancel()
         raise
+
+    if prepare_task not in done_prep:
+        prepare_task.add_done_callback(_release_late_prepare)
+        elapsed = time.monotonic() - started
+        logger.warning(
+            "Warm-up step 1/1 managed encoder image: timed out after %.0f ms (preprocessing)",
+            elapsed * 1000,
+        )
+        logger.info(
+            "Planned warm-up over: 0 of 1 steps covered in %.1f s (1 failed requests); "
+            "the budget ended the pass",
+            elapsed,
+        )
+        return False
+
+    try:
+        prepared = prepare_task.result()
     except Exception as error:
         elapsed = time.monotonic() - started
         logger.warning(
@@ -1262,7 +1336,7 @@ async def warmup_encoder(backend, server, setting, pending_tasks=None):
 
     async def run_encode():
         try:
-            result = await submitter.submit(native)
+            result = await submitter.submit(native, observe_queue_wait=False)
             if isinstance(result, tuple) and len(result) >= 4 and result[3]:
                 raise RuntimeError(str(result[3]))
         finally:
@@ -1816,23 +1890,24 @@ class NativeEncoder:
         cache_resident = None
         cache_evicted = None
         req_identities = None
-        try:
-            self._wake_abandoned_sends(rid)
-            await self.backend.encoder.abandon_request(rid)
+
+        async def _wait_idle():
             if entry.active:
                 await entry.idle.wait()
-            await self.backend.encoder.release_request(rid)
-            self.backend.encoder.clear_abandoned_request(rid)
+
+        try:
+            self._wake_abandoned_sends(rid)
+            req_identities = await _release_rank0_request(
+                self.backend.encoder,
+                rid,
+                after_abandon=_wait_idle,
+            )
         except Exception as exc:
             return {"released": False, "error": _err(exc)}
         finally:
             if entry.shm_name is not None:
                 _unlink_shm_best_effort(entry.shm_name)
                 entry.shm_name = None
-            identities_map = getattr(self.backend.encoder, "_smg_req_item_identities", None)
-            req_identities = (
-                identities_map.pop(rid, None) if isinstance(identities_map, dict) else None
-            )
         cache = getattr(self.backend.encoder, "_smg_item_cache", None)
         if cache is not None:
             cache_evicted = cache.drain_evictions() or None

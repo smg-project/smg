@@ -473,12 +473,12 @@ async def serve(config, args):
                 )
             await asyncio.wait_for(backend.stop(), timeout=remaining())
             if pending_warmup:
-                for task in list(pending_warmup):
+                tasks = list(pending_warmup)
+                for task in tasks:
                     task.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(*list(pending_warmup), return_exceptions=True),
-                    timeout=remaining(),
-                )
+                _, still_pending = await asyncio.wait(tasks, timeout=remaining())
+                if still_pending:
+                    raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
         except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
             await stop_followers(backend)
             os._exit(1)

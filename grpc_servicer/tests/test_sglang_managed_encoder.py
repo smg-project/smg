@@ -2802,14 +2802,15 @@ async def test_epd_launcher_forwards_fetch_options_in_complete_and_serve(monkeyp
 
 @pytest.mark.asyncio
 async def test_warmup_encoder_runs_health_prefixed_forward_and_releases_state(monkeypatch):
-    """Managed encoder warmup preprocesses via Rust, submits a HEALTH_CHECK rid, and releases all state."""
+    """Managed encoder warmup preprocesses via Rust, materializes through the bridge, and releases state."""
     from smg_grpc_servicer.sglang.warmup import WARMUP_IMAGE_PNG_BASE64
     from smg_grpc_servicer.warmup import WarmupSetting
 
     class FakePending:
-        def __init__(self, request, loop):
+        def __init__(self, request, loop, *, observe_queue_wait=True):
             self.request = request
             self.future = loop.create_future()
+            self.observe_queue_wait = observe_queue_wait
 
     monkeypatch.setitem(
         sys.modules,
@@ -2821,11 +2822,55 @@ async def test_warmup_encoder_runs_health_prefixed_forward_and_releases_state(mo
         "sglang.srt.constants",
         SimpleNamespace(HEALTH_CHECK_RID_PREFIX="HEALTH_CHECK"),
     )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        SimpleNamespace(EncoderPreprocessResult=SimpleNamespace),
+    )
+
+    try:
+        import torch  # noqa: F401
+    except ModuleNotFoundError:
+
+        class _MiniTensor:
+            def __init__(self, data, dtype, shape):
+                self.data = data
+                self.dtype = dtype
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+
+            def reshape(self, shape):
+                return _MiniTensor(self.data, self.dtype, shape)
+
+            def __len__(self):
+                return self.shape[0]
+
+        def _fake_frombuffer(buf, *, dtype, count, offset=0):
+            return _MiniTensor(bytes(buf[offset : offset + count * 4]), dtype, (count,))
+
+        def _fake_tensor(rows, *, dtype):
+            shape = (len(rows), len(rows[0])) if rows else (0,)
+            return _MiniTensor(rows, dtype, shape)
+
+        monkeypatch.setitem(
+            sys.modules,
+            "torch",
+            SimpleNamespace(
+                float32="float32",
+                float16="float16",
+                bfloat16="bfloat16",
+                int64="int64",
+                frombuffer=_fake_frombuffer,
+                tensor=_fake_tensor,
+            ),
+        )
 
     events = []
     seen_prepare = []
     seen_requests = []
+    materialized = []
     released_artifacts = []
+    pixel_bytes = struct.pack("4f", 1.0, 2.0, 3.0, 4.0)
 
     class FakePrepared:
         def __init__(self, artifact_v2, inline_pixels):
@@ -2845,12 +2890,33 @@ async def test_warmup_encoder_runs_health_prefixed_forward_and_releases_state(mo
                     "kind": "compact",
                     "shm_name": None,
                     "shm_nbytes": 0,
-                    "batches": [{"grid_thw": [[1, 2, 2]], "placeholder_lengths": [4]}],
+                    "batches": [
+                        {
+                            "pixel_dtype": "float32",
+                            "pixel_shape": [4, 1],
+                            "pixel_offset": 0,
+                            "pixel_nbytes": len(pixel_bytes),
+                            "grid_thw": [[1, 2, 2]],
+                            "placeholder_lengths": [4],
+                            "item_hashes": ["aa" * 32],
+                        }
+                    ],
                 },
-                b"\x00" * 8,
+                pixel_bytes,
             )
 
     identities = {}
+    stable_ns = epd_encoder._build_stable_identity_namespace(
+        SimpleNamespace(model_type="qwen3_vl", _embedding_dtype="bfloat16"),
+        "smg-image-grid-v1",
+    )
+    bridge = epd_encoder.RustPreprocessorBridge(
+        None,
+        4096,
+        stable_identity_ns=stable_ns,
+        identity_sink=identities,
+        tp_size=1,
+    )
 
     class FakeEncoder:
         _smg_req_item_identities = identities
@@ -2868,8 +2934,10 @@ async def test_warmup_encoder_runs_health_prefixed_forward_and_releases_state(mo
 
     async def worker():
         pending = await queue.get()
+        assert pending.observe_queue_wait is False
         seen_requests.append(dict(pending.request))
-        identities[pending.request["req_id"]] = ["deadbeef"]
+        result, counts = bridge._materialize_batch([pending.request], SimpleNamespace(name="IMAGE"))
+        materialized.append((result, counts, list(identities.get(pending.request["req_id"], ()))))
         pending.future.set_result((16, 4, 2, None, None))
 
     worker_task = asyncio.create_task(worker())
@@ -2895,7 +2963,14 @@ async def test_warmup_encoder_runs_health_prefixed_forward_and_releases_state(mo
     assert req["modality"] == "image"
     art_v2 = req["mm_items"][0][epd_encoder.ARTIFACT_V2_KEY]
     assert art_v2["kind"] == "compact"
-    assert art_v2["inline_pixels"] == b"\x00" * 8
+    assert art_v2["inline_pixels"] == pixel_bytes
+
+    assert len(materialized) == 1
+    mat_result, mat_counts, recorded_ids = materialized[0]
+    assert mat_counts == [1]
+    assert mat_result.token_counts == [4]
+    assert tuple(mat_result.mm_inputs["pixel_values"].shape) == (4, 1)
+    assert len(recorded_ids) == 1 and len(recorded_ids[0]) == 64
 
     assert events == [
         ("abandon", req["req_id"]),
@@ -2995,6 +3070,7 @@ async def test_warmup_encoder_handles_off_missing_method_failure_and_timeout(mon
     assert len(cleaned) == 3
 
     # Budget timeout detaches the in-flight encode task and releases SHM only once it completes.
+    # Run to_thread inline here so the 50 ms budget is spent strictly on the queued forward.
     released.clear()
     cleaned.clear()
     slow_queue = asyncio.Queue()
@@ -3002,12 +3078,18 @@ async def test_warmup_encoder_handles_off_missing_method_failure_and_timeout(mon
         encoder=FakeEncoder(), scheduler=SimpleNamespace(pending_queue=slow_queue)
     )
     pending_tasks = set()
-    ok = await epd_encoder.warmup_encoder(
-        slow_backend,
-        SimpleNamespace(prepare_warmup_image=lambda _u, _t: FakePrepared()),
-        WarmupSetting(True, "full", 0.05),
-        pending_tasks,
-    )
+
+    async def _inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(epd_encoder.asyncio, "to_thread", _inline_to_thread)
+        ok = await epd_encoder.warmup_encoder(
+            slow_backend,
+            SimpleNamespace(prepare_warmup_image=lambda _u, _t: FakePrepared()),
+            WarmupSetting(True, "full", 0.05),
+            pending_tasks,
+        )
     assert ok is False
     assert len(pending_tasks) == 1
     assert released == []
@@ -3123,10 +3205,14 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     async def fake_serve_native(_cfg, _b, _res):
         order.append("serve_native")
 
+    async def _inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
     monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FakeServer))
     monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
     monkeypatch.setattr(epd_encoder, "serve_native", fake_serve_native)
+    monkeypatch.setattr(epd_encoder.asyncio, "to_thread", _inline_to_thread)
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-warmup-sockets"))
 
     args = SimpleNamespace(
@@ -3213,13 +3299,8 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     )
 
     class FailingServer(FakeServer):
-        def __init__(self, *_a):
-            super().__init__()
-            self._polls = 0
-
         def last_error(self):
-            self._polls += 1
-            return "startup watchdog fired" if self._polls >= 2 else None
+            return "startup watchdog fired" if not stall_queue.empty() else None
 
     monkeypatch.setitem(
         sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FailingServer)
@@ -3231,3 +3312,158 @@ async def test_serve_runs_warmup_before_serve_native_and_validates_warmup_env(
     assert "serve_native" not in order
     assert "backend_stop" in order
     assert "release_prepared" in order
+
+
+@pytest.mark.asyncio
+async def test_serve_shutdown_forces_exit_when_stalled_warmup_never_settles(monkeypatch, tmp_path):
+    """Shutdown bounds waiting on a detached warmup task whose future never resolves."""
+    from smg_grpc_servicer.sglang import model_artifacts
+    from smg_grpc_servicer.sglang.warmup import WARMUP_ENV
+
+    class FakeServer:
+        def __init__(self, *_a):
+            pass
+
+        def reserve_cpu_bytes(self, _n):
+            return object()
+
+        def prepare_warmup_image(self, _url, _timeout):
+            return SimpleNamespace(
+                artifact_v2_json=json.dumps({"kind": "compact", "shm_name": None, "batches": []}),
+                inline_pixels=b"\x00" * 8,
+                legacy_proto=None,
+                release=lambda: None,
+            )
+
+        def drain(self):
+            pass
+
+        def active(self):
+            return 0
+
+        def running(self):
+            return True
+
+        def last_error(self):
+            return None
+
+        def stop(self, _timeout):
+            pass
+
+    class FakePending:
+        def __init__(self, request, loop):
+            self.request = request
+            self.future = loop.create_future()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.runtime",
+        SimpleNamespace(PendingRequest=FakePending),
+    )
+
+    stalled_queue = asyncio.Queue()
+
+    class FakeEncoder:
+        _smg_item_cache_budget_bytes = 0
+        preprocessor = SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES)
+        model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(model_type="qwen3_vl", vision_config={}),
+        )
+        model = SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16"))
+
+        async def abandon_request(self, _rid):
+            pass
+
+        async def release_request(self, _rid):
+            pass
+
+        def clear_abandoned_request(self, _rid):
+            pass
+
+    async def stop_without_settling():
+        # Simulate a stuck forward whose pending future never resolves on stop.
+        return None
+
+    backend = SimpleNamespace(
+        encoder=FakeEncoder(),
+        scheduler=SimpleNamespace(max_batch_size=8, pending_queue=stalled_queue),
+        tp_processes=[],
+        start=lambda: None,
+        stop=stop_without_settling,
+    )
+
+    async def fake_serve_native(_cfg, _b, _res):
+        return None
+
+    forced_exits = []
+
+    class _ForcedExit(BaseException):
+        pass
+
+    def fake_exit(code):
+        forced_exits.append(code)
+        raise _ForcedExit(code)
+
+    original_wait = asyncio.wait
+
+    async def short_shutdown_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        # Cap the 5 s shutdown floor in epd_launcher.remaining() so the test finishes fast.
+        if timeout is not None and timeout >= 4.0:
+            timeout = 0.05
+        return await original_wait(fs, timeout=timeout, return_when=return_when)
+
+    async def _inline_to_thread(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FakeServer))
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
+    monkeypatch.setattr(epd_encoder, "serve_native", fake_serve_native)
+    monkeypatch.setattr(epd_encoder.asyncio, "to_thread", _inline_to_thread)
+    monkeypatch.setattr(epd_launcher.os, "_exit", fake_exit)
+    monkeypatch.setattr(epd_launcher.asyncio, "wait", short_shutdown_wait)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-stalled-warmup"))
+    monkeypatch.setenv(WARMUP_ENV, "0.05")
+
+    args = SimpleNamespace(
+        nnodes=1,
+        pp_size=1,
+        dp_size=1,
+        attn_dp_size=1,
+        tp_size=1,
+        enable_unified_memory=False,
+        revision="rev1",
+        host="127.0.0.1",
+        port=30000,
+        dtype="bfloat16",
+        disaggregation_transfer_backend="mooncake",
+        encoder_transfer_backend="mooncake",
+        disaggregation_bootstrap_port=8998,
+        model_path="m",
+        served_model_name=None,
+    )
+    cfg = dict(
+        max_active=256,
+        max_context_bytes=epd_launcher.MAX_CONTEXT_BYTES,
+        max_control_bytes=256 * 1024**2,
+        max_artifact_bytes=388 * 1024**2,
+        max_receivers=8,
+        embedding_dtype="bfloat16",
+        embedding_backend="mooncake",
+        processor_options={"model_id": "m"},
+        shutdown_timeout_seconds=0.05,
+    )
+
+    started = time.monotonic()
+    with pytest.raises(_ForcedExit):
+        await epd_launcher.serve(cfg, args)
+    assert forced_exits == [1]
+    assert time.monotonic() - started < 2.0
+
+    # Resolve the orphaned future so the background task cleans up cleanly before loop teardown.
+    while not stalled_queue.empty():
+        pending = stalled_queue.get_nowait()
+        if not pending.future.done():
+            pending.future.set_exception(RuntimeError("test teardown"))
+    await asyncio.sleep(0)
