@@ -45,7 +45,7 @@ use crate::{
         explain::shadow::SHADOW_FLOOR,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
+            spill_stats_with, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
             PoolFacts, RequestFacts, Session, WorkerId,
         },
         warm_up::WarmUpRule,
@@ -637,6 +637,14 @@ pub trait Scorer: Lifecycle + Debug {
     /// and not by this word.
     fn said(&self, _facts: &RequestFacts<'_>, _candidates: &[Candidate], _row: u32) -> Overlap {
         Overlap::default()
+    }
+
+    /// Maximum backend load-report age this scorer accepts, in milliseconds.
+    /// `None` (the default) imposes no age limit. The engine reads it behind
+    /// a draw so drawn spill statistics drop the same stale reports the
+    /// wrapped scorer drops.
+    fn load_report_max_age_ms(&self) -> Option<u64> {
+        None
     }
 
     /// What the host must feed for this scorer to mean anything. A scorer
@@ -2421,7 +2429,8 @@ impl Buffers {
     }
 
     /// The rows a host named join the rows kept, which a picker drew
-    /// ([`join_named`]): the drawn rows' mean in flight comes back.
+    /// ([`join_named_with_cutoff`]): the drawn rows' mean effective load and
+    /// minimum waiting backlog come back.
     #[inline(always)]
     fn join_named(
         &mut self,
@@ -2429,8 +2438,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> f32 {
-        join_named(facts, named, candidates, keep, &mut self.kept)
+        cutoff: Option<LoadReportCutoff>,
+    ) -> (f32, u64) {
+        join_named_with_cutoff(facts, named, candidates, keep, &mut self.kept, cutoff)
     }
 
     /// [`Self::join_named`] for a host that may ask to be asked again
@@ -2442,8 +2452,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> Option<f32> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept)
+        cutoff: Option<LoadReportCutoff>,
+    ) -> Option<(f32, u64)> {
+        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
     }
 
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
@@ -5536,41 +5547,60 @@ fn draws_first(profile: &Profile) -> bool {
 /// Returns the mean in flight of the rows drawn, which the spill gate reads
 /// in place of the mean of the rows handed. A named row past the pool names
 /// no candidate and is passed over.
+#[cfg(test)]
 fn join_named(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> f32 {
-    let mean = mean_in_flight(facts, candidates, kept);
+) -> (f32, u64) {
+    join_named_with_cutoff(facts, named, candidates, keep, kept, None)
+}
+
+/// Joins the host-named rows behind the drawn rows in `kept`, returning the
+/// drawn rows' `(mean_effective_load, min_backlog)` under `cutoff`.
+fn join_named_with_cutoff(
+    facts: &RequestFacts<'_>,
+    named: &AffinityRows<'_>,
+    candidates: &[Candidate],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    cutoff: Option<LoadReportCutoff>,
+) -> (f32, u64) {
+    let stats = spill_stats_with(facts, candidates, kept, |c| {
+        cutoff.map_or(c.load.as_ref(), |cut| cut.load(c))
+    });
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
             kept.push(row);
         }
     }
-    mean
+    stats
 }
 
-/// [`join_named`] for a host that may ask to be asked again
+/// [`join_named_with_cutoff`] for a host that may ask to be asked again
 /// ([`AffinityRows::asks_again`]): the same rows join, in the same order.
 /// `None` where the host does ask and no holder it named stands among the
 /// rows kept: the draw kept none, and the filters refused each one asked
 /// here. Nothing has joined then, the rows kept are the rows drawn, and no
 /// warming row is asked.
 ///
-/// The holders join first, by [`join_named`]'s own test of a row, and the
-/// host's word is read where the rows kept did not grow: a join that keeps
-/// a holder pays one compare for it.
+/// The holders join first, by [`join_named_with_cutoff`]'s own test of a row,
+/// and the host's word is read where the rows kept did not grow: a join that
+/// keeps a holder pays one compare for it.
 fn join_or_none(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> Option<f32> {
-    let mean = mean_in_flight(facts, candidates, kept);
+    cutoff: Option<LoadReportCutoff>,
+) -> Option<(f32, u64)> {
+    let stats = spill_stats_with(facts, candidates, kept, |c| {
+        cutoff.map_or(c.load.as_ref(), |cut| cut.load(c))
+    });
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -5586,7 +5616,7 @@ fn join_or_none(
             kept.push(row);
         }
     }
-    Some(mean)
+    Some(stats)
 }
 
 /// Whether a row of `kept` is a holder `named` names: the draw itself kept
@@ -5662,8 +5692,9 @@ fn taken_up(
 
 /// The picker's order of a draw the rows a host named join
 /// ([`Picker::joined_by_named`]): the named rows join the rows drawn
-/// ([`join_named`]) and the stages are handed the drawn rows' mean in
-/// flight. Out of line: a draw nothing joins keeps the code it had.
+/// ([`join_named_with_cutoff`]) and the stages are handed the drawn rows' mean
+/// effective load and minimum waiting backlog. Out of line: a draw nothing
+/// joins keeps the code it had.
 ///
 /// `AGAIN` is the word of a draw whose host may ask to be asked again
 /// ([`AffinityRows::asks_again`]). The rows then join by
@@ -5681,17 +5712,23 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let mean = if AGAIN {
-        let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
+    let cutoff = profile
+        .scorers
+        .iter()
+        .find_map(|s| s.scorer.load_report_max_age_ms())
+        .map(|max_age_ms| LoadReportCutoff::new(after.now_micros, max_age_ms));
+    let (mean, min_backlog) = if AGAIN {
+        let Some(stats) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
             return;
         };
-        mean
+        stats
     } else {
-        buf.join_named(after, &named, candidates, keep)
+        buf.join_named(after, &named, candidates, keep, cutoff)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
+            drawn_min_backlog: u32::try_from(min_backlog).unwrap_or(u32::MAX),
             ..named
         }),
         ..*after

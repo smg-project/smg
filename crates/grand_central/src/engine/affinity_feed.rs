@@ -109,6 +109,16 @@ impl Feed<'_> {
         }
     }
 
+    /// The minimum estimated waiting backlog the engine set behind a draw
+    /// ([`AffinityRows::drawn_min_backlog`]): the rows named carry it, a
+    /// column carries none.
+    pub(crate) fn drawn_min_backlog(self) -> Option<u64> {
+        match self {
+            Self::Column(_) => None,
+            Self::Named(named) => named.drawn_min_backlog(),
+        }
+    }
+
     /// Row `index`'s entry: a column's own, where an index past the end
     /// fails, or a named row's ([`AffinityRows::entry`]).
     #[inline]

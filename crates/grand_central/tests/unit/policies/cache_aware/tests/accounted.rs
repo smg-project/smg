@@ -50,7 +50,7 @@ fn a_stage_under_an_accounting_time_says_that_it_weighs_every_holder() {
     assert!(!accounted(Some(0), None).weighs_every_holder());
     assert!(!accounted(None, None).weighs_every_holder());
     assert!(!affinity(None).weighs_every_holder());
-    assert!(!accounted(Some(200), None).needs().loads);
+    assert!(accounted(Some(200), None).needs().loads);
 }
 
 /// Under an accounting time a depth the record states past the index's is

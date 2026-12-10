@@ -10,7 +10,9 @@
 use std::sync::atomic::AtomicU64;
 
 use super::demands::DemandFacts;
-use crate::{load::signals, policies::consistent_hashing::LentRing};
+use crate::{
+    load::signals, policies::consistent_hashing::LentRing, stages::DEFAULT_MEAN_PREFILL_TOKENS,
+};
 
 /// The identity of a candidate, as its host states it. A controller's
 /// membership states a hash of the registration key and the incarnation
@@ -604,6 +606,20 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+    /// The minimum estimated waiting backlog in tokens across the drawn rows
+    /// behind a draw: set by the engine alongside [`Self::mean_in_flight`]
+    /// (meaningful only when `mean_in_flight` is `Some`), clamped to `u32::MAX`.
+    pub(crate) drawn_min_backlog: u32,
+}
+
+impl AffinityRows<'_> {
+    /// The minimum estimated waiting backlog in tokens set behind a draw,
+    /// present whenever [`Self::mean_in_flight`] is set.
+    #[inline(always)]
+    pub(crate) fn drawn_min_backlog(self) -> Option<u64> {
+        self.mean_in_flight
+            .map(|_| u64::from(self.drawn_min_backlog))
+    }
 }
 
 /// What a host says of the cap on the holders it names
@@ -1119,24 +1135,93 @@ pub struct Header<'a> {
     pub value: &'a str,
 }
 
-/// The mean of the in-flight counts of `rows` of `candidates`; zero over no
-/// row.
+/// Request load the spill gate reads for `row`: the larger of the router's
+/// local in-flight count and the engine's reported concurrency
+/// (`running + queued`), so multi-replica routers see the engine's real
+/// concurrency while local bursts between polls still show up immediately.
+#[inline(always)]
+pub(crate) fn spill_load(facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> u32 {
+    let local = facts.in_flight(row);
+    match load {
+        Some(report) => local.max(report.running.saturating_add(report.queued)),
+        None => local,
+    }
+}
+
+/// Queued token-work stated by a backend report when the worker is actively
+/// queueing (`queued > 0`): `waiting_uncached_tokens` when positive, else
+/// `queued * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only backends. Zero when
+/// no report is present or no request is queued.
+#[inline(always)]
+pub(crate) fn reported_queued_tokens(load: Option<&LoadRow>) -> u64 {
+    let Some(report) = load else {
+        return 0;
+    };
+    if report.queued == 0 {
+        return 0;
+    }
+    if report.waiting_uncached_tokens > 0 {
+        u64::from(report.waiting_uncached_tokens)
+    } else {
+        u64::from(report.queued).saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    }
+}
+
+/// Estimated waiting backlog in tokens for `row`'s pool baseline: reported
+/// queued token-work plus any local in-flight requests not yet reflected in
+/// the report, priced at `DEFAULT_MEAN_PREFILL_TOKENS`.
+#[inline(always)]
+pub(crate) fn spill_backlog(
+    facts: &RequestFacts<'_>,
+    row: &Candidate,
+    load: Option<&LoadRow>,
+) -> u64 {
+    let local = u64::from(facts.in_flight(row));
+    let (reported_reqs, queued) = match load {
+        Some(report) => (
+            u64::from(report.running).saturating_add(u64::from(report.queued)),
+            reported_queued_tokens(Some(report)),
+        ),
+        None => (0, 0),
+    };
+    let unaccounted = local.saturating_sub(reported_reqs);
+    queued.saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
+}
+
+/// The mean effective request load and minimum estimated waiting backlog of
+/// `rows` of `candidates` in one pass; `(0.0, 0)` over no row.
+#[inline(always)]
+pub(crate) fn spill_stats_with(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    rows: &[u32],
+    load: impl Fn(&Candidate) -> Option<&LoadRow>,
+) -> (f32, u64) {
+    if rows.is_empty() {
+        return (0.0, 0);
+    }
+    let mut sum = 0u64;
+    let mut min_backlog = u64::MAX;
+    for &i in rows {
+        let candidate = &candidates[i as usize];
+        let report = load(candidate);
+        sum += u64::from(spill_load(facts, candidate, report));
+        min_backlog = min_backlog.min(spill_backlog(facts, candidate, report));
+    }
+    (sum as f32 / rows.len() as f32, min_backlog)
+}
+
+/// The mean effective request load of `rows` of `candidates`; zero over no row.
 // Forced into its callers: out of line the walk cost an affinity pass a call
 // and one instruction a row more than the loop that stood inside the pass.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn mean_in_flight(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     rows: &[u32],
 ) -> f32 {
-    if rows.is_empty() {
-        return 0.0;
-    }
-    let sum: u64 = rows
-        .iter()
-        .map(|&i| u64::from(facts.in_flight(&candidates[i as usize])))
-        .sum();
-    sum as f32 / rows.len() as f32
+    spill_stats_with(facts, candidates, rows, |c| c.load.as_ref()).0
 }
 
 /// Where a worker's object counts the requests of a request's session

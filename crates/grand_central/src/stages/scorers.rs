@@ -158,6 +158,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
             .score_front_with(facts, candidates, kept, asked, out, |row| cutoff.load(row))
     }
 
+    fn load_report_max_age_ms(&self) -> Option<u64> {
+        Some(self.max_age_ms)
+    }
+
     fn row_wise(&self) -> bool {
         self.stage.row_wise()
     }

@@ -1,5 +1,5 @@
 {
-  "recorded_from": "0b32fe727eb9b43098f64b29c3a001b03de9ac15",
+  "recorded_from": "19220b3fb",
   "policy": "cache_aware",
   "rows": [
     {
@@ -1017,8 +1017,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2964,
-            3036,
+            2993,
+            3007,
             0
           ]
         }
@@ -2000,8 +2000,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2993,
-            3007,
+            2915,
+            3085,
             0
           ]
         }
@@ -2583,8 +2583,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            5791,
-            209,
+            5821,
+            179,
             0,
             0
           ]
@@ -2675,9 +2675,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3023,
-            1831,
-            1146,
+            2991,
+            1889,
+            1120,
             0
           ]
         }
@@ -2767,9 +2767,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3402,
+            3474,
             0,
-            2598,
+            2526,
             0
           ]
         }
@@ -3499,8 +3499,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1659,
-            4341,
+            1592,
+            4408,
             0,
             0
           ]
@@ -4838,6 +4838,369 @@
         "sequence": [
           1,
           2
+        ]
+      }
+    },
+    {
+      "name": "events-a-holder-loaded-across-replicas-spills-from-reported-concurrency",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "loads": [
+            1,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 8,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 1,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 2,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-a-queueing-holder-spills-past-its-held-prefix-below-the-count-floor",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "loads": [
+            1,
+            0,
+            0
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 1,
+              "queued": 2,
+              "resident_tokens": null,
+              "waiting_tokens": 16384,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 1,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-a-uniformly-queueing-pool-keeps-cache-affinity",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "loads": [
+            1,
+            1,
+            1
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 2,
+              "queued": 2,
+              "resident_tokens": null,
+              "waiting_tokens": 16384,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 2,
+              "queued": 2,
+              "resident_tokens": null,
+              "waiting_tokens": 16384,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 2,
+              "queued": 2,
+              "resident_tokens": null,
+              "waiting_tokens": 16384,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
         ]
       }
     },

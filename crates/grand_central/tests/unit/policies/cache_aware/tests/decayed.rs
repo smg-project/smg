@@ -265,14 +265,14 @@ fn the_rows_a_trees_match_named_decay_from_one_standing() {
     assert_eq!(plain, [1.0, 1.0, 0.5, 1.0]);
 }
 
-/// The stage under a decay reads each holder's report, and says so. The
-/// stage with none reads no report where no KV gate is configured.
+/// Prefix affinity always reads backend loads for its spill gate, whether or
+/// not a decay or KV gate is configured.
 #[test]
 fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(decayed(0.5, None, None).needs().loads);
-    assert!(!decayed(0.0, None, None).needs().loads);
-    assert!(!affinity(None).needs().loads);
-    assert!(!tempered(1.0, None).needs().loads);
+    assert!(decayed(0.0, None, None).needs().loads);
+    assert!(affinity(None).needs().loads);
+    assert!(tempered(1.0, None).needs().loads);
 }
 
 /// A decay weighs every holder of the request, as the classic policy

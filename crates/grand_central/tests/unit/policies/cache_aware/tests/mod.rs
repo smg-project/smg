@@ -585,6 +585,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         mean_in_flight: None,
         tree: None,
         cap: Cap::Unsaid,
+        drawn_min_backlog: 0,
     }
 }
 

@@ -211,7 +211,7 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         .collect();
     let facts = RequestFacts::default();
     let mut kept = vec![0, 1];
-    let mean = join_named(
+    let (mean, _) = join_named(
         &facts,
         &AffinityRows::default(),
         &pool,

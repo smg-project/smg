@@ -140,8 +140,8 @@ impl LoadSnapshot {
         self.entries.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether the snapshot holds no worker load entry.
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 

@@ -27,12 +27,20 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let reads = std::cell::Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
-        |i: u32| {
-            reads.set(reads.get() + 1);
-            column[i as usize]
-        }
-    });
+    affinity(None).rank(
+        &facts,
+        &rows,
+        &kept(2),
+        &mut out,
+        feed,
+        |c| c.load.as_ref(),
+        || {
+            |i: u32| {
+                reads.set(reads.get() + 1);
+                column[i as usize]
+            }
+        },
+    );
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
@@ -781,4 +789,127 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
     }
     // The rounds reach every score.
     assert!(reached.iter().all(|&rounds| rounds > 300), "{reached:?}");
+}
+
+/// A holder whose local in-flight count is diluted across router replicas
+/// spills when its backend report states concurrency past the count gate.
+#[test]
+fn a_holder_loaded_past_the_gate_by_its_backend_report_spills() {
+    let mut pool: Vec<(Candidate, AffinityFacts)> = (0..12)
+        .map(|row| candidate(row, 0, if row == 0 { 16 } else { 0 }))
+        .collect();
+    pool[0].0.in_flight = 1;
+    pool[0].0.load = Some(LoadRow {
+        running: 5,
+        ..LoadRow::default()
+    });
+    for (c, _) in &mut pool[1..3] {
+        c.load = Some(LoadRow {
+            running: 1,
+            ..LoadRow::default()
+        });
+    }
+    for (c, _) in &mut pool[3..] {
+        c.load = Some(LoadRow::default());
+    }
+    let scored = scores(&affinity(None), &facts(16), &pool);
+    assert_eq!(
+        scored[0], 0.0,
+        "backend running count past the gate spills the holder"
+    );
+    assert!(
+        scored[1..].iter().all(|&s| s == 0.5),
+        "idle peers stay under the gate: {scored:?}"
+    );
+}
+
+/// A queueing holder spills below the four-request count floor when its
+/// excess waiting token-work outweighs both its held prefix and one mean
+/// prefill, holds when its cached prefix or a peer's in-transit load is
+/// larger, holds under uniform queueing, and ignores held prefix on decode.
+#[test]
+fn a_queueing_holder_spills_when_excess_waiting_work_beats_its_held_prefix() {
+    let stage = affinity(None);
+
+    // 4,096 held tokens (256 blocks) vs 32,768 waiting uncached tokens -> spills.
+    let mut pool = [candidate(0, 1, 256), candidate(1, 0, 0)];
+    pool[0].0.load = Some(LoadRow {
+        running: 1,
+        queued: 1,
+        waiting_uncached_tokens: 32_768,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow::default());
+    let req_4k = RequestFacts {
+        prompt_tokens: 4_096,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req_4k, &pool),
+        [0.0, 0.5],
+        "excess waiting tokens above held prefix must spill"
+    );
+
+    // 65,536 held tokens (4,096 blocks) vs 4,096 waiting uncached tokens -> keeps affinity.
+    let mut deep = [candidate(0, 1, 4_096), candidate(1, 0, 0)];
+    deep[0].0.load = Some(LoadRow {
+        running: 1,
+        queued: 1,
+        waiting_uncached_tokens: 4_096,
+        ..LoadRow::default()
+    });
+    deep[1].0.load = Some(LoadRow::default());
+    let req_64k = RequestFacts {
+        prompt_tokens: 65_536,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req_64k, &deep),
+        [1.0, 0.5],
+        "a deep cached prefix must hold against a smaller waiting queue"
+    );
+
+    // Decode prefills nothing again: the same 65,536-token match spills on
+    // 4,096 waiting tokens.
+    let decode = RequestFacts {
+        phase: Phase::Decode,
+        ..req_64k
+    };
+    assert_eq!(
+        scores(&stage, &decode, &deep),
+        [0.0, 0.5],
+        "decode ignores held prefix when testing queue pressure"
+    );
+
+    // Uniform saturation: both workers carry the same queue -> holds.
+    let mut uniform = [candidate(0, 1, 64), candidate(1, 1, 0)];
+    let saturated = Some(LoadRow {
+        running: 2,
+        queued: 2,
+        waiting_uncached_tokens: 32_768,
+        ..LoadRow::default()
+    });
+    uniform[0].0.load = saturated;
+    uniform[1].0.load = saturated;
+    assert_eq!(
+        scores(&stage, &facts(64), &uniform),
+        [1.0, 0.5],
+        "uniformly queueing pools keep cache affinity"
+    );
+
+    // Peer hiding four in-transit requests (4,096 backlog) protects a holder
+    // with 2,048 reported waiting tokens.
+    let mut in_transit = [candidate(0, 0, 32), candidate(1, 4, 0)];
+    in_transit[0].0.load = Some(LoadRow {
+        running: 1,
+        queued: 1,
+        waiting_uncached_tokens: 2_048,
+        ..LoadRow::default()
+    });
+    in_transit[1].0.load = Some(LoadRow::default());
+    assert_eq!(
+        scores(&stage, &facts(32), &in_transit),
+        [1.0, 0.5],
+        "unaccounted local in-flight work on a peer floors the pool backlog"
+    );
 }

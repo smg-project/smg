@@ -1418,6 +1418,92 @@ fn rows() -> Vec<Row> {
         ],
     ));
 
+    // Backend-reported concurrency spills a holder whose local in-flight count
+    // is diluted across router replicas, and a queueing holder spills below
+    // the four-request count floor when its excess waiting token-work beats
+    // its held prefix (holding when every worker carries the same queue).
+    rows.push(sequence_row(
+        "events-a-holder-loaded-across-replicas-spills-from-reported-concurrency",
+        Events,
+        PLAIN,
+        idle(4),
+        vec![
+            stored(0, &LONG),
+            Step::Loads(vec![1, 0, 0, 0]),
+            Step::Reports(vec![
+                Some(Report {
+                    running: 8,
+                    ..usage(0)
+                }),
+                Some(usage(0)),
+                Some(Report {
+                    running: 1,
+                    ..usage(0)
+                }),
+                Some(Report {
+                    running: 2,
+                    ..usage(0)
+                }),
+            ]),
+            pick(&LONG),
+        ],
+    ));
+    rows.push(sequence_row(
+        "events-a-queueing-holder-spills-past-its-held-prefix-below-the-count-floor",
+        Events,
+        PLAIN,
+        idle(3),
+        vec![
+            stored(0, &LONG),
+            Step::Loads(vec![1, 0, 0]),
+            Step::Reports(vec![
+                Some(Report {
+                    running: 1,
+                    queued: 2,
+                    waiting_tokens: 16_384,
+                    ..usage(0)
+                }),
+                Some(usage(0)),
+                Some(Report {
+                    running: 1,
+                    ..usage(0)
+                }),
+            ]),
+            pick(&LONG),
+        ],
+    ));
+    rows.push(sequence_row(
+        "events-a-uniformly-queueing-pool-keeps-cache-affinity",
+        Events,
+        PLAIN,
+        idle(3),
+        vec![
+            stored(0, &LONG),
+            Step::Loads(vec![1, 1, 1]),
+            Step::Reports(vec![
+                Some(Report {
+                    running: 2,
+                    queued: 2,
+                    waiting_tokens: 16_384,
+                    ..usage(0)
+                }),
+                Some(Report {
+                    running: 2,
+                    queued: 2,
+                    waiting_tokens: 16_384,
+                    ..usage(0)
+                }),
+                Some(Report {
+                    running: 2,
+                    queued: 2,
+                    waiting_tokens: 16_384,
+                    ..usage(0)
+                }),
+            ]),
+            pick(&LONG),
+        ],
+    ));
+
     // The tree of text decides as the tree of token ids does, over
     // characters.
     rows.push(sequence_row(

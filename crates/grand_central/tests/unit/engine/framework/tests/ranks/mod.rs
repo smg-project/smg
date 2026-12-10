@@ -931,11 +931,13 @@ fn the_cache_aware_preset_decides_by_rank_its_whole_pass_under_mixed_reports() {
     // most rounds.
     assert!(fronts.iter().all(|&rounds| rounds > 5_000), "{fronts:?}");
     // A front whose rows each hold a report decides alone, with a rate
-    // or without one. A row without a report in it has it asked whole:
-    // one such row stands in some fronts, and a third of the rows in
-    // nearly every one.
-    assert!(alone[0] > 5_000 && alone[1] > 5_000, "{alone:?}");
-    assert!(alone[3] > 3_500 && alone[3] < alone[1], "{alone:?}");
+    // or without one, whenever enough unspilled holders remain to fill
+    // MAX_TARGETS (the backend concurrency and waiting-queue spill gates
+    // trim heavily queued holders out of the front). A row without a report
+    // in it has it asked whole: one such row stands in some fronts, and a
+    // third of the rows in nearly every one.
+    assert!(alone[0] > 2_000 && alone[1] > 2_000, "{alone:?}");
+    assert!(alone[3] > 1_000 && alone[3] < alone[1], "{alone:?}");
     assert!(alone[2] < 1_000, "{alone:?}");
 }
 
