@@ -717,3 +717,73 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         assert_eq!(tok.decode(&ids, false).expect("decode"), text, "{typed}");
     }
 }
+
+#[test]
+fn v41_names_the_order_its_prompt_holds_tool_results_in() {
+    let tok = v41_like(&ADDED);
+    let shot = |place: usize| {
+        json!([
+            {"type": "image_url", "image_url": {"url": format!("https://example.com/{place}.png")}},
+            {"type": "text", "text": format!("about-{place};")}
+        ])
+    };
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}});
+    let messages = [
+        json!({"role": "user", "content": "take the screenshots"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b"), call("c")]}),
+        json!({"role": "tool", "tool_call_id": "c", "content": shot(2)}),
+        json!({"role": "user", "content": shot(3)}),
+        json!({"role": "tool", "tool_call_id": "b", "content": shot(4)}),
+        json!({"role": "tool", "tool_call_id": "unknown", "content": shot(5)}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("d"), call("e")]}),
+        json!({"role": "tool", "tool_call_id": "d", "content": shot(7)}),
+        json!({"role": "tool", "tool_call_id": "e", "content": shot(8)}),
+    ];
+    let turns = [
+        ToolTurn::User,
+        ToolTurn::Calls(vec!["a", "b", "c"]),
+        ToolTurn::Result("c"),
+        ToolTurn::User,
+        ToolTurn::Result("b"),
+        ToolTurn::Result("unknown"),
+        ToolTurn::Calls(vec!["d", "e"]),
+        ToolTurn::Result("d"),
+        ToolTurn::Result("e"),
+    ];
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        thinking: Some(false),
+        ..Default::default()
+    };
+    let prompt = tok
+        .apply_chat_template_with_encoding(&messages, params, None)
+        .expect("the renderer renders the conversation")
+        .text;
+    let in_prompt: Vec<usize> = prompt
+        .split("<｜deepseek_image｜>")
+        .skip(1)
+        .map(|behind| {
+            let place = behind
+                .split("about-")
+                .nth(1)
+                .expect("the text of the image");
+            place
+                .split(';')
+                .next()
+                .and_then(|place| place.parse().ok())
+                .expect("a place")
+        })
+        .collect();
+    assert_eq!(in_prompt, [5, 3, 4, 2, 7, 8]);
+
+    let order = tok
+        .rendered_tool_result_order(&turns)
+        .expect("the renderer moves tool results");
+    assert_eq!(order, [0, 1, 5, 3, 4, 2, 6, 7, 8]);
+    let with_media: Vec<usize> = order
+        .into_iter()
+        .filter(|&place| messages[place]["content"].is_array())
+        .collect();
+    assert_eq!(with_media, in_prompt);
+    assert_eq!(tok.rendered_tool_result_order(&turns[6..]), None);
+}
