@@ -783,6 +783,9 @@ impl Gateway {
     /// back to disaggregated, external, or default routers. When the scope
     /// carries a backend TLS policy, gRPC workers are excluded and a gRPC-only
     /// pool fails closed with `502 backend_tls_unsupported`.
+    ///
+    /// A family with no ready worker in the pool takes no request
+    /// ([`Self::without_unready_families`]).
     fn select_router_in_pool(
         &self,
         scope: &InferencePoolScope,
@@ -801,13 +804,11 @@ impl Gateway {
         let snapshot = self
             .worker_registry
             .get_routing_snapshot(model_id.unwrap_or(UNKNOWN_MODEL_ID));
-        let count = |pool: RoutingPool| {
-            snapshot
-                .pool(pool)
-                .iter()
-                .filter(|worker| scope.accepts(worker.as_ref()))
-                .count()
+        let in_pool = |pool: RoutingPool| {
+            let workers = snapshot.pool(pool).iter();
+            workers.filter(move |worker| scope.accepts(worker.as_ref()))
         };
+        let count = |pool: RoutingPool| in_pool(pool).count();
         let grpc_count = count(RoutingPool::GrpcPipelineRegular);
         let http_count = count(RoutingPool::HttpRegular);
         let effective_grpc = if scope.has_tls() {
@@ -820,16 +821,23 @@ impl Gateway {
         } else {
             grpc_count
         };
-        self.pick_router_by_weights(&[0, 0, 0, effective_grpc, http_count])
-            .ok_or_else(|| {
-                let message = match model_id {
-                    Some(model) => {
-                        format!("No eligible workers in InferencePool {scope} for model '{model}'")
-                    }
-                    None => format!("No eligible workers in InferencePool {scope}"),
-                };
-                pool_unavailable(message)
-            })
+        // Only the regular families serve a pool.
+        let weights = self.family_weights(|pool| match pool {
+            RoutingPool::HttpRegular => http_count,
+            RoutingPool::GrpcPipelineRegular => effective_grpc,
+            _ => 0,
+        });
+        let ready = |pool| in_pool(pool).any(|worker| worker.is_healthy());
+        let weights = Self::without_unready_families(weights, ready);
+        self.pick_router_by_weights(&weights).ok_or_else(|| {
+            let message = match model_id {
+                Some(model) => {
+                    format!("No eligible workers in InferencePool {scope} for model '{model}'")
+                }
+                None => format!("No eligible workers in InferencePool {scope}"),
+            };
+            pool_unavailable(message)
+        })
     }
 
     /// The router that serves `model_id`, or the default router when the

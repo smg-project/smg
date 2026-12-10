@@ -247,6 +247,63 @@ async fn mixed_pool_weights_http_and_grpc_families_by_in_pool_counts() {
     );
 }
 
+/// A family with no ready worker in the pool takes no request. A ready
+/// worker outside the pool does not count. If no family has a ready
+/// worker, both families keep their weights.
+#[tokio::test]
+async fn a_pool_family_with_no_ready_worker_in_the_pool_takes_no_request() {
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "mixed").unwrap(),
+        None,
+    ));
+    for (http, grpc, families) in [
+        (WorkerStatus::NotReady, WorkerStatus::Ready, &["grpc"][..]),
+        (WorkerStatus::Pending, WorkerStatus::Ready, &["grpc"][..]),
+        (WorkerStatus::Ready, WorkerStatus::NotReady, &["http"][..]),
+        (
+            WorkerStatus::NotReady,
+            WorkerStatus::Pending,
+            &["grpc", "http"][..],
+        ),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let in_pool = pool_worker(
+            "http://10.0.0.1:8000",
+            ConnectionMode::Http,
+            Some("ml/mixed"),
+        );
+        in_pool.set_status(http);
+        registry.register(in_pool).unwrap();
+        let in_pool = pool_worker(
+            "grpc://10.0.0.2:9000",
+            ConnectionMode::Grpc,
+            Some("ml/mixed"),
+        );
+        in_pool.set_status(grpc);
+        registry.register(in_pool).unwrap();
+        // Ready, but outside the pool.
+        let outside = pool_worker("http://10.0.0.3:8000", ConnectionMode::Http, None);
+        registry.register(outside).unwrap();
+        let gw = igw_gateway(registry);
+
+        let mut seen = BTreeSet::new();
+        for _ in 0..64 {
+            let resp = gw
+                .route_chat(
+                    None,
+                    &meta_with_scope(Arc::clone(&scope)),
+                    chat_request(),
+                    MODEL,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            seen.insert(body_text(resp).await);
+        }
+        let families: BTreeSet<String> = families.iter().map(|family| family.to_string()).collect();
+        assert_eq!(seen, families, "HTTP {http:?}, gRPC {grpc:?}");
+    }
+}
+
 #[tokio::test]
 async fn external_worker_is_ignored_under_inference_pool_scope() {
     let registry = Arc::new(WorkerRegistry::new());
