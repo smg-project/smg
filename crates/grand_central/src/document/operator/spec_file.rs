@@ -48,9 +48,9 @@
 //! rotation takes a version's directory from under an open. The start reads
 //! such a file again, and the watch reads it once it stood still.
 //!
-//! The notices ([`Notices`]). A door that leads alone has its file's
-//! directory watched, in a build that holds the feature `fs-watch`: a
-//! host's door always, and a controller's alone over its lease. The watch
+//! The notices ([`Notices`]). A watch has its file's directory watched, in
+//! a build that holds the feature `fs-watch`: a host's door, and a
+//! controller's alone over its lease or under a shared one. The watch
 //! is the discovery crate's watch on a directory, which a rename over the
 //! file and a mounted volume's swapped link both wake. It is for the file's
 //! name and for each link of that directory that the file is read through
@@ -67,9 +67,12 @@
 //! and a file mounted by itself, whose notices go to the directory it was
 //! mounted from. Where no watch
 //! stands, because the system refused one or the directory went away, the
-//! look comes each poll, and the watch is tried again at each look. A
-//! replica under a shared lease has no notices: its look also reads whether
-//! the replica leads, by the clock.
+//! look comes each poll, and the watch is tried again at each look.
+//!
+//! Under a shared lease a look also reads whether the replica leads, so
+//! the controller's role channel is a notice too (`WithRole`): a change
+//! of the term led wakes a look. While the start's document waits for a
+//! lead that opens within a poll, the watch does not rest.
 //!
 //! Limit. An identity is the file system's word: an edit in place that keeps
 //! the file's size, made within the timestamp grain of the last look, is
@@ -641,8 +644,9 @@ impl SpecFile {
     /// A door that leads alone has the notices of its file's directory, in
     /// a build that holds them (`DirectoryNotices`, under the feature
     /// `fs-watch`): its watch rests behind a look that left the file at
-    /// rest, until a notice or the slow look. Every other watch has none
-    /// ([`Notices`]), and looks a poll after a poll.
+    /// rest, until a notice or the slow look. Any other watch run from
+    /// here has none ([`Notices`]), and looks a poll after a poll: a
+    /// controller runs its watch by `run_with_role`.
     pub(crate) async fn run(self, stop: watch::Receiver<bool>) -> Result<(), JoinError> {
         #[cfg(feature = "fs-watch")]
         {
@@ -652,6 +656,39 @@ impl SpecFile {
             }
         }
         self.run_looking(stop, look).await
+    }
+
+    /// [`SpecFile::run`] for a controller. `led` is its role channel: the
+    /// term the replica leads, or `None`.
+    ///
+    /// Under a shared lease the watch has its directory's notices too, and
+    /// `led` wakes it when the replica starts to lead ([`WithRole`]).
+    #[cfg(feature = "controller")]
+    pub(crate) async fn run_with_role(
+        self,
+        stop: watch::Receiver<bool>,
+        led: watch::Receiver<Option<u64>>,
+    ) -> Result<(), JoinError> {
+        self.run_with_role_looking(stop, look, led).await
+    }
+
+    /// [`SpecFile::run_with_role`] with the look as its argument.
+    #[cfg(feature = "controller")]
+    async fn run_with_role_looking<L>(
+        self,
+        stop: watch::Receiver<bool>,
+        look: L,
+        led: watch::Receiver<Option<u64>>,
+    ) -> Result<(), JoinError>
+    where
+        L: FnMut(&Path) -> Seen + Send + 'static,
+    {
+        let notices = DirectoryNotices::of(self.path.clone());
+        if self.door.lead() == Some(Leading::Alone) {
+            return self.run_noticing(stop, look, notices).await;
+        }
+        self.run_noticing(stop, look, WithRole::of(notices, led))
+            .await
     }
 
     /// [`SpecFile::run`] with the look as its argument, and with no
@@ -684,11 +721,10 @@ impl SpecFile {
             // so "stood still for one poll" holds after a look that stalled.
             // The sleep is shorter where the start's document waits for a
             // lead that opens sooner.
-            let nap = self.door.nap(POLL);
-            tokio::select! {
-                () = rest(&mut notices, rests, looked, nap) => {}
+            let nap = tokio::select! {
+                nap = rest(&mut notices, &*self.door, rests, looked) => nap,
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
-            }
+            };
             let looking = tokio::task::spawn_blocking(move || {
                 // The notices so far go first: they tell nothing that this
                 // step does not read. One that comes from here on stays, so
@@ -713,16 +749,36 @@ impl SpecFile {
     }
 }
 
-/// The loop's wait ahead of its next step. A loop that does not rest sleeps
-/// `nap`. One that rests waits for a notice, behind which a poll must have
-/// passed since `looked`, the end of the last look, or for the slow look.
-async fn rest<N: Notices>(notices: &mut N, rests: bool, looked: Instant, nap: Duration) {
-    if !rests {
-        return sleep(nap).await;
+/// The loop's wait ahead of its next step. The answer is the nap that step
+/// is told ([`SpecFile::woken`]).
+///
+/// A loop that does not rest sleeps the door's nap ([`Door::nap`]). One
+/// that rests waits for the slow look or for a notice. Behind a notice a
+/// poll must have passed since `looked`, the end of the last look. Where
+/// the start's document waits and its lead has opened, the nap is short:
+/// the step hands the document over and takes no look.
+async fn rest<N: Notices>(
+    notices: &mut N,
+    door: &dyn Door,
+    rests: bool,
+    looked: Instant,
+) -> Duration {
+    let nap = door.nap(POLL);
+    if !rests || nap < POLL {
+        sleep(nap).await;
+        return nap;
     }
     tokio::select! {
-        () = sleep_until(looked + N::SLOW) => {}
-        () = notices.noticed() => sleep_until(looked + POLL).await,
+        () = sleep_until(looked + N::SLOW) => POLL,
+        () = notices.noticed() => {
+            let nap = door.nap(POLL);
+            if nap < POLL {
+                sleep(nap).await;
+            } else {
+                sleep_until(looked + POLL).await;
+            }
+            nap
+        }
     }
 }
 
@@ -759,6 +815,66 @@ impl Notices for () {
     }
 
     fn clear(&mut self) {}
+}
+
+/// The notices of a controller's watch under a shared lease: its
+/// directory's, and its role channel's. A change of the term led is a
+/// notice too. The look behind it reads again a file that was only shown
+/// to the door while the replica followed, and the start's document is
+/// handed over where it waited for this lead.
+#[cfg(feature = "controller")]
+struct WithRole<N> {
+    notices: N,
+    /// The term this replica leads, as its controller sends it.
+    led: watch::Receiver<Option<u64>>,
+    /// The term on the channel at the last step.
+    seen: Option<u64>,
+}
+
+#[cfg(feature = "controller")]
+impl<N> WithRole<N> {
+    fn of(notices: N, mut led: watch::Receiver<Option<u64>>) -> Self {
+        let seen = *led.borrow_and_update();
+        Self { notices, led, seen }
+    }
+}
+
+/// Waits until `led` holds another term than `seen`. A controller sends
+/// `None` again at every step while it follows, so a send is not a change.
+/// A closed channel never resolves.
+#[cfg(feature = "controller")]
+async fn turned(led: &mut watch::Receiver<Option<u64>>, seen: Option<u64>) {
+    loop {
+        if led.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        if *led.borrow_and_update() != seen {
+            return;
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+impl<N: Notices> Notices for WithRole<N> {
+    const SLOW: Duration = N::SLOW;
+
+    fn kept(&mut self) -> bool {
+        self.notices.kept()
+    }
+
+    async fn noticed(&mut self) {
+        tokio::select! {
+            () = self.notices.noticed() => {}
+            () = turned(&mut self.led, self.seen) => {}
+        }
+    }
+
+    /// The look that follows reads the lead itself, so the term so far is
+    /// taken as seen.
+    fn clear(&mut self) {
+        self.notices.clear();
+        self.seen = *self.led.borrow_and_update();
+    }
 }
 
 /// The notices of a spec file's directory: the discovery crate's watch on

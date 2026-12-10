@@ -712,8 +712,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The watch reads a changed identity after two matching looks, one second apart.
 
-- A controller that leads alone is woken by the file system's change notices, and looks every 30 seconds besides.
-  Under a shared lease, and where the file's directory cannot be watched, it looks every second.
+- A controller is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease it also looks when it starts to lead.
+  Where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.

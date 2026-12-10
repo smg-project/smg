@@ -1244,6 +1244,9 @@ impl Controller {
             });
             reporters.push(reporter);
         }
+        // The spec file's watch hears the role too: taken here, ahead of
+        // the sender's move to its task.
+        let led = role.subscribe();
         let teller = tell_role(readiness.clone(), stop.subscribe(), doors, role);
         tasks.spawn(async move {
             teller.await;
@@ -1341,7 +1344,7 @@ impl Controller {
             // the log: its own watch asks the door, and looks at the file
             // while its source writes there.
             tasks.spawn(async move {
-                file.run(file_stop)
+                file.run_with_role(file_stop, led)
                     .await
                     .map_err(|join| Error::Task(join.to_string()))
             });

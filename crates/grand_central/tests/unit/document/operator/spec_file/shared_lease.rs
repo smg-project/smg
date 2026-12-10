@@ -7,7 +7,7 @@ use super::*;
 /// [`bed`] whose generations are built under `fence`, as a replica's
 /// under a shared lease: its file's start passes the document and
 /// applies none.
-fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
+pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
 }
 
@@ -75,7 +75,7 @@ async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
 
 /// `bed` follows the standing generation of a leader that applied
 /// `documents` in their order, as a stream that begins now brings it.
-fn follow(bed: &Bed, documents: &[&str]) {
+pub(super) fn follow(bed: &Bed, documents: &[&str]) {
     follow_at(&bed.generations, documents);
 }
 

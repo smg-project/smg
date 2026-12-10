@@ -1,6 +1,5 @@
 use std::{
     cell::{Cell, RefCell},
-    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -39,6 +38,7 @@ mod read_whole;
 mod shared_lease;
 mod start;
 mod watch_loop;
+mod with_role;
 
 impl SpecFile {
     /// [`SpecFile::poll_looking`] with the file system's own look: a case's
@@ -247,7 +247,7 @@ fn a_device_is_refused_by_its_kind_unread() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_open_takes_no_terminal() {
-    use std::{env, ffi::OsStr, mem::ManuallyDrop, os::unix::ffi::OsStrExt};
+    use std::{env, ffi::OsStr, mem::ManuallyDrop, os::unix::ffi::OsStrExt, process::Command};
 
     use rustix::{
         io::Errno,
