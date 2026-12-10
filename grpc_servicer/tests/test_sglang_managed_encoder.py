@@ -3455,15 +3455,56 @@ async def test_serve_shutdown_forces_exit_when_stalled_warmup_never_settles(monk
         shutdown_timeout_seconds=0.05,
     )
 
-    started = time.monotonic()
-    with pytest.raises(_ForcedExit):
-        await epd_launcher.serve(cfg, args)
-    assert forced_exits == [1]
-    assert time.monotonic() - started < 2.0
+    serve_task = asyncio.create_task(epd_launcher.serve(cfg, args))
+    try:
+        done, _ = await original_wait((serve_task,), timeout=2.0)
+        assert serve_task in done, "serve() hung on stalled detached warmup task"
+        with pytest.raises(_ForcedExit):
+            serve_task.result()
+        assert forced_exits == [1]
+    finally:
+        # Resolve any orphaned future before loop teardown even if the assertion above fails.
+        while not stalled_queue.empty():
+            pending = stalled_queue.get_nowait()
+            if not pending.future.done():
+                pending.future.set_exception(RuntimeError("test teardown"))
+        if not serve_task.done():
+            serve_task.cancel()
+            await asyncio.gather(serve_task, return_exceptions=True)
+        await asyncio.sleep(0)
 
-    # Resolve the orphaned future so the background task cleans up cleanly before loop teardown.
-    while not stalled_queue.empty():
-        pending = stalled_queue.get_nowait()
-        if not pending.future.done():
-            pending.future.set_exception(RuntimeError("test teardown"))
-    await asyncio.sleep(0)
+
+@pytest.mark.asyncio
+async def test_native_encoder_finish_fails_release_when_hook_missing(monkeypatch):
+    """Live NativeEncoder._finish returns released=False when a required rank-0 hook is absent."""
+
+    class _NoopRegistry:
+        async def publish(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.server",
+        SimpleNamespace(meta_registry=_NoopRegistry()),
+    )
+
+    class _IncompleteEncoder:
+        transfer_backend = "mooncake"
+        _smg_req_item_identities = {"rid-missing-hook": ["abc"]}
+
+        async def abandon_request(self, _rid):
+            pass
+
+    backend = SimpleNamespace(encoder=_IncompleteEncoder(), scheduler=SimpleNamespace())
+    native = epd_encoder.NativeEncoder(
+        {"max_receivers": 1, "max_active": 4}, backend, lambda _n: object()
+    )
+    entry = epd_encoder.NativeEntry(
+        deadline=time.monotonic() + 5.0, rid="rid-missing-hook", prefill_host="p"
+    )
+    native.entries[entry.rid] = entry
+
+    receipt = await native._finish(entry, None)
+    assert receipt["released"] is False
+    assert "release_request" in receipt["error"]
+    assert entry.rid not in _IncompleteEncoder._smg_req_item_identities

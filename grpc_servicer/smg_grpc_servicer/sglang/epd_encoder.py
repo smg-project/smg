@@ -1134,6 +1134,7 @@ async def _release_rank0_request(
     rid,
     *,
     after_abandon=None,
+    require_hooks=True,
     ignore_abandon_error=False,
     clear_abandoned_on_error=False,
 ):
@@ -1141,27 +1142,36 @@ async def _release_rank0_request(
 
     Shared by ``NativeEncoder._finish`` and warmup teardown so both follow the same
     ``abandon_request`` -> ``release_request`` -> ``clear_abandoned_request`` -> identity
-    pop sequence.
+    pop sequence. Live callers require every release hook to be present so a missing hook
+    cannot falsely confirm safe release.
     """
     req_identities = None
     try:
         abandon = getattr(encoder, "abandon_request", None)
-        if callable(abandon):
-            if ignore_abandon_error:
-                try:
-                    await abandon(rid)
-                except Exception as error:
-                    logger.warning("Warm-up abandon_request failed for %s: %s", rid, error)
-            else:
+        if not callable(abandon):
+            if require_hooks:
+                raise AttributeError("encoder missing abandon_request hook")
+        elif ignore_abandon_error:
+            try:
                 await abandon(rid)
+            except Exception as error:
+                logger.warning("Warm-up abandon_request failed for %s: %s", rid, error)
+        else:
+            await abandon(rid)
         if after_abandon is not None:
             await after_abandon()
         release = getattr(encoder, "release_request", None)
-        if callable(release):
+        if not callable(release):
+            if require_hooks:
+                raise AttributeError("encoder missing release_request hook")
+        else:
             await release(rid)
         if not clear_abandoned_on_error:
             clear_abandoned = getattr(encoder, "clear_abandoned_request", None)
-            if callable(clear_abandoned):
+            if not callable(clear_abandoned):
+                if require_hooks:
+                    raise AttributeError("encoder missing clear_abandoned_request hook")
+            else:
                 clear_abandoned(rid)
     finally:
         if clear_abandoned_on_error:
@@ -1179,6 +1189,7 @@ async def _cleanup_warmup_request(encoder, rid):
     await _release_rank0_request(
         encoder,
         rid,
+        require_hooks=False,
         ignore_abandon_error=True,
         clear_abandoned_on_error=True,
     )

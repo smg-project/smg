@@ -1418,40 +1418,79 @@ impl EncoderRuntime {
         &self,
         image_url: String,
     ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
+        self.prepare_warmup_image_with_deadline(image_url, None)
+            .await
+    }
+
+    /// Preprocess one warmup image URL while enforcing an optional absolute `deadline` before
+    /// starting `self.processor` and registering `warmup_inflight` before the final drain check.
+    async fn prepare_warmup_image_with_deadline(
+        &self,
+        image_url: String,
+        deadline: Option<Instant>,
+    ) -> Result<(EncoderArtifact, Arc<EncoderMemory>), Status> {
         if image_url.is_empty() {
             return Err(Status::invalid_argument(
                 "warmup image URL must not be empty",
             ));
         }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::deadline_exceeded(
+                "encoder warmup preprocessing timed out",
+            ));
+        }
         let mut drain = self.drain_tx.subscribe();
-        if *drain.borrow_and_update() || self.draining.load(Ordering::Acquire) {
+        if *drain.borrow_and_update() || self.draining.load(Ordering::SeqCst) {
             return Err(Status::cancelled("encoder shutting down"));
         }
-        let _cpu = tokio::select! {
-            biased;
-            _ = drain.wait_for(|&draining| draining) => {
-                return Err(Status::cancelled("encoder shutting down"));
-            }
-            permit = self.cpu.clone().acquire_owned() => {
-                permit.map_err(|_| Status::unavailable("encoder CPU supply closed"))?
-            }
+        let _cpu = match deadline {
+            Some(limit) => tokio::select! {
+                biased;
+                _ = drain.wait_for(|&draining| draining) => {
+                    return Err(Status::cancelled("encoder shutting down"));
+                }
+                () = tokio::time::sleep_until(limit) => {
+                    return Err(Status::deadline_exceeded(
+                        "encoder warmup preprocessing timed out",
+                    ));
+                }
+                permit = self.cpu.clone().acquire_owned() => {
+                    permit.map_err(|_| Status::unavailable("encoder CPU supply closed"))?
+                }
+            },
+            None => tokio::select! {
+                biased;
+                _ = drain.wait_for(|&draining| draining) => {
+                    return Err(Status::cancelled("encoder shutting down"));
+                }
+                permit = self.cpu.clone().acquire_owned() => {
+                    permit.map_err(|_| Status::unavailable("encoder CPU supply closed"))?
+                }
+            },
         };
-        if *drain.borrow() || self.draining.load(Ordering::Acquire) {
+        // Register in-flight BEFORE the final drain check using SeqCst ordering against
+        // `drain()` + `active()` so shutdown cannot miss a processor allowed to start.
+        let _inflight = WarmupInflightGuard::new(&self.warmup_inflight);
+        if *drain.borrow() || self.draining.load(Ordering::SeqCst) {
             return Err(Status::cancelled("encoder shutting down"));
+        }
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::deadline_exceeded(
+                "encoder warmup preprocessing timed out",
+            ));
         }
         let memory = self.cpu_memory();
         let items = vec![EncoderMediaItem {
             url: image_url,
             detail: None,
         }];
-        let _inflight = WarmupInflightGuard::new(&self.warmup_inflight);
         let artifact = (self.processor)(EncoderModality::Image, items, memory.clone()).await?;
         Ok((artifact, memory))
     }
 
     /// Begin draining active requests and reject new admissions.
     pub fn drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        self.draining.store(true, Ordering::SeqCst);
         self.drain_tx.send_replace(true);
         if let Ok(ledger) = self.owners.lock() {
             for owner in ledger.owners.values() {
@@ -1473,14 +1512,14 @@ struct WarmupInflightGuard<'a>(&'a AtomicUsize);
 
 impl<'a> WarmupInflightGuard<'a> {
     fn new(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
+        counter.fetch_add(1, Ordering::SeqCst);
         Self(counter)
     }
 }
 
 impl Drop for WarmupInflightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1787,9 +1826,12 @@ impl EncoderServer {
         }
         let (tx, rx) = sync_channel(1);
         let (done_tx, done_rx) = oneshot::channel();
+        let deadline = Instant::now() + timeout;
         let runtime = self.runtime.clone();
         self.handle.spawn(async move {
-            let outcome = runtime.prepare_warmup_image(image_url).await;
+            let outcome = runtime
+                .prepare_warmup_image_with_deadline(image_url, Some(deadline))
+                .await;
             let _ = done_tx.send(outcome);
         });
         let mut drain = self.runtime.drain_tx.subscribe();
@@ -1837,7 +1879,7 @@ impl EncoderServer {
     /// Return the total number of currently running, queued, and in-flight warmup encode operations.
     pub fn active(&self) -> usize {
         let (running, waiting) = self.runtime.loads();
-        running + waiting + self.runtime.warmup_inflight.load(Ordering::Acquire)
+        running + waiting + self.runtime.warmup_inflight.load(Ordering::SeqCst)
     }
 
     /// Return whether the background gRPC server thread is still running.

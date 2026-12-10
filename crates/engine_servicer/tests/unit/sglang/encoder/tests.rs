@@ -1636,3 +1636,44 @@ fn encoder_server_prepare_warmup_image_cancels_promptly_on_drain() {
     }
     server.stop(Duration::from_secs(2)).unwrap();
 }
+
+#[test]
+fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    cfg.max_cpu = 1;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
+        seen_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Err(Status::internal("processor must not run past deadline")) })
+    });
+
+    let server = EncoderServer::start(cfg, processor).unwrap();
+    // Hold the sole CPU permit past the warmup deadline.
+    let held_permit = server.runtime.cpu.clone().try_acquire_owned().unwrap();
+    let err = server
+        .prepare_warmup_image(
+            "data:image/png;base64,AA==".into(),
+            Duration::from_millis(50),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Release the permit after expiry and verify the expired owner never starts the processor.
+    drop(held_permit);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "expired warmup waiting for CPU permit must not start processor after deadline"
+    );
+    assert_eq!(server.active(), 0);
+    assert_eq!(server.runtime.cpu.available_permits(), 1);
+    server.stop(Duration::from_secs(2)).unwrap();
+}
