@@ -166,7 +166,8 @@ Some fields have rules of their own:
 
 - **A `block_size` that is not a model's size of record.**
   The controller's leader writes one warning for each such model, with both sizes.
-  That size is the widest that the model's workers stated.
+  That size is the widest that the stored blocks of the model's workers stated.
+  Until a first block is stored, it is the widest size that a worker registered with.
   The check reads the spec whole, not each model's binding.
 
 - **`boundaries`.**

@@ -813,7 +813,7 @@ impl Gateways {
                 %model,
                 spec_block_size = spec,
                 recorded_block_size = recorded,
-                "the policy spec's `view.block_size` is not this model's block size of record, the widest that its workers stated: a prompt's blocks match no block that a worker stores by another size"
+                "the policy spec's `view.block_size` is not this model's block size of record: a prompt's blocks match no block that a worker stores by another size"
             );
         }
         let_go
@@ -822,8 +822,10 @@ impl Gateways {
     /// The models whose block size of record is not the standing
     /// document's, each with the document's size and its own, where the
     /// sweep has not said those two yet: what a pass of the leader's sweep
-    /// warns of, once a model. A model's size of record is the widest that
-    /// its workers stated, kept until the last of them leaves. A request's
+    /// warns of, once a model. A model's size of record is the widest
+    /// that its workers' stored blocks stated, kept until the last of its
+    /// workers leaves. Until a first block is stored, it is the widest
+    /// size that a worker registered with. A request's
     /// blocks are counted by the document's size, so they match no block
     /// that a worker stores by another.
     ///
