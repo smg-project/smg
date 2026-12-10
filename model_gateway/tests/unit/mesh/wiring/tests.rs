@@ -452,3 +452,75 @@ async fn repair_includes_paths_from_both_pd_sides() {
         assert!(apply("http://undiscovered"));
     }
 }
+
+#[tokio::test]
+async fn pd_count_tokens_does_not_advertise_a_cached_prefix() {
+    use openai_protocol::messages::CountMessageTokensRequest;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        middleware::TenantRequestMeta,
+        policies::Side,
+        routers::{
+            common::snapshot::test_support::worker_of, http::pd_router::PDRouter, RouterTrait,
+        },
+        tenant::TenantKey,
+        workflow::steps::local::test_support::serve_router,
+    };
+
+    let config = cache_aware_policy_config();
+    let workers = Arc::new(WorkerRegistry::new());
+    let ctx = app_context_for_tests(
+        RouterConfig {
+            policy: config.clone(),
+            ..Default::default()
+        },
+        workers.clone(),
+    );
+    ctx.policy_registry.set_side_policy(Side::Prefill, &config);
+    let url = serve_router(axum::Router::new().route(
+        "/v1/messages/count_tokens",
+        axum::routing::post(|| async { r#"{"input_tokens":2}"# }),
+    ))
+    .await;
+    let prefill = worker_of(&url, WorkerType::Prefill);
+    workers.register_or_replace(prefill.clone());
+    let count: CountMessageTokensRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "count this prefix"}]
+    }))
+    .unwrap();
+    let response = PDRouter::new(&ctx)
+        .await
+        .unwrap()
+        .route_messages_count_tokens(
+            None,
+            &TenantRequestMeta::new(TenantKey::new("tenant")),
+            count,
+            UNKNOWN_MODEL_ID,
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let handle = PolicyRegistryTreeHandle::new(ctx.policy_registry.clone(), workers);
+    let advertises_prompt = || {
+        handle
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::String)
+            .into_iter()
+            .flatten()
+            .any(|entry| matches!(entry, RepairEntry::String { path, .. } if path == "count this prefix"))
+    };
+    assert!(!advertises_prompt(), "counting tokens cannot warm a prefix");
+
+    assert_eq!(
+        ctx.policy_registry.get_prefill_policy().select_worker(
+            &[prefill],
+            &SelectWorkerInfo {
+                role: crate::policies::WorkerRole::Prefill,
+                request_text: Some("count this prefix"),
+                ..Default::default()
+            }
+        ),
+        Some(0)
+    );
+    assert!(advertises_prompt(), "prefill must publish the same prefix");
+}

@@ -59,7 +59,7 @@ use crate::{
         metrics::{metrics_labels, Metrics},
     },
     policies::{
-        as_consistent_hashing,
+        as_cache_aware, as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
         LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
@@ -1663,7 +1663,15 @@ fn classic_over(
             list,
             positions: None,
         };
-        return select_among(registry, policies, model_id, list, Some(whole), inputs);
+        return select_among(
+            registry,
+            policies,
+            model_id,
+            pool,
+            list,
+            Some(whole),
+            inputs,
+        );
     }
     // A retry pinned to its retained plan's wire: a list of its own, which
     // nobody names.
@@ -1672,6 +1680,7 @@ fn classic_over(
         registry,
         policies,
         model_id,
+        pool,
         pinned.as_slice(),
         None,
         inputs,
@@ -1704,6 +1713,7 @@ fn select_among(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     model_id: &str,
+    pool: RoutingPool,
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
@@ -1712,7 +1722,9 @@ fn select_among(
     // the selection and a placement pays for no call between the two.
     let mut asked_again = false;
     loop {
-        match select_pass(registry, policies, model_id, candidates, whole, inputs) {
+        match select_pass(
+            registry, policies, model_id, pool, candidates, whole, inputs,
+        ) {
             Ok(selected) => return Some(selected),
             Err(Miss::NobodyAvailable) if !asked_again => {}
             Err(Miss::NobodyAvailable | Miss::Declined) => return None,
@@ -1741,6 +1753,7 @@ fn select_pass(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     model_id: &str,
+    pool: RoutingPool,
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
@@ -1755,7 +1768,14 @@ fn select_pass(
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
     let mut info = SelectWorkerInfo {
-        request_text: inputs.text,
+        // Single placement on HttpPrefill counts tokens. It cannot warm the worker's KV cache.
+        request_text: if pool == RoutingPool::HttpPrefill
+            && as_cache_aware(policy.as_ref()).is_some()
+        {
+            None
+        } else {
+            inputs.text
+        },
         tokens: inputs.tokens,
         headers: inputs.headers,
         routing_key: policies.sticky_header_key(inputs.headers),

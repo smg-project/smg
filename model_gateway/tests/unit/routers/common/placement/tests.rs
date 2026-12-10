@@ -2010,6 +2010,7 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
                 &registry,
                 &policies,
                 MODEL,
+                RoutingPool::HttpRegular,
                 &alone,
                 None,
                 PlacementInputs::default()
@@ -2024,6 +2025,7 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
             &registry,
             &policies,
             MODEL,
+            RoutingPool::HttpRegular,
             &candidates,
             None,
             PlacementInputs::default(),
@@ -2608,12 +2610,29 @@ fn an_explicit_target_indexes_the_available_workers() {
             positions: None,
         });
         assert_eq!(
-            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
+            select_pass(
+                &registry,
+                &policies,
+                MODEL,
+                RoutingPool::HttpRegular,
+                drawn,
+                whole,
+                inputs
+            )
+            .err(),
             Some(Miss::Declined),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);
-        let selected = select_among(&registry, &policies, MODEL, drawn, whole, inputs);
+        let selected = select_among(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::HttpRegular,
+            drawn,
+            whole,
+            inputs,
+        );
         assert!(selected.is_none(), "{veto}: index 2 names nobody");
         assert_eq!(
             asked.load(Ordering::Relaxed),
