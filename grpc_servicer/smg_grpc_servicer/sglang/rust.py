@@ -103,7 +103,14 @@ from smg_grpc_servicer.sglang.scheduler_metrics import (
     serve_scheduler_metrics,
     sidecar_port,
 )
-from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
+from smg_grpc_servicer.sglang.warmup import (
+    PREFILL_STEP_ENV,
+    WARMUP_ENV,
+    media_warmup,
+    parse_prefill_step,
+    warmup_inputs,
+    warmup_wire,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +126,20 @@ PREFILL_TOKENS_PER_SEC_ENV = "SMG_SGLANG_SERVICER_PREFILL_TOKENS_PER_SEC"
 # Set to 0/false/no/off to keep SGLang's KV event publisher off when the
 # launcher was given no --kv-events-config (see `default_kv_events_config`).
 KV_EVENTS_ENV = "SMG_SGLANG_SERVICER_KV_EVENTS"
+
+
+def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> bool:
+    """The prefill-step warm-up knob's setting from ``environ[PREFILL_STEP_ENV]``
+    (:func:`~smg_grpc_servicer.sglang.warmup.parse_prefill_step`; the process
+    environment by default). A value the knob does not take is a
+    :class:`ServicerConfigError` naming the variable: the launcher reads it in
+    ``prepare`` before any engine work, so a typo refuses the start whatever
+    the warm-up level and the engine's role."""
+    source = os.environ if environ is None else environ
+    try:
+        return parse_prefill_step(source.get(PREFILL_STEP_ENV))
+    except ValueError as error:
+        raise ServicerConfigError(str(error)) from None
 
 
 def default_kv_events_json(endpoint: str) -> str:
@@ -603,7 +624,15 @@ class SglangLauncher(RustLauncher):
     without_tokenizer = "GetTokenizer will be unavailable"
     warmup_env = WARMUP_ENV
 
+    # The prefill-step warm-up knob's setting (:func:`read_prefill_step_setting`),
+    # read in ``prepare`` with the launcher's other knobs.
+    _prefill_step: bool = False
+
     def prepare(self, args: Any) -> None:
+        # Read before any engine work, whether or not the warm-up runs and
+        # whatever the role: a bad value is a named configuration error, not
+        # a start that ignores it.
+        self._prefill_step = read_prefill_step_setting()
         prepare_model_metadata(args)
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
@@ -729,7 +758,7 @@ class SglangLauncher(RustLauncher):
         seconds once)."""
         from smg_grpc_servicer.sglang.rust_encode import dispatches_from_the_frontend
 
-        inputs = warmup_inputs(args, facts)
+        inputs = warmup_inputs(args, facts, prefill_step=self._prefill_step)
         if inputs is None or not dispatches_from_the_frontend(args):
             return inputs
         self.media = media_warmup(

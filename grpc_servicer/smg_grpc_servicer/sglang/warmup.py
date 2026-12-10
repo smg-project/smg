@@ -18,14 +18,16 @@ does: its requests carry the engine's own stand-in bootstrap (what the
 engine's warm-up sets in disaggregation mode: the fake-transfer host and room
 0), a transfer to nobody on either side, so the side warms up without its peer
 and no first request of a prompt-length class pays a kernel compile under the
-Router's prefill-liveness bound. The prefill side plans two shapes per rank —
-the smallest shape and the admission step — plus the media step when the
-launcher asks for one (:attr:`WarmupInputs.prefill_only`): its decode steps run
-on its peer, and an engine release that gave no stand-in's slots back ran the
-side's pool dry under a full ladder; the small request pays the first forward,
-the transfer path and graph-captured prefill, the step-sized request pays eager
-large-chunk prefill above the graph-capture cap, and intermediate length
-classes stay with serving.
+Router's prefill-liveness bound. The prefill side plans one small request per
+rank by default, plus the media step when the launcher asks for one
+(:attr:`WarmupInputs.prefill_only`): its decode steps run on its peer, and an
+engine release that gave no stand-in's slots back ran the side's pool dry under
+a ladder of them; the small request pays the first forward and the transfer
+path while keeping held stand-in KV to one page. On releases known to free
+stand-in KV slots, ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on`` opts into a
+second prefill shape at the admission step (:attr:`WarmupInputs.prefill_only_step`),
+paying the admission step's own shape (the eager large-chunk path when the step
+is above the engine's prefill graph-capture cap) before SERVING.
 The language side of an encode-disaggregated deployment (``--language-only``)
 plans as a single engine: a text warm-up request carries no media, so it
 reaches the scheduler untouched and the encoders see nothing of it, and the
@@ -52,11 +54,25 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
-from smg_grpc_servicer.warmup import WarmupInputs, WarmupRequest, refused, unserved
+from smg_grpc_servicer.warmup import (
+    OFF_VALUES,
+    WarmupInputs,
+    WarmupRequest,
+    refused,
+    unserved,
+)
 
 logger = logging.getLogger(__name__)
 
 WARMUP_ENV = "SMG_SGLANG_SERVICER_WARMUP"
+#: Whether a prefill-only warm-up adds one admission-step shape after its small
+#: stand-in request (:func:`parse_prefill_step`): ``off`` by default (keeps one
+#: small request per rank so engine releases that retain stand-in KV stay
+#: bounded), or ``on`` on releases known to free stand-in KV.
+PREFILL_STEP_ENV = "SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP"
+#: The values of :data:`PREFILL_STEP_ENV` that read as ``on`` (``off`` takes
+#: the shared :data:`~smg_grpc_servicer.warmup.OFF_VALUES`).
+PREFILL_STEP_ON_VALUES = ("on", "1", "true", "yes")
 #: The image of the media request: the engine's own minimal warm-up image (a
 #: 32x32 black PNG, what its frontend sends its vision models at start),
 #: carried as a data URL so the encoders fetch nothing.
@@ -80,8 +96,25 @@ CONTEXT_RESERVE_TOKENS = 6
 _MAX_MESSAGE_BYTES = 1024 * 1024 * 256
 
 
+def parse_prefill_step(text: str | None) -> bool:
+    """The setting a value of :data:`PREFILL_STEP_ENV` stands for: unset, empty
+    or one of :data:`~smg_grpc_servicer.warmup.OFF_VALUES` is ``False`` (the
+    default); one of :data:`PREFILL_STEP_ON_VALUES` is ``True``. Anything else
+    is a ``ValueError`` naming the variable and the value."""
+    raw = (text or "").strip().lower()
+    if not raw or raw in OFF_VALUES:
+        return False
+    if raw in PREFILL_STEP_ON_VALUES:
+        return True
+    raise ValueError(f"{PREFILL_STEP_ENV}={text!r}: expected on or off (the default is off)")
+
+
 def warmup_inputs(
-    server_args: Any, facts: Mapping[str, Any], *, pins_ranks: bool = True
+    server_args: Any,
+    facts: Mapping[str, Any],
+    *,
+    pins_ranks: bool = True,
+    prefill_step: bool = False,
 ) -> WarmupInputs | None:
     """What the planner needs, off the server arguments and the advertised
     model facts (``is_generation``, ``max_context_length``, ``vocab_size``):
@@ -89,8 +122,9 @@ def warmup_inputs(
     sizes it itself), the step budget (the chunk size under chunked prefill,
     else the prefill budget, else the engine's default), the context, and on
     a prefill or decode side the engine's stand-in bootstrap host for the
-    requests to carry (the prefill side, which runs prefill alone, plans the
-    smallest shape and the admission step). ``None`` for a model that
+    requests to carry (the prefill side, which runs prefill alone, plans one
+    small request by default and adds the admission step when ``prefill_step``
+    is true). ``None`` for a model that
     generates nothing and for the
     encoder-only role, which the engine runs on its own server; the language
     side of an encode-disaggregated deployment plans as a single engine (its
@@ -127,6 +161,7 @@ def warmup_inputs(
         )
         ranks = 1
     step = args.chunked_prefill_size or args.max_prefill_tokens or DEFAULT_STEP_TOKENS
+    prefill_only = args.disaggregation_mode == "prefill"
     return WarmupInputs(
         max_num_seqs=args.max_running_requests or 0,
         max_num_batched_tokens=step,
@@ -137,7 +172,8 @@ def warmup_inputs(
         data_parallel_size=ranks,
         lone_leg_bootstrap=lone_leg_bootstrap,
         # The prefill side never decodes: its decode steps are its peer's.
-        prefill_only=args.disaggregation_mode == "prefill",
+        prefill_only=prefill_only,
+        prefill_only_step=prefill_only and prefill_step,
     )
 
 
