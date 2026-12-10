@@ -14,6 +14,7 @@ use axum::{
 };
 use openai_protocol::{
     chat::ChatCompletionRequest,
+    messages::CreateMessageRequest,
     model_card::ModelCard,
     realtime_session::RealtimeSessionCreateRequest,
     worker::{ProviderType, WorkerStatus},
@@ -59,6 +60,20 @@ impl RouterTrait for TagRouter {
         _body: Arc<ChatCompletionRequest>,
         _model_id: &str,
     ) -> Response {
+        (StatusCode::OK, self.0).into_response()
+    }
+
+    async fn route_messages(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: Arc<CreateMessageRequest>,
+        _model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, self.0).into_response()
+    }
+
+    async fn health_generate(&self, _req: Request<Body>) -> Response {
         (StatusCode::OK, self.0).into_response()
     }
 }
@@ -302,6 +317,78 @@ async fn a_pool_family_with_no_ready_worker_in_the_pool_takes_no_request() {
         let families: BTreeSet<String> = families.iter().map(|family| family.to_string()).collect();
         assert_eq!(seen, families, "HTTP {http:?}, gRPC {grpc:?}");
     }
+}
+
+/// A pool with a ready HTTP worker and a gRPC worker that is not ready.
+fn pool_with_unready_grpc() -> Arc<Gateway> {
+    let registry = Arc::new(WorkerRegistry::new());
+    let http = pool_worker(
+        "http://10.0.0.1:8000",
+        ConnectionMode::Http,
+        Some("ml/mixed"),
+    );
+    registry.register(http).unwrap();
+    let grpc = pool_worker(
+        "grpc://10.0.0.2:9000",
+        ConnectionMode::Grpc,
+        Some("ml/mixed"),
+    );
+    grpc.set_status(WorkerStatus::NotReady);
+    registry.register(grpc).unwrap();
+    igw_gateway(registry)
+}
+
+/// An empty message (a `max_tokens` of 0) goes to the gRPC router, also
+/// when its pool worker is not ready: the router answers it without a
+/// worker, and the HTTP router refuses it. Other Messages requests take
+/// the pool's draw.
+#[tokio::test]
+async fn a_pool_empty_message_goes_to_grpc_when_its_worker_is_not_ready() {
+    let gw = pool_with_unready_grpc();
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "mixed").unwrap(),
+        None,
+    ));
+    for (max_tokens, family) in [(0, "grpc"), (16, "http")] {
+        let body: CreateMessageRequest = serde_json::from_value(json!({
+            "model": MODEL,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let body = Arc::new(body);
+        for _ in 0..64 {
+            let meta = meta_with_scope(Arc::clone(&scope));
+            let resp = gw
+                .route_messages(None, &meta, Arc::clone(&body), MODEL)
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(body_text(resp).await, family, "max_tokens {max_tokens}");
+        }
+    }
+}
+
+/// A request that names no model keeps the weights: the draw does not know
+/// if it uses a worker.
+#[tokio::test]
+async fn a_pool_request_that_names_no_model_keeps_the_weights() {
+    let gw = pool_with_unready_grpc();
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "mixed").unwrap(),
+        None,
+    ));
+    let mut seen = BTreeSet::new();
+    for _ in 0..64 {
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut().insert(Arc::clone(&scope));
+        let resp = gw.health_generate(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        seen.insert(body_text(resp).await);
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from(["grpc".to_string(), "http".to_string()])
+    );
 }
 
 #[tokio::test]

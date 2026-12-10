@@ -784,8 +784,10 @@ impl Gateway {
     /// carries a backend TLS policy, gRPC workers are excluded and a gRPC-only
     /// pool fails closed with `502 backend_tls_unsupported`.
     ///
-    /// A family with no ready worker in the pool takes no request
-    /// ([`Self::without_unready_families`]).
+    /// For a request that names a model, a family with no ready worker in
+    /// the pool takes no request ([`Self::without_unready_families`]). A
+    /// request that names no model keeps the weights, as in
+    /// [`Self::select_router_for_model`].
     fn select_router_in_pool(
         &self,
         scope: &InferencePoolScope,
@@ -827,8 +829,12 @@ impl Gateway {
             RoutingPool::GrpcPipelineRegular => effective_grpc,
             _ => 0,
         });
-        let ready = |pool| in_pool(pool).any(|worker| worker.is_healthy());
-        let weights = Self::without_unready_families(weights, ready);
+        let weights = if model_id.is_some() {
+            let ready = |pool| in_pool(pool).any(|worker| worker.is_healthy());
+            Self::without_unready_families(weights, ready)
+        } else {
+            weights
+        };
         self.pick_router_by_weights(&weights).ok_or_else(|| {
             let message = match model_id {
                 Some(model) => {
@@ -905,6 +911,30 @@ impl Gateway {
             Some(router) => run(router).await,
             None => miss(),
         }
+    }
+
+    /// The router of a Messages request under `scope`. In IGW mode an empty
+    /// message (a `max_tokens` of 0) goes to the regular gRPC router if the
+    /// pool has a gRPC worker. That router answers it from its tokenizer, and
+    /// the HTTP router refuses it. No worker takes part, so the worker does
+    /// not have to be ready. Other requests, and a pool under a backend TLS
+    /// policy, take the pool's draw ([`Self::select_router_in_pool`]).
+    fn select_messages_router_in_pool(
+        &self,
+        scope: &InferencePoolScope,
+        max_tokens: u32,
+        model_id: &str,
+    ) -> Result<Arc<dyn RouterTrait>, Response> {
+        if self.enable_igw && max_tokens == 0 && !scope.has_tls() {
+            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            let grpc = snapshot.pool(RoutingPool::GrpcPipelineRegular);
+            if grpc.iter().any(|worker| scope.accepts(worker.as_ref())) {
+                if let Some(router) = self.routers.load().get(&router_ids::GRPC_REGULAR) {
+                    return Ok(Arc::clone(router));
+                }
+            }
+        }
+        self.select_router_in_pool(scope, Some(model_id))
     }
 
     /// The router of a Messages request: in IGW mode an empty message (a
@@ -985,7 +1015,7 @@ impl Gateway {
         let lineage = self.thread_lineage_headers(headers, turn.as_ref());
         let headers = lineage.as_ref().or(headers);
         let response = if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            match self.select_router_in_pool(scope, Some(model_id)) {
+            match self.select_messages_router_in_pool(scope, body.max_tokens, model_id) {
                 Ok(router) => {
                     router
                         .route_messages(headers, tenant_meta, Arc::new(body), model_id)
@@ -1218,7 +1248,7 @@ impl RouterTrait for Gateway {
                 .await;
         }
         if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return match self.select_router_in_pool(scope, Some(model_id)) {
+            return match self.select_messages_router_in_pool(scope, body.max_tokens, model_id) {
                 Ok(router) => {
                     router
                         .route_messages(headers, tenant_meta, body, model_id)
