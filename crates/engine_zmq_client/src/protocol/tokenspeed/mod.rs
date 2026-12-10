@@ -220,7 +220,9 @@ impl EngineProtocol for TokenSpeedProtocol {
         // the engine could not take): report no load rather than fabricating
         // an empty-scheduler signal that least-loaded selection would trust.
         let load = (batch.kv_total_pages > 0).then(|| EngineLoad {
-            num_running: batch.num_running,
+            // TokenSpeed counts all registered, unfinished requests here,
+            // including its waiting queue. EngineLoad keeps the two disjoint.
+            num_running: batch.num_running.saturating_sub(batch.num_waiting),
             num_waiting: batch.num_waiting,
             kv_cache_usage: batch.kv_active_pages as f64 / batch.kv_total_pages as f64,
             num_resident_tokens: batch.num_resident_tokens,
@@ -447,7 +449,7 @@ mod tests {
             output_token_logprobs_val: vec![vec![], vec![]],
             output_token_logprobs_idx: vec![vec![], vec![]],
             engine_index: 1,
-            num_running: 2,
+            num_running: 7,
             num_waiting: 5,
             kv_active_pages: 100,
             kv_total_pages: 400,
@@ -527,6 +529,60 @@ mod tests {
         let frames = vec![Bytes::from(encode_msgpack(&batch).unwrap())];
         let decoded = TokenSpeedProtocol::decode_batch(&frames, &Default::default()).unwrap();
         assert!(decoded.load.is_none());
+    }
+
+    #[test]
+    fn tokenspeed_waiting_requests_are_not_counted_twice() {
+        use output::{
+            BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES,
+            FINISHED_STATUS_CODES, NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+        };
+        let mut columns = BASE_COLUMN_NAMES.to_vec();
+        columns.extend([
+            FINISHED_STATUS_CODES,
+            FINISHED_MESSAGES,
+            NUM_RESIDENT_TOKENS,
+            NUM_WAITING_UNCACHED_TOKENS,
+        ]);
+        let layout = SlimOutputLayout::declared(&BTreeMap::from([(
+            BATCH_TOKEN_ID_OUT_SLIM_TAG.to_string(),
+            columns.into_iter().map(str::to_string).collect(),
+        )]));
+        for (registered, waiting, running) in [(7, 5, 2), (7, 0, 7), (7, 7, 0), (2, 5, 0)] {
+            let batch = BatchTokenIDOutSlim {
+                num_running: registered,
+                num_waiting: waiting,
+                num_resident_tokens: Some(1234),
+                num_waiting_uncached_tokens: Some(567),
+                ..slim_batch()
+            };
+            let frames = [Bytes::from(encode_msgpack(&batch).unwrap())];
+            let load = TokenSpeedProtocol::decode_batch(&frames, &layout)
+                .unwrap()
+                .load
+                .unwrap();
+            assert_eq!((load.num_running, load.num_waiting), (running, waiting));
+            assert_eq!(load.kv_cache_usage, 0.25);
+            assert_eq!(load.num_resident_tokens, Some(1234));
+            assert_eq!(load.num_waiting_uncached_tokens, Some(567));
+        }
+    }
+
+    #[test]
+    fn tokenspeed_legacy_batches_still_report_no_load() {
+        for fields in [9, 10] {
+            let Value::Array(mut values) =
+                decode_value(&encode_msgpack(&slim_batch()).unwrap()).unwrap()
+            else {
+                panic!("a positional batch");
+            };
+            values.truncate(fields);
+            let frames = [Bytes::from(encode_msgpack(&values).unwrap())];
+            let decoded = TokenSpeedProtocol::decode_batch(&frames, &Default::default()).unwrap();
+            assert!(decoded.load.is_none());
+            assert_eq!(decoded.outputs.len(), 2);
+            assert_eq!(decoded.engine_index, u32::from(fields == 10));
+        }
     }
 
     #[test]
