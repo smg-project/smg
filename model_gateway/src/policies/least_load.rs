@@ -225,11 +225,15 @@ impl SincePollDispatch {
 /// - prefill workers: the sum of valid computed input rates across all DP
 ///   ranks, or the candidate fleet's nominal input rate when unavailable;
 ///   without any measured candidate, use configured `default_throughput`;
-/// - zero/absent generation throughput (the backend reports no rate, or
-///   reports one for a rank with nothing running, which is a stale gauge
-///   rather than a rate; see `live_throughput`): the fleet's nominal rate,
-///   the mean live rate among the candidates, or `default_throughput` when
-///   none has one;
+/// - decode workers: configured `default_throughput` (a decode worker's live
+///   `gen_throughput` grows with `num_running_reqs`, so dividing work by it
+///   cancels the running count and prices new dispatches lower on busier
+///   workers);
+/// - zero/absent generation throughput on regular workers (the backend reports
+///   no rate, or reports one for a rank with nothing running, which is a stale
+///   gauge rather than a rate; see `live_throughput`): the fleet's nominal
+///   rate, the mean live rate among the candidates, or `default_throughput`
+///   when none has one;
 /// - a worker with no fresh snapshot while peers report: its live in-flight is
 ///   converted to a drain-time estimate (`load · p̄ / fleet_nominal_throughput`)
 ///   so it is comparable to reporting workers, not scored on a raw count;
@@ -247,10 +251,11 @@ impl SincePollDispatch {
 /// - `kv_pressure_weight` (λ_t, default `0.15` s) — weight of the KV-pressure
 ///   barrier. Raise it to steer harder away from near-full KV; lower it to
 ///   weight raw drain time more.
-/// - `default_throughput` (default `2000` tok/s) — drain rate used when no
-///   candidate reports a live `gen_throughput` or measured prefill capacity.
-///   Set it to per-replica input tokens/s for prefill, output tokens/s otherwise;
-///   it co-tunes with `kv_pressure_weight`.
+/// - `default_throughput` (default `2000` tok/s) — drain rate for decode
+///   workers, and fallback when no candidate reports a live `gen_throughput`
+///   or measured prefill capacity. Set it to per-replica input tokens/s for
+///   prefill, output tokens/s otherwise; it co-tunes with
+///   `kv_pressure_weight`.
 /// - `mean_prefill_tokens` (p̄, default `1024`) — per-request token estimate for
 ///   the in-flight term when the request's token count is unknown at routing
 ///   (the HTTP path; ignored when tokens are known, i.e. gRPC).
@@ -365,8 +370,9 @@ struct ReportFacts {
     /// reports them (see `WorkerLoadResponse::total_resident_tokens`).
     resident_tokens: Option<f64>,
     /// The worker's live drain rate when it has one (see
-    /// `LeastLoadPolicy::live_drain_rate`): the live output rate of a decode
-    /// or regular worker, the measured input capacity of a prefill worker.
+    /// `LeastLoadPolicy::live_drain_rate`): the live output rate of a regular
+    /// worker, the measured input capacity of a prefill worker, and `None` for
+    /// a decode worker.
     live_rate: Option<f64>,
 }
 
@@ -662,36 +668,50 @@ impl LeastLoadPolicy {
         }
     }
 
-    /// Generation throughput is a usable drain rate only for decode and regular
-    /// workers, and only from ranks with requests running (see
-    /// [`live_throughput`]). Prefill consumes input tokens, which the output
-    /// rate cannot price; use complete, valid computed input capacity instead.
-    /// A rate that is not a finite number is no live rate for either: an
-    /// infinite one would price the worker's whole queue at zero.
+    /// Live drain rate for one worker report.
+    ///
+    /// - Prefill workers consume input tokens and use complete, valid computed
+    ///   input capacity across all DP ranks.
+    /// - Decode workers run requests concurrently in a batch, so their live
+    ///   `gen_throughput` scales roughly linearly with `num_running_reqs`:
+    ///   dividing queued, running, and since-poll work by `gen_throughput`
+    ///   cancels the running count and prices new prompts lower on busier
+    ///   workers, pulling traffic onto the busiest worker until KV saturation.
+    ///   Returning `None` drains every decode worker at `default_throughput`.
+    /// - Regular and encode workers use live generation throughput from ranks
+    ///   with requests running (see `live_throughput`).
+    ///
+    /// A rate that is not a finite number is no live rate: an infinite one
+    /// would price the worker's whole queue at zero.
     fn live_drain_rate(worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) -> Option<f64> {
-        if worker.worker_type() == &WorkerType::Prefill {
-            // Partial DP reports cannot represent aggregate engine capacity.
-            if !load.lists_every_rank() {
-                return None;
+        match worker.worker_type() {
+            WorkerType::Prefill => {
+                // Partial DP reports cannot represent aggregate engine capacity.
+                if !load.lists_every_rank() {
+                    return None;
+                }
+                let rate = load.loads.iter().try_fold(0.0, |sum, rank| {
+                    rank.prefill_throughput
+                        .filter(|rate| rate.is_finite() && *rate > 0.0)
+                        .map(|rate| sum + rate)
+                })?;
+                (rate.is_finite() && rate > 0.0).then_some(rate)
             }
-            let rate = load.loads.iter().try_fold(0.0, |sum, rank| {
-                rank.prefill_throughput
-                    .filter(|rate| rate.is_finite() && *rate > 0.0)
-                    .map(|rate| sum + rate)
-            })?;
-            return (rate.is_finite() && rate > 0.0).then_some(rate);
+            WorkerType::Decode => None,
+            WorkerType::Regular | WorkerType::Encode => {
+                let live = live_throughput(load);
+                (live.is_finite() && live > 0.0).then_some(live)
+            }
         }
-        let live = live_throughput(load);
-        (live.is_finite() && live > 0.0).then_some(live)
     }
 
     /// The rate a worker's queued work drains at: its live rate when it has
-    /// one (`live_rate`, the worker's [`Self::live_drain_rate`]: measured
-    /// input capacity for prefill, the live output rate for the other roles),
-    /// else `nominal_throughput`. No live rate (none reported, or only idle
-    /// ranks) means the fleet's nominal rate, so an idle worker beside busy
-    /// peers reads as fast as they are, not slower; with no live rate
-    /// anywhere that is the configured default.
+    /// one (`live_rate`, the worker's `Self::live_drain_rate`: measured input
+    /// capacity for prefill, the live output rate for regular workers, `None`
+    /// for decode), else `nominal_throughput`. No live rate (decode, none
+    /// reported, or only idle ranks) means the fleet's nominal rate, so an
+    /// idle worker beside busy peers reads as fast as they are, not slower;
+    /// with no live rate anywhere that is the configured default.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
     }
@@ -1439,42 +1459,136 @@ mod tests {
         }
     }
 
-    /// Decode and regular workers retain live generation rates and zero-rate fallback.
+    /// Decode scores and missing-peer estimates ignore batch-dependent
+    /// generation throughput and drain at the configured default rate.
     #[test]
-    fn generation_rate_still_prices_decode_and_regular() {
+    fn decode_ignores_generation_rate() {
+        let policy = LeastLoadPolicy::with_params(0.15, 1024, 4_000.0);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers: Vec<Arc<dyn Worker>> = ["http://decode:1", "http://missing:2"]
+            .into_iter()
+            .map(|url| worker_of(url, WorkerType::Decode))
+            .collect();
+        workers[1].increment_load();
+        for generated in [0.0, 0.5, 10_000.0] {
+            let mut load = one_rank_load(10_000, 0.0, generated);
+            load.loads[0].prefill_throughput = Some(99_000.0);
+            assert_eq!(
+                LeastLoadPolicy::live_drain_rate(&workers[0], &load),
+                None,
+                "decode workers must not use gen_throughput or prefill_throughput as live drain rate"
+            );
+            feed.publish(&HashMap::from([(workers[0].url().to_string(), load)]));
+            let candidates = policy.resolve_for_test(&workers, &[0, 1]);
+            let inputs = policy.score_inputs(&workers, &candidates);
+            assert_eq!(inputs.nominal_throughput, 4_000.0);
+            // 10,000 queued plus the fixture's one running request at p̄.
+            let expected = (10_000.0 + 1024.0) / 4_000.0;
+            assert_eq!(policy.score(&workers[0], &candidates[0], &inputs), expected);
+            assert_eq!(
+                policy.score(&workers[1], &candidates[1], &inputs),
+                expected + 1024.0 / 4_000.0
+            );
+        }
+    }
+
+    /// A busy decode worker reporting higher aggregate `gen_throughput` must
+    /// not pull long-prompt or short-prompt bursts away from a lighter peer.
+    #[test]
+    fn busy_decode_worker_does_not_attract_traffic_through_higher_gen_throughput() {
+        let decode_load = |running: i32, waiting: i32, usage: f64, gen_tp: f64| {
+            let mut load = one_rank_load(0, usage, gen_tp);
+            load.loads[0].num_running_reqs = running;
+            load.loads[0].num_waiting_reqs = waiting;
+            load
+        };
+        let workers: Vec<Arc<dyn Worker>> = ["http://decode-busy:1", "http://decode-light:2"]
+            .into_iter()
+            .map(|url| worker_of(url, WorkerType::Decode))
+            .collect();
+        let snapshot = HashMap::from([
+            (
+                workers[0].url().to_string(),
+                decode_load(54, 7, 0.60, 1_620.0),
+            ),
+            (
+                workers[1].url().to_string(),
+                decode_load(14, 0, 0.11, 420.0),
+            ),
+        ]);
+
+        // Long-context (128k) burst between polls: dividing by gen_throughput
+        // would price 128k at +305s on the light worker vs +79s on the busy
+        // worker, sending 4 of 5 dispatches to the busy worker.
         let policy = LeastLoadPolicy::new();
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-        for role in [WorkerType::Decode, WorkerType::Regular] {
-            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
-                BasicWorkerBuilder::new("http://worker:1")
-                    .worker_type(role)
-                    .build(),
-            )];
-            for generated in [0.0, 0.5, 10_000.0] {
-                let mut load = one_rank_load(10_000, 0.0, generated);
-                load.loads[0].prefill_throughput = Some(99_000.0);
-                let expected = if generated > 0.0 {
-                    generated
-                } else {
+        feed.publish(&snapshot);
+        let long_prompt = vec![1u32; 128_000];
+        let long_info = SelectWorkerInfo {
+            tokens: Some(&long_prompt),
+            ..Default::default()
+        };
+        let long_picks: Vec<usize> = (0..5)
+            .map(|_| {
+                policy
+                    .select_worker(&workers, &long_info)
+                    .expect("a healthy decode worker")
+            })
+            .collect();
+        assert_eq!(
+            long_picks,
+            vec![1, 0, 1, 0, 1],
+            "long-prompt burst must start on the light decode worker and water-fill evenly"
+        );
+
+        // Short-prompt burst between polls: the lighter worker must absorb
+        // dispatches until its load catches up to the busier peer.
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        feed.publish(&snapshot);
+        for step in 0..20 {
+            assert_eq!(
+                policy.select_worker(&workers, &SelectWorkerInfo::default()),
+                Some(1),
+                "step {step} should route to the lighter decode worker"
+            );
+        }
+    }
+
+    /// Regular workers retain live generation rates and zero-rate fallback.
+    #[test]
+    fn generation_rate_still_prices_regular() {
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            BasicWorkerBuilder::new("http://worker:1")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        )];
+        for generated in [0.0, 0.5, 10_000.0] {
+            let mut load = one_rank_load(10_000, 0.0, generated);
+            load.loads[0].prefill_throughput = Some(99_000.0);
+            let expected = if generated > 0.0 {
+                generated
+            } else {
+                DEFAULT_THROUGHPUT
+            };
+            assert_eq!(
+                LeastLoadPolicy::drain_rate(
+                    LeastLoadPolicy::live_drain_rate(&workers[0], &load),
                     DEFAULT_THROUGHPUT
-                };
-                assert_eq!(
-                    LeastLoadPolicy::drain_rate(
-                        LeastLoadPolicy::live_drain_rate(&workers[0], &load),
-                        DEFAULT_THROUGHPUT
-                    ),
-                    expected
-                );
-                feed.publish(&HashMap::from([(workers[0].url().to_string(), load)]));
-                let candidates = policy.resolve_for_test(&workers, &[0]);
-                let inputs = policy.score_inputs(&workers, &candidates);
-                assert_eq!(inputs.nominal_throughput, expected);
-                // 10,000 queued plus the fixture's one running request at p̄.
-                assert_eq!(
-                    policy.score(&workers[0], &candidates[0], &inputs),
-                    (10_000.0 + 1024.0) / expected
-                );
-            }
+                ),
+                expected
+            );
+            feed.publish(&HashMap::from([(workers[0].url().to_string(), load)]));
+            let candidates = policy.resolve_for_test(&workers, &[0]);
+            let inputs = policy.score_inputs(&workers, &candidates);
+            assert_eq!(inputs.nominal_throughput, expected);
+            // 10,000 queued plus the fixture's one running request at p̄.
+            assert_eq!(
+                policy.score(&workers[0], &candidates[0], &inputs),
+                (10_000.0 + 1024.0) / expected
+            );
         }
     }
 
