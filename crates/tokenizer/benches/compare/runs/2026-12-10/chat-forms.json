@@ -1,0 +1,112 @@
+{
+ "counts": {
+  "string": 13,
+  "parts": 8,
+  "both": 44,
+  "neither": 0,
+  "no reference": 12
+ },
+ "families": {
+  "bert-base-uncased": {},
+  "deepseek-v3.2": {
+   "one-turn": "no reference",
+   "10-turns": "no reference",
+   "100-turns-multilingual": "no reference",
+   "long-document": "no reference",
+   "tools-8-agent-12-steps": "no reference",
+   "tools-8-one-turn": "no reference"
+  },
+  "deepseek-v4.1-flash": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "gemma-3-1b-it": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-one-turn": "both"
+  },
+  "gemma-4-e2b-it": {
+   "one-turn": "parts",
+   "10-turns": "parts",
+   "100-turns-multilingual": "parts",
+   "long-document": "parts",
+   "tools-8-agent-12-steps": "parts",
+   "tools-8-one-turn": "parts"
+  },
+  "glm-5.3-flash": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "gpt-oss-20b": {
+   "one-turn": "string",
+   "10-turns": "string",
+   "100-turns-multilingual": "string",
+   "long-document": "string",
+   "tools-8-agent-12-steps": "string",
+   "tools-8-one-turn": "string"
+  },
+  "kimi-k3": {
+   "error": "ValueError"
+  },
+  "llama-2-bytefallback": {},
+  "llama-3.2-1b": {
+   "one-turn": "string",
+   "10-turns": "string",
+   "100-turns-multilingual": "string",
+   "long-document": "string",
+   "tools-8-agent-12-steps": "string",
+   "tools-8-one-turn": "string"
+  },
+  "llama-4-scout": {
+   "one-turn": "both",
+   "10-turns": "parts",
+   "100-turns-multilingual": "parts",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "mimo-v2.6-flash-rl": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "minimax-m3": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "mistral-tekken": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "string",
+   "tools-8-one-turn": "both"
+  },
+  "qwen3.6-27b": {
+   "one-turn": "both",
+   "10-turns": "both",
+   "100-turns-multilingual": "both",
+   "long-document": "both",
+   "tools-8-agent-12-steps": "both",
+   "tools-8-one-turn": "both"
+  },
+  "t5-small": {}
+ }
+}
