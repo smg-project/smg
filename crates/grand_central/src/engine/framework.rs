@@ -1871,7 +1871,7 @@ struct Buffers {
     /// side may take, for the decision whose constraints say so
     /// ([`Constraints::counted`]): the word the door of a pair or of an
     /// encode request states to the scratch ([`Scratch::count_among`],
-    /// [`Scratch::count_meeting`]). No other decision reads them.
+    /// `Scratch::count_meeting`). No other decision reads them.
     counted: Vec<u32>,
     /// The draw behind which a decision made with these buffers answered a
     /// host that it asks to be asked again ([`run_drawn_written`]): that
@@ -2747,7 +2747,7 @@ impl Scratch {
     /// it, for a request that names its decode by a number, and so pay
     /// one copy of the list there. An encode request whose demand cuts
     /// its decodes writes the list in place instead
-    /// ([`Self::count_meeting`]).
+    /// (`Self::count_meeting`).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
         self.decode.count_among(places);
@@ -2758,7 +2758,8 @@ impl Scratch {
     /// decodes' own `records`: the list is made where it stands, and its
     /// writer pays no copy. An encode request's door states it so, of the
     /// places its host lent, under a demand that cuts its decodes. The
-    /// places stand ascending, each once, as `places` states them.
+    /// places stand ascending, each once, as `places` states them, with
+    /// every place of the side among them.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn count_meeting(
@@ -2771,7 +2772,7 @@ impl Scratch {
     }
 
     /// Holds the places a decode's number counts ([`Self::count_among`],
-    /// [`Self::count_meeting`]) to the `decodes` that take images, where
+    /// `Self::count_meeting`) to the `decodes` that take images, where
     /// the list stands. The encode pass holds it so to the decodes it
     /// admits, as it holds the side's own places: the number counts no
     /// decode that the pass turns away. What stays keeps its order.
