@@ -1601,34 +1601,38 @@ def test_a_lone_legs_plan_marks_every_request_and_says_so():
 
 @pytest.mark.parametrize("level", ["fast", "full"])
 @pytest.mark.parametrize("ranks", [1, 2])
-def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
+def test_an_engine_that_runs_prefill_alone_plans_small_and_full_step_shapes(level, ranks):
     # The prefill side of a disaggregated pair never decodes, and an engine
     # release that keeps every stand-in transfer's KV ran a side's pool dry
-    # under a ladder of them: its plan is one request of the smallest shape
-    # per rank, so at most a rank's worth of stand-in transfers is ever held.
+    # under a full ladder: its plan keeps to two shapes per rank — the smallest
+    # shape (first forward, transfer path and graph-captured prefill) and the
+    # admission step (eager large-chunk prefill above the graph-capture cap).
     lone = dataclasses.replace(SMALL, lone_leg_bootstrap="2.2.2.2", data_parallel_size=ranks)
     prefill_only = plan_warmup(dataclasses.replace(lone, prefill_only=True), level)
     both = plan_warmup(lone, level)
     assert [s.kind for s in both.steps][:ranks] == ["decode"] * ranks and len(
         both.steps
     ) > ranks + 1
-    assert [s.kind for s in prefill_only.steps] == ["prefill"]
-    assert [s.name for s in prefill_only.steps] == ["one request on the prefill side"]
-    assert len(prefill_only.steps[0].requests) == ranks
-    assert {r.prompt_tokens for r in prefill_only.steps[0].requests} == {
-        warmup.STAIRCASE_PROMPT_TOKENS
-    }
-    assert {r.max_tokens for r in prefill_only.steps[0].requests} == {1}
-    assert {r.lone_leg_bootstrap for r in prefill_only.steps[0].requests} == {"2.2.2.2"}
-    assert [r.data_parallel_rank for r in prefill_only.steps[0].requests] == (
-        list(range(ranks)) if ranks > 1 else [None]
-    )
-    assert "0 decode staircases, 1 prefill shapes" in prefill_only.describe()
-    assert "one request: this engine runs prefill alone" in prefill_only.describe()
+    assert [s.kind for s in prefill_only.steps] == ["prefill", "prefill"]
+    assert [s.name for s in prefill_only.steps] == ["prefill 8 tokens", "prefill 64 tokens"]
+    for step, expected_tokens in zip(
+        prefill_only.steps,
+        (warmup.STAIRCASE_PROMPT_TOKENS, SMALL.max_num_batched_tokens),
+        strict=True,
+    ):
+        assert len(step.requests) == ranks
+        assert {r.prompt_tokens for r in step.requests} == {expected_tokens}
+        assert {r.max_tokens for r in step.requests} == {1}
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
+        assert [r.data_parallel_rank for r in step.requests] == (
+            list(range(ranks)) if ranks > 1 else [None]
+        )
+    assert "0 decode staircases, 2 prefill shapes" in prefill_only.describe()
+    assert "this engine runs prefill alone" in prefill_only.describe()
     assert "runs prefill alone" not in both.describe()
     # A single engine and the decode side keep the whole plan: the flag alone
     # shrinks it, never the stand-in bootstrap.
-    assert len(plan_warmup(dataclasses.replace(SMALL, prefill_only=True), level).steps) == 1
+    assert len(plan_warmup(dataclasses.replace(SMALL, prefill_only=True), level).steps) == 2
     assert plan_warmup(SMALL, level).steps[0].kind == "decode"
 
 
@@ -1643,14 +1647,19 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
         SMALL, lone_leg_bootstrap="2.2.2.2", data_parallel_size=ranks, prefill_only=True
     )
     plan = plan_warmup(dataclasses.replace(lone, media_leg=True), level)
-    assert [s.kind for s in plan.steps] == ["prefill", "media"]
+    assert [s.kind for s in plan.steps] == ["prefill", "prefill", "media"]
     assert [s.name for s in plan.steps] == [
-        "one request on the prefill side",
+        "prefill 8 tokens",
+        "prefill 64 tokens",
         "one media item through the engine's media path",
     ]
-    text, media = plan.steps
-    assert [len(text.requests), len(media.requests)] == [ranks, ranks]
-    assert not any(r.media for r in text.requests) and all(r.media for r in media.requests)
+    small, large, media = plan.steps
+    assert [len(small.requests), len(large.requests), len(media.requests)] == [ranks, ranks, ranks]
+    assert not any(r.media for r in small.requests + large.requests) and all(
+        r.media for r in media.requests
+    )
+    assert {r.prompt_tokens for r in small.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
+    assert {r.prompt_tokens for r in large.requests} == {SMALL.max_num_batched_tokens}
     assert {r.prompt_tokens for r in media.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
     assert {r.max_tokens for r in media.requests} == {1}
     assert {r.lone_leg_bootstrap for r in media.requests} == {"2.2.2.2"}
@@ -1658,11 +1667,68 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
         list(range(ranks)) if ranks > 1 else [None]
     )
     assert "one media item" in plan.describe()
-    assert "one request: this engine runs prefill alone" in plan.describe()
+    assert "this engine runs prefill alone" in plan.describe()
     # The media step is the same step a whole plan ends its shapes with.
     whole = plan_warmup(dataclasses.replace(SMALL, media_leg=True), level)
     assert [s.name for s in whole.steps if s.kind == "media"] == [media.name]
     assert not any(s.kind == "media" for s in plan_warmup(lone, level).steps)
+
+
+def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_small_steps(
+    monkeypatch,
+):
+    # A step larger than the usable context stops at context - 1 - reserve.
+    clamped = plan_warmup(
+        WarmupInputs(
+            max_num_seqs=8,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            vocab_size=32000,
+            context_reserve_tokens=6,
+            prefill_only=True,
+        )
+    )
+    assert [s.requests[0].prompt_tokens for s in clamped.steps] == [8, 8185]
+    # A step at or below the smallest shape emits one step, never exceeding limit.
+    for step_tokens, max_model_len, reserve, expected in [
+        (8, 256, 0, [8]),
+        (4, 256, 0, [4]),
+        (64, 12, 6, [5]),
+    ]:
+        plan = plan_warmup(
+            WarmupInputs(
+                max_num_seqs=4,
+                max_num_batched_tokens=step_tokens,
+                max_model_len=max_model_len,
+                vocab_size=32000,
+                context_reserve_tokens=reserve,
+                prefill_only=True,
+            )
+        )
+        assert [s.requests[0].prompt_tokens for s in plan.steps] == expected
+        assert all(
+            r.prompt_tokens + r.max_tokens <= max_model_len - reserve
+            for s in plan.steps
+            for r in s.requests
+        )
+    # SGLang prefill side with chunked prefill plans both the 8-token shape and
+    # the full chunk shape on every rank with the stand-in bootstrap.
+    from smg_grpc_servicer.sglang import compat
+
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    args = SimpleNamespace(
+        disaggregation_mode="prefill",
+        chunked_prefill_size=4096,
+        context_length=32768,
+        dp_size=2,
+    )
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+    sglang_plan = plan_warmup(sglang_warmup.warmup_inputs(args, facts), "fast")
+    assert [s.name for s in sglang_plan.steps] == ["prefill 8 tokens", "prefill 4096 tokens"]
+    for step, expected_tokens in zip(sglang_plan.steps, (8, 4096), strict=True):
+        assert [r.data_parallel_rank for r in step.requests] == [0, 1]
+        assert {r.prompt_tokens for r in step.requests} == {expected_tokens}
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
 
 
 def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypatch, caplog):
