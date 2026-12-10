@@ -203,6 +203,8 @@ def main():
         m["name"] for m in MODELS if m["vocabulary"] == "byte-level BPE" and m["name"] in families
     ]
     other = [f for f in families if f not in plain]
+    # A column whose own encoder declined a family's file measures another crate there.
+    delegated = set(data.get("encode_firmness", {}).get("delegated", []))
     for tag, group, what in (
         (
             "bpe",
@@ -228,6 +230,7 @@ def main():
                                 for f in group
                                 if column in enc.get((f, cls, mode), {})
                                 and "smg" in enc[(f, cls, mode)]
+                                and f"{f}|{column}" not in delegated
                             ]
                         )
                     )
@@ -241,7 +244,7 @@ def main():
             )
         note = [
             f"Above 1x SMG is faster. Geometric mean over {what}.",
-            "Each line covers the families that implementation loads. One core, median of three rounds.",
+            "Each line covers the families that implementation encodes itself. One core, median of the rounds.",  # noqa: E501
             machine,
         ]
         (args.to / f"encode-ratio-{tag}.svg").write_text(
@@ -309,24 +312,22 @@ def main():
         for cells in chat.values():
             cases += [c for c in cells if c not in cases]
         groups = []
+        # Cells whose timed reference rendered another prompt than SMG's (report.py) stay out.
+        other_form = set(data.get("chat_other_form", []))
         for case in cases:
-            rows = []
-            for column in ("smg", "transformers"):
-                values = [
-                    chat[f][case][column]["render+encode us"]
-                    for f in chat
-                    if case in chat[f]
-                    and "smg" in chat[f][case]
-                    and "transformers" in chat[f][case]
-                ]
-                rows.append((column, geomean(values)))
-            tokens = geomean(
-                [
-                    chat[f][case]["smg"]["tokens"]
-                    for f in chat
-                    if case in chat[f] and "smg" in chat[f][case]
-                ]
-            )
+            both = [
+                f
+                for f in chat
+                if case in chat[f]
+                and "smg" in chat[f][case]
+                and "transformers" in chat[f][case]
+                and f"{f}|{case}" not in other_form
+            ]
+            rows = [
+                (column, geomean([chat[f][case][column]["render+encode us"] for f in both]))
+                for column in ("smg", "transformers")
+            ]
+            tokens = geomean([chat[f][case]["smg"]["tokens"] for f in both])
             groups.append((f"{case} (~{tokens:,.0f} tok)", rows))
         note = [
             "Microseconds per call from messages to prompt token ids, geometric mean over the families both sides render. Log scale.",  # noqa: E501

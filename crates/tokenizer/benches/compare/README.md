@@ -126,6 +126,12 @@ Four scripts beside the runner cover what the published tables leave out. None o
   prompt) beside `chat_ref.py`, the same conversations through Transformers' `apply_chat_template`.
   The other crates have no chat template call, so the reference is the Python path, interpreter
   included. Each record says whether the two prompts and their ids are equal.
+- **`iddiff.py`** lists every parity string on which a column's ids differ from SMG's and asks
+  Transformers which side its ids equal (`id-differences.md`). **`chat_forms.py`** renders every
+  conversation with Transformers in both content forms (a string, a list of parts) and says which one
+  SMG's prompt equals: SMG hands a template the form it reads, so a reference given only strings can
+  show a difference that is not one. `report.py` reads its `chat-forms.json` from `--to` and keeps a
+  cell whose timed reference rendered the other form out of the chat means.
 - **`report.py`** reads a run's raw lines with whatever columns it holds and writes `RESULTS.md` and
   `summary.json`; **`charts.py`** draws the figures from that summary.
 

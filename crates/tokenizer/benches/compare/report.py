@@ -110,7 +110,7 @@ def firmness(enc, rounds, backends):
             ahead += m > BAND
             behind += m < -BAND
             inside += -BAND <= m <= BAND
-        same = compared = 0
+        same = compared = always = never = 0
         spreads = []
         for key in cells:
             per = {c: v for c, v in rounds[key].items() if c != "v1"}
@@ -121,6 +121,8 @@ def firmness(enc, rounds, backends):
             winners = {min(per, key=lambda c: per[c][i]) for i in range(count)}
             compared += 1
             same += len(winners) == 1
+            always += winners == {"smg"}
+            never += "smg" not in winners
         spreads.sort()
         out["modes"][mode] = {
             "cells": len(cells),
@@ -129,6 +131,8 @@ def firmness(enc, rounds, backends):
             "smg_behind_best_other": behind,
             "cells_with_rounds": compared,
             "same_fastest_column_every_round": same,
+            "smg_fastest_every_round": always,
+            "smg_fastest_in_no_round": never,
             "round_spread_median": spreads[len(spreads) // 2] if spreads else None,
             "round_spread_p90": spreads[int(len(spreads) * 0.9)] if spreads else None,
         }
@@ -400,6 +404,8 @@ def main():
             v["inside_band_of_best_other"],
             v["smg_behind_best_other"],
             f"{v['same_fastest_column_every_round']} of {v['cells_with_rounds']}",
+            v["smg_fastest_every_round"],
+            v["smg_fastest_in_no_round"],
             f"{num(v['round_spread_median'], 2)}x / {num(v['round_spread_p90'], 2)}x",
         ]
         for mode, v in firm["modes"].items()
@@ -413,6 +419,8 @@ def main():
                 "inside the band",
                 "SMG behind it by more than the band",
                 "cells with the same fastest column in every round",
+                "cells where SMG is fastest in every round",
+                "cells where SMG is fastest in no round",
                 "a column's slowest round / fastest round on a cell: median / 90th percentile",
             ],
             rows,
@@ -585,6 +593,8 @@ def main():
         for cells in chat_cells.values():
             cases += [c for c in cells if c not in cases]
         rows, ratios = [], defaultdict(list)
+        forms_file = args.to / "chat-forms.json"
+        forms = json.loads(forms_file.read_text())["families"] if forms_file.exists() else {}
         for family in [f for f in ORDER if f in chat_cells]:
             row = [FAMILY[family]]
             for case in cases:
@@ -599,9 +609,17 @@ def main():
                         theirs["render us"] / ours["render us"],
                         theirs["render+encode us"] / ours["render+encode us"],
                     )
-                    ratios[case].append((a, b))
                     equal = chat_same.get((family, case), (False, False))
-                    cell += f" ({a:.0f}x / {b:.0f}x{'' if equal[1] else ', ids differ' if equal[0] else ', text differs'})"  # noqa: E501
+                    form = forms.get(family, {}).get(case)
+                    if form == "parts":
+                        # chat_forms.py: SMG's prompt equals Transformers' on the parts form of
+                        # the content; the timed reference rendered the string form, which is
+                        # another prompt, so the cell stays out of the means.
+                        note = ", reference timed on another content form"
+                    else:
+                        ratios[case].append((a, b))
+                        note = "" if equal[1] else ", ids differ" if equal[0] else ", text differs"
+                    cell += f" ({a:.0f}x / {b:.0f}x{note})"
                 row.append(cell)
             rows.append(row)
         text.append(table(["family", *cases], rows))
@@ -613,6 +631,9 @@ def main():
             }
             for case, v in ratios.items()
         }
+        summary["chat_other_form"] = sorted(
+            f"{f}|{c}" for f, cs in forms.items() for c, form in cs.items() if form == "parts"
+        )
         summary["chat_same"] = {f"{f}|{c}": v for (f, c), v in chat_same.items()}
         summary["chat_errors"] = {f"{f}|{c}": v for (f, c), v in chat_errors.items()}
         text.append(
