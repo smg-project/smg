@@ -388,3 +388,63 @@ async fn the_decisions_draw_takes_no_family_with_no_ready_worker() {
         );
     }
 }
+
+/// The routers that 64 token counts for [`MODEL`] go to, by their names.
+async fn counted_by(gateway: &Gateway) -> BTreeSet<String> {
+    let meta = test_tenant_meta();
+    let mut names = BTreeSet::new();
+    for _ in 0..64 {
+        let body = serde_json::from_value(serde_json::json!({
+            "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let answer = gateway
+            .route_messages_count_tokens(None, &meta, body, MODEL)
+            .await;
+        let (status, name) = answered_by(answer).await;
+        assert_eq!(status, StatusCode::OK);
+        names.insert(name);
+    }
+    names
+}
+
+/// An HTTP family sends a token count to a worker, so one with no ready
+/// worker takes no count. A pair family needs a ready prefill worker
+/// only. A gRPC family counts with its tokenizer, so it keeps its weight
+/// while its workers are not ready.
+#[tokio::test]
+async fn the_count_draw_takes_no_http_family_with_no_ready_worker() {
+    use State::{NotReady, Ready};
+    use WorkerType::{Decode, Prefill, Regular};
+    let cases: [(&[Member], &[&str]); 4] = [
+        (
+            &[(HTTP, Regular, NotReady), (GRPC, Regular, Ready)],
+            &["grpc"],
+        ),
+        (
+            &[
+                (HTTP, Prefill, NotReady),
+                (HTTP, Decode, Ready),
+                (GRPC, Regular, Ready),
+            ],
+            &["grpc"],
+        ),
+        (
+            &[
+                (HTTP, Prefill, Ready),
+                (HTTP, Decode, NotReady),
+                (GRPC, Regular, Ready),
+            ],
+            &["grpc", "pair"],
+        ),
+        (
+            &[(HTTP, Regular, Ready), (GRPC, Regular, NotReady)],
+            &["grpc", "http"],
+        ),
+    ];
+    for (workers, expected) in cases {
+        let counted = counted_by(&gateway(workers)).await;
+        let expected: BTreeSet<String> = expected.iter().map(|name| name.to_string()).collect();
+        assert_eq!(counted, expected, "{workers:?}");
+    }
+}

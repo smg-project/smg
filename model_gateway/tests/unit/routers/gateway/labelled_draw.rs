@@ -88,6 +88,16 @@ impl RouterTrait for Named {
         (StatusCode::OK, self.0).into_response()
     }
 
+    async fn route_messages_count_tokens(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: CountMessageTokensRequest,
+        _model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, self.0).into_response()
+    }
+
     fn router_type(&self) -> &'static str {
         self.0
     }

@@ -1292,16 +1292,28 @@ impl RouterTrait for Gateway {
                 // its prefill pool alone, whichever gRPC family is mounted.
                 let size = |pool| snapshot.pool(pool).len();
                 let grpc_prefill = size(RoutingPool::GrpcPrefill);
-                self.pick_router_by_weights(&[
+                let weights = [
                     grpc_prefill,
                     grpc_prefill,
                     size(RoutingPool::HttpPrefill),
                     size(RoutingPool::GrpcPipelineRegular),
                     size(RoutingPool::HttpRegular),
-                ])
-                // A model no pool serves goes to the default router, like
-                // every other route, so the answer is its model_not_found.
-                .or_else(|| self.select_router_for_request(Some(model_id)))
+                ];
+                // An HTTP family sends the count to a worker (a pair family
+                // to a prefill worker), so one with no ready worker refuses
+                // it with a 503. A gRPC family counts with its tokenizer, so
+                // its workers do not have to be ready.
+                let ready = |pool| match pool {
+                    RoutingPool::HttpPrefill | RoutingPool::HttpRegular => {
+                        snapshot.pool(pool).iter().any(|worker| worker.is_healthy())
+                    }
+                    _ => true,
+                };
+                let weights = Self::without_unready_families(weights, ready);
+                self.pick_router_by_weights(&weights)
+                    // A model no pool serves goes to the default router, like
+                    // every other route, so the answer is its model_not_found.
+                    .or_else(|| self.select_router_for_request(Some(model_id)))
             } else {
                 self.select_router_for_request(Some(model_id))
             }
