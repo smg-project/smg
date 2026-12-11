@@ -3,6 +3,7 @@ the job's conclusion, the summary, the warning and the run folder's upload."""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
 import subprocess
@@ -19,13 +20,20 @@ JOB_IF = (
     " || needs.detect-changes.outputs.gateway-cells == 'true'"
     " || contains(github.event.pull_request.labels.*.name, 'ci:full') )"
 )
+FILTER_OUTPUT = "${{ steps.filter.outputs.gateway-cells }}"
 RUN = (
     "bash scripts/ci_gateway_cells.sh run ./target/debug/gateway-e2e \\\n"
     '  "${RUNNER_TEMP}/gateway-e2e-run" "$CELL_FAILURE_IS_ADVISORY"\n'
 )
 ADVISORY = "${{ github.event_name != 'pull_request' }}"
 SUMMARY = (
-    'bash scripts/ci_gateway_cells.sh summary "$CELLS_OUTCOME" "${RUNNER_TEMP}/gateway-e2e-run"'
+    'if [ "$CELLS_OUTCOME" = skipped ]; then\n'
+    "  printf '%s\\n' '### Behaviour cells' \\\n"
+    "    'No cell ran: a step before the cells failed or ran out of time.' \\\n"
+    '    >> "$GITHUB_STEP_SUMMARY"\n'
+    "else\n"
+    '  bash scripts/ci_gateway_cells.sh summary "${RUNNER_TEMP}/gateway-e2e-run"\n'
+    "fi\n"
 )
 SUMMARY_IF = "failure() || steps.cells.outputs.harness == '1'"
 OUTCOME = "${{ steps.cells.outcome }}"
@@ -52,35 +60,53 @@ CELL_LOG = (
 
 BEFORE = "a step before the cells failed"
 CELLS = "FAIL plans/a"
-NO_LOG = "log could not be written"
+NO_LOG = "could not be written in full"
 NO_STATUS = "before it wrote its statuses"
 NO_OUTPUT = "could not write its output"
 TAIL = "1 cell: 0 passed, 1 failed"
 EXPECTED = {
-    "setup fails": ("failure", "failure", (BEFORE,), False, True),
-    "build fails": ("failure", "failure", (BEFORE,), False, True),
-    "build times out": ("failure", "failure", (BEFORE,), False, True),
-    "harness exit 0": ("success", "success", (), False, False),
-    "harness exit 1": ("failure", "success", (CELLS,), True, True),
-    "harness exit 2": ("failure", "failure", ("the harness exited 2", TAIL), False, True),
-    "harness exit 101": ("failure", "failure", ("the harness exited 101", TAIL), False, True),
-    "log write fails, harness 0": ("failure", "failure", (NO_LOG,), False, True),
-    "log write fails, harness 1": ("failure", "failure", (NO_LOG,), False, True),
-    "status write fails": ("failure", "failure", (NO_STATUS,), False, True),
-    "output write fails": ("failure", "failure", (NO_OUTPUT, CELLS), False, True),
-    "step times out": ("failure", "failure", (NO_STATUS, "8 at once"), False, True),
-    "job cancelled": ("cancelled", "cancelled", (), False, True),
+    "setup fails": ("failure", "failure", (BEFORE,), False, True, True),
+    "build fails": ("failure", "failure", (BEFORE,), False, True, True),
+    "build times out": ("failure", "failure", (BEFORE,), False, True, True),
+    "harness exit 0": ("success", "success", (), False, False, True),
+    "harness exit 1": ("failure", "success", (CELLS,), True, True, True),
+    "harness exit 2": ("failure", "failure", ("the harness exited 2", TAIL), False, True, True),
+    "harness exit 101": ("failure", "failure", ("the harness exited 101", TAIL), False, True, True),
+    "log file unwritable, harness 0": ("failure", "failure", (NO_LOG,), False, True, True),
+    "log file unwritable, harness 1": ("failure", "failure", (NO_LOG,), False, True, True),
+    "job log unwritable": ("failure", "failure", (NO_LOG,), False, True, True),
+    "status file unwritable": ("failure", "failure", (NO_STATUS,), False, True, True),
+    "output unwritable": ("failure", "failure", (NO_OUTPUT, CELLS), False, True, True),
+    "summary unwritable": ("failure", "failure", (), False, True, False),
+    "summary unwritable, no cell ran": ("failure", "failure", (), False, True, False),
+    "warning unwritable": ("failure", "failure", (CELLS,), False, True, False),
+    "step times out": ("failure", "failure", (NO_STATUS, "8 at once"), False, True, True),
+    "job cancelled": ("cancelled", "cancelled", (), False, True, True),
 }
 CODES = {
     "harness exit 0": 0,
     "harness exit 2": 2,
     "harness exit 101": 101,
-    "log write fails, harness 0": 0,
+    "log file unwritable, harness 0": 0,
 }
+NO_CELL_RAN = ("setup fails", "build fails", "build times out", "summary unwritable, no cell ran")
+
+
+def rust_tests_module():
+    spec = importlib.util.spec_from_file_location(
+        "ci_rust_tests_filters", Path(__file__).with_name("test_ci_rust_tests.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def workflow():
+    return yaml.safe_load(WORKFLOW.read_text())
 
 
 def job():
-    return yaml.safe_load(WORKFLOW.read_text())["jobs"]["gateway-cells"]
+    return workflow()["jobs"]["gateway-cells"]
 
 
 def step(name):
@@ -91,71 +117,110 @@ def job_runs(event, matched, labelled, detect_changes="success"):
     return detect_changes == "success" and (event != "pull_request" or matched or labelled)
 
 
-def workspace(tmp_path, code):
-    (tmp_path / "scripts").symlink_to(REPO / "scripts")
+def workspace(tmp_path, code, with_scripts=True):
+    if with_scripts:
+        (tmp_path / "scripts").symlink_to(REPO / "scripts")
     harness = tmp_path / "target" / "debug" / "gateway-e2e"
     harness.parent.mkdir(parents=True)
     harness.write_text(f"#!/bin/sh\nprintf '%s' '{CELL_LOG}'\nexit {code}\n")
     harness.chmod(harness.stat().st_mode | stat.S_IEXEC)
 
 
-def step_run(tmp_path, script, env, output):
+def step_run(tmp_path, script, env, output, summary, closed_stdout=False):
+    step_file = tmp_path / "step.sh"
+    step_file.write_text(script)
     full = dict(os.environ, RUNNER_TEMP=str(tmp_path), **env)
     full["GITHUB_OUTPUT"] = str(output)
-    full["GITHUB_STEP_SUMMARY"] = str(tmp_path / "summary")
-    return subprocess.run(
-        ["bash", "-e", "-c", script], env=full, capture_output=True, text=True, cwd=tmp_path
-    )
+    full["GITHUB_STEP_SUMMARY"] = str(summary)
+    readonly = tmp_path / "readonly"
+    readonly.touch()
+    with open(readonly) as unwritable:
+        stdout = unwritable if closed_stdout else subprocess.PIPE
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(step_file)],
+            env=full,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=tmp_path,
+        )
 
 
 def play(tmp_path, event, outcome):
     advisory = "true" if event != "pull_request" else "false"
     cancelled = outcome == "job cancelled"
     output = tmp_path / "output"
-    workspace(tmp_path, CODES.get(outcome, 1))
-    if outcome in ("setup fails", "build fails", "build times out"):
+    summary = tmp_path / "summary"
+    workspace(tmp_path, CODES.get(outcome, 1), with_scripts=outcome not in NO_CELL_RAN)
+    if outcome.startswith("summary unwritable"):
+        summary.mkdir()
+    if outcome in NO_CELL_RAN:
         cells_outcome = "skipped"
     elif outcome in ("step times out", "job cancelled"):
         (tmp_path / "gateway-e2e-run.txt").write_text("1 cell, 8 at once\n")
         cells_outcome = "failure"
     else:
-        if outcome.startswith("log write fails"):
+        if outcome.startswith("log file unwritable"):
             (tmp_path / "gateway-e2e-run.txt").mkdir()
-        if outcome == "status write fails":
+        if outcome == "status file unwritable":
             (tmp_path / "gateway-e2e-run.status").mkdir()
-        if outcome == "output write fails":
+        if outcome == "output unwritable":
             output = tmp_path / "unwritable"
             output.mkdir()
-        result = step_run(tmp_path, RUN, {"CELL_FAILURE_IS_ADVISORY": advisory}, output)
+        env = {"CELL_FAILURE_IS_ADVISORY": advisory}
+        closed = outcome == "job log unwritable"
+        result = step_run(tmp_path, RUN, env, output, summary, closed_stdout=closed)
         cells_outcome = "success" if result.returncode == 0 else "failure"
     written = output.read_text().splitlines() if output.is_file() else []
     harness_output = dict(line.split("=", 1) for line in written).get("harness", "")
     failed = cells_outcome != "success"
     summary_runs = not cancelled and (failed or harness_output == "1")
     upload_runs = failed or cancelled or harness_output == "1"
-    warned = False
+    warned, reported = False, True
     if summary_runs:
-        result = step_run(tmp_path, SUMMARY, {"CELLS_OUTCOME": cells_outcome}, output)
-        assert result.returncode == 0, result.stderr
-        warned = "::warning::" in result.stdout
+        closed = outcome == "warning unwritable"
+        env = {"CELLS_OUTCOME": cells_outcome}
+        result = step_run(tmp_path, SUMMARY, env, output, summary, closed_stdout=closed)
+        reported = result.returncode == 0
+        warned = "::warning::" in (result.stdout or "")
+        failed = failed or not reported
     conclusion = "cancelled" if cancelled else ("failure" if failed else "success")
-    summary = (tmp_path / "summary").read_text() if summary_runs else ""
-    return conclusion, summary, warned, upload_runs
+    text = summary.read_text() if summary_runs and summary.is_file() else ""
+    return conclusion, text, warned, upload_runs, reported
 
 
 def test_the_workflow_states_the_steps_the_table_plays():
     assert " ".join(job()["if"].split()) == JOB_IF
+    assert workflow()["jobs"]["detect-changes"]["outputs"]["gateway-cells"] == FILTER_OUTPUT
     cells = step("Run the cells")
     assert cells["run"] == RUN
     assert cells["env"] == {"CELL_FAILURE_IS_ADVISORY": ADVISORY}
+    assert cells["shell"] == "bash"
     assert "continue-on-error" not in cells
     summary = step("Summarize the failed cells")
     assert summary["run"] == SUMMARY
     assert summary["if"] == SUMMARY_IF
     assert summary["env"] == {"CELLS_OUTCOME": OUTCOME}
+    assert summary["shell"] == "bash"
     upload = step("Upload the run folder")
     assert upload["if"] == UPLOAD_IF
     assert upload["with"]["path"] == UPLOAD_PATH
+
+
+def test_the_filter_starts_the_job_on_the_crates_and_the_script_alone():
+    filters = rust_tests_module()
+    patterns = filters.path_filters()["gateway-cells"]
+    for path in (
+        "crates/worker/src/health/overload.rs",
+        "crates/grand_central/src/lib.rs",
+        "model_gateway/src/main.rs",
+        "crates/mock_worker/src/lib.rs",
+        "crates/gateway_e2e/cells/plans/round-robin/cell.yaml",
+        "scripts/ci_gateway_cells.sh",
+    ):
+        assert filters.filter_matches(patterns, path), path
+    for path in ("docs/index.md", "e2e_test/router/test_x.py", "scripts/ci_dump_worker_logs.sh"):
+        assert not filters.filter_matches(patterns, path), path
 
 
 def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
@@ -167,10 +232,10 @@ def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
 
 def test_every_event_and_outcome(tmp_path):
     for name, (event, _, _) in EVENTS.items():
-        for outcome, (on_pr, off_pr, texts, warns, uploads) in EXPECTED.items():
+        for outcome, (on_pr, off_pr, texts, warns, uploads, reports) in EXPECTED.items():
             case = tmp_path / f"{name}-{outcome}".replace(" ", "-").replace(",", "")
             case.mkdir()
-            conclusion, summary, warned, uploaded = play(case, event, outcome)
+            conclusion, summary, warned, uploaded, reported = play(case, event, outcome)
             label = f"{name} / {outcome}"
             assert conclusion == (on_pr if event == "pull_request" else off_pr), label
             for text in texts:
@@ -179,3 +244,4 @@ def test_every_event_and_outcome(tmp_path):
                 assert summary == "", (label, summary)
             assert warned == warns, label
             assert uploaded == uploads, label
+            assert reported == reports, label

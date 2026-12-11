@@ -2,31 +2,29 @@
 # The gateway-cells job of pr-test-rust.yml: runs the behaviour cells and writes the job summary.
 #
 #   ci_gateway_cells.sh run <harness> <run folder> <advisory: true|false>
-#   ci_gateway_cells.sh summary <outcome of the run step> <run folder>
+#   ci_gateway_cells.sh summary <run folder>
 #
-# run: the harness's output goes to the log <run folder>.txt, the harness's and the log's exit
-# statuses to <run folder>.status, and the harness's to $GITHUB_OUTPUT (a failed write there is
-# noted in the status file). It exits 0 when every cell passed, and when a cell failed (harness
-# exit 1) on an advisory run: outside a pull request the release check reads this job. Every
-# other harness status fails it, as does a log, a status file or an output that cannot be written.
+# run: the harness's output goes to the job log and the log <run folder>.txt, the harness's exit
+# status to $GITHUB_OUTPUT, and the harness's and the logs' statuses and whether that output was
+# written to <run folder>.status. It exits 0 when every cell passed, and when a cell failed
+# (harness exit 1) on an advisory run: outside a pull request the release check reads this job.
+# Every other harness status fails it, as does any of those writes that fails.
 #
-# summary: says in $GITHUB_STEP_SUMMARY which cells failed, or why none ran, and warns when a
-# cell failed. It reads what the run step left and does not fail on a file the step did not leave.
+# summary: says in $GITHUB_STEP_SUMMARY which cells failed, or why the run step failed, and warns
+# on the job log when a cell failed. It does not fail on a file the run step did not leave, and
+# fails when its own writes fail. The workflow writes the summary of a job whose cells never ran.
 # scripts/tests/test_ci_gateway_cells.py holds both to every event and outcome of the job.
 set -uo pipefail
 
 run() {
-    local harness=$1 out=$2 advisory=$3
+    local harness=$1 out=$2 advisory=$3 output=written
     "$harness" run --out "$out" 2>&1 | tee "$out.txt"
     local statuses=("${PIPESTATUS[@]}")
     set -e
-    printf 'harness=%s\nlog=%s\n' "${statuses[0]}" "${statuses[1]}" > "$out.status"
-    if ! echo "harness=${statuses[0]}" >> "$GITHUB_OUTPUT"; then
-        echo 'output=failed' >> "$out.status"
-        exit 1
-    fi
-    if [ "${statuses[1]}" != 0 ]; then
-        echo "the log $out.txt could not be written" >&2
+    echo "harness=${statuses[0]}" >> "$GITHUB_OUTPUT" || output=failed
+    printf 'harness=%s\nlog=%s\noutput=%s\n' "${statuses[0]}" "${statuses[1]}" "$output" \
+        > "$out.status"
+    if [ "$output" != written ] || [ "${statuses[1]}" != 0 ]; then
         exit 1
     fi
     if [ "${statuses[0]}" = 1 ] && [ "$advisory" = true ]; then
@@ -36,7 +34,7 @@ run() {
 }
 
 summary() {
-    local outcome=$1 out=$2 harness="" log="" output="" line
+    local out=$1 harness="" log="" output="" line
     if [ -f "$out.status" ]; then
         while IFS= read -r line; do
             case "$line" in
@@ -46,29 +44,29 @@ summary() {
             esac
         done < "$out.status"
     fi
-    {
+    local text
+    text=$(
         echo '### Behaviour cells'
         echo '```text'
-        if [ "$outcome" = skipped ]; then
-            echo 'No cell ran: a step before the cells failed or ran out of time.'
-        elif [ -z "$harness" ]; then
+        if [ -z "$harness" ]; then
             echo 'The run step ended before it wrote its statuses: it ran out of time,'
             echo 'or the write failed.'
-            tail -n 20 "$out.txt" 2>/dev/null || true
-        elif [ "$output" = failed ]; then
+            tail -n 20 "$out.txt" 2>/dev/null
+        elif [ "$output" != written ]; then
             echo "The harness exited $harness, and the step could not write its output."
-            grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt" 2>/dev/null || true
+            grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt" 2>/dev/null
         elif [ "$log" != 0 ]; then
-            echo "The harness exited $harness, and its log could not be written."
+            echo "The harness exited $harness, and its output could not be written in full."
         elif [ "$harness" = 1 ]; then
-            grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt" || true
+            grep -E '^(FAIL |     - |[0-9]+ cells?: )' "$out.txt"
         else
             echo "The run could not be made: the harness exited $harness."
-            tail -n 20 "$out.txt" 2>/dev/null || true
+            tail -n 20 "$out.txt" 2>/dev/null
         fi
         echo '```'
-    } >> "$GITHUB_STEP_SUMMARY"
-    if [ "$harness" = 1 ] && [ "$log" = 0 ] && [ -z "$output" ]; then
+    )
+    printf '%s\n' "$text" >> "$GITHUB_STEP_SUMMARY" || return 1
+    if [ "$harness" = 1 ] && [ "$log" = 0 ] && [ "$output" = written ]; then
         echo "::warning::A behaviour cell failed; the job summary names it."
     fi
 }
@@ -78,6 +76,6 @@ case "${1:-}" in
     summary) shift; summary "$@" ;;
     *)
         echo "usage: ci_gateway_cells.sh run <harness> <run folder> <advisory>" >&2
-        echo "       ci_gateway_cells.sh summary <outcome> <run folder>" >&2
+        echo "       ci_gateway_cells.sh summary <run folder>" >&2
         exit 2 ;;
 esac
