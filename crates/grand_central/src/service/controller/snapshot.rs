@@ -431,7 +431,7 @@ pub(crate) fn taken(
 /// worker first, in the keys' order and whatever models are asked; a key with no pin tells none.
 /// The caller's limit cuts the rows (the bool says so); with no key asked, no lock is taken. Each
 /// key holds its shard's lock for one lookup that writes nothing, no renewal, entry or sweep
-/// ([`told_at`](crate::engine::SessionTable::told_at)); a decision of a key there waits for it.
+/// ([`pins_and_idle_at`](crate::engine::SessionTable::pins_and_idle_at)); a decision there waits.
 fn session_rows(
     asked: &SnapshotQuery,
     held: &Held<'_>,
@@ -443,7 +443,7 @@ fn session_rows(
     let at = held.store.micros(now);
     let pinned: Vec<_> = held.store.deciding(|world| {
         let table = world.spec().engine().sessions();
-        let told = |key: &Session| table.told_at(*key, at).map(|told| (*key, told));
+        let told = |key: &Session| table.pins_and_idle_at(*key, at).map(|told| (*key, told));
         asked.sessions.iter().filter_map(told).collect()
     });
     let mut rows = Vec::with_capacity(2 * pinned.len());
