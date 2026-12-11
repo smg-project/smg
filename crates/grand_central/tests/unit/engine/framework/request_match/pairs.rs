@@ -1125,7 +1125,9 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     // that match by the field's own name, on either plan. Every host takes
     // a match by a band.
     let (tenant, band) = (r#""tenant":"acme""#, r#""priority":{"max":-1}"#);
-    for matcher in [tenant, band] {
+    // A build without `in-process` refuses a match by priority.
+    let matchers: &[&str] = if cfg!(feature = "in-process") { &[tenant, band] } else { &[tenant] };
+    for &matcher in matchers {
         let paired = format!(r#"{{"match":{{"model":"m",{matcher}}},{PAIR}}}"#);
         let single = format!(r#"{{"match":{{"model":"m",{matcher}}},"profile":"first"}}"#);
         for bindings in [&paired, &single] {

@@ -195,7 +195,9 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
     // name, as on every plan. Every host takes a match by a band.
     let stock = StageRegistry::builtin();
     let (tenant, band) = (r#""tenant":"acme""#, r#""priority":{"max":-1}"#);
-    for matcher in [tenant, band] {
+    // A build without `in-process` refuses a match by priority.
+    let matchers: &[&str] = if cfg!(feature = "in-process") { &[tenant, band] } else { &[tenant] };
+    for &matcher in matchers {
         let bindings = format!(r#"{{"match":{{"model":"m",{matcher}}},{EPD}}}"#);
         let validated = document(&bindings).validate_in(&stating(), &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());

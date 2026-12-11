@@ -201,8 +201,7 @@ With the default table and no written cap, a caller can mark work down to `bulk`
 A queue holds its own `priority` and every lower number above the next queue's priority.
 The lowest queue holds every number below its own.
 
-A lone queue with `priority: -1` holds every band below 0, including `bulk`.
-It holds an unmarked request only where its tenant's `priority` puts it below 0.
+A lone queue with `priority: -1` holds every band below 0: `bulk`, and an unmarked request whose tenant's `priority` puts it there.
 A queue that takes priority 0 holds unmarked requests at the table's default of 0 too.
 A queue that leaves `priority` out is the top queue: it takes every band above the other queues, and every band where it stands alone.
 One queue at most leaves it out.

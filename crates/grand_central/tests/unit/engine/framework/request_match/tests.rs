@@ -465,7 +465,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
 fn a_binding_takes_the_requests_of_its_tenant() {
     let engine = engine_stating(
         r#"{"match":{"model":"*","tenant":"acme"},"profile":"first"},
-           {"match":{"model":"*","priority":{"min":0}},"profile":"second"}"#,
+           {"match":{"model":"*"},"profile":"second"}"#,
     );
     let acme = fingerprint(b"acme");
     for (tenant, profile) in [
@@ -501,6 +501,7 @@ fn a_binding_takes_the_requests_of_its_tenant() {
 /// lies in its bounds, both ends among them, and a bound left out stands
 /// at the end of the bands. A request that states no band is in band
 /// zero. The document caps no band ([`uncapped`]).
+#[cfg(feature = "in-process")]
 #[test]
 fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
     let bindings = r#"{"match":{"priority":{"min":10}},"profile":"first"},
@@ -535,6 +536,7 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
 /// size among them. A canary that names its requests by their tenants
 /// reads the tenant as a match by it does, and a canary by a share reads
 /// neither.
+#[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
     for (bindings, asks) in [
@@ -662,6 +664,7 @@ fn a_binding_takes_the_requests_that_carry_its_header() {
 /// A binding that states several fields takes a request for which every
 /// one of them holds: a request that fails one alone falls to the next
 /// binding.
+#[cfg(feature = "in-process")]
 #[test]
 fn every_field_a_binding_states_holds_for_a_request_it_takes() {
     let bindings = r#"{"match":{"model":"chat-*","tenant":"acme","priority":{"min":1,"max":3},
@@ -1087,6 +1090,10 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         r#""priority":{"max":-1}"#,
         r#""header":{"name":"x-session-id"}"#,
     ] {
+        // A build without `in-process` refuses a match by priority.
+        if !cfg!(feature = "in-process") && matcher.contains("priority") {
+            continue;
+        }
         let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
         assert_eq!(
             ruled(&asking).validate_in(&stating(), &[]).err(),

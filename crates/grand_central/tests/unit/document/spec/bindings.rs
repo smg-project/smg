@@ -717,8 +717,8 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
 /// A binding matches by a tenant under a host that states each request's
 /// tenant, which its catalog says. Over any other catalog the field is
 /// refused by its own name: the stock catalog is one. A binding matches by
-/// a priority band over every catalog: the band is the engine's own to
-/// make. A field's shape is checked over each.
+/// a priority band over every catalog in a build with `in-process`: the
+/// band is the engine's own to make. A field's shape is checked over each.
 #[test]
 fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_every_host() {
     let by_tenant = spec_with_binding(r#"{"match":{"tenant":"acme"},"profile":"p"}"#);
@@ -732,7 +732,8 @@ fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_eve
     assert!(by_tenant.validate_in(&said, &[]).is_ok());
     let by_band = spec_with_binding(r#"{"match":{"priority":{"min":3,"max":3}},"profile":"p"}"#);
     for catalog in [StageRegistry::builtin(), said] {
-        assert!(by_band.validate_in(&catalog, &[]).is_ok());
+        let validated = by_band.validate_in(&catalog, &[]);
+        assert_eq!(validated.is_ok(), cfg!(feature = "in-process"));
     }
     // A host that states the tenant takes a binding that states both
     // fields, and a shape error stands over it as over any catalog.
@@ -741,7 +742,8 @@ fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_eve
         let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
         spec_with_binding(&binding).validate_in(&both, &[])
     };
-    assert!(stating(r#"{"tenant":"acme","priority":{"max":-1}}"#).is_ok());
+    let both = stating(r#"{"tenant":"acme","priority":{"max":-1}}"#);
+    assert_eq!(both.is_ok(), cfg!(feature = "in-process"));
     for (matcher, path) in [
         (r#"{"tenant":""}"#, "bindings[0].match.tenant"),
         (r#"{"priority":{}}"#, "bindings[0].match.priority"),

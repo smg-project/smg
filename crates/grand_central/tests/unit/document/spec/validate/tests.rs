@@ -530,6 +530,10 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
         r#"{"match":{"priority":{"min":10}},"profile":"p"}"#,
         r#"{"match":{"priority":{"min":0,"max":9}},"profile":"p"}"#,
     ] {
+        // A build without `in-process` refuses a match by priority.
+        if !cfg!(feature = "in-process") && taken.contains("priority") {
+            continue;
+        }
         assert_eq!(answered(taken), None, "{taken}");
     }
     // A range whose `min` is above its `max` is the document's own to
@@ -603,8 +607,8 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
 /// A catalog that leaves the word out is asked nothing: the validator
 /// answers a document over it as it did. A host that states a caller's
 /// tenant takes any tenant, and the stock table refuses a tenant's field
-/// as not in this build. A match by priority stands over both: the band
-/// is the engine's own to make. A question of [`Callers`] a host does not
+/// as not in this build. A match by priority stands over both in a build
+/// with `in-process`: the band is the engine's own to make. A question of [`Callers`] a host does not
 /// write answers nothing.
 #[test]
 fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
@@ -617,7 +621,9 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let over = |catalog: &StageRegistry, bindings: &str| {
         spec_with_binding(bindings).validate_in(catalog, &[]).err()
     };
-    for bindings in &named {
+    // A build without `in-process` refuses a match by priority.
+    let by_band = |bindings: &&String| bindings.contains("priority");
+    for bindings in named.iter().filter(|b| cfg!(feature = "in-process") || !by_band(b)) {
         assert_eq!(over(&stating(), bindings), None, "{bindings}");
     }
     // The stock table opens no field of a caller.
@@ -636,7 +642,9 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
         over(&stock, &named[1]),
         lacking("bindings[0].canary.tenants", "a canary by tenants")
     );
-    assert_eq!(over(&stock, &named[2]), None);
+    if cfg!(feature = "in-process") {
+        assert_eq!(over(&stock, &named[2]), None);
+    }
 
     // A host that writes no question: the tenant is asked of the trait's
     // own answer, which refuses nothing.

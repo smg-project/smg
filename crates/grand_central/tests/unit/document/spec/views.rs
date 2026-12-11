@@ -225,7 +225,7 @@ fn a_build_without_the_placing_engine_refuses_the_priority_words() {
 fn a_priority_table_takes_64_names_and_refuses_a_65th() {
     let mut spec = spec_with_view("{}");
     spec.view.priority.values = (0..64).map(|i| (format!("v{i}"), i)).collect();
-    assert!(spec.validate().is_ok());
+    assert_eq!(spec.validate().is_ok(), cfg!(feature = "in-process"));
     spec.view.priority.values.insert("one-more".into(), 0);
     assert_eq!(
         spec.validate().err(),
@@ -254,7 +254,7 @@ fn priority_value_names_must_be_distinct_after_trimming_and_folding_ascii_case()
         })
     );
     let distinct = spec_with_view(r#"{"priority":{"values":{"É":1,"é":1}}}"#);
-    assert!(distinct.validate().is_ok());
+    assert_eq!(distinct.validate().is_ok(), cfg!(feature = "in-process"));
 }
 
 #[test]
