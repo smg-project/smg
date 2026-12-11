@@ -355,6 +355,12 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
             ScriptedConnector::default(),
         )
     };
+    let is_retryable = |error: &WorkflowError| {
+        <DetectConnectionModeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+            &DetectConnectionModeStep,
+            error,
+        )
+    };
 
     for (url, named) in [
         (format!("http://{address}"), format!("http://{address}")),
@@ -375,11 +381,15 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
             let mut ctx = local_context(Arc::clone(&host), WorkerSpec::new(url.clone()));
             ctx.data.worker_kind = Some(kind);
 
-            let message = DetectConnectionModeStep
+            let refusal = DetectConnectionModeStep
                 .execute(&mut ctx)
                 .await
-                .expect_err(&url)
-                .to_string();
+                .expect_err(&url);
+            // The refusal stands at every attempt, so the step is not run
+            // again: a start-up's worth of attempts would refuse the same
+            // address each time.
+            assert!(!is_retryable(&refusal), "{url}");
+            let message = refusal.to_string();
 
             assert!(
                 message.contains(&format!("worker {named}: {ONLY_GRPCS_WORKERS}")),
@@ -399,11 +409,13 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
         Arc::clone(&host),
         WorkerSpec::new(format!("grpcs://{address}")),
     );
-    let message = DetectConnectionModeStep
+    let unanswered = DetectConnectionModeStep
         .execute(&mut ctx)
         .await
-        .expect_err("no engine answers")
-        .to_string();
+        .expect_err("no engine answers");
+    // An engine that is still starting answers a later attempt.
+    assert!(is_retryable(&unanswered));
+    let message = unanswered.to_string();
     assert!(!message.contains(ONLY_GRPCS_WORKERS), "{message}");
     assert!(message.contains("health check failed"), "{message}");
     assert!(host.connects() > 0);

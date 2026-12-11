@@ -280,8 +280,19 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     }
 
     fn is_retryable(&self, error: &WorkflowError) -> bool {
-        !is_pool_tls_superseded(error)
+        !is_pool_tls_superseded(error) && !refuses_a_plain_worker(error)
     }
+}
+
+/// Whether `error` is this step's refusal of a worker that is no `grpcs://`
+/// one, on a host that requires TLS to its workers. The host's settings
+/// and the worker's address are the same at every attempt, so the refusal
+/// is final.
+fn refuses_a_plain_worker(error: &WorkflowError) -> bool {
+    matches!(
+        error,
+        WorkflowError::StepFailed { message, .. } if message.contains(ONLY_GRPCS_WORKERS)
+    )
 }
 
 #[cfg(test)]
