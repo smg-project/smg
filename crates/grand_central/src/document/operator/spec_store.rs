@@ -62,20 +62,20 @@
 //! this store's from then on: no read lists it, and the next write tries
 //! its removal first. A process that starts while the name stands cannot
 //! tell it from a generation that ran: it reads it as one on file, and
-//! runs it where it is the newest.
+//! runs it where it is the newest that runs.
 //!
-//! A start reads the directory: the highest number is the generation to
-//! run, and a file a write left under its temporary name is removed, or
-//! left in place where this user may not remove it. One that is gone by
-//! then is taken as removed, and a directory under such a name refuses the
-//! start. Any other name is left alone, the lock file's among them. Two
-//! files under one number, a directory another process holds, one renamed
-//! under the start's wait, one with no lock file where none can be made, or
-//! a path that leads to no directory, refuse the start by name. The
-//! [`RETAINED`] highest numbers are kept; an apply removes the files under
-//! them. A generation on file is read by the read call and by a rollback;
-//! the read call reads its file through the directory itself ([`read_at`]),
-//! under no lock of the door.
+//! A start reads the directory: the highest number whose document runs is
+//! the generation to run, and a file a write left under its temporary name
+//! is removed, or left in place where this user may not remove it. One that
+//! is gone by then is taken as removed, and a directory under such a name
+//! refuses the start. Any other name is left alone, the lock file's among
+//! them. Two files under one number, a directory another process holds, one
+//! renamed under the start's wait, one with no lock file where none can be
+//! made, or a path that leads to no directory, refuse the start by name.
+//! The [`RETAINED`] highest numbers are kept; an apply removes the files
+//! under them. A generation on file is read by the read call and by a
+//! rollback; the read call reads its file through the directory itself
+//! ([`read_at`]), under no lock of the door.
 //!
 //! [`DocumentManager`]: super::DocumentManager
 
@@ -101,8 +101,8 @@ use super::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 /// What a read says of a path that leads to no regular file.
 pub(crate) const NOT_A_FILE: &str = "the path leads to no regular file";
 
-/// How many generations a store keeps: the standing one and the seven
-/// before it.
+/// How many generations a store keeps: the highest numbers on file, the
+/// standing one and the seven before it unless a start refused newer ones.
 pub(crate) const RETAINED: usize = 8;
 
 /// The first letters of a name a write is in flight under: no start reads
@@ -161,7 +161,8 @@ pub enum StoreRefused {
     /// Two files, one in each form, are named by one number.
     #[error("generation {0} stands under two names")]
     TwoNames(u64),
-    /// The newest generation on file does not run.
+    /// No generation on file runs: the newest one names why. At a start
+    /// that runs an older one, each newer one is told so too.
     #[error("generation {generation}: {source}")]
     Rejected {
         /// The generation, by its file's name.

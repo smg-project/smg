@@ -741,7 +741,8 @@ impl Generations {
     /// `GetPolicySpec`: the standing generation's document from memory
     /// ([`DocumentManager::document`]), or, under a spec store, a generation on
     /// file, read from its file off the runtime's workers and answered with
-    /// the digest and the time it is listed under. It takes no lock an
+    /// the digest and the time it is listed under: one a start refused
+    /// unread, by its bytes as stored. It takes no lock an
     /// apply holds: the read waits on no validation and on no file's sync.
     /// A file an apply removed since the list was read is not held. No turn
     /// bounds the reads: one holds a file's bytes, the size bound at most,
@@ -758,7 +759,7 @@ impl Generations {
         let read = tokio::task::spawn_blocking(read);
         let unread = |why: String| Unanswered::Unread { generation, why };
         match read.await {
-            Ok(Ok(document)) => Ok(wire::spec_document(document)),
+            Ok(Ok(stored)) => Ok(wire::stored_document(stored)),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(EnforceRefused::NotHeld(self.not_held(generation)).into())
             }

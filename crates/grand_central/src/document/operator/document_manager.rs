@@ -33,20 +33,20 @@
 //! A spec store is the source an apply call writes ([`SpecStore`],
 //! [`DocumentManager::enforce`]): a directory held by the process. One
 //! invariant holds there: **a generation is on file before the store's
-//! entry is called.** The document's pass, its file and the entry run
-//! under this door's one lock, so a generation that runs was persisted
-//! first, and a start applies the newest one on file, under the number its
-//! file's name states ([`DocumentManager::bind_store`]): a store that runs that
-//! document under a lower number takes the file's, so the next write's
-//! number is above every file's. A generation the entry refuses goes off
-//! file again under that lock. Where its name stays, the write says so
-//! beside the refusal, the store lists it no more, and the next write
-//! tries its removal first. A call's document writes the next number or
-//! none ([`Line::Next`]): another line is refused by naming the standing
-//! one. A host has one source: a store can be bound where no document was
-//! applied or deferred ([`StoreRefused::SecondSource`]), and a source's
-//! document is refused where a store is bound
-//! ([`SpecRejected::SecondSource`]).
+//! entry is called.** The document's pass, its file and the entry run under
+//! this door's one lock, so a generation that runs was persisted first, and
+//! a start applies the newest one on file that runs, under the number its
+//! file's name states ([`DocumentManager::bind_store`]): a store that runs
+//! that document under a lower number takes the file's, and the next
+//! write's number is above every file's, a refused one's included. A
+//! generation the entry refuses goes off file again under that lock. Where
+//! its name stays, the write says so beside the refusal, the store lists it
+//! no more, and the next write tries its removal first. A call's document
+//! writes the next number or none ([`Line::Next`]): another line is refused
+//! by naming the standing one. A host has one source: a store can be bound
+//! where no document was applied or deferred
+//! ([`StoreRefused::SecondSource`]), and a source's document is refused
+//! where a store is bound ([`SpecRejected::SecondSource`]).
 //!
 //! A rollback ([`DocumentManager::roll_back`]) is such a write of a document
 //! the store has on file: it runs again under the next number, whatever
@@ -83,6 +83,7 @@
 
 use std::{
     any::Any,
+    fmt,
     fs::File,
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -107,6 +108,8 @@ use super::{
     NotHeld, SpecRejected, Status,
 };
 #[cfg(feature = "controller")]
+use super::{over_bound, Stored};
+#[cfg(feature = "controller")]
 use crate::store::Position;
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
@@ -127,7 +130,8 @@ use crate::{
 )]
 struct Retained {
     persisted: Persisted,
-    digest: Digest,
+    /// None where this build does not read its document.
+    digest: Option<Digest>,
     /// When its file was written.
     applied: SystemTime,
     /// Whether its document is an audit's ([`audit::marked`]).
@@ -268,20 +272,22 @@ fn check(
     format: Format,
     rule: Line,
 ) -> Result<Checked, SpecRejected> {
-    check_keeping(validator, standing, document, format, rule).map(|(checked, _)| checked)
+    let minted = standing.0.saturating_add(1);
+    check_keeping(validator, standing, minted, document, format, rule).map(|(checked, _)| checked)
 }
 
 /// [`check`], with the document as read beside what the pass found, under
 /// the number the pass gave it: for a caller that hands the document on.
+/// `minted` is the number a document that writes none runs under.
 fn check_keeping(
     (validate, catalog, denied_headers): (Validate, &StageRegistry, &[&str]),
     (standing, standing_digest): (u64, Option<Digest>),
+    minted: u64,
     document: &[u8],
     format: Format,
     rule: Line,
 ) -> Result<(Checked, PolicySpec), SpecRejected> {
     let (mut spec, digest) = digested(document, format)?;
-    let minted = standing.saturating_add(1);
     let line = match rule {
         // The record states the number: a line in its bytes is no claim.
         Line::Record(number) => {
@@ -321,6 +327,7 @@ fn check_keeping(
         return Err(SpecRejected::NotTheNext {
             offered: line,
             standing,
+            next: minted,
         });
     }
     // A record above the standing number is that number's document, not the
@@ -473,8 +480,9 @@ pub(crate) fn pushed_against(
     let admitted = standing.engine().admitted();
     let alone = stages.states_hosts() && admitted.is_some_and(|admitted| admitted.alone());
     let stands = (standing.generation(), standing.digest().filter(|_| !alone));
+    let minted = stands.0.saturating_add(1);
     let (checked, read) =
-        holding(|| check_keeping(validator, stands, document, format, Line::Pushed))?;
+        holding(|| check_keeping(validator, stands, minted, document, format, Line::Pushed))?;
     Ok((checked.next, read))
 }
 
@@ -514,7 +522,7 @@ pub struct DocumentManager {
     /// holds the spec store, once one is bound.
     applying: Mutex<Option<SpecStore>>,
     /// One side of a store's bind: the bind holds this from before it
-    /// applies the newest generation on file until the directory is set,
+    /// applies a generation on file until the directory is set,
     /// and a dry run holds it while it reads the standing generation and
     /// the source's rule. No apply and no reader takes it.
     binding: Mutex<()>,
@@ -531,6 +539,9 @@ pub struct DocumentManager {
     /// and the document move together and waits on no validation. `None`
     /// until a source has applied its first document.
     held: Mutex<Option<Held>>,
+    /// The highest number on file when a spec store was bound, refused
+    /// generations among them; 0 where none is bound.
+    highest_at_bind: AtomicU64,
     applied: AtomicU64,
     rejected: AtomicU64,
 }
@@ -570,6 +581,7 @@ impl DocumentManager {
             dir: OnceLock::new(),
             on_file: Mutex::new(Vec::new()),
             held: Mutex::new(None),
+            highest_at_bind: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
@@ -747,7 +759,16 @@ impl DocumentManager {
             self.catalog.as_ref(),
             denied_headers.as_slice(),
         );
-        holding(|| check_keeping(validator, standing, document, format, rule))
+        let minted = self.minted(standing.0);
+        holding(|| check_keeping(validator, standing, minted, document, format, rule))
+    }
+
+    /// The number a write that states none runs under: the next above the
+    /// standing one and above every number on file at the store's bind, so
+    /// no generation the bind refused gives its number again.
+    fn minted(&self, standing: u64) -> u64 {
+        let on_file = self.highest_at_bind.load(Ordering::Relaxed);
+        standing.max(on_file).saturating_add(1)
     }
 
     /// Admits a source that passes its document and applies none. Such a
@@ -862,12 +883,14 @@ impl DocumentManager {
     }
 
     /// Binds `dir` as the spec's source, at a start: the newest generation
-    /// on file is applied under the number its name states, every
+    /// on file that runs is applied under the number its name states, every
     /// generation on file is listed for the read call, and the write calls
-    /// are taken from then on. A newest document that does not run refuses
-    /// the bind, and so does a source bound before this one. An older file
-    /// that is no document of this build stays on file and is not listed:
-    /// the read call does not answer it.
+    /// are taken from then on. Each newer generation is refused, counted
+    /// and logged as [`Self::reject`] does, and stays on file; a write is
+    /// numbered above it. A store where no generation runs refuses the bind
+    /// by the newest one, and so does a source bound before this one. An
+    /// older file that is no document of this build stays on file and is
+    /// not listed: the read call does not answer it.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn bind_store(
         &self,
@@ -880,43 +903,70 @@ impl DocumentManager {
         }
         // A dry run reads on one side of what follows.
         let _one_side = self.binding.lock();
-        let mut on_file = Vec::with_capacity(dir.kept().len());
-        if let Some((&newest, older)) = dir.kept().split_last() {
-            let restored = self
-                .restore(&dir, newest)
-                .map_err(|source| StoreRefused::Rejected {
-                    generation: newest.generation,
-                    source,
-                })?;
-            for &persisted in older {
-                match Self::told(&dir, persisted) {
-                    Ok(retained) => on_file.push(retained),
-                    Err(rejected) => warn!(
-                        generation = persisted.generation,
-                        error = %rejected,
-                        "a generation on file is no document of this build: the read call does not answer it"
-                    ),
+        let kept = dir.kept();
+        let mut refused = Vec::new();
+        let mut restored = None;
+        for &persisted in kept.iter().rev() {
+            match self.restore(&dir, persisted) {
+                Ok(retained) => {
+                    restored = Some(retained);
+                    break;
                 }
+                Err(source) => refused.push(StoreRefused::Rejected {
+                    generation: persisted.generation,
+                    source,
+                }),
             }
-            on_file.push(restored);
+        }
+        if restored.is_none() && !refused.is_empty() {
+            return Err(refused.swap_remove(0));
+        }
+        for refusal in &refused {
+            self.count_rejected(refusal);
+        }
+        let refused_above = restored.map_or(u64::MAX, |restored| restored.persisted.generation);
+        let mut on_file = Vec::with_capacity(kept.len());
+        for &persisted in kept {
+            let listed = match restored.filter(|restored| restored.persisted == persisted) {
+                Some(restored) => Ok(restored),
+                None => Self::told(&dir, persisted).or_else(|rejected| {
+                    // A refused generation is listed as stored, read or not:
+                    // the read call answers its bytes.
+                    if persisted.generation > refused_above {
+                        Self::told_unread(&dir, persisted)
+                    } else {
+                        Err(rejected)
+                    }
+                }),
+            };
+            match listed {
+                Ok(retained) => on_file.push(retained),
+                Err(rejected) => warn!(
+                    generation = persisted.generation,
+                    error = %rejected,
+                    "a generation on file is no document of this build: the read call does not answer it"
+                ),
+            }
         }
         *self.on_file.lock() = on_file;
+        let highest = kept.last().map_or(0, |persisted| persisted.generation);
+        self.highest_at_bind.store(highest, Ordering::Relaxed);
         // Set once: a second bind is refused above, under the door's lock.
         let _ = self.dir.set(dir.root());
         *applying = Some(dir);
         Ok(())
     }
 
-    /// Applies the generation `newest` of `dir` as the store's own record:
-    /// under its file's number, whatever line its bytes write, as applied
-    /// when its file was written. It answers the generation as the read
-    /// call lists it.
+    /// Applies the generation `persisted` of `dir` as the store's own
+    /// record: under its file's number, whatever line its bytes write, as
+    /// applied when its file was written. It answers the generation as the
+    /// read call lists it.
     #[cfg(any(test, feature = "controller"))]
-    fn restore(&self, dir: &SpecStore, newest: Persisted) -> Result<Retained, SpecRejected> {
-        let Persisted { generation, format } = newest;
+    fn restore(&self, dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
+        let Persisted { generation, format } = persisted;
         let unreadable = |error: std::io::Error| SpecRejected::Unreadable(error.to_string());
-        let document = dir.read(newest).map_err(unreadable)?;
-        let applied = dir.written(newest).map_err(unreadable)?;
+        let document = dir.read(persisted).map_err(unreadable)?;
+        let applied = dir.written(persisted).map_err(unreadable)?;
         let rule = Line::Record(generation);
         let Checked {
             digest,
@@ -938,10 +988,26 @@ impl DocumentManager {
             self.enter(next, kept, publish_local, |_, _| {})?;
         }
         Ok(Retained {
-            persisted: newest,
-            digest,
+            persisted,
+            digest: Some(digest),
             applied,
             audit: audit.is_some(),
+        })
+    }
+
+    /// The generation `persisted` of `dir`, whose document this build does
+    /// not read, as the read call lists it: when its file was written, and
+    /// no digest.
+    #[cfg(any(test, feature = "controller"))]
+    fn told_unread(dir: &SpecStore, persisted: Persisted) -> Result<Retained, SpecRejected> {
+        let applied = dir
+            .written(persisted)
+            .map_err(|error| SpecRejected::Unreadable(error.to_string()))?;
+        Ok(Retained {
+            persisted,
+            digest: None,
+            applied,
+            audit: false,
         })
     }
 
@@ -957,7 +1023,7 @@ impl DocumentManager {
         let applied = dir.written(persisted).map_err(unreadable)?;
         Ok(Retained {
             persisted,
-            digest,
+            digest: Some(digest),
             applied,
             audit: audit::marked(&read),
         })
@@ -1131,7 +1197,7 @@ impl DocumentManager {
             let (bytes, form) = stands;
             let stands = form.read(bytes)?;
             let composed = audit::composed(&stands, &audited)?;
-            audit::written(composed, standing.0.saturating_add(1))
+            audit::written(composed, self.minted(standing.0))
         })?;
         match standing.1 {
             Some(stood) if checked.line == standing.0 && stood != digest => {
@@ -1303,7 +1369,7 @@ impl DocumentManager {
         let mut on_file = self.on_file.lock();
         on_file.push(Retained {
             persisted,
-            digest,
+            digest: Some(digest),
             applied,
             audit: audit.is_some(),
         });
@@ -1322,13 +1388,18 @@ impl DocumentManager {
     /// finding included (a file it could not read): one event and one count
     /// a document, and the running generation stays.
     pub(crate) fn reject(&self, rejected: SpecRejected) -> SpecRejected {
+        self.count_rejected(&rejected);
+        rejected
+    }
+
+    /// The count and the event of [`Self::reject`], for any refusal.
+    fn count_rejected(&self, rejected: &dyn fmt::Display) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
         warn!(
             generation = self.generation(),
             error = %rejected,
             "policy spec rejected: the running generation stays"
         );
-        rejected
     }
 
     /// The apply counter by result, as it stands.
@@ -1353,7 +1424,7 @@ impl DocumentManager {
     /// beside the standing one, ascending. A file keeps its one document,
     /// so nothing is retained under it. The holder's lock is held across
     /// the list's read: an apply swaps the holder before it lists its file,
-    /// so no number above the standing one is told as retained.
+    /// so no number of an apply in flight is told as retained.
     pub fn status(&self) -> Option<Status> {
         let held = self.held.lock();
         let writable = self.writable();
@@ -1446,12 +1517,14 @@ impl DocumentManager {
     }
 
     /// A file read prepared from the generations on file. The caller
-    /// can run it off its main threads.
+    /// can run it off its main threads. A document this build does not
+    /// read is answered as stored, unless it is over the size bound: the
+    /// read holds one bound's bytes at most.
     #[cfg(feature = "controller")]
     pub(crate) fn retained(
         &self,
         generation: u64,
-    ) -> Option<impl FnOnce() -> std::io::Result<Document> + use<>> {
+    ) -> Option<impl FnOnce() -> std::io::Result<Stored> + use<>> {
         let retained = self
             .on_file
             .lock()
@@ -1461,14 +1534,27 @@ impl DocumentManager {
         let dir = Arc::clone(self.dir.get()?);
         Some(move || {
             let document = super::spec_store::read_at(&dir, retained.persisted)?;
-            Ok(Document {
+            let format = retained.persisted.format;
+            let Some(digest) = retained.digest else {
+                if over_bound(&document).is_some() {
+                    let over = "the document is over the size bound, and none of it is read";
+                    return Err(std::io::Error::other(over));
+                }
+                return Ok(Stored::Unread {
+                    generation,
+                    document,
+                    format,
+                    applied: retained.applied,
+                });
+            };
+            Ok(Stored::Read(Document {
                 generation,
-                digest: retained.digest,
+                digest,
                 document,
-                format: retained.persisted.format,
+                format,
                 applied: retained.applied,
                 audit: retained.audit,
-            })
+            }))
         })
     }
 }

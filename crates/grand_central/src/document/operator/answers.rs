@@ -79,14 +79,15 @@ pub enum SpecRejected {
     /// It writes a line that is neither the next number, which an apply
     /// call writes, nor the standing one.
     #[error(
-        "generation {offered}: an apply writes generation {}, the next after the standing generation {standing}; write that number, or none",
-        .standing.saturating_add(1)
+        "generation {offered}: an apply writes generation {next}, and the standing generation is {standing}; write that number, or none"
     )]
     NotTheNext {
         /// The number the document's line writes.
         offered: u64,
         /// The standing generation.
         standing: u64,
+        /// The number an apply writes.
+        next: u64,
     },
     /// The spec store could not persist it: nothing was applied.
     #[error("not persisted: {0}")]
@@ -264,6 +265,22 @@ pub struct Status {
     /// Whether the running document is an audit's: the one an apply in
     /// audit mode composed, where this door holds it.
     pub audit: bool,
+}
+
+/// A generation on file as the read call answers it.
+#[cfg(feature = "controller")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Stored {
+    /// A document this build reads.
+    Read(Document),
+    /// A document this build does not read, as a start refused it: its
+    /// bytes as stored, with no digest and no mode.
+    Unread {
+        generation: u64,
+        document: Vec<u8>,
+        format: Format,
+        applied: SystemTime,
+    },
 }
 
 /// A generation's document as its source wrote it.

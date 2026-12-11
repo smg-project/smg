@@ -734,7 +734,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - `--spec-store` uses an existing directory with a lock and support for hard links.
   It runs with a process-local lease.
 
-- Startup loads the newest file, or starts with no spec in an empty store.
+- Startup loads the newest file that runs, or starts with no spec in an empty store.
   An empty store can report ready.
   Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
@@ -744,7 +744,18 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - As a rule startup runs the newest file under the number in its name.
   It does so also where the host's store already runs that spec under a lower number.
-  Where the newest file does not run, the spec store is not bound, and no older file is tried.
+
+- Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
+  Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+
+- A refused file stays on file, and the read call answers its bytes as stored.
+  Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
+
+- The read call refuses a file over the size bound, by that bound.
+
+- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+
+- Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
 
 **A generation the store refuses behind its write.**
 
@@ -752,7 +763,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The store tries to remove that file again before its next write.
 
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest.
+- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
 
 ### Generation numbers
 
