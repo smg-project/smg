@@ -226,11 +226,12 @@ fn a_room_with_no_cut_yet_is_held_through_a_sweep() {
     let leader = Leader::leading();
     leader.writes(3);
     let source = leader.replication();
-    source
-        .cuts
-        .holds
-        .lock()
-        .extend((0..RESTORES).map(|_| Arc::new(Hold::default())));
+    source.cuts.holds.lock().extend((0..RESTORES).map(|_| {
+        Arc::new(Hold {
+            held: Mutex::default(),
+            freed: watch::Sender::default(),
+        })
+    }));
     // A room dates no part: no instant lets it go.
     source.cuts.sweep(leader.at + STALLED + STALLED);
     assert_eq!(source.cuts.holds.lock().len(), RESTORES);

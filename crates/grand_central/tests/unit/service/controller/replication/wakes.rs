@@ -123,7 +123,8 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     let woken = stream.idle_for(Duration::from_millis(500)).await;
     assert_eq!(woken, 0, "an idle stream was woken");
 
-    // A burst of three writes wakes the stream once, with no tick.
+    // A burst of three writes wakes the stream once, from the feed's task.
+    let mut told = leader.feed.moved();
     for n in 0..3 {
         let key = format!("http://b{n}:8000");
         leader.registers(WorkerFacts {
@@ -135,7 +136,11 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
             ..WorkerFacts::default()
         });
     }
-    tokio::task::yield_now().await;
+    assert_eq!(stream.woken(), 0, "the writer woke the stream itself");
+    tokio::time::timeout(BEAT, told.changed())
+        .await
+        .expect("the feed's task tells the burst")
+        .expect("the feed lives");
     assert_eq!(stream.woken(), 1, "a burst is one wake");
     let sent = match stream.poll() {
         Poll::Ready(Some(Ok(batch))) => batch,
@@ -212,4 +217,23 @@ async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
         Poll::Ready(Some(Ok(part))) => assert!(part.snapshot.is_some()),
         other => panic!("the snapshot's first part, not {other:?}"),
     }
+}
+
+/// A restore's end leaves a caught-up stream asleep.
+#[tokio::test(start_paused = true)]
+async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
+    let leader = Leader::leading();
+    leader.writes(1);
+    to_the_take(&leader).await;
+    let source = leader.replication();
+    let held = source
+        .restore(leader.term, leader.at)
+        .expect("the term is served");
+    let mut stream = Driven::open(&leader, &source, leader.log.head()).await;
+    assert!(
+        stream.poll().is_pending(),
+        "a caught-up standby is sent nothing"
+    );
+    drop(held);
+    assert_eq!(stream.woken(), 0, "a restore's end woke a caught-up stream");
 }

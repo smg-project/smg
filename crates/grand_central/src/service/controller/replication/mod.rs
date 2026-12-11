@@ -123,8 +123,9 @@ pub(crate) fn journaled(
 /// built. The log is handed beside its feed: what is built over the log
 /// takes it from here, and the feed lends it to nobody. The log tells one
 /// listener, and that listener is made here: one callback that wakes the
-/// feed's one task and each standby's stream. The callback runs on the
-/// writer's thread once the store has let the write's locks go.
+/// feed's one task, and that task tells each standby's stream. The callback
+/// runs on the writer's thread once the store has let the write's locks go:
+/// it wakes and does no work.
 pub(super) fn journaled_at(
     place: &LeasePlace,
     first: u64,
@@ -183,17 +184,13 @@ impl Replication {
         objects: Arc<Objects<Members>>,
         wakes: Wakes,
     ) -> Self {
-        let cuts = Arc::<Kept>::default();
         Self {
             store,
             objects,
             log,
             fence,
-            wakes: Wakes {
-                freed: cuts.freed.subscribe(),
-                ..wakes
-            },
-            cuts,
+            wakes,
+            cuts: Arc::default(),
             documents: None,
             standing: Arc::default(),
             leave: Arc::default(),
@@ -353,6 +350,7 @@ impl Replication {
             inbound,
             clock: Box::pin(tokio::time::sleep(BEAT)),
             woken,
+            room: None,
             closed: false,
         })
     }
@@ -464,18 +462,19 @@ impl Replication {
     }
 }
 
-/// What wakes an idle stream besides its clock: a watched write, the role's word, a restore's end.
+/// What wakes an idle stream besides its clock: a watched write, the role's word.
 #[derive(Clone, Debug)]
 pub(crate) struct Wakes {
     moved: watch::Receiver<()>,
     role: watch::Receiver<Option<u64>>,
-    freed: watch::Receiver<()>,
 }
 
 impl Wakes {
-    pub(crate) fn new(moved: watch::Receiver<()>, role: watch::Receiver<Option<u64>>) -> Self {
-        let freed = watch::Sender::default().subscribe();
-        Self { moved, role, freed }
+    pub(crate) const fn new(
+        moved: watch::Receiver<()>,
+        role: watch::Receiver<Option<u64>>,
+    ) -> Self {
+        Self { moved, role }
     }
 
     /// Run ahead of the look it guards: a word told after that look wakes the stream.
@@ -483,7 +482,6 @@ impl Wakes {
         let mut wakes = self.clone();
         wakes.moved.mark_unchanged();
         wakes.role.mark_unchanged();
-        wakes.freed.mark_unchanged();
         wakes
     }
 
@@ -491,7 +489,6 @@ impl Wakes {
         tokio::select! {
             () = next_change(&mut self.moved) => {}
             () = next_change(&mut self.role) => {}
-            () = next_change(&mut self.freed) => {}
         }
         self
     }
@@ -660,7 +657,7 @@ const STALLED: Duration = Duration::from_secs(60);
 /// at its end. The leader lets it go where the stream took no part for
 /// [`STALLED`], whether the transport still polls that stream or not: its
 /// next look, if one comes, ends it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Hold {
     held: Mutex<Held>,
     freed: watch::Sender<()>,
@@ -983,6 +980,9 @@ struct Feed {
     /// each batch's and each heartbeat's.
     beat: Instant,
     next_look: Instant,
+    /// Subscribed ahead of a restore that found no room: a slot freed after
+    /// that check wakes the stream.
+    room: Option<watch::Receiver<()>>,
     entries: Vec<Entry>,
     /// The log the feed reads and the fence it reads before every frame,
     /// with what a snapshot of the standby is cut from.
@@ -1038,6 +1038,7 @@ impl Feed {
             full: None,
             beat: now,
             next_look: now + BEAT,
+            room: None,
             entries: Vec::with_capacity(Log::BATCH),
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1100,6 +1101,7 @@ impl Feed {
             self.restore = Restore::Cut(why);
             return self.idle_until(last + BEAT);
         }
+        let freed = self.source.cuts.freed.subscribe();
         match self.source.restore(self.term, now) {
             Ok(Some((parts, cut))) => {
                 info!(
@@ -1122,6 +1124,7 @@ impl Feed {
             Ok(None) if now.saturating_duration_since(self.beat) >= BEAT => self.resync(why, now),
             Ok(None) => {
                 self.restore = Restore::Cut(why);
+                self.room = Some(freed);
                 self.idle_until(self.beat + BEAT)
             }
             Err(status) => Step::Close(status),
@@ -1310,7 +1313,8 @@ fn fitting(
 /// One standby's stream of batches, polled by the transport: each poll
 /// looks at the log from the standby's place and returns what it found, so
 /// the stream is as fast as the socket takes it. Only an idle stream waits,
-/// for a [`Wakes`] word, a frame of its standby or its clock.
+/// for a [`Wakes`] word, a frame of its standby, its clock, or the freed
+/// restore slot it waits for.
 ///
 /// No wake is lost. The stream sees the words told so far before it looks
 /// (at its open, and where a word wakes it). A write the look misses is
@@ -1327,6 +1331,7 @@ pub(crate) struct Batches {
     inbound: Streaming<proto::ReplicaFrame>,
     clock: Pin<Box<Sleep>>,
     woken: Pin<Box<dyn Future<Output = Wakes> + Send>>,
+    room: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// Whether the stream ended: nothing follows a status, nor the end of
     /// the standby's half.
     closed: bool,
@@ -1381,9 +1386,21 @@ impl Stream for Batches {
         }
         loop {
             match this.feed.look(tokio::time::Instant::now().into_std()) {
-                Step::Batch(batch) => return Poll::Ready(Some(Ok(batch))),
+                Step::Batch(batch) => {
+                    this.room = None;
+                    return Poll::Ready(Some(Ok(batch)));
+                }
                 Step::Close(status) => return this.close(status),
                 Step::Idle => {}
+            }
+            if let Some(mut freed) = this.feed.room.take() {
+                this.room = Some(Box::pin(async move { next_change(&mut freed).await }));
+            }
+            if let Some(room) = this.room.as_mut() {
+                if room.as_mut().poll(cx).is_ready() {
+                    this.room = None;
+                    continue;
+                }
             }
             if let Poll::Ready(wakes) = this.woken.as_mut().poll(cx) {
                 this.woken = Box::pin(wakes.next());

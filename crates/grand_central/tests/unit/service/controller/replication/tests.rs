@@ -194,6 +194,7 @@ impl Leader {
             full: None,
             beat: self.at,
             next_look: self.at + BEAT,
+            room: None,
             entries: Vec::new(),
             source: self.replication(),
             standby: STANDBY.to_owned(),
