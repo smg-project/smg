@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod followed_term;
+mod late_snapshot;
 mod lease_place;
 mod log_lines;
 mod named_successor;

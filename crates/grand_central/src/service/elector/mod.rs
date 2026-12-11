@@ -131,8 +131,9 @@
 //! file and for the API object.
 //!
 //! The election thread's loop is short: [`Elector::tick`] every renew period,
-//! the returned [`TickOutcome`] logged, the term handed to the store
-//! (`MemoryStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
+//! the returned [`TickOutcome`] logged, a take's term handed to the store
+//! (`MemoryStore::set_term`) ahead of the fence's stamp
+//! (`Elector::tick_taking`), [`Elector::release`] on a planned
 //! stop, [`Elector::step_down`] on a word to leave. A backend call blocks
 //! that thread alone; the shard threads read the fence's snapshot, never the
 //! backend. The identity is `controller-id@host:port`, dialable without a
@@ -813,6 +814,17 @@ impl Elector {
     /// changes nothing: a holder keeps its record and its fence closes by
     /// itself at the deadline; the next successful step settles it.
     pub fn tick(&mut self, now: Instant) -> Result<TickOutcome, ElectError> {
+        self.tick_taking(now, |_| ())
+    }
+
+    /// [`Elector::tick`], where a take hands its term to `taken` once its
+    /// write has landed and ahead of the fence's stamp: no reader finds
+    /// the take's term on the fence before `taken` returns.
+    pub(crate) fn tick_taking(
+        &mut self,
+        now: Instant,
+        taken: impl FnOnce(u64),
+    ) -> Result<TickOutcome, ElectError> {
         self.step_at(now);
         let current = self.backend.read()?;
         // A first sight is dated when the read returned, never before it: a
@@ -829,7 +841,7 @@ impl Elector {
             // never a renewal.
             Some(mine) if self.hold.is_some() => self.leave(current, &mine),
             Some(mine) => self.renew(current, mine, now),
-            None => self.acquire(current, now),
+            None => self.acquire(current, now, taken),
         }
     }
 
@@ -1246,6 +1258,7 @@ impl Elector {
         &mut self,
         current: Option<LeaseRecord>,
         now: Instant,
+        taken: impl FnOnce(u64),
     ) -> Result<TickOutcome, ElectError> {
         // A new term is the one after the highest this run saw, whatever the
         // record in front of it says: a record that vanished and came back
@@ -1415,6 +1428,7 @@ impl Elector {
                 self.last_held = Some((term, record.duration()));
                 self.held_take = Some((record.acquired_at_micros, true, now));
                 self.gone_since = None;
+                taken(term);
                 self.stamp(term, now);
                 self.observed = Some(Observation {
                     record: record.clone(),
