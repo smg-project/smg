@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs,
     hash::Hash,
-    io::{self, ErrorKind::NotFound},
+    io::{self, ErrorKind::NotFound, Write},
     path::{self, Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -372,9 +372,11 @@ pub async fn run(
     // here, ahead of every cell: two names are one where the file system of
     // the run folder knows them as one folder, and only the folders that
     // stand say so. None is made where a link refuses a cell: such a run
-    // writes nothing.
+    // writes nothing. Shallower first: a folder holding another's is empty then.
     let mut made = Vec::with_capacity(cells.len());
-    for cell in &cells {
+    let mut by_depth: Vec<&Loaded> = cells.iter().collect();
+    by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
+    for cell in by_depth {
         let dir = settings.out.join(&cell.name);
         bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
         made.push((cell.name.as_str(), dir));
@@ -453,7 +455,12 @@ async fn findings(
 fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
-    fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
+    // Made new, so that a link that stands there is not followed.
+    let mut handle =
+        fs::File::create_new(&file).with_context(|| format!("creating {}", file.display()))?;
+    handle
+        .write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", file.display()))
 }
 
 #[cfg(test)]

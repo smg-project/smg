@@ -426,6 +426,33 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert!(!shared.join("worker-only.log").exists());
 }
 
+/// As above, with a folder that holds the marker of a run folder: the
+/// start reads the spec before it makes way, so the file the cell's spec
+/// leads to holds the same bytes after the start, whatever the start ends in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_that_file() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    own_run_folder(&shared).unwrap();
+    let target = shared.join(SPEC_FILE);
+    fs::write(&target, "apiVersion: smg.policy/v1\n").unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    symlink(&target, own.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&own, "");
+    let run = root.path().join("run");
+    symlink(&shared, &run).unwrap();
+    let client = http::client().unwrap();
+    let _ = Bed::start(&only, &stand_ins(), &run, &client).await;
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+}
+
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's
 /// text, read as the cells folder's only cell.
 fn cell_in(dir: &Path, spec: &str) -> Loaded {
@@ -609,13 +636,13 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
         "admin bind 127.0.0.1:7 failed: Address already in use (os error 98)\n",
     )
     .unwrap();
-    // Nothing answers at the address: without the log's line the wait
-    // would last the bed's whole time to come up.
+    // A server of the test's own that hangs up on every request: without
+    // the log's line the wait would last the bed's whole time to come up.
     let client = http::client().unwrap();
     let start = Instant::now();
-    let waited = bed
-        .until_ready(&client, "http://127.0.0.1:1/admin/health", |_| true)
-        .await;
+    let url = format!("{}/admin/health", hanging_up(""));
+    let deadline = Instant::now() + START_TIMEOUT;
+    let waited = bed.until_ready(&client, &url, deadline, |_| true).await;
     let taken = format!("{:#}", waited.unwrap_err());
     assert!(
         taken.starts_with("worker-a found a port taken (Address already in use)"),

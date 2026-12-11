@@ -481,3 +481,49 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
         }
     }
 }
+
+/// A cell's run folder may stand inside another cell's, as `A/leaf` and
+/// `a` do on a file system that folds case. Each is taken as the harness's
+/// own from the shallower down, whatever order the cells come in: the
+/// shallower folder, taken first, is empty yet.
+#[tokio::test]
+async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let leaf = Loaded {
+        name: "plans/only/leaf".to_string(),
+        ..only.clone()
+    };
+    let out = root.path().join("out");
+    let ran = run(vec![leaf, only], &[], stand_ins(out.clone()))
+        .await
+        .unwrap();
+    let out = whole(&out).unwrap();
+    let dirs: Vec<PathBuf> = ran.into_iter().map(|ran| ran.dir).collect();
+    assert_eq!(dirs, [out.join("plans/only/leaf"), out.join("plans/only")]);
+}
+
+/// What a run saw is written into a file of its own: a link that stands
+/// where the file goes, made after the run made way for the file, is not
+/// followed. Once way is made again, as each run of the cell does first,
+/// the file is written.
+#[cfg(unix)]
+#[test]
+fn what_a_run_saw_is_written_through_no_link() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, kept) = (root.path().join("run"), root.path().join("kept.txt"));
+    fs::create_dir(&dir).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    symlink(&kept, dir.join(SEEN_FILE)).unwrap();
+    let failed = format!("{:#}", write_seen(&dir, &Seen::default()).unwrap_err());
+    assert!(failed.starts_with("creating "), "{failed}");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    for _ in 0..2 {
+        bed::make_way(&dir.join(SEEN_FILE)).unwrap();
+        write_seen(&dir, &Seen::default()).unwrap();
+        assert!(!dir.join(SEEN_FILE).is_symlink());
+    }
+}

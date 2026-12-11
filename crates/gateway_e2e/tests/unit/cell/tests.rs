@@ -692,3 +692,64 @@ fn every_cell_of_the_crate_reads_and_checks() {
         );
     }
 }
+
+/// A rule of an answer's header whose name no header can carry: no answer
+/// holds such a header, so a rule that asks for none would hold of every
+/// answer.
+#[test]
+fn an_answers_header_that_no_answer_can_carry_is_refused() {
+    for rule in ["{ present: false }", "\"1\""] {
+        let refused = refusal(&edited(
+            "headers: { retry-after: { min: 1, max: 15 }, x-smg-preempted: \"true\" }",
+            &format!("headers: {{ \"retry after\": {rule} }}"),
+        ));
+        assert!(
+            refused.contains("`retry after` is no name a header can carry"),
+            "{rule}: {refused}"
+        );
+    }
+}
+
+/// A header that must be absent and is bound by a number: the bound would
+/// never be read.
+#[test]
+fn an_absent_header_bound_by_a_number_is_refused() {
+    for bound in ["min: 1", "max: 15"] {
+        let refused = refusal(&edited(
+            "retry-after: { min: 1, max: 15 }",
+            &format!("retry-after: {{ present: false, {bound} }}"),
+        ));
+        assert!(
+            refused.contains("the header `retry-after` is to be absent and bound by a number"),
+            "{bound}: {refused}"
+        );
+    }
+    // Absence alone, and a number alone, stand.
+    parse(&edited(
+        "retry-after: { min: 1, max: 15 }",
+        "retry-after: { present: false }",
+    ))
+    .unwrap();
+    parse(&edited(
+        "retry-after: { min: 1, max: 15 }",
+        "retry-after: { present: true, min: 1 }",
+    ))
+    .unwrap();
+}
+
+/// A worker's `args` may not name a flag the harness sets for it: the mock
+/// worker takes the last value of a flag, so the cell's would replace the
+/// harness's address, ports or listener count.
+#[test]
+fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
+    for flag in ["--host", "--http-base-port", "--http-count", "--admin-port"] {
+        let refused = refusal(&edited(
+            "args: [--engine, realistic]",
+            &format!("args: [--engine, realistic, {flag}, \"2\"]"),
+        ));
+        assert!(
+            refused.contains("the worker `busy` names in its `args` one of"),
+            "{flag}: {refused}"
+        );
+    }
+}

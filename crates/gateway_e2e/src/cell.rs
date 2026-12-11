@@ -589,6 +589,12 @@ impl Cell {
                 "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
             );
             ensure!(workers.insert(name), "two workers are named `{name}`");
+            const WORKER_OWN: [&str; 4] =
+                ["--host", "--http-base-port", "--http-count", "--admin-port"];
+            ensure!(
+                !worker.args.iter().any(|word| WORKER_OWN.contains(&word.as_str())),
+                "the worker `{name}` names in its `args` one of {WORKER_OWN:?}, which the harness sets"
+            );
         }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
@@ -658,9 +664,21 @@ impl Cell {
                         at()
                     );
                     for (name, rule) in &answers.headers {
+                        ensure!(
+                            HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                            "{}: `{name}` is no name a header can carry",
+                            at()
+                        );
                         let HeaderRule::Loose(loose) = rule else {
                             continue;
                         };
+                        // An absent header has no number to bound.
+                        ensure!(
+                            loose.present != Some(false)
+                                || (loose.min.is_none() && loose.max.is_none()),
+                            "{}: the header `{name}` is to be absent and bound by a number",
+                            at()
+                        );
                         // A rule of no word would hold of every answer.
                         ensure!(
                             loose.present.is_some() || loose.min.is_some() || loose.max.is_some(),

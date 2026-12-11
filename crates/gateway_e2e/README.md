@@ -150,7 +150,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | `as` | The name the expected answers call these requests by. | Required |
 | `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
 | `count` | How many requests. | `1` |
-| `at_once` | `true`: the requests leave together. | Each leaves when the one before it was answered. |
+| `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
@@ -167,6 +167,7 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
+A stream on `/v1/chat/completions`, `/v1/completions` or `/generate` that ends short of its `data: [DONE]` line is cut too.
 So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
 Such an event is a `data:` line whose JSON is of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `error`.

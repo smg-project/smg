@@ -73,3 +73,24 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
     );
     assert_eq!(sum("smg_gone_total", &[]), None);
 }
+
+/// The text format lets a tab stand between a sample's name and its value.
+#[test]
+fn a_tab_after_a_samples_name_reads_as_a_space_does() {
+    let samples = parse("jobs\t3\njobs{queue=\"a\"}\t4\n");
+    assert_eq!(
+        samples,
+        [
+            Sample {
+                name: "jobs".to_string(),
+                labels: BTreeMap::new(),
+                value: 3.0,
+            },
+            Sample {
+                name: "jobs".to_string(),
+                labels: labels(&[("queue", "a")]),
+                value: 4.0,
+            },
+        ]
+    );
+}

@@ -468,3 +468,85 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
     );
     until_reads(&until(5000), &mut bed, &client).await.unwrap();
 }
+
+/// A stream on a route that ends with a `data: [DONE]` line, and that ends
+/// short of it, was cut: an open request with such an answer did not stand
+/// open. A stream with the line passes, and so does one on a route that
+/// has no such line.
+#[tokio::test]
+async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
+    let client = http::client().unwrap();
+    let held = |url: String| held_open("backlog".to_string(), 0, client.post(url));
+    let token = hanging_up(
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}}]}\n\n",
+    );
+    for route in ["/v1/chat/completions", "/v1/completions", "/generate"] {
+        let ended = format!("{:#}", held(format!("{token}{route}")).await.unwrap_err());
+        assert_eq!(
+            ended, "`backlog`: open request 1 ended with no `data: [DONE]` line",
+            "{route}"
+        );
+    }
+    let whole = hanging_up(
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}}]}\n\n\
+         data: [DONE]\n\n",
+    );
+    held(format!("{whole}/v1/chat/completions")).await.unwrap();
+    held(format!("{token}/v1/messages")).await.unwrap();
+}
+
+/// An open request whose error event came before the end of the open
+/// requests fails the run, though its task had not read the event yet.
+#[tokio::test]
+async fn an_open_request_whose_error_came_before_the_end_fails_the_run() {
+    use tokio::sync::oneshot;
+
+    let client = http::client().unwrap();
+    // A server that answers one request with an error event, and says when
+    // it has written it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (wrote, written) = oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0_u8; 4096]);
+        let event = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\": {\"type\": \"stream_error\"}}\n\n";
+        stream.write_all(event.as_bytes()).unwrap();
+        let _ = wrote.send(());
+    });
+    let mut open = JoinSet::new();
+    open.spawn(held_open("backlog".to_string(), 0, client.post(&address)));
+    written.await.unwrap();
+    // The task must read the event within `END_GRACE`: loopback is far faster.
+    let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+    assert!(open.is_empty());
+}
+
+/// An open request that had failed when the workers' count reaches the
+/// step's fails the step on that read: the next step does not begin.
+#[tokio::test]
+async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the_count() {
+    // A worker that has counted the step's one request already.
+    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 1 }] }));
+    let mut bed = bed();
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    let client = http::client().unwrap();
+    let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+    let mut open = JoinSet::new();
+    let failed = open.spawn(held_open("backlog".to_string(), 0, client.post(&refusing)));
+    let finished = async {
+        while !failed.is_finished() {
+            sleep(POLL).await;
+        }
+    };
+    timeout(COUNT_TIMEOUT, finished).await.unwrap();
+    let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{refused:#}"),
+        "`backlog`: open request 1 ended with status 500 Internal Server Error"
+    );
+}

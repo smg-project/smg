@@ -51,6 +51,10 @@ const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 /// The finish reasons of a choice that say its generation failed: the
 /// engines' own words, which the gateway passes on to its callers.
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
+/// The routes whose stream ends with a `data: [DONE]` line, or was cut.
+const ENDS_WITH_DONE: [&str; 3] = [CHAT, "/v1/completions", "/generate"];
+/// How long the open requests may end by themselves before they are ended.
+const END_GRACE: Duration = Duration::from_millis(250);
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -207,6 +211,7 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
     let status = response.status();
     ensure!(status.is_success(), ended(&format!("status {status}")));
     let cut = || ended("its answer cut");
+    let done_due = ENDS_WITH_DONE.contains(&response.url().path());
     if is_json(&response) {
         let mut body = Vec::new();
         while let Some(part) = response.chunk().await.with_context(cut)? {
@@ -221,11 +226,12 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         ensure!(!fails(&answer), ended("an error answer"));
         return Ok(());
     }
-    let mut line = Vec::new();
+    let (mut line, mut done) = (Vec::new(), false);
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
             if byte == b'\n' {
                 ensure!(!states_error(&line), ended("an error event"));
+                done |= is_done(&line);
                 line.clear();
             } else if line.len() < EVENT.len() || line.starts_with(EVENT) {
                 ensure!(line.len() < EVENT_KEPT, ended("an event over 64 KiB"));
@@ -234,7 +240,16 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         }
     }
     ensure!(!states_error(&line), ended("an error event"));
+    ensure!(
+        !done_due || done || is_done(&line),
+        ended("no `data: [DONE]` line")
+    );
     Ok(())
+}
+
+fn is_done(line: &[u8]) -> bool {
+    line.strip_prefix(EVENT)
+        .is_some_and(|event| event.trim_ascii() == b"[DONE]")
 }
 
 /// Whether a line of a streamed answer is an event that states an error:
@@ -279,10 +294,18 @@ fn is_json(response: &Response) -> bool {
 /// by itself with no answer, with a refusal or with its answer cut: it did
 /// not stand open, as its cell counts on. A request that was answered to
 /// its end is none. Every request is read here, so none ends unseen behind
-/// the check.
+/// the check. An answer that came within `END_GRACE` is read first.
 async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
-    open.abort_all();
     let mut first = Ok(());
+    let _ = timeout(END_GRACE, async {
+        while let Some(ended) = open.join_next().await {
+            if first.is_ok() {
+                first = ended.map_err(anyhow::Error::from).and_then(|ended| ended);
+            }
+        }
+    })
+    .await;
+    open.abort_all();
     while let Some(ended) = open.join_next().await {
         let ended = match ended {
             Ok(ended) => ended,
@@ -330,14 +353,18 @@ async fn until_counted(
     sent: u64,
 ) -> Result<()> {
     let arrived = async {
-        while counted(bed, client, to).await? < at_least {
+        loop {
+            // A failure read with the count fails the step, though the count was reached.
+            let count = counted(bed, client, to).await?;
             while let Some(ended) = open.try_join_next() {
                 ended??;
+            }
+            if count >= at_least {
+                return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
             sleep(POLL).await;
         }
-        Ok::<(), anyhow::Error>(())
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,

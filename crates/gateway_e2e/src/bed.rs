@@ -215,10 +215,14 @@ impl Bed {
             cell.name
         );
         own_run_folder(dir)?;
+        // Read ahead of making way: the run folder may be another path to the spec's own.
+        let text =
+            fs::read(cell.spec()).with_context(|| format!("reading the spec of {}", cell.name))?;
         let spec = dir.join(SPEC_FILE);
         make_way(&spec)?;
-        fs::copy(cell.spec(), &spec)
-            .with_context(|| format!("copying the spec of {}", cell.name))?;
+        File::create_new(&spec)
+            .and_then(|mut file| file.write_all(&text))
+            .with_context(|| format!("writing {}", spec.display()))?;
         let mut tries = 1;
         loop {
             match Self::start_once(&cell.cell, programs, dir, client).await {
@@ -276,6 +280,7 @@ impl Bed {
             programs: Vec::new(),
             _ports: ports,
         };
+        let deadline = Instant::now() + START_TIMEOUT;
         for worker in &cell.workers {
             let (worker_port, admin_port) = (port()?, port()?);
             let mut command = Command::new(&programs.mock_worker);
@@ -298,7 +303,7 @@ impl Bed {
                 format!("{}/admin/health", worker.admin),
                 format!("{}/health", worker.url),
             ] {
-                bed.until_ready(client, &url, |_| true).await?;
+                bed.until_ready(client, &url, deadline, |_| true).await?;
             }
         }
         let command = bed.launch(&programs.gateway, cell, dir, (gateway_port, metrics_port));
@@ -311,7 +316,7 @@ impl Bed {
             .map(|worker| worker.url.clone())
             .collect();
         let workers = format!("{}/workers", bed.gateway);
-        bed.until_ready(client, &workers, |list| all_healthy(list, &urls))
+        bed.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
             .await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
@@ -348,9 +353,9 @@ impl Bed {
         &mut self,
         client: &Client,
         url: &str,
+        deadline: Instant,
         ready: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        let deadline = Instant::now() + START_TIMEOUT;
         loop {
             if let Ok(answer) = http::get_text(client, url).await {
                 if ready(&answer) {
@@ -364,7 +369,7 @@ impl Bed {
             if Instant::now() >= deadline {
                 let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
                 bail!(
-                    "{url} was not ready within {} s\n{}",
+                    "the bed was not up within {} s: {url} not ready\n{}",
                     START_TIMEOUT.as_secs(),
                     logs.join("\n")
                 );
@@ -492,7 +497,12 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
     }
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
-    if entries.next().is_some() {
+    if entries
+        .next()
+        .transpose()
+        .with_context(|| format!("reading {}", dir.display()))?
+        .is_some()
+    {
         return Err(refused());
     }
     let mut file =

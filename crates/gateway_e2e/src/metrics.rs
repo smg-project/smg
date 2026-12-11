@@ -40,7 +40,7 @@ fn sample(line: &str) -> Option<Sample> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let (name, rest) = line.split_at(line.find(['{', ' '])?);
+    let (name, rest) = line.split_at(line.find(['{', ' ', '\t'])?);
     let (labels, rest) = match rest.strip_prefix('{') {
         Some(inner) => labels(inner)?,
         None => (BTreeMap::new(), rest),
