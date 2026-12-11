@@ -61,6 +61,8 @@ mod demand;
 /// request and nothing of its making: the walk calls it while the call's misses are lent.
 ///
 /// `counted` is `now` as the decision's facts count it ([`Dated`]); `None` counts it here.
+/// Passing it saves counting the clock again on every send owed. Out of line, so the ask of a
+/// request that owes no send does not carry this body.
 ///
 /// [`Dated`]: crate::engine::in_process::made::Dated
 #[inline(never)]
@@ -525,11 +527,11 @@ fn names_refusal(
     }
 }
 
-/// The charge of a plain request at a place whose draw is charged, ahead of that draw
-/// ([`drawn_ahead`]), as a whole decision charges
-/// ([`admitted::charge_unmade`](super::super::admitted::charge_unmade)): over `facts`, given a
-/// draw's budget and seed, at the draw's instant. A refusal by a limit in `enforce` is the draw's
-/// whole answer. Only the caller draws: a second call here put the draw out of line in a build.
+/// A plain request's charge ahead of its place's charged draw ([`drawn_ahead`]), as a whole
+/// decision charges ([`admitted::charge_unmade`](super::super::admitted::charge_unmade)): over
+/// `facts`, given a draw's budget and seed, at the draw's instant. A refusal by a limit in
+/// `enforce` is the draw's whole answer. Its caller runs it under the engine's catch, with the
+/// draw, and only the caller draws: a second call here put the draw out of line in a build.
 #[inline(never)]
 fn charge_ahead_of_draw(
     engine: Loaded<'static, '_>,
