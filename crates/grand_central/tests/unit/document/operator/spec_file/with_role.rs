@@ -215,6 +215,38 @@ async fn a_wake_short_of_a_poll_does_not_keep_the_directorys_watch() {
     run.end().await;
 }
 
+/// A step that looks hands the start's document over ahead of keeping the
+/// directory's watch, which reads the file system. Here no watch stands,
+/// so the loop does not rest and no word of the role channel wakes it: the
+/// first step behind the take, a poll behind the last look, hands the
+/// document over.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_looks_hands_over_the_starts_document_ahead_of_keeping_the_watch() {
+    let mut elector = election();
+    let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
+    let file =
+        SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
+    let (_told, led) = watch::channel(None);
+    let taken = file.door.taken();
+    let run = ByHandRun::running(file, false, |by_hand| WithRole::of(by_hand, led, taken));
+    sleep(POLL * 3 / 2).await;
+    assert_eq!(bed.generation(), 0, "the document waits for a lead");
+
+    let stood_at_keep = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    run.at_keep({
+        let (door, stood) = (Arc::clone(&bed.generations), Arc::clone(&stood_at_keep));
+        move || stood.lock().push(door.generation())
+    });
+    elector.tick(Instant::now()).expect("a take");
+    sleep(POLL).await;
+    assert_eq!(
+        *stood_at_keep.lock(),
+        [1],
+        "the document stood at the keep of the watch"
+    );
+    run.end().await;
+}
+
 /// A take with no holder to wait for leads one renew deadline behind its
 /// write, and the start's document waits in memory for that lead. The take
 /// wakes no step: nothing reads the file system ahead of the document, so a

@@ -744,7 +744,11 @@ impl SpecFile {
                     let at_rest = self.woken(nap, &mut look);
                     return (self, look, notices, at_rest);
                 }
-                // The notices so far go first: they tell nothing that this
+                // The start's document goes first, where it still waits for
+                // a lead that is open by now: the door reads no file to hand
+                // it over, and keeping the watch reads the file system.
+                self.door.deferred_now();
+                // The notices so far go next: they tell nothing that this
                 // step does not read. One that comes from here on stays, so
                 // the word of a watch that is lost under this step wakes the
                 // next. The watch is kept ahead of the look, so a look
