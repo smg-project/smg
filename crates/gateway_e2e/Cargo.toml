@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 reqwest.workspace = true
 # The crypto provider the client factory installs: built beside a crate that
 # turns on reqwest's `rustls-no-provider`, the client's builder needs one.

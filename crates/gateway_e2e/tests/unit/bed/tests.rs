@@ -938,3 +938,13 @@ fn a_log_that_is_a_pipe_is_read_without_a_wait() {
         (String::new(), false)
     );
 }
+
+/// A folder or a device where a file is read is refused by what was opened.
+#[test]
+fn a_folder_or_a_device_is_not_read_as_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    for path in [root.path(), Path::new("/dev/null")] {
+        let refused = format!("{:#}", files::read_document(path).unwrap_err());
+        assert!(refused.ends_with("is no file"), "{refused}");
+    }
+}
