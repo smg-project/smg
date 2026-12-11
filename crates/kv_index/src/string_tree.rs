@@ -285,7 +285,8 @@ impl Clone for NodeText {
 /// - Perfectly monotonic (no clock skew issues)
 ///
 /// For LRU eviction, relative ordering is all that matters.
-static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+// Zero denotes a membership without a local access.
+static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Get the next epoch value for LRU timestamp ordering.
 /// Uses fetch_add for lock-free, monotonically increasing values.
@@ -759,6 +760,7 @@ impl Tree {
         tenant_id: TenantId,
         naming: Naming,
     ) {
+        let repair = matches!(naming, Naming::UnlessNamed(_));
         // The edge that reaches `prev` (none at the root, which never leaves
         // the tree), the node the next step is made under, and the text
         // still to insert below it.
@@ -797,7 +799,7 @@ impl Tree {
                     // No match - create new node with remaining text (this is the leaf)
                     // Compute remaining char count lazily - only here when creating leaf
                     let remaining_char_count = remaining.chars().count();
-                    let epoch = get_epoch();
+                    let epoch = if repair { 0 } else { get_epoch() };
 
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
@@ -934,10 +936,11 @@ impl Tree {
         }
 
         // Loop exited normally (remaining empty) - prev is the leaf node
-        // Update its timestamp for LRU ordering
-        let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .insert(Arc::clone(&tenant_id), epoch);
+        // The traversal already attached the tenant. A snapshot is not a local hit.
+        if !repair {
+            prev.tenant_last_access_time
+                .insert(Arc::clone(&tenant_id), get_epoch());
+        }
         self.record(&prev, naming);
     }
 
