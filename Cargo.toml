@@ -1,6 +1,6 @@
 [workspace]
 members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
-    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/grand_central_perf", "crates/gateway_e2e", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
+    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/grand_central_perf", "crates/gateway_e2e", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api", "crates/peer_tls"]
 resolver = "2"
 
 [workspace.package]
@@ -34,6 +34,7 @@ engine-servicer = { version = "0.4.0", path = "crates/engine_servicer" }
 smg-rl = { version = "0.3.1", path = "crates/rl" }
 smg-grand-central = { version = "0.1.0", path = "crates/grand_central", default-features = false }
 smg-gateway-api = { version = "0.1.0", path = "crates/gateway_api" }
+smg-peer-tls = { version = "0.1.0", path = "crates/peer_tls" }
 
 # Shared dependencies
 anyhow = "1.0"

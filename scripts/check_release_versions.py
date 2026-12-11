@@ -105,6 +105,7 @@ CRATES = (
     crate("llm-multimodal", "crates/multimodal", "llm-multimodal"),
     crate("smg-wasm", "crates/wasm", "smg-wasm"),
     crate("smg-mesh", "crates/mesh", "smg-mesh"),
+    crate("smg-peer-tls", "crates/peer_tls", "smg-peer-tls"),
     crate("smg-grpc-client", "crates/grpc_client", "smg-grpc-client"),
     crate("smg-external-router", "crates/external_router", "smg-external-router"),
     crate("smg-rl", "crates/rl", "smg-rl"),
