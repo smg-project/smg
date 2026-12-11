@@ -429,11 +429,14 @@ impl LlavaProcessor {
                     // The whole resize is held to the limit on every target,
                     // ahead of both paths: the crop path builds the kernels of
                     // the whole output axis before it keeps the crop's part.
-                    // The bicubic resize builds RGB and the other filters
-                    // keep the pixel layout of the source; with the crop off
+                    // The bicubic and bilinear resizes build RGB and the other
+                    // filters keep the pixel layout of the source; with the crop off
                     // the float tensor of the whole resize is built too. The
                     // largest of these buffers is the one held.
-                    let resize_pixel_bytes = if filter == FilterType::CatmullRom {
+                    let resize_pixel_bytes = if matches!(
+                        filter,
+                        FilterType::CatmullRom | FilterType::Triangle
+                    ) {
                         RGB_PIXEL_BYTES
                     } else {
                         u64::from(image.color().bytes_per_pixel())
@@ -1472,19 +1475,24 @@ mod tests {
             error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
             "{error}"
         );
-        // The bicubic resize builds RGB from any source: a gray strip is
-        // counted at three bytes a pixel, not at its own one.
+        // The bicubic and bilinear resizes build RGB from any source: a gray
+        // strip is counted at three bytes a pixel, not at its own one.
         assert_eq!(buffer_over_decoder_limit(336, 532_896, 1), None);
         let gray = DynamicImage::new_luma8(1, 1_586);
-        let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
-        assert!(
-            error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
-            "{error}"
-        );
+        for filter in [FilterType::CatmullRom, FilterType::Triangle] {
+            processor.transforms.filter = filter;
+            let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"
+                ),
+                "{filter:?}: {error}"
+            );
+        }
     }
 
-    /// A filter other than the bicubic one resizes in the pixel layout of
-    /// the source, so an image that kept its alpha channel is counted at four
+    /// A filter other than the bicubic and bilinear ones resizes in the pixel
+    /// layout of the source, so an image that kept its alpha channel is counted at four
     /// bytes a pixel: the four-byte line at its two sides, by the plan alone,
     /// and a strip under the RGB line refused past the four-byte one.
     #[test]
@@ -1502,7 +1510,7 @@ mod tests {
         );
         let mut processor = LlavaProcessor::new();
         processor.transforms.do_center_crop = true;
-        processor.transforms.filter = FilterType::Triangle;
+        processor.transforms.filter = FilterType::Lanczos3;
         let thin = DynamicImage::new_rgba8(1, 1_189);
         let error = processor.preprocess(&[&thin]).unwrap_err().to_string();
         assert!(
