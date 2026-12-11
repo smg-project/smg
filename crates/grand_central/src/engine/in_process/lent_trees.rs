@@ -52,9 +52,9 @@ use crate::{
 /// key, and its words for what the owner says.
 ///
 /// A pass runs on its store's timer thread and a purge's sweep on a blocking
-/// thread; the key is asked under the owner's lock of its stores, and a tree
-/// let go is told inside a store's walk of its trees. So the host calls
-/// nothing of the owner from an answer.
+/// thread; the key is asked for a placement map under the owner's lock of its
+/// stores, and a tree let go is told inside a store's walk of its trees. So
+/// the host calls nothing of the owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
     /// One pass over `trees`, one map of a store: each token tree held to
     /// `max_size` tokens, each string tree to that size in its own unit (its
@@ -749,7 +749,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// made at the first ask for them and handed under the stores' lock: a caller
     /// takes what it reads and lets the lock go before it looks a tree up. The
     /// entry and page are read under that lock, so an ask stands whole on one side
-    /// of a retirement; read ahead of it, they could remake a store it just let go.
+    /// of a retirement; read ahead of the lock, they could remake a store it just let go.
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
@@ -842,9 +842,9 @@ impl<H: TreeHost> LentTrees<H> {
                 |worker| tree.remove_tenant_all(worker),
             );
         }
-        // A holder written before this instant leaves; one a decision writes meanwhile
-        // stays: a map passes it while no worker stands at its address, names it for one
-        // registered there again, and drops it at its key's next use past its lifetime.
+        // Behind unheard events a holder written before this instant leaves; one a decision
+        // writes meanwhile stays: a map passes it while no worker stands at its address, names
+        // it for one registered there again, and drops it at its key's next use past its lifetime.
         let maps: Vec<Arc<ModelPlacements>> = self
             .placements
             .lock()
