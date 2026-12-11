@@ -151,8 +151,8 @@ pub struct WorkerFacts {
     pub models: Vec<String>,
     pub dp_rank: u16,
     pub dp_size: u16,
-    /// Registration labels over discovered ones. A worker host's door and a
-    /// controller's registration call keep a `kv_engine_id` in-place ones omit.
+    /// Registration labels over discovered ones. A registration in place that
+    /// omits `kv_engine_id` keeps the standing label (`keep_engine_id`).
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
     /// The worker's prefill-decode offer, if the handshake learned one; pair
