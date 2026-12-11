@@ -3906,14 +3906,15 @@ impl Router {
             }
         };
         let worker = placed.worker();
-        // The typed route's check at dispatch, asked before the body is read.
-        let shedding = self.worker_registry.overload_shed_enabled();
-        if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
-            return Ok(self.refused_unread(route, stream_reason, shed));
-        }
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             return Err(req);
+        }
+        // The typed route's check at dispatch, asked of a request this path
+        // sends, before its body is read.
+        let shedding = self.worker_registry.overload_shed_enabled();
+        if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
+            return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
 

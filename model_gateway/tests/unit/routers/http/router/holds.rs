@@ -114,7 +114,7 @@ pub(super) async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) 
 
 /// A chat of one user message, `content`, which asks for a stream where
 /// `streamed` says so.
-fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
+pub(super) fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
     let written = json!({
         "model": "m",
         "stream": streamed,
@@ -333,12 +333,49 @@ async fn told(answer: Response) -> ((StatusCode, String, Bytes), u64) {
     )
 }
 
+/// The rows of `rows` that begin with `family`.
+pub(super) fn rows_of(rows: &[String], family: &str) -> Vec<String> {
+    let counted = rows.iter().filter(|row| row.starts_with(family));
+    counted.cloned().collect()
+}
+
+/// Holds that a chat refused on the streamed path counted in the router's
+/// series as the same chat refused on the buffered path, handed the model
+/// `buffered_model`: one request and one error each, under the model each
+/// path knows, and on the streamed path its body's path and no upstream
+/// response.
+pub(super) fn counted_alike(on_streamed: &[String], on_buffered: &[String], buffered_model: &str) {
+    let (unread, named) = (r#"model="unknown""#, format!(r#"model="{buffered_model}""#));
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let (streamed, buffered) = (rows_of(on_streamed, family), rows_of(on_buffered, family));
+        assert!(
+            streamed.len() == 1 && streamed[0].ends_with(" 1") && streamed[0].contains(unread),
+            "{streamed:?}"
+        );
+        assert!(
+            buffered.len() == 1 && buffered[0].contains(&named),
+            "{buffered:?}"
+        );
+        assert_eq!(streamed[0].replace(unread, &named), buffered[0], "{family}");
+    }
+    let body_path =
+        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#;
+    assert_eq!(
+        rows_of(on_streamed, "smg_router_request_body_path_total{"),
+        [body_path]
+    );
+    let router_rows = rows_of(on_streamed, "smg_router_");
+    assert_eq!(router_rows.len(), 3, "no other router row: {router_rows:?}");
+}
+
 /// One chat refused on the streamed path, then the same chat refused on
 /// the buffered path. `decided` reads the engine's two counts of a
-/// refusal, which each chat must add one to. The streamed refusal is
-/// counted in the router's series as the buffered one is, beside its body's
-/// path and with no upstream response, and is answered alike. Returns the
-/// streamed refusal's router rows.
+/// refusal, which each chat must add one to. Both are counted alike
+/// ([`counted_alike`]) and answered alike. Returns the streamed refusal's
+/// router rows.
 async fn refused_alike_on_both_paths(
     router: &Router,
     decided: fn(&Router) -> (u64, u64),
@@ -375,30 +412,7 @@ async fn refused_alike_on_both_paths(
         0 < second_hint && second_hint <= first_hint,
         "{first_hint}, {second_hint}"
     );
-    let rows_of = |rows: &[String], family: &str| -> Vec<String> {
-        rows.iter()
-            .filter(|row| row.starts_with(family))
-            .cloned()
-            .collect()
-    };
-    for family in [
-        "smg_router_requests_total{",
-        "smg_router_request_errors_total{",
-    ] {
-        let counted = rows_of(&on_streamed, family);
-        assert_eq!(counted, rows_of(&on_buffered, family), "{family}");
-        assert!(
-            counted.len() == 1 && counted[0].ends_with(" 1"),
-            "{counted:?}"
-        );
-    }
-    let body_path =
-        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#;
-    assert_eq!(
-        rows_of(&on_streamed, "smg_router_request_body_path_total{"),
-        [body_path]
-    );
-    assert_eq!(on_streamed.len(), 3, "no other router row: {on_streamed:?}");
+    counted_alike(&on_streamed, &on_buffered, UNKNOWN_MODEL_ID);
     on_streamed
 }
 
@@ -457,13 +471,8 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     let refused =
         refused_alike_on_both_paths(&router, limited, placement::POLICY_RATE_LIMIT_CODE).await;
     // A served and a refused streamed chat count under one model label.
-    let requests = |rows: &[String]| -> Vec<String> {
-        let rows = rows
-            .iter()
-            .filter(|row| row.starts_with("smg_router_requests_total{"));
-        rows.cloned().collect()
-    };
-    assert_eq!(requests(&refused), requests(&on_served));
+    let requests = "smg_router_requests_total{";
+    assert_eq!(rows_of(&refused, requests), rows_of(&on_served, requests));
 }
 
 /// How long a ticket waits at the longest in the cases of a second model.
