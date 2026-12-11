@@ -882,7 +882,7 @@ impl Controller {
                 warn!(
                     controller_id = %self.config.controller_id,
                     why = why.as_str(),
-                    "this replica is under a shared lease and copies nothing from its leader: after a takeover it starts with no worker list and no spec generations from the old leader"
+                    "this replica follows no leader: after a takeover it starts with no worker list and no spec generations from the old leader"
                 );
                 self.metrics.replication_off(true);
                 return None;
