@@ -400,10 +400,13 @@ impl Qwen3AudioProcessor {
     }
 
     /// The samples a clip of `samples` takes ahead of its features: the next
-    /// whole hop where the whole-hop pad is on.
+    /// whole hop where the whole-hop pad is on, held to `max_samples` as the
+    /// reference cuts the padded clip.
     fn padded_len(&self, samples: usize) -> usize {
         if self.whole_hop_pad {
-            samples.next_multiple_of(self.params.hop_length)
+            samples
+                .next_multiple_of(self.params.hop_length)
+                .min(self.params.max_samples.unwrap_or(usize::MAX))
         } else {
             samples
         }
@@ -1642,6 +1645,20 @@ mod tests {
             ..Qwen3AudioParams::default()
         })
         .preprocess_decoded_clips(&[&decoded(100)])
+        .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
+        assert_eq!(output.item_sizes, vec![(128, 2)]);
+    }
+
+    #[test]
+    fn the_whole_hop_pad_stops_at_max_samples() {
+        let output = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            max_samples: Some(330),
+            ..Qwen3AudioParams::default()
+        })
+        .with_whole_hop_pad()
+        .preprocess_decoded_clips(&[&decoded(1000)])
         .unwrap();
 
         assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
