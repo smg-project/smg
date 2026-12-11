@@ -247,8 +247,9 @@ jobs:
                   then for each id:
                   gh api -X PUT repos/${{ github.repository }}/pulls/${{ env.PR_NUMBER }}/reviews/<id>/dismissals \
                     -f message="Addressed in <head sha>" -f event=DISMISS
-               d. On every path above, a, b or c, end your tracking comment with this line once
-                  the verdict step is done (the job fails without it):
+               d. On every path above, a, b or c, once the verdict step is done, add this line to
+                  your tracking comment as its very last line, after everything else (the job
+                  fails without it):
                   <!-- claude-review-verdict -->
           # 100 turns: a review takes a median of 28 turns and about 46 at the 90th percentile,
           # one per `gh` or `git` call. At 50, one review in twelve failed its job: most had
@@ -298,12 +299,13 @@ jobs:
           }
           COMMENTS=$(fetch "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments") \
             || fail "Could not read the tracking comment, so the verdict was not checked."
-          # Step 6d: this run's tracking comment has the marker as a line of its own.
+          # Step 6d: the last non-blank line of this run's tracking comment is the marker. A
+          # reviewer that writes the marker last without having given its verdict still passes.
           MARKED=$(jq -s --arg run "/actions/runs/${GITHUB_RUN_ID})" --arg start "$RUN_START" '
             any(.[]; .user.login == "claude[bot]" and .created_at >= $start
               and (.body | contains($run))
-              and (.body | split("\n") | map(rtrimstr("\r"))
-                | any(. == "<!-- claude-review-verdict -->")))' <<< "$COMMENTS")
+              and ([.body | split("\n")[] | rtrimstr("\r") | select(test("\\S"))] | last)
+                == "<!-- claude-review-verdict -->")' <<< "$COMMENTS")
           [ "$MARKED" = true ] || fail "Claude's review ended before its verdict."
           # Steps 6a and 6b: a full review ends in an approval or a change request (DISMISSED
           # once a later run lifts it).
