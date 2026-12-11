@@ -1,6 +1,6 @@
 //! Per-request Gateway API `InferencePool` scope and fail-closed backend TLS.
 //!
-//! When built with `--features gateway-api`, [`GatewayApiDispatcher`] attaches
+//! When built with `--features gateway-api`, `GatewayApiDispatcher` attaches
 //! one `Arc<InferencePoolScope>` extension to every request targeting an
 //! `InferencePool`. Middleware copies the `Arc` into [`RouteRequestMeta`], and
 //! every router enforces two invariants:
@@ -8,7 +8,7 @@
 //! - **Pool isolation (I1):** only workers carrying both the matching
 //!   `smg.ai/inference-pool` label and `smg.ai/discovery-provider=inference-pool`
 //!   may be selected or dialed.
-//! - **Backend TLS (I2):** when a scope carries a [`PoolTlsContext`], outbound
+//! - **Backend TLS (I2):** when a scope carries a `PoolTlsContext`, outbound
 //!   HTTP sends must use the policy's TLS client (pinning Pod IP addresses to
 //!   the policy's SNI hostname) and fail closed with `502` on any mismatch or
 //!   unsupported transport.
