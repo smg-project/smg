@@ -680,8 +680,8 @@ async fn a_text_needing_policy_forwards_the_nested_extension_fields() {
     relay_buffered_chat_with_nested_extensions(cache_aware_policy(), 0).await;
 }
 
-/// A policy that reads no text buffers a body under the retry buffer, as the
-/// default configuration does for a small request.
+/// A policy that reads no text buffers a body under the retry buffer, to send
+/// it again on a retry.
 #[tokio::test]
 async fn a_body_kept_for_retry_forwards_the_nested_extension_fields() {
     relay_buffered_chat_with_nested_extensions(PolicyConfig::RoundRobin, 64 * 1024).await;

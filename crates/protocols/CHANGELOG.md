@@ -9,15 +9,15 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 - A chat request written back keeps the keys its nested objects carry that their types do not
   model (#10949): the keys of a message of every role, of a content part of every known kind, of
   its `image_url`, `audio_url`, `input_audio` and `video_url` (`min_pixels`, `max_frames`,
-  `sample_rate`, ...), of a tool and of a named tool choice's `function`. The HTTP router writes
-  a buffered request back from its types, so a worker got none of them; a provider backend now
-  gets them as it gets the request's top-level keys. They are left out of the chat template the
-  gRPC router renders, except a tool's, which reach it as a function's already do. A message of
-  role `tool`, `function` or `root`, an `image_url`, `audio_url`, `input_audio` or `video_url`
-  object, a tool and a named tool choice's `function` written as a JSON array of their fields
-  are refused, as the other roles were. Breaking: `ChatMessage` (every role), `ContentPart` (every
-  known kind), `ImageUrl`, `AudioUrl`, `InputAudio`, `VideoUrl`, `Tool` and `FunctionChoice`
-  carry an `extra` field.
+  `sample_rate`, ...), of a tool and of a named tool choice's `function`. The HTTP router writes a
+  buffered request back from its types, so a worker got none of them; a provider backend now gets
+  them as it gets the request's top-level keys. The chat template the gRPC router renders gets no
+  key of a message or a part. A tool's keys and a named tool choice's reach it, as a function's
+  already do. A message of role `tool`, `function` or `root`, an `image_url`, `audio_url`,
+  `input_audio` or `video_url` object, a tool and a named tool choice's `function` written as a
+  JSON array of their fields are refused, as the other roles were. Breaking: `ChatMessage` (every
+  role), `ContentPart` (every known kind), `ImageUrl`, `AudioUrl`, `InputAudio`, `VideoUrl`,
+  `Tool` and `FunctionChoice` carry an `extra` field.
 - A stop sequence longer than 1,024 bytes is refused on every request form (`stop` of a
   chat, completion or responses request and of the generate `sampling_params`,
   `stop_sequences` of an interactions or messages request) with the code
