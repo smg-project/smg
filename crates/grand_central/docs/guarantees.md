@@ -978,6 +978,9 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older.
   An explicit generation keeps a stale number from taking over.
 
+- A standby sees a file change when the file system tells it, and otherwise at its 30-second look.
+  A change that the file system does not tell, replaced within that time, is one the standby never saw run.
+
 - A controller that holds no spec decides nothing.
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
