@@ -82,6 +82,7 @@ impl DecisionSlots {
 }
 
 pub(crate) mod admitted;
+mod answer_times;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
@@ -578,6 +579,7 @@ fn deciding(bed: &Bed) -> Deciding {
         index: 0,
         marked: None,
         shared: Arc::default(),
+        last_read: None,
     }
 }
 
@@ -1744,7 +1746,7 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
     // A part stands on cache lines of its own, so two deciders' parts
     // share none.
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (128, 128));
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (256, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);
