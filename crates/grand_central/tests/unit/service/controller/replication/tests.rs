@@ -29,6 +29,7 @@ use crate::{
 
 mod restores;
 mod synced_waits;
+mod wakes;
 
 /// The same over one file of leases with the log's places starting after
 /// `first`: zero in the cases, whose tables read a log's places from one.
@@ -53,10 +54,20 @@ impl Replication {
     }
 }
 
+impl Wakes {
+    /// Wakes told by nobody: the clock alone wakes a stream.
+    pub(in crate::service::controller) fn none() -> Self {
+        Self::new(watch::channel(()).1, watch::channel(None).1)
+    }
+}
+
 impl Hold {
     /// A hold of `cut` from `now`, with no room taken first: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
-        Self(Mutex::new(Held::Cut(cut, now)))
+        Self {
+            held: Mutex::new(Held::Cut(cut, now)),
+            freed: watch::Sender::default(),
+        }
     }
 }
 
@@ -111,6 +122,8 @@ struct Leader {
     /// rows through it, and its cuts are taken from it.
     objects: Arc<Objects<Members>>,
     log: Arc<Log>,
+    feed: watch_workers::Feed,
+    role: watch::Sender<Option<u64>>,
     term: u64,
     at: Instant,
 }
@@ -123,7 +136,7 @@ impl Leader {
     }
 
     /// The same over a store, its log and its feed as a run builds them.
-    fn over((store, log, _): (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed)) -> Self {
+    fn over((store, log, feed): (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed)) -> Self {
         let mut elector = Elector::alone(IDENTITY, ElectionSettings::default())
             .expect("the default settings are in order");
         let at = Instant::now();
@@ -135,6 +148,8 @@ impl Leader {
             objects: holder(&store),
             store,
             log,
+            feed,
+            role: watch::channel(Some(term)).0,
             term,
             at,
         }
@@ -165,6 +180,7 @@ impl Leader {
             Arc::clone(&self.log),
             self.elector.fence(),
             self.objects(),
+            Wakes::new(self.feed.moved(), self.role.subscribe()),
         )
     }
 
@@ -177,6 +193,8 @@ impl Leader {
             backlog,
             full: None,
             beat: self.at,
+            next_look: self.at + BEAT,
+            room: None,
             entries: Vec::new(),
             source: self.replication(),
             standby: STANDBY.to_owned(),
@@ -542,7 +560,13 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
     });
     let floors = Floors::default();
     floors.open(running.door());
-    let replication = Replication::new(Arc::clone(&store), log, Arc::clone(&fence), holder(&store));
+    let replication = Replication::new(
+        Arc::clone(&store),
+        log,
+        Arc::clone(&fence),
+        holder(&store),
+        Wakes::none(),
+    );
     let hello = proto::ReplicaHello {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: 0,
@@ -575,8 +599,10 @@ fn a_standby_is_fed_no_further_than_its_backlog_and_cut_a_beat_after_it_fills() 
     // A full backlog is read no further. It waits one beat for an
     // acknowledgement, then the standby is told to re-sync.
     assert!(matches!(feed.look(leader.at), Step::Idle));
+    assert_eq!(feed.next_look, leader.at + BEAT);
     let short = leader.at + BEAT - Duration::from_millis(1);
     assert!(matches!(feed.look(short), Step::Idle));
+    assert_eq!(feed.next_look, leader.at + BEAT);
     assert_eq!(feed.place.seq, 300);
     assert!(matches!(
         resync(&mut feed, leader.at + BEAT),
@@ -594,6 +620,7 @@ fn a_standby_is_fed_no_further_than_its_backlog_and_cut_a_beat_after_it_fills() 
     let more = batch(feed.look(later));
     assert_eq!((more.first_seq, more.events.len()), (301, 100));
     assert!(matches!(feed.look(later), Step::Idle));
+    assert_eq!(feed.next_look, later + BEAT, "the wait starts again");
     let short = later + BEAT - Duration::from_millis(1);
     assert!(matches!(feed.look(short), Step::Idle));
     assert!(matches!(resync(&mut feed, later + BEAT), Why::Backlog(_)));
@@ -1135,7 +1162,7 @@ fn a_controller_whose_lease_lives_in_its_process_serves_no_standby() {
     store.set_term(leader.term);
     assert!(log.alone());
     let cut_from = holder(&store);
-    let refused = Replication::new(store, log, leader.elector.fence(), cut_from)
+    let refused = Replication::new(store, log, leader.elector.fence(), cut_from, Wakes::none())
         .cut(leader.term)
         .expect_err("no standby follows it");
     assert_eq!(refused.code(), Code::FailedPrecondition);
@@ -1155,7 +1182,7 @@ fn a_controller_under_a_shared_lease_serves_a_standby_from_a_log_of_the_watched_
     assert!(!log.alone());
     let head = log.head();
     let cut_from = holder(&store);
-    let cut = Replication::new(store, log, leader.elector.fence(), cut_from)
+    let cut = Replication::new(store, log, leader.elector.fence(), cut_from, Wakes::none())
         .cut(leader.term)
         .expect("a standby may follow it");
     assert_eq!(cut.at, head);

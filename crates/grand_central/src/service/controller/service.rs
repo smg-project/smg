@@ -80,7 +80,7 @@ use super::{
             Running,
         },
         standby::{Follower, Lag, Lapse},
-        Batches, Replication,
+        Batches, Replication, Wakes,
     },
     session,
     snapshot::{self, SnapshotQuery},
@@ -405,6 +405,7 @@ impl Shared {
                 Arc::clone(&log),
                 elector.fence(),
                 objects,
+                Wakes::new(feed.moved(), role.clone()),
             )
             .telling(Arc::clone(&generations)),
             follows,

@@ -18,7 +18,7 @@ use crate::{
                 election::LeasePlace,
                 journaled,
                 tests::{journaled_from, parts},
-                Replication,
+                Replication, Wakes,
             },
             workers::worker_objects::{FoundDial, WorkerObjects},
         },
@@ -187,6 +187,7 @@ fn snapshot((store, log): &Replica, at: Instant) -> Vec<proto::ReplicationBatch>
         Arc::clone(log),
         elector.fence(),
         cut_from,
+        Wakes::none(),
     )
     .cut(term)
     .expect("a cut");

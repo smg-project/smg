@@ -107,6 +107,7 @@ fn a_standby_the_log_does_not_continue_is_restored_by_the_looks_after_the_word()
     // log follows from there.
     assert_eq!((feed.place, feed.acked), (head, head.seq));
     assert!(matches!(feed.look(leader.at), Step::Idle));
+    assert_eq!(feed.next_look, leader.at + BEAT, "the heartbeat's look");
     Journal::generation(&*leader.log, None, 9);
     let next = batch(feed.look(leader.at));
     assert_eq!((next.first_seq, next.events.len()), (head.seq + 1, 1));
@@ -131,8 +132,10 @@ fn a_repeat_restore_on_a_stream_waits_a_beat_from_the_end_of_the_last() {
     assert_eq!(resync(&mut feed, at), Why::Place(lost));
     // and the cut a beat from the first restore's last part, no sooner.
     assert!(matches!(feed.look(at), Step::Idle));
+    assert_eq!(feed.next_look, at + BEAT);
     let short = at + BEAT - Duration::from_millis(1);
     assert!(matches!(feed.look(short), Step::Idle));
+    assert_eq!(feed.next_look, at + BEAT);
     assert!(batch(feed.look(at + BEAT)).snapshot.is_some());
 }
 
@@ -201,13 +204,16 @@ fn a_restore_that_waits_for_room_is_told_the_word_again_each_beat() {
     let said = at + BEAT / 2;
     assert_eq!(resync(&mut feed, said), Why::Place(lost));
     assert!(matches!(feed.look(said), Step::Idle));
+    assert_eq!(feed.next_look, said + BEAT);
     let short = said + BEAT - Duration::from_millis(1);
     assert!(matches!(feed.look(short), Step::Idle));
+    assert_eq!(feed.next_look, said + BEAT);
     // A beat from the word it is said again, and the cut waits on. The
     // looks stay inside the lead's window, which ends two beats after
     // the take.
     assert_eq!(resync(&mut feed, said + BEAT), Why::Place(lost));
     assert!(matches!(feed.look(said + BEAT), Step::Idle));
+    assert_eq!(feed.next_look, said + BEAT + BEAT);
     // Room: the next look makes the cut and sends its first part.
     held.pop();
     assert!(batch(feed.look(said + BEAT)).snapshot.is_some());
@@ -220,11 +226,12 @@ fn a_room_with_no_cut_yet_is_held_through_a_sweep() {
     let leader = Leader::leading();
     leader.writes(3);
     let source = leader.replication();
-    source
-        .cuts
-        .holds
-        .lock()
-        .extend((0..RESTORES).map(|_| Arc::new(Hold::default())));
+    source.cuts.holds.lock().extend((0..RESTORES).map(|_| {
+        Arc::new(Hold {
+            held: Mutex::default(),
+            freed: watch::Sender::default(),
+        })
+    }));
     // A room dates no part: no instant lets it go.
     source.cuts.sweep(leader.at + STALLED + STALLED);
     assert_eq!(source.cuts.holds.lock().len(), RESTORES);
@@ -490,7 +497,13 @@ fn a_snapshot_a_take_landed_inside_is_refused() {
         "the release was not handed on"
     );
     let cut_from = holder(&store);
-    let replication = Replication::new(Arc::clone(&store), log, leader.elector.fence(), cut_from);
+    let replication = Replication::new(
+        Arc::clone(&store),
+        log,
+        leader.elector.fence(),
+        cut_from,
+        Wakes::none(),
+    );
     // No stream holds the cut past this line: the next call takes its
     // own.
     let served = replication.cut(leader.term).expect("a cut").at;
