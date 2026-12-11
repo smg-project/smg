@@ -384,8 +384,8 @@ impl Follow {
             return;
         };
         match self.stated.get_mut(model) {
-            Some(workers) if added => *workers += 1,
-            Some(workers) if *workers > 1 => *workers -= 1,
+            Some(count) if added => *count += 1,
+            Some(count) if *count > 1 => *count -= 1,
             Some(_) => {
                 self.stated.remove(model);
             }
