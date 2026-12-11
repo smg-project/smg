@@ -80,11 +80,11 @@ expect:
   - received: { mock-1: 4, mock-2: 4, code-1: 7, code-2: 1 }
   - metric:
       name: smg_worker_selection_total
-      labels: { policy: spread }
+      labels: { model: mock-model, policy: spread }
       is: 8
   - metric:
       name: smg_worker_selection_total
-      labels: { policy: cache }
+      labels: { model: code-model, policy: cache }
       is: 8
   # No request to the gateway stays open, so it reads every body whole.
   - metric:
