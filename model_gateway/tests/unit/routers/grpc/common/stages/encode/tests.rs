@@ -470,6 +470,48 @@ async fn an_encode_call_sends_the_workers_api_key() {
     engine.abort();
 }
 
+/// A keyed encode worker whose pool no longer allows plaintext gets no
+/// encode call: the call would carry its key in clear text.
+#[tokio::test]
+async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::routers::grpc::{
+        proto_wrapper::{TokenSpeedModality, TokenSpeedTensor},
+        test_engine::mock_encoder_asking,
+    };
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    // A registry whose snapshot names no pool allows the pool no plaintext.
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool key");
+    let worker = BasicWorkerBuilder::new(&url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+        .build();
+    let item = TokenSpeedMultimodalItem {
+        modality: TokenSpeedModality::Image,
+        encoder_input: TokenSpeedTensor::inline(vec![0u8; 4], vec![1], "float32".to_string()),
+        model_specific_tensors: HashMap::new(),
+        placeholder_token_id: None,
+        mm_placeholders: vec![(4, 2)],
+        content_hash: vec![7; 32],
+    };
+    let sent = PreparedEncodeItem::tokenspeed(item, false, 0)
+        .dispatch(&worker, EncodeTarget::Grpc, 42)
+        .await;
+    assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
+    engine.abort();
+}
+
 /// Encode sends that reach a new endpoint together dial its pool of four
 /// connections between them, not a pool each.
 #[tokio::test]

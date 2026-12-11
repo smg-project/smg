@@ -73,16 +73,23 @@ pub struct TokenSpeedEncoderClient {
 }
 
 impl TokenSpeedEncoderClient {
-    /// A client over a channel of `endpoint`'s cached pool (see `channel_cache`),
-    /// whose every call sends the worker's API key of `dial`.
+    /// A client over a channel of `endpoint`'s cached pool (see `channel_cache`).
     /// A new endpoint's pool is built under the cache lock, of channels that
     /// dial on their first call: built with the lock released, every request
     /// of a burst dialled a pool of its own and dropped it.
+    pub async fn connect_cached(
+        endpoint: &str,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::connect_cached_with(endpoint, &EngineDial::default()).await
+    }
+
+    /// [`Self::connect_cached`] over a pool whose every call sends the
+    /// worker's API key of `dial`.
     #[expect(
         clippy::unused_async,
         reason = "a published signature: the body no longer waits"
     )]
-    pub async fn connect_cached(
+    pub async fn connect_cached_with(
         endpoint: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {

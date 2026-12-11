@@ -1097,7 +1097,7 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     // the dispatch's error line: it names the address masked, rendered only
     // when a send fails.
     let shown = || Endpoint::redacted_url(&endpoint);
-    let client = TokenSpeedEncoderClient::connect_cached(&endpoint, &dial)
+    let client = TokenSpeedEncoderClient::connect_cached_with(&endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
     let response = client

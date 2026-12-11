@@ -50,7 +50,10 @@ use smg_grpc_client::{
 #[cfg(test)]
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
+    connection::http_client::STALE_POOL_TLS_POLICY,
+    identity::basic::{
+        is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
+    },
     pd::prepared_input,
     worker::EngineDial,
 };
@@ -312,6 +315,11 @@ impl PreparedEncodeItem {
                     .unwrap_or_default();
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
+                    // The call carries the worker's key: it is sent only
+                    // while the worker's pool still allows plaintext.
+                    EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
+                        Err(STALE_POOL_TLS_POLICY.to_string())
+                    }
                     EncodeTarget::Grpc => {
                         let dial = EngineDial::for_key(worker.api_key().map(String::as_str));
                         send_tokenspeed_encode_rpc(worker.url().to_string(), dial, request).await
