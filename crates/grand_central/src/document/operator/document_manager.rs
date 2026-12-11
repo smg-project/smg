@@ -615,8 +615,8 @@ impl DocumentManager {
             .map_err(|rejected| self.reject(rejected))
     }
 
-    /// Reports the pass under the apply lock before the second admission
-    /// check. A refused pass is reported as `None`. Reports the standing
+    /// Reports the pass, or its refusal, under the apply lock before the
+    /// second admission check. Reports the standing
     /// number and digest under the document lock after a publication or
     /// when the standing document is applied again.
     pub(crate) fn apply_notifying(
@@ -625,7 +625,7 @@ impl DocumentManager {
         format: Format,
         unread: impl Fn(u64) -> Option<ApplyOutcome>,
         publish: impl FnOnce(&MemoryStore, AppliedSpec) -> Result<bool, StaleGeneration>,
-        on_pass: impl FnOnce(Option<(Digest, u64)>),
+        on_pass: impl FnOnce(Result<&Checked, &SpecRejected>),
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<ApplyOutcome, SpecRejected> {
         let applying = self.applying.lock();
@@ -637,12 +637,7 @@ impl DocumentManager {
             return Ok(outcome);
         }
         let checked = self.pass(standing, &document, format, Line::Claim);
-        on_pass(
-            checked
-                .as_ref()
-                .ok()
-                .map(|checked| (checked.digest, checked.line)),
-        );
+        on_pass(checked.as_ref());
         let Checked {
             digest,
             next,

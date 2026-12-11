@@ -39,8 +39,8 @@ use super::{
         election::{self, ElectionObservation},
         standby::{Lag, Lapse},
     },
-    tell_readiness, tell_role, unnamed_port, Bound, ConfigError, Controller, Error, NoFollow,
-    Scope, Service,
+    tell_readiness, tell_role, unnamed_port, Bound, ConfigError, Controller, Error, Generations,
+    NoFollow, Scope, Service,
 };
 use crate::{
     service::{
@@ -50,6 +50,7 @@ use crate::{
         },
         proto::{self, busy::Reason, grand_central_server::GrandCentral as _},
     },
+    stages::StageRegistry,
     store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
 };
 
@@ -1424,7 +1425,11 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     let service = HealthService::from_health_reporter(reporter.clone());
     let store = MemoryStore::new();
     let reporters = [reporter];
-    let teller = tell_readiness(role, &reporters, None, true, "controller-0", &store);
+    let door = Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+    );
+    let teller = tell_readiness(role, &reporters, None, true, "controller-0", &store, &door);
     tokio::pin!(teller);
 
     // No frame yet: the word is told NOT_SERVING.

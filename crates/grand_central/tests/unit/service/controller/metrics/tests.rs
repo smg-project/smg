@@ -655,7 +655,7 @@ fn the_spec_series_render_once_a_source_is_bound() {
     series(2, 2, 1);
 }
 
-/// 1 while the followed leader runs another document than the file, 0 once it runs the file's.
+/// 1 while a synced standby's leader runs another document than its file, 0 once it runs the file's.
 #[test]
 fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     use crate::{
@@ -669,7 +669,12 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
     let scraped = |metrics: &Metrics, state: State| {
         let rendered = metrics.render(
-            || state,
+            || Sample {
+                state,
+                lag: None,
+                synced: state == State::Follower,
+                restores: 0,
+            },
             &LoadTotals::default(),
             &DecideStats::default(),
             StoreStats::default,

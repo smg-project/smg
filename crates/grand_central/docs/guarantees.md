@@ -973,11 +973,11 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - It validates its own file at startup, and watches without applying it while following.
 
-- While following, it compares its file with the leader's spec at each change of its file and each generation entered from its leader.
-  It compares only with a generation that replication entered or matched.
-  A difference logs one warning, and the same one found at the next comparison logs none.
+- While its standby is synced it runs the leader's generation, and compares its file with it.
+  It compares at each change of its file, each entered generation and each readiness turn.
+  A difference logs one warning, and the same one at the next comparison logs none.
 
-- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts and the replica follows.
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead and its standby is synced.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
 - On promotion it may apply its file after it settles.
