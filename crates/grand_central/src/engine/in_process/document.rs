@@ -114,6 +114,12 @@ pub(in crate::engine) struct InForce {
     /// Whether one pick decides a labelled place for a request the engine's call states; a place
     /// charged ahead of its pick is asked behind its `None` ([`FirstAsk::charges_labelled`]).
     pub(super) picks_labelled: bool,
+    /// Whether one pick may decide a retry's place for a request the engine's call states
+    /// ([`single::alone_retried`](super::single::alone_retried)): a profile answers a retry by one
+    /// pick ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)), and the document
+    /// takes no word on a lease and keeps no sample. A single request that is not plain and is held
+    /// to no place pays one test of this word, a retry or not.
+    pub(super) picks_retries: bool,
     /// Whether a made single request is asked a word ahead of its decision. Its decision tests
     /// this word, then its list's ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)).
     pub(super) asks_ahead: bool,
@@ -494,6 +500,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
