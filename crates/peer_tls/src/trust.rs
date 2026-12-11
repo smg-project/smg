@@ -9,10 +9,10 @@ use std::{
 use arc_swap::ArcSwap;
 use rustls::{
     crypto::CryptoProvider,
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, UnixTime},
     sign::CertifiedKey,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     files::{self, PeerTlsFiles, RawSet},
@@ -122,8 +122,8 @@ pub(crate) struct Inner {
     /// Held for the length of a reload, so two never interleave.
     last_read: Mutex<LastRead>,
     pub(crate) live: Registry,
-    /// Who is told of a reload that changed what is in use
-    /// ([`PeerTrust::on_change`]).
+    /// Who is told of a reload that changed what is in use, and of a check
+    /// of the dates that closed a connection ([`PeerTrust::on_change`]).
     told: Mutex<Vec<Told>>,
 }
 
@@ -206,6 +206,9 @@ impl PeerTrust {
     /// reload returns. So what `told` reads of a connection
     /// ([`Standing::refusal`](crate::Standing::refusal)) is the reload's
     /// answer. The call carries no reading, and `told` must not reload.
+    ///
+    /// The watch's check of the dates calls `told` the same way, when it
+    /// closed a connection.
     pub fn on_change(&self, told: impl Fn() + Send + Sync + 'static) {
         self.inner
             .told
@@ -219,24 +222,66 @@ impl PeerTrust {
     /// longer passes is closed. Files that do not read admit nobody and
     /// close every connection, until they read again.
     ///
+    /// Files that hold what they held are not a reason to check the
+    /// connections: a certificate that ran out of date meanwhile is found
+    /// by the watch ([`RECHECK_INTERVAL`](crate::RECHECK_INTERVAL)).
+    ///
     /// The call reads files and checks chains, so an async caller runs it
     /// off its executor threads.
     pub fn reload(&self) -> Reloaded {
         let reloaded = self.read_again();
         if reloaded != Reloaded::Unchanged {
-            // The list is copied out: a listener that adds a listener
-            // finds the lock free.
-            let told = self
-                .inner
-                .told
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            for told in told {
-                told();
-            }
+            self.tell();
         }
         reloaded
+    }
+
+    /// Checks every live connection against the set in use, with no file
+    /// read: a certificate runs out of date with no file changed. One whose
+    /// peer no longer passes is closed, and the listeners of
+    /// [`Self::on_change`] are told when any was. Returns how many were
+    /// checked and how many of them were closed.
+    ///
+    /// The call checks chains, so an async caller runs it off its executor
+    /// threads.
+    pub(crate) fn recheck(&self) -> (usize, usize) {
+        self.recheck_at(UnixTime::now())
+    }
+
+    /// [`Self::recheck`] at a time of the caller's.
+    pub(crate) fn recheck_at(&self, now: UnixTime) -> (usize, usize) {
+        let (checked, closed) = {
+            // Kept apart from a reload, as two reloads are.
+            let _last_read = self
+                .inner
+                .last_read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.inner.live.recheck_at(now)
+        };
+        if closed > 0 {
+            warn!(
+                checked,
+                closed, "live connections were closed: their peers no longer pass the peer rules"
+            );
+            self.tell();
+        }
+        (checked, closed)
+    }
+
+    /// Tells the listeners of [`Self::on_change`].
+    fn tell(&self) {
+        // The list is copied out: a listener that adds a listener finds the
+        // lock free.
+        let told = self
+            .inner
+            .told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for told in told {
+            told();
+        }
     }
 
     /// The reload itself, under the lock that keeps two apart.

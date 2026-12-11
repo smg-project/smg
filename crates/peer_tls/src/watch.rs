@@ -1,5 +1,7 @@
 //! The watch over the files: a reload at every change of their directories,
-//! and at a fixed interval under that, since a file event can be lost.
+//! and at a fixed interval under that, since a file event can be lost. At a
+//! longer interval it checks the live connections with no file changed,
+//! since a certificate runs out of date on its own.
 
 use std::time::Duration;
 
@@ -7,7 +9,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::{
     sync::mpsc,
     task::{spawn_blocking, JoinHandle},
-    time::{interval, sleep, MissedTickBehavior},
+    time::{interval, interval_at, sleep, Instant, MissedTickBehavior},
 };
 use tracing::warn;
 
@@ -15,6 +17,11 @@ use crate::trust::PeerTrust;
 
 /// How often the files are read again whether or not an event came.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often every live connection is checked again with no file changed:
+/// how long a peer stays connected, at most, after its certificate ran out
+/// of date. A check costs the signatures of one chain for each connection.
+pub const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a burst of file events is left to end before the files are
 /// read: a set written in steps is then read once, whole.
@@ -34,14 +41,16 @@ impl Drop for Watch {
 
 impl PeerTrust {
     /// Starts the watch: the files are read again at every change of their
-    /// directories and every [`POLL_INTERVAL`]. It runs on the calling
+    /// directories and every [`POLL_INTERVAL`], and the live connections
+    /// are checked again every [`RECHECK_INTERVAL`]. It runs on the calling
     /// task's runtime until the [`Watch`] is dropped.
     pub fn watch(&self) -> Watch {
-        self.watch_with(true)
+        self.watch_with(true, RECHECK_INTERVAL)
     }
 
-    /// The watch, with or without file events over its interval.
-    pub(crate) fn watch_with(&self, events: bool) -> Watch {
+    /// The watch, with or without file events over its interval, and with
+    /// the live connections checked again every `recheck`.
+    pub(crate) fn watch_with(&self, events: bool, recheck: Duration) -> Watch {
         let trust = self.clone();
         let (wake, mut woken) = mpsc::channel::<()>(1);
         // A directory that cannot be watched leaves its files to the
@@ -57,17 +66,30 @@ impl PeerTrust {
             let _watcher = (watcher, wake);
             let mut poll = interval(POLL_INTERVAL);
             poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // A connection is checked as it opens, so the first check
+            // comes one interval on.
+            let mut recheck = interval_at(Instant::now() + recheck, recheck);
+            recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
-                tokio::select! {
+                let read_files = tokio::select! {
                     Some(()) = woken.recv() => {
                         sleep(SETTLE).await;
                         while woken.try_recv().is_ok() {}
+                        true
                     }
-                    _ = poll.tick() => {}
-                }
+                    _ = poll.tick() => true,
+                    _ = recheck.tick() => false,
+                };
                 let trust = trust.clone();
-                // The outcome is logged by the reload itself.
-                let _ = spawn_blocking(move || trust.reload()).await;
+                // Each logs its own outcome.
+                let _ = spawn_blocking(move || {
+                    if read_files {
+                        trust.reload();
+                    } else {
+                        trust.recheck();
+                    }
+                })
+                .await;
             }
         });
         Watch { task }

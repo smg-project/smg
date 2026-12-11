@@ -1,8 +1,15 @@
+use std::time::Duration;
+
 use super::*;
 use crate::{
     testing::{chain_of, lines, Authority, Pair, PlainFiles, ENGINE, ROUTER},
     Refusal,
 };
+
+/// The time `ahead` of now.
+fn ahead(ahead: Duration) -> UnixTime {
+    UnixTime::since_unix_epoch(Duration::from_secs(UnixTime::now().as_secs()) + ahead)
+}
 
 #[test]
 fn files_that_read_load_and_read_unchanged_again() {
@@ -152,4 +159,46 @@ fn a_listener_is_told_of_each_change_once_the_connections_are_judged() {
         Reloaded::Unreadable { .. }
     ));
     assert_eq!(told().len(), 2);
+}
+
+/// A certificate runs out of date with no file changed. The check of the
+/// dates leaves a peer that is in date alone. It closes the connection of
+/// one that no longer is, and tells the listeners once, with the answer
+/// already written.
+#[test]
+fn a_peer_whose_certificate_ran_out_of_date_is_closed_with_no_file_changed() {
+    // The certificates of a pair are good for an hour.
+    const IN_DATE: Duration = Duration::from_secs(30 * 60);
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let pair = Pair::new();
+    let live = pair
+        .acceptor(&[ROUTER])
+        .list(&chain_of(&pair.dialer))
+        .expect("a peer that passes");
+    let standing = live.standing();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    pair.listener_trust.on_change({
+        let (told, standing) = (Arc::clone(&told), standing.clone());
+        move || {
+            told.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(standing.refusal());
+        }
+    });
+    let told = || told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+
+    assert_eq!(pair.listener_trust.recheck_at(ahead(IN_DATE)), (1, 0));
+    assert_eq!(live.refusal(), None);
+    assert_eq!(told(), [], "a check that closed nothing");
+
+    assert_eq!(pair.listener_trust.recheck_at(ahead(OUT_OF_DATE)), (1, 1));
+    assert_eq!(live.refusal(), Some(Refusal::NotInDate));
+    assert_eq!(told(), [Some(Refusal::NotInDate)]);
+    assert_eq!(pair.listener_trust.live_connections(), 0);
+
+    // The files never changed, and a closed connection is not closed twice.
+    assert_eq!(pair.listener_trust.reload(), Reloaded::Unchanged);
+    assert_eq!(pair.listener_trust.recheck_at(ahead(OUT_OF_DATE)), (0, 0));
+    assert_eq!(told().len(), 1);
 }

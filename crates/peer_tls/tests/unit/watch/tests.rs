@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use rcgen::SanType;
+use time::OffsetDateTime;
 use tokio::{io::duplex, time::timeout};
 use tokio_rustls::TlsConnector;
 
@@ -8,7 +10,7 @@ use super::*;
 use crate::testing::MountedFiles;
 use crate::{
     testing::{any_name, handshake, lines, stock_client, Authority, Pair, ENGINE, H2, ROUTER},
-    Names, Refusal,
+    Names, Refusal, Reloaded,
 };
 
 const ENGINES: &str = "spiffe://example/engine/{model}";
@@ -37,7 +39,7 @@ async fn without_file_events_a_change_is_found_at_the_interval() {
     let (_near, _near_live) = dialed.expect("a dial that passes");
     let (_far, far_live) = accepted.expect("an accept that passes");
 
-    let _watch = pair.listener_trust.watch_with(false);
+    let _watch = pair.listener_trust.watch_with(false, RECHECK_INTERVAL);
     // Past the read the watch makes as it starts.
     sleep(Duration::from_millis(1)).await;
     pair.listener_files
@@ -47,6 +49,36 @@ async fn without_file_events_a_change_is_found_at_the_interval() {
     let took = changed.elapsed();
     assert!(took <= POLL_INTERVAL, "{took:?}");
     assert!(took > POLL_INTERVAL - SETTLE, "{took:?}: an event was read");
+}
+
+/// A certificate runs out of date with no file changed. The watch finds it
+/// at its check of the live connections, and the connection is closed.
+#[tokio::test]
+async fn a_certificate_that_runs_out_of_date_closes_its_connection() {
+    /// How long the router's certificate is good for. A certificate's end
+    /// is a whole second, so the handshake has two seconds at the least.
+    const GOOD_FOR: Duration = Duration::from_secs(3);
+    const RECHECK: Duration = Duration::from_millis(100);
+
+    let authority = Authority::new();
+    let router = authority.issue_with(|params| {
+        params.subject_alt_names = vec![SanType::URI(ROUTER.try_into().expect("an IA5 string"))];
+        params.not_after = OffsetDateTime::now_utc() + GOOD_FOR;
+    });
+    let engine = authority.issue(ENGINE);
+    let pair = Pair::of(authority, router, engine);
+    let (dialed, accepted) =
+        handshake(&pair.connector(&[ENGINES]), &pair.acceptor(&[ROUTER])).await;
+    let (_near, _near_live) = dialed.expect("a dial that passes");
+    let (_far, far_live) = accepted.expect("an accept that passes");
+
+    let _watch = pair.listener_trust.watch_with(false, RECHECK);
+    let refusal = timeout(GOOD_FOR + Duration::from_secs(5), far_live.refused())
+        .await
+        .expect("a connection closed once its peer's certificate ran out of date");
+    assert_eq!(refusal, Refusal::NotInDate);
+    // No file changed: the reload has nothing to say.
+    assert_eq!(pair.listener_trust.reload(), Reloaded::Unchanged);
 }
 
 /// Changes of a mounted volume, each by one rename of `..data`. Each takes

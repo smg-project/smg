@@ -1,9 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use rustls::{version::TLS12, HandshakeKind, NamedGroup, ProtocolVersion};
 use tokio::{
     io::{duplex, AsyncReadExt, AsyncWriteExt},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use webpki::EndEntityCert;
 
@@ -550,4 +550,78 @@ async fn a_caller_that_runs_the_handshake_itself_lists_its_connection() {
     assert_eq!(acceptor.list(&[]).err(), Some(Refusal::NotChained));
     assert_eq!(pair.dialer_trust.live_connections(), 1);
     assert_eq!(pair.listener_trust.live_connections(), 0);
+}
+
+/// A guarded stream carries bytes while its peer passes. Once the peer
+/// passes no more, a task that waits in a read with nothing to read is
+/// woken and its read fails with the refusal, and so does a later write.
+/// The connection stays listed for as long as the stream lives: the task
+/// that accepted it may be gone, as after an HTTP upgrade.
+#[tokio::test]
+async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
+    let pair = Pair::new();
+    let (dialed, accepted) =
+        handshake(&pair.connector(&[ENGINES]), &pair.acceptor(&[ROUTER])).await;
+    let (mut near, _near_live) = dialed.expect("a dial that passes");
+    let (far, far_live) = accepted.expect("an accept that passes");
+    let mut far = far_live.guard(far);
+    assert_eq!(pair.listener_trust.live_connections(), 1);
+
+    let mut four = [0_u8; 4];
+    near.write_all(b"ping").await.expect("a write");
+    far.read_exact(&mut four).await.expect("a read");
+    assert_eq!(&four, b"ping");
+    far.write_all(b"pong").await.expect("a write");
+    far.flush().await.expect("a flush");
+    near.read_exact(&mut four).await.expect("a read");
+    assert_eq!(&four, b"pong");
+
+    let refused_as = |error: &io::Error| {
+        (
+            error.kind(),
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<Refusal>())
+                .copied(),
+        )
+    };
+    // The read ends at the refusal. A read that nothing woke would end
+    // where its time limit polls it once more, at the limit itself.
+    const LIMIT: Duration = Duration::from_secs(6);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(3);
+    let asked = std::time::Instant::now();
+    let waiting = async {
+        let mut byte = [0_u8; 1];
+        timeout(LIMIT, far.read(&mut byte)).await
+    };
+    let denying = async {
+        // The read is waiting by now, with nothing to read.
+        sleep(Duration::from_millis(50)).await;
+        pair.listener_files
+            .put("deny.txt", &lines(&[&pair.dialer.serial]));
+        pair.listener_trust.reload()
+    };
+    let (read, reloaded) = tokio::join!(waiting, denying);
+    assert_eq!(
+        reloaded,
+        Reloaded::Changed {
+            checked: 1,
+            closed: 1
+        }
+    );
+    let took = asked.elapsed();
+    assert!(took < WOKEN_WITHIN, "the refusal woke no read: {took:?}");
+    let error = read
+        .expect("a read within its limit")
+        .expect_err("a read of a refused peer's stream");
+    assert_eq!(
+        refused_as(&error),
+        (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
+    );
+    let error = far.write_all(b"more").await.expect_err("a write");
+    assert_eq!(
+        refused_as(&error),
+        (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
+    );
+    assert_eq!(far.live().refusal(), Some(Refusal::Denied));
 }

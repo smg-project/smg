@@ -18,7 +18,11 @@
 //! - **the files changing** ([`PeerTrust::watch`], [`PeerTrust::reload`]): a
 //!   new set is used from the next handshake on, with no restart, and every
 //!   live connection is checked against it. A connection whose peer no
-//!   longer passes is closed ([`Live::refused`]).
+//!   longer passes is closed ([`Live::refused`]). The watch also checks the
+//!   live connections every minute with no file changed, so one whose
+//!   certificate ran out of date is closed too. A stream that leaves the
+//!   task of its connection, as an upgraded one does, is held to the rules
+//!   itself ([`Live::guard`]).
 //!
 //! The `post-quantum` feature builds the configurations on aws-lc-rs and
 //! offers the hybrid key exchange `X25519MLKEM768` first. Without it they
@@ -66,12 +70,12 @@ struct Readme;
 pub use crate::{
     files::PeerTlsFiles,
     handshake::{Acceptor, Connector},
-    live::{Live, Standing},
+    live::{Guarded, Live, Standing},
     name::{NameRule, NameRuleError, Names},
     rule::{Peer, PeerSide, Refusal, START_AHEAD_ALLOWANCE},
     trust::{LoadError, PeerTrust, Reloaded},
     verify::refusal_of,
-    watch::{Watch, POLL_INTERVAL, SETTLE},
+    watch::{Watch, POLL_INTERVAL, RECHECK_INTERVAL, SETTLE},
 };
 
 /// Whether this build's configurations offer the post-quantum hybrid key

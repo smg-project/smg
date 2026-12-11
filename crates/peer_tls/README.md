@@ -33,6 +33,10 @@ every 5 seconds under them. The next handshake uses the new files. Each live
 connection is checked against them too, and one whose peer no longer passes
 is closed. Files that stop reading admit nobody until they read again.
 
+A certificate runs out of date with no file changed. So every live connection
+is also checked once a minute, and one whose peer's certificate ran out of
+date is closed.
+
 A directory in the form of a Kubernetes mounted volume is read as one set:
 the link `..data` is followed once, and every file is then read from the
 directory it named, so a key always belongs to its certificate.
