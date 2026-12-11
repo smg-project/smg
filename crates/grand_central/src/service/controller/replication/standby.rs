@@ -371,7 +371,8 @@ pub(crate) struct Lag {
     /// The lag this replica reads synced under ([`synced_within`]).
     within: Duration,
     /// The last frame at the head, in microseconds past the origin plus one;
-    /// `0` before any, and once a frame of another take came.
+    /// `0` before any, once a frame of another take came, and once an event
+    /// of the leader's did not land ([`Standby::lost`]).
     frame: AtomicU64,
     /// The frame the last forget took, in the same word; `0` before any.
     /// The sync reads no such frame. Its one reader is the seed of this
@@ -425,9 +426,8 @@ impl Lag {
     /// The frame counts only while its take is the one the lease records
     /// ([`Take::counts_for`]): every reader of the sync reads it here. The
     /// take's lock is held across the frame's read, so the two are one
-    /// take's. The lease's is taken inside it: the two are taken in that
-    /// order alone, and [`Lag::tell`] never holds the lease's while it
-    /// reads.
+    /// take's. The lease's is taken inside it: every reader and writer
+    /// takes the two in that order ([`Lag::turning`]).
     pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
         let take = self.take.lock();
         let read = self.kept(now)?;
@@ -489,29 +489,42 @@ impl Lag {
     /// The take the lease records now, as this replica's elector read it;
     /// a change tells a turn, and may start the sync ([`Lag::syncs`]).
     pub(crate) fn tell(&self, lease: Option<&Take>) {
-        let synced = self.synced_at(Instant::now());
-        let mut told = self.lease.lock();
-        if told.as_ref() != lease {
-            *told = lease.cloned();
-            drop(told);
+        let mut changed = false;
+        self.turning(|_, told| {
+            changed = told.as_ref() != lease;
+            if changed {
+                *told = lease.cloned();
+            }
+        });
+        if changed {
             self.turns.send_modify(|turns| *turns += 1);
-            self.started(synced);
         }
     }
 
-    /// Whether the sync stands at `now` ([`Lag::read`]).
-    fn synced_at(&self, now: Instant) -> bool {
-        self.read(now).is_some_and(|(_, lapse)| lapse.synced())
-    }
-
-    /// The one place a start of the sync is told: a read before a write
-    /// found it `synced` or not, and one now finds it standing. A frame at
-    /// the head starts it, and so does the elector's read of the frame's
-    /// take after the frame.
-    fn started(&self, synced: bool) {
-        if !synced && self.synced_at(Instant::now()) {
+    /// Runs `write` on the frame's take and the lease's under both locks,
+    /// the take's first: the one place a start of the sync is decided. Both
+    /// writes and the decision sit under the one guard, so a frame and the
+    /// lease's take that land together start the sync once. A
+    /// start is the sync standing after the write where it did not before,
+    /// or stood under another take ([`Lag::syncs`]).
+    fn turning(&self, write: impl FnOnce(&mut Option<Take>, &mut Option<Take>)) {
+        let mut take = self.take.lock();
+        let mut lease = self.lease.lock();
+        let was = (take.clone(), lease.clone());
+        let before = self.counts(take.as_ref(), lease.as_ref(), Instant::now());
+        write(&mut take, &mut lease);
+        let after = self.counts(take.as_ref(), lease.as_ref(), Instant::now());
+        if after && (!before || was.0 != *take || was.1 != *lease) {
             self.syncs.send_modify(|syncs| *syncs += 1);
         }
+    }
+
+    /// Whether the kept frame, of `take`, counts at `now` for the take the
+    /// lease records.
+    fn counts(&self, take: Option<&Take>, lease: Option<&Take>, now: Instant) -> bool {
+        let counts = take.zip(lease);
+        counts.is_some_and(|(take, lease)| take.counts_for(lease))
+            && self.kept(now).is_some_and(|(_, lapse)| lapse.synced())
     }
 
     /// A reader's view of the starts of the sync: the spec file is compared
@@ -527,6 +540,21 @@ impl Lag {
     }
 }
 
+/// The take a stream serves, as its frame states it whole. A leader of an
+/// older build states neither holder nor stamp: its frame names the holder
+/// this replica dialed, with no stamp ([`Take::counts_for`]).
+fn served(batch: &proto::ReplicationBatch, dialed: &Leader) -> Take {
+    let holder = if batch.acquired_by.is_empty() {
+        identity(&dialed.controller_id, Some(&dialed.address))
+    } else {
+        batch.acquired_by.clone()
+    };
+    Take {
+        holder,
+        stamp: batch.acquired_at_micros,
+    }
+}
+
 /// The one writer of a [`Lag`], made with it ([`Lag::new`]): every other
 /// holder of that lag reads. The bind keeps the writer for the serve,
 /// which hands it to the standby it runs.
@@ -539,16 +567,16 @@ impl LagWriter {
     /// left this replica at the head at `at`; it may start the sync
     /// ([`Lag::syncs`]).
     pub(crate) fn applied(&self, at: Instant) {
-        let synced = self.lag.synced_at(Instant::now());
-        let before = self.store(at);
+        let mut before = 0;
+        self.lag.turning(|_, _| before = self.store(at));
         // The clock is read after the write: whoever read the frame before
         // this one read it no later.
         self.turn(before, Instant::now());
-        self.lag.started(synced);
     }
 
     /// Forgets the last frame at the head, and tells a turn where there was
-    /// one: the first frame of another take does ([`Self::follow_take`]).
+    /// one: the first frame of another take does ([`Self::follow_take`]),
+    /// and an event of the leader's that did not land ([`Standby::lost`]).
     ///
     /// The instant it takes is kept for [`Lag::heard`], and written there
     /// first: a reader between the two writes finds it in one word or the
@@ -565,11 +593,12 @@ impl LagWriter {
     /// The next frames come from `take`; another take's frame is
     /// forgotten first.
     pub(crate) fn follow_take(&self, take: Take) {
-        let mut kept = self.lag.take.lock();
-        if kept.as_ref() != Some(&take) {
-            self.forget();
-            *kept = Some(take);
-        }
+        self.lag.turning(|kept, _| {
+            if kept.as_ref() != Some(&take) {
+                self.forget();
+                *kept = Some(take);
+            }
+        });
     }
 
     /// Stores the frame's instant, and returns what the frame before left.
@@ -1195,10 +1224,7 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
-                self.lag.follow_take(Take {
-                    holder: identity(&leader.controller_id, Some(&leader.address)),
-                    stamp: batch.acquired_at_micros,
-                });
+                self.lag.follow_take(served(&batch, leader));
                 self.follower.at_head(&self.lag, leader.term, now);
             }
         }

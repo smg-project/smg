@@ -2297,8 +2297,13 @@ message ReplicationBatch {
   // record states it: the same on every frame of a stream. A standby is
   // synced with a lease record only through a frame of the take the record
   // names. 0 states no take (a leader of a build before the field): such a
-  // frame never counts as synced.
+  // frame counts for every take of the holder the standby dialed.
   uint64 acquired_at_micros = 7;
+  // The holder of that take, as its lease record names it
+  // (`controller-id@host:port`): with `acquired_at_micros`, the take the
+  // stream serves. Empty from a leader of a build before the field: the
+  // standby names the holder it dialed.
+  string acquired_by = 8;
 }
 
 // One part of a snapshot a standby is restored from: the leader's rows and

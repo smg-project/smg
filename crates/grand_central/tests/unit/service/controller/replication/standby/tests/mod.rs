@@ -32,7 +32,9 @@ use crate::{
 };
 
 mod apply;
+mod lag;
 mod stream;
+mod takes;
 
 impl Lag {
     /// The age at `now` of the last frame at the head; `None` where the lag
@@ -138,6 +140,7 @@ fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
         snapshot: None,
         head_seq: head,
         acquired_at_micros: 0,
+        acquired_by: String::new(),
     }
 }
 

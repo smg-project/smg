@@ -253,11 +253,11 @@ pub struct LeaseRecord {
     pub duration_ms: u64,
 }
 
-/// A take as a standby knows it: the holder that made it and the acquire
-/// stamp it wrote. One holder's stamps rise, so its two takes differ; two
-/// holders' takes may share a stamp, which a release, naming no holder,
-/// does not tell apart (#11642).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A take: the holder that made it and the acquire stamp it wrote, compared
+/// whole. One holder's stamps rise, so its two takes differ; two holders'
+/// takes may share a stamp, which a release, naming no holder, does not
+/// tell apart (#11642).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Take {
     pub(crate) holder: String,
     pub(crate) stamp: u64,
@@ -268,12 +268,22 @@ type Teller = Box<dyn Fn(Option<&Take>) + Send>;
 
 impl Take {
     /// Whether a frame of this take counts for `lease`, the take the lease
-    /// records now: one holder and one stamp. A frame that states no stamp
-    /// comes from a leader of a build before it and is matched by its
-    /// holder alone, as before the stamp.
+    /// records now: the same take. The one exception: a frame that states
+    /// no stamp comes from a leader of an older build, and counts for every
+    /// take of its holder.
     #[cfg(feature = "controller")]
     pub(crate) fn counts_for(&self, lease: &Self) -> bool {
-        self.holder == lease.holder && (self.stamp == lease.stamp || self.stamp == 0)
+        self == lease || (self.stamp == 0 && self.holder == lease.holder)
+    }
+}
+
+impl LeaseRecord {
+    /// The take this record states: its holder and its acquire stamp.
+    pub(crate) fn take(&self) -> Take {
+        Take {
+            holder: self.holder.clone(),
+            stamp: self.acquired_at_micros,
+        }
     }
 }
 
@@ -417,9 +427,8 @@ pub struct Fence {
 #[derive(Debug, Default)]
 struct Lead {
     term: u64,
-    /// The acquire stamp of the take led under `term`, as the lease record
-    /// states it.
-    take: u64,
+    /// The take led under `term`, as the lease record states it.
+    take: Take,
     /// The window this process leads in: from its opening to its end, one
     /// renew deadline past its last renewal. `None` while no lease is held,
     /// and while a take's opening is at or past that end.
@@ -487,14 +496,18 @@ impl Fence {
         (lead.term_at(now), lead.turns_at(now))
     }
 
-    /// The acquire stamp of the take this process leads under `term` at
-    /// `now`, by one read of the fence; `None` where it does not lead it.
-    pub fn take_under(&self, term: u64, now: Instant) -> Option<u64> {
+    /// The take this process leads under `term` at `now`, by one read of
+    /// the fence; `None` where it does not lead it.
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "the replication stream is its one reader")
+    )]
+    pub(crate) fn take_under(&self, term: u64, now: Instant) -> Option<Take> {
         let lead = self.lead.load();
-        (lead.term_at(now) == Some(term)).then_some(lead.take)
+        (lead.term_at(now) == Some(term)).then(|| lead.take.clone())
     }
 
-    fn set(&self, term: u64, take: u64, window: Option<(Instant, Instant)>) {
+    fn set(&self, term: u64, take: Take, window: Option<(Instant, Instant)>) {
         self.lead.store(Arc::new(Lead { term, take, window }));
     }
 }
@@ -746,18 +759,24 @@ impl Elector {
         self.tell = Some(Box::new(tell));
     }
 
-    /// The take the lease records, as [`Elector::tells_take`] says it.
+    /// The take a record with no holder, or none, leaves the lease
+    /// recording, as [`Elector::tells_take`] says it.
     fn lease_take(&self, current: Option<&LeaseRecord>) -> Option<Take> {
         let seen = self.held_take.as_ref().map(|(take, ..)| take.clone());
         let seen = seen.filter(|_| !self.read_failed);
         match current {
-            Some(record) if !record.is_released() => Some(Take {
-                holder: record.holder.clone(),
-                stamp: record.acquired_at_micros,
-            }),
             Some(record) => seen.filter(|take| take.stamp == record.acquired_at_micros),
             None => seen,
         }
+    }
+
+    /// The one place a take seen held, or this run's own, is kept, and the
+    /// one place it is told ([`Elector::tells_take`]).
+    fn hold_take(&mut self, take: Take, alone: bool, now: Instant) {
+        if let Some(tell) = &self.tell {
+            tell(Some(&take));
+        }
+        self.held_take = Some((take, alone, now));
     }
 
     /// A read of the lease; after a failed one this run tells no take for a
@@ -1030,7 +1049,8 @@ impl Elector {
         let Some(mine) = self.held.clone() else {
             return Ok(false);
         };
-        self.fence.set(mine.term, mine.acquired_at_micros, None);
+        // The lag keeps this take until the next read: it errs toward waiting.
+        self.fence.set(mine.term, mine.take(), None);
         // No duration: it tells a holder's release, taken at once, from a
         // holder that another hand cleared in place. A release while this
         // run's own take still waits to lead says the wait it still owed
@@ -1245,27 +1265,22 @@ impl Elector {
             // where the run counted no term that high before. A word bound
             // to the take seen before ends here: that take's release
             // cannot follow another take held.
-            let stamp = record.acquired_at_micros;
+            let take = record.take();
             let same = self.last_held.is_some_and(|(term, _)| term == record.term)
                 && self
                     .held_take
                     .as_ref()
-                    .is_some_and(|(held, ..)| held.stamp == stamp);
+                    .is_some_and(|(held, ..)| *held == take);
             let alone = if same {
                 self.held_take.as_ref().is_some_and(|&(_, alone, _)| alone)
             } else {
                 self.named = None;
                 record.term > self.highest_term
             };
-            let take = Take {
-                holder: record.holder.clone(),
-                stamp,
-            };
-            self.held_take = Some((take, alone, now));
+            self.hold_take(take, alone, now);
             self.last_held = Some((record.term, record.duration()));
             self.read_failed = false;
-        }
-        if let Some(tell) = &self.tell {
+        } else if let Some(tell) = &self.tell {
             tell(self.lease_take(current).as_ref());
         }
         // An absent record keeps the attempted write: an initial take whose
@@ -1351,7 +1366,7 @@ impl Elector {
             ConditionalWriteOutcome::Done => {
                 self.attempted = None;
                 if self.started {
-                    self.stamp(renewed.term, renewed.acquired_at_micros, now);
+                    self.stamp(renewed.term, renewed.take(), now);
                 }
                 self.observed = Some(Observation {
                     record: renewed.clone(),
@@ -1388,7 +1403,7 @@ impl Elector {
     /// ahead of `now`: a take's wait is kept however late its first renewal
     /// lands. An opening at or past the new end is no window: a take whose
     /// renewals do not land never leads.
-    fn stamp(&mut self, term: u64, take: u64, now: Instant) {
+    fn stamp(&mut self, term: u64, take: Take, now: Instant) {
         let opens = match self.opens {
             Some(opens) if opens > now || self.until.is_some_and(|until| now <= until) => opens,
             _ => now,
@@ -1423,7 +1438,8 @@ impl Elector {
     fn lose(&mut self, term: u64, current: Option<LeaseRecord>) -> TickOutcome {
         self.held = None;
         self.opens = None;
-        self.fence.set(term, 0, None);
+        // The lag keeps the lost take until the next read: it errs toward waiting.
+        self.fence.set(term, Take::default(), None);
         TickOutcome::Lost {
             term,
             holder: current.map(|record| record.holder).unwrap_or_default(),
@@ -1647,11 +1663,9 @@ impl Elector {
                 // This run's own record is one it saw held: if it vanishes
                 // before the next step reads it, it is waited out as well.
                 self.last_held = Some((term, record.duration()));
-                let take = Take {
-                    holder: record.holder.clone(),
-                    stamp: record.acquired_at_micros,
-                };
-                self.held_take = Some((take, true, now));
+                // Told ahead of the store's term and the fence: from this
+                // write on, the last leader's frames count for no reader.
+                self.hold_take(record.take(), true, now);
                 self.gone_since = None;
                 self.observed = Some(Observation {
                     record: record.clone(),
@@ -1659,7 +1673,7 @@ impl Elector {
                 });
                 // Held ahead of `taken`: a step that unwinds leaves a
                 // lease that a release gives back.
-                let take = record.acquired_at_micros;
+                let take = record.take();
                 self.held = Some(record);
                 self.started = taken(term);
                 if self.started {

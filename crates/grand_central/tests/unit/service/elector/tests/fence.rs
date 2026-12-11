@@ -366,8 +366,8 @@ fn a_read_that_finds_a_lead_finds_the_end_of_its_window() {
             let mut term = 0;
             while !stop.load(Ordering::Relaxed) {
                 term += 1;
-                fence.set(term, 0, Some((t0, until)));
-                fence.set(term, 0, None);
+                fence.set(term, Take::default(), Some((t0, until)));
+                fence.set(term, Take::default(), None);
             }
         })
     };

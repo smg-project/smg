@@ -48,7 +48,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
-use prost::Message as _;
+use prost::{encoding::string, Message as _};
 use tokio::{
     sync::{oneshot, watch, Notify},
     time::{interval, MissedTickBehavior, Sleep},
@@ -65,7 +65,7 @@ use super::{
 };
 use crate::{
     service::{
-        elector::Fence,
+        elector::{Fence, Take},
         proto::{self, replica_frame::Frame, replication_event::Event as Sent},
         replication::{Entry, Event as Written, Log, NotLeading},
     },
@@ -895,9 +895,9 @@ fn said(floors: &Floors, standby: &str, seen: u64, term: u64) {
     }
 }
 
-/// The acquire stamp of the take this replica leads `term` under at `now`,
-/// by one read of the fence; `ABORTED` where it does not lead it.
-fn leads(fence: &Fence, term: u64, now: Instant) -> Result<u64, Status> {
+/// The take this replica leads `term` under at `now`, by one read of the
+/// fence; `ABORTED` where it does not lead it.
+fn leads(fence: &Fence, term: u64, now: Instant) -> Result<Take, Status> {
     fence
         .take_under(term, now)
         .ok_or_else(|| Status::aborted(format!("this replica no longer leads term {term}")))
@@ -965,9 +965,8 @@ enum Restore {
 struct Feed {
     /// The term this replica led under at the hello.
     term: u64,
-    /// The acquire stamp of the take led under `term`, which every frame
-    /// states; `0` where the fence had moved past `term` at the join.
-    take: u64,
+    /// The take led under `term`, which every frame states.
+    take: Take,
     /// The standby's place: the last event sent, or where its hello stood.
     place: Position,
     /// The last position the standby acknowledged.
@@ -1008,12 +1007,12 @@ impl Feed {
     /// place before every write: it stands at the log's first place, the
     /// number the run drew, while the log retains every write since. A
     /// bound of zero is the log's own, and no bound is above it. Every
-    /// frame states `take`, the stamp the admission read with the term.
+    /// frame states `take`, the take the admission read with the term.
     fn join(
         source: &Replication,
         standby: &str,
         term: u64,
-        take: u64,
+        take: Take,
         place: Position,
         max_backlog: u32,
         now: Instant,
@@ -1185,7 +1184,8 @@ impl Feed {
     fn look(&mut self, now: Instant) -> Step {
         match self.unstamped(now) {
             Step::Batch(batch) => Step::Batch(proto::ReplicationBatch {
-                acquired_at_micros: self.take,
+                acquired_at_micros: self.take.stamp,
+                acquired_by: self.take.holder.clone(),
                 ..batch
             }),
             step => step,
@@ -1244,6 +1244,7 @@ impl Feed {
                 snapshot: None,
                 head_seq: self.head(),
                 acquired_at_micros: 0,
+                acquired_by: String::new(),
             });
         };
         if first.term == 0 {
@@ -1262,7 +1263,10 @@ impl Feed {
         // only leaves this frame short of the head it states.
         let head = self.head();
         let documents = self.source.documents.as_deref();
-        let (events, last) = fitting(first, head, &self.entries, MESSAGE_BYTES, documents);
+        // The take's holder is stamped on the batch after it is made.
+        let holder = string::encoded_len(8, &self.take.holder);
+        let bound = MESSAGE_BYTES.saturating_sub(holder);
+        let (events, last) = fitting(first, head, &self.entries, bound, documents);
         self.place = last;
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1273,6 +1277,7 @@ impl Feed {
             snapshot: None,
             head_seq: head,
             acquired_at_micros: 0,
+            acquired_by: String::new(),
         })
     }
 }
@@ -1306,6 +1311,7 @@ fn fitting(
         term: first.term,
         head_seq: head,
         acquired_at_micros: u64::MAX,
+        acquired_by: String::new(),
         ..proto::ReplicationBatch::default()
     }
     .encoded_len();

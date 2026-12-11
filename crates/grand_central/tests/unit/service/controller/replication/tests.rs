@@ -188,7 +188,7 @@ impl Leader {
     fn feed(&self, place: Position, backlog: u64) -> Feed {
         Feed {
             term: self.term,
-            take: 0,
+            take: Take::default(),
             place,
             acked: place.seq,
             backlog,
@@ -269,7 +269,8 @@ fn resync(feed: &mut Feed, at: Instant) -> Why {
     let word = proto::ReplicationBatch {
         resync_required: true,
         head_seq: feed.source.log.head().seq,
-        acquired_at_micros: feed.take,
+        acquired_at_micros: feed.take.stamp,
+        acquired_by: feed.take.holder.clone(),
         ..proto::ReplicationBatch::default()
     };
     match (feed.look(at), &feed.restore) {
@@ -751,6 +752,7 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
             head_seq: head.seq,
             // The widest take a frame states.
             acquired_at_micros: u64::MAX,
+            acquired_by: String::new(),
         }
         .encoded_len()
     };
@@ -1577,7 +1579,7 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
     let real = a.observed().expect("the take").acquired_at_micros;
     assert_ne!(real, refused);
     let take = leads(&replication.fence, 3, again).expect("the take leads");
-    assert_eq!(take, real);
+    assert_eq!(take.stamp, real);
     let mut feed = Feed::join(&replication, STANDBY, 3, take, START, 0, again);
     let frame = batch(feed.look(again + BEAT));
     assert_eq!(frame.acquired_at_micros, real);

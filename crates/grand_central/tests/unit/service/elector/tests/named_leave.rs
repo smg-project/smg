@@ -595,3 +595,41 @@ fn the_bound_takes_release_put_back_behind_another_take_held_is_waited_out() {
         TickOutcome::Acquired { term: 2 }
     );
 }
+
+/// A nominee bound to a's take reads b holding the lease under the same
+/// term and acquire stamp, after a's record was lost: that is another take,
+/// and its release is waited out as any other's.
+#[test]
+fn a_nominee_that_reads_another_holder_under_the_same_term_and_stamp_waits_its_release() {
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let record = |holder: &str, duration_ms| LeaseRecord {
+        holder: holder.to_owned(),
+        term: 1,
+        acquired_at_micros: 7,
+        renewed_at_micros: 7,
+        duration_ms,
+    };
+    let write = |record: &LeaseRecord| {
+        let mut backend = lease.clone();
+        let current = backend.read().expect("read");
+        let written = backend.write(current.as_ref(), record).expect("write");
+        assert_eq!(written, ConditionalWriteOutcome::Done);
+    };
+    write(&record("a@host:1", 3_000));
+    let mut c = follows(&lease, "c@host:3", t0);
+    c.named_under(1);
+    lease.lose();
+    write(&record("b@host:2", 3_000));
+    let seen = c.tick(t0 + S).expect("a look");
+    assert!(
+        matches!(seen, TickOutcome::Following { term: 1, .. }),
+        "{seen:?}"
+    );
+    write(&record("", STATED));
+    assert_eq!(
+        c.tick(t0 + 2 * S).expect("a look"),
+        TickOutcome::Gone { term: 1 },
+        "b's release is no leave of the take c's word is bound to"
+    );
+}

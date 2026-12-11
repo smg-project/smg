@@ -1083,6 +1083,7 @@ impl Standby {
                 snapshot: None,
                 head_seq: entry.at.seq,
                 acquired_at_micros: 0,
+                acquired_by: String::new(),
             };
             self.follower.apply(&batch, Instant::now())?;
         }
