@@ -38,7 +38,7 @@ use smg_worker::load::state::{one_rank_load, LoadSnapshot};
 
 use super::{
     decide, decide_alone, decide_decode, decide_pair, generation_of, hands_reports, issue,
-    issue_decode, issue_pair, row_word, Booked, FrameBuffers,
+    issue_decode, issue_pair, row_word, Booked, FrameBuffers, HeldPair,
 };
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, SessionsSpec},
@@ -684,15 +684,15 @@ fn served_call(
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let lent = generation_of(objects, request.model());
     let word = lent.and_then(|lent| row_word(objects, &lent, held.0, |_| None));
-    let held = (
-        held.0,
-        held.1,
-        Default::default(),
-        0,
-        false,
-        false,
-        word.unwrap_or(0),
-    );
+    let held = HeldPair {
+        prefill: held.0,
+        decode: held.1,
+        claimed: Default::default(),
+        issued_micros: 0,
+        untold: false,
+        canary: false,
+        prefill_row: word.unwrap_or(0),
+    };
     let decided = store.deciding(|world| {
         decide_decode(
             store,

@@ -1190,7 +1190,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         let held = store.held_pair(owner, LeaseId(id));
         assert!(store.unlocked(), "the turn is given back");
         assert_eq!(file(), before, "the read moves nothing");
-        held.map(|(prefill, decode, _, issued, ..)| (prefill, decode, issued))
+        held.map(|held| (held.prefill, held.decode, held.issued_micros))
     };
     // No prefill was sent yet.
     assert_eq!(held(gateway, 1), Err(PrefillNotHeld));
@@ -1256,7 +1256,7 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     }
     let says = |id: LeaseId| {
         let held = store.held_pair(gateway, id);
-        held.map(|(.., canary, row)| (canary, row))
+        held.map(|held| (held.canary, held.prefill_row))
     };
     assert_eq!(
         [says(taken), says(left), says(whole)],
