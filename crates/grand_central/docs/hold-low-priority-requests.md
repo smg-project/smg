@@ -571,9 +571,9 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 
 Three things skew the `count-only` counts:
 
-- `share` is the part of a load limit's room that one gateway may use, and [Several gateways](#several-gateways) explains it.
+- `share` is the part of a load limit's room one gateway may use; [Several gateways](#several-gateways) explains it.
   At the whole `share`, requests that arrive together are checked against the same room, so `would-hold` reads low under a burst.
-  With no router selector or controller, `auto` reads the whole.
+  With no mesh, router selector or controller, `auto` reads the whole.
 - No request waits under `count-only`, so a request that fits counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps the load limits crossed for longer.
@@ -630,7 +630,7 @@ That limit is off unless its flag is above zero, and it counts the requests in f
 With no controller, each gateway keeps its own hold and its own view of the workers.
 `share` is the part of a load limit's room that one gateway may use: a number above 0 and at most 1, or `auto`, the default.
 
-Under `auto` a gateway with a mesh or a router selector (`--router-selector`) takes one part in as many as there are gateways.
+Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) takes one part in as many as there are gateways.
 Any other gateway takes the whole: set its `share` to one over the number of gateways, or together they can pass that many times the room.
 The scheduler's cap then bounds each gateway, not all of them together.
 

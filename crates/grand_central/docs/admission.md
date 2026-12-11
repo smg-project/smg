@@ -1499,8 +1499,9 @@ A number keeps its meaning.
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
 - **An SMG gateway states its count under a router selector or a mesh.**
-  Its Kubernetes discovery names a selector by `--router-selector`, and its watch then counts the Ready pods under it.
-  With `--enable-mesh` it counts the mesh's live members, itself among them, and that count wins once the mesh has one.
+  Its Kubernetes discovery names a selector by `--router-selector`, and its watch then counts the Ready pods under it, never under 1.
+  A selector whose pods are none of them Ready counts 1, with no warning.
+  With `--enable-mesh` it counts the mesh's live members, itself among them; with both, the larger count stands.
   [Run several gateways](run-in-the-gateway.md#run-several-gateways) says how fast each notices a gateway that died.
   Where an admission that a binding names follows the count, the gateway's `/readiness` answers 503 until a first count is in force.
   Any other gateway states no count of its own, so it is one host alone under its own spec: one with neither, and one under a controller's address.
@@ -1526,7 +1527,7 @@ A number keeps its meaning.
   A load limit has room for one request at a time, where the room holds it.
 
 - **Such a gateway reads not ready meanwhile**, where an admission that a binding names follows the count: its `/readiness` answers 503 until the first count is in force.
-  So a balancer that asks `/readiness` sends a fresh gateway no request for those 12 seconds at the most.
+  So a balancer that asks `/readiness` sends a fresh gateway no request for want of a count for those 12 seconds, while its session holds.
   The answer's reason says that no count of gateways is in force yet.
 
 - **A controller that states no count leaves its gateway one host alone** from its `Welcome`: a build before the field writes none on any frame, and one that states its count writes a 0 too.

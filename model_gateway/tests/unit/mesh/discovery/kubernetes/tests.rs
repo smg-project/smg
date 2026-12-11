@@ -377,19 +377,17 @@ fn a_first_list_with_no_ready_pod_answers_1() {
 }
 
 #[test]
-fn a_router_pod_that_goes_tells_every_remaining_engine_one_fewer() {
+fn a_router_pod_that_goes_takes_one_from_the_count() {
     let (config, r1) = router_config_and_pod();
     let (r2, r3) = (router_pod("r2"), router_pod("r3"));
-    for _remaining in ["r1", "r2"] {
-        let mut routers = RouterPods::default();
-        let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
-        assert_eq!(heard(Event::Init), None);
-        for pod in [&r1, &r2, &r3] {
-            assert_eq!(heard(Event::InitApply(pod.clone())), None);
-        }
-        assert_eq!(heard(Event::InitDone), NonZeroU32::new(3));
-        assert_eq!(heard(Event::Delete(r3.clone())), NonZeroU32::new(2));
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+    assert_eq!(heard(Event::Init), None);
+    for pod in [&r1, &r2, &r3] {
+        assert_eq!(heard(Event::InitApply(pod.clone())), None);
     }
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(3));
+    assert_eq!(heard(Event::Delete(r3.clone())), NonZeroU32::new(2));
 }
 
 #[test]
@@ -442,7 +440,7 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     assert_eq!(heard(Event::Init), None);
     assert_eq!(heard(Event::InitDone), None, "the count read 1 before");
     assert!(logs_contain(
-        "The router selector 'role=router' matches no pod (namespace: routers): the count of \
-         gateways reads 1, so this gateway takes the whole of a share of auto"
+        "The router selector 'role=router' matches no pod (namespace: routers): the pods' count \
+         of gateways reads 1"
     ));
 }

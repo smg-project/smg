@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
@@ -24,15 +23,14 @@ use super::{
 };
 use crate::{
     config::{
-        bind_socket_addr,
+        bind_socket_addr, mesh_server_name, own_pod_name,
         secrets::{parse_control_plane_api_key, parse_tenant_api_key},
-        validate_mesh_server_name, CacheIndexKind, CircuitBreakerConfig, ConfigError, ConfigResult,
-        ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig, HealthCheckConfig,
-        HistoryBackend, KubernetesDiscoveryConfig, ManualAssignmentMode, MemoryConfig,
-        MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
-        PostgresConfig, ReadinessRoleConfig, RedisConfig, RetryConfig, RouterConfig,
-        RouterConfigBuilder, RoutingKeyOverrideConfig, RoutingMode, SchemaConfig,
-        SlurmDiscoveryConfig, TokenizerCacheConfig, TraceConfig,
+        CacheIndexKind, CircuitBreakerConfig, ConfigError, ConfigResult, ConsulDiscoveryConfig,
+        DiscoveryConfig, FileDiscoveryConfig, HealthCheckConfig, HistoryBackend,
+        KubernetesDiscoveryConfig, ManualAssignmentMode, MemoryConfig, MetricsConfig, OracleConfig,
+        PdPairingMode, PdReadinessConfig, PolicyConfig, PostgresConfig, ReadinessRoleConfig,
+        RedisConfig, RetryConfig, RouterConfig, RouterConfigBuilder, RoutingKeyOverrideConfig,
+        RoutingMode, SchemaConfig, SlurmDiscoveryConfig, TokenizerCacheConfig, TraceConfig,
         DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
     },
     mesh::discovery::MeshDiscoveryConfig,
@@ -300,14 +298,10 @@ impl CliArgs {
             return Ok(None);
         }
 
-        let self_name = if let Some(name) = &self.integrations.mesh_server_name {
-            validate_mesh_server_name(name)?;
-            name.to_string()
-        } else {
-            let mut rng = rand::rng();
-            let random_string: String = (0..4).map(|_| rng.sample(Alphanumeric) as char).collect();
-            format!("Mesh_{random_string}")
-        };
+        let kubernetes = self.selected_discovery_provider() == Some(DiscoveryProvider::Kubernetes);
+        let pod_watch = kubernetes && !self.discovery.router_selector.is_empty();
+        let given = self.integrations.mesh_server_name.as_deref();
+        let self_name = mesh_server_name(given, pod_watch.then(own_pod_name).flatten())?;
 
         let init_peers = self
             .integrations

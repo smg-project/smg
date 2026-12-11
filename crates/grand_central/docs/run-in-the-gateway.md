@@ -233,20 +233,26 @@ A gateway learns that count from one of two sources, and with neither it takes t
 
 | Source | When | What it counts | A dead gateway leaves the count |
 |---|---|---|---|
-| The mesh (`--enable-mesh`) | Wherever the mesh runs. Its count wins once it has one. | Members `Alive` or `Suspected`, one per address, this gateway among them. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
-| Kubernetes (`--router-selector`) | With Kubernetes discovery, and until the mesh has a count. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
+| The mesh (`--enable-mesh`) | Wherever the mesh runs. With both, the larger count stands. | Members `Alive` or `Suspected` by name, this gateway among them. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
+| Kubernetes (`--router-selector`) | With Kubernetes discovery. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
 
+With both sources on, a dead gateway leaves the count when the slower of the two drops it.
 A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
 The count never falls under 1.
+Beside the pod watch, an unnamed mesh node takes its pod's name; a `--mesh-server-name` of your own must be the pod's name too, or each gateway counts twice.
 
 Where an admission follows `share: auto`, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
 A fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
-With no mesh, a gateway that starts while the Kubernetes API is unreachable never turns ready.
-A mesh that hears of no peer answers 1 after 6 seconds; on static peers a dial's backoff can outlast that, and the gateway then turns ready at 1.
+
+With no mesh, a gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
+One whose Kubernetes client settings cannot be read never turns ready.
+A mesh that hears of no peer answers 1 six seconds after gossip starts.
+On static peers a dial's backoff can outlast that, and the gateway then turns ready at 1.
 
 A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
-In a network partition, each side of the mesh counts only its own side, so the parts sum to more than the whole until it heals.
-Kubernetes counts every Ready pod in a partition, so the parts sum to the whole or less.
+In a network partition each side of the mesh counts only its own side, and beside the pod watch the Ready pods' count then stands.
+With the mesh alone, the parts sum to more than the whole until the partition heals.
+A gateway cut off from the Kubernetes API keeps its last count, so its part can be stale.
 
 ## What the start refuses
 

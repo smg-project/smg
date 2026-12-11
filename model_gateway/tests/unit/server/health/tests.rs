@@ -1503,6 +1503,7 @@ mod under_a_share_of_auto {
         document::AppliedSpec,
         engine::{DecisionEngine, InProcess},
     };
+    use tokio::sync::oneshot;
     use tracing_test::traced_test;
 
     use super::*;
@@ -1667,6 +1668,29 @@ mod under_a_share_of_auto {
             let spec = config.hosted_policy(&document, &stages).expect("a spec");
             assert_eq!(InProcess::new(spec).awaits_hosts(), waits);
         }
+    }
+
+    /// A mesh-only start keeps the promise of a count: the mesh's task tells it.
+    #[traced_test]
+    #[tokio::test(start_paused = true)]
+    async fn a_mesh_only_start_tells_its_engine_the_mesh_count() {
+        let mut config = discovering(&[]);
+        config.health_check.disable_health_check = true;
+        let spec = sharing(&config, 1, None);
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = Arc::new(context.expect("a context"));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        context.policy_registry.set_engine(engine);
+        let mesh: smg_mesh::ClusterState = Arc::default();
+        let (gossip, started) = oneshot::channel();
+        let named = Some(("g1".to_owned(), started));
+        let tasks = start_discovery(None, None, &context, Some(mesh), named, Some(39527)).await;
+        assert_eq!(tasks.0.len(), 1, "the mesh's count");
+        gossip.send(()).expect("the task waits for gossip");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(logs_contain(
+            "The count of gateways moves from none to 1, by the mesh"
+        ));
     }
 
     /// The router settings' watch is read only for an engine promised a count.

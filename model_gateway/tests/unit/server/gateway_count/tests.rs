@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use parking_lot::RwLock;
 use smg_mesh::gossip::NodeState;
+use tokio::sync::oneshot;
 use tracing_test::traced_test;
 
 use super::*;
@@ -81,18 +82,17 @@ fn the_mesh_count_never_falls_to_0_while_this_gateway_runs() {
     assert_eq!(mesh_count(&table(&[]), "g1", true), Some(count(1)));
 }
 
-/// The pod watch writes a member under its pod's name, gossip under the
-/// mesh's name: one gateway at one address counts once, this one not at all.
+/// Under its pod's name both sources write one member, whichever address
+/// gossip advertises.
 #[test]
-fn a_gateway_under_two_names_counts_once() {
+fn a_gateway_that_advertises_a_second_address_counts_once() {
     let state = [
-        member("Mesh_a", "10.0.0.1:7000", NodeStatus::Alive),
-        member("router-a", "10.0.0.1:7000", NodeStatus::Alive),
-        member("Mesh_b", "10.0.0.2:7000", NodeStatus::Alive),
-        member("router-b", "10.0.0.2:7000", NodeStatus::Suspected),
+        member("router-a", "10.1.0.1:7000", NodeStatus::Alive),
+        member("router-b", "10.1.0.2:7000", NodeStatus::Alive),
+        member("router-c", "10.1.0.1:7000", NodeStatus::Alive),
     ];
     let state = Arc::new(RwLock::new(BTreeMap::from(state)));
-    assert_eq!(mesh_count(&state, "Mesh_a", false), Some(count(2)));
+    assert_eq!(mesh_count(&state, "router-a", false), Some(count(3)));
 }
 
 #[test]
@@ -110,27 +110,33 @@ fn a_source_with_no_answer_yet_tells_the_engine_nothing() {
 
 #[traced_test]
 #[test]
-fn the_watch_count_stands_until_the_mesh_answers_and_the_mesh_count_after() {
+fn the_larger_count_stands_when_both_sources_answer() {
     let (source, told) = told_source();
     source.kubernetes_counted(count(2));
     source.mesh_counted(count(3));
-    source.kubernetes_counted(count(4));
-    source.mesh_counted(count(3));
-    source.mesh_counted(count(2));
-    assert_eq!(*told.lock(), [2, 3, 2]);
-    assert!(logs_contain(
-        "The count of gateways moves from 3 to 2, by the mesh"
-    ));
+    source.mesh_counted(count(1));
+    source.kubernetes_counted(count(1));
+    assert_eq!(*told.lock(), [2, 3, 2, 1]);
     assert!(logs_contain(
         "The count of gateways moves from none to 2, by Kubernetes"
+    ));
+    assert!(logs_contain(
+        "The count of gateways moves from 3 to 2, by Kubernetes"
+    ));
+    assert!(logs_contain(
+        "The mesh's count of gateways, 1, is under the Ready pods' count, 2"
     ));
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_mesh_task_answers_alone_after_its_wait_and_follows_each_round() {
+async fn the_mesh_task_waits_from_the_start_of_gossip_and_follows_each_round() {
     let state = table(&[("g1", NodeStatus::Alive)]);
     let (source, told) = told_source();
-    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string());
+    let (gossip, started) = oneshot::channel();
+    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string(), started);
+    time::sleep(LONE_MESH_WAIT * 2).await;
+    assert!(told.lock().is_empty(), "no answer before gossip starts");
+    gossip.send(()).expect("the task waits");
     time::sleep(LONE_MESH_WAIT - MESH_READ_PERIOD / 2).await;
     assert!(told.lock().is_empty(), "no answer inside the wait");
     time::sleep(MESH_READ_PERIOD).await;

@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
+use rand::{distr::Alphanumeric, RngExt};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -211,6 +212,28 @@ pub fn validate_mesh_server_name(name: &str) -> ConfigResult<()> {
         ));
     }
     Ok(())
+}
+
+/// This node's name in the mesh: `given`, else `pod_name`, else `Mesh_` and
+/// four random characters. Pass the pod's name where the watch of router pods
+/// runs: it writes members under pod names, so gossip then writes the same one.
+pub fn mesh_server_name(given: Option<&str>, pod_name: Option<String>) -> ConfigResult<String> {
+    if let Some(name) = given.map(str::to_owned).or(pod_name) {
+        validate_mesh_server_name(&name)?;
+        return Ok(name);
+    }
+    let random: String = (0..4)
+        .map(|_| rand::rng().sample(Alphanumeric) as char)
+        .collect();
+    Ok(format!("Mesh_{random}"))
+}
+
+/// This pod's name, as the chart states it (`POD_NAME`) or Kubernetes sets
+/// the host name.
+pub fn own_pod_name() -> Option<String> {
+    ["POD_NAME", "HOSTNAME"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|name| !name.is_empty()))
 }
 
 /// Refuse a zero or a negative for a setting that must be positive.

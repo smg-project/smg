@@ -71,9 +71,6 @@ workspace = true
 [dependencies.smg-mesh]
 workspace = true
 
-[dependencies.rand]
-workspace = true
-
 [dev-dependencies]
 tempfile = "3.27"
 

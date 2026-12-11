@@ -2631,13 +2631,14 @@ impl Router {
                         ))
                     })?,
                 mesh_server_config: if self.enable_mesh {
-                    let self_name = self.mesh_server_name.clone().unwrap_or_else(|| {
-                        use rand::{distr::Alphanumeric, RngExt};
-                        let random_string: String = (0..4)
-                            .map(|_| rand::rng().sample(Alphanumeric) as char)
-                            .collect();
-                        format!("Mesh_{random_string}")
-                    });
+                    let pod_watch = self.service_discovery && !self.router_selector.is_empty();
+                    let self_name = config::mesh_server_name(
+                        self.mesh_server_name.as_deref(),
+                        pod_watch.then(config::own_pod_name).flatten(),
+                    )
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+                    })?;
                     let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
                         .map_err(pyo3::exceptions::PyValueError::new_err)?;
                     // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a

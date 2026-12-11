@@ -51,7 +51,7 @@ use smg_mesh::{
     PreparedMeshServer,
 };
 use smg_worker::metrics::series as worker_series;
-use tokio::{signal, spawn};
+use tokio::{signal, spawn, sync::oneshot};
 use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
@@ -2245,7 +2245,7 @@ async fn start_discovery(
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
     app_context: &Arc<AppContext>,
     mesh_cluster_state: Option<ClusterState>,
-    mesh_name: Option<String>,
+    mesh_name: Option<(String, oneshot::Receiver<()>)>,
     mesh_port: Option<u16>,
 ) -> DiscoveryTasks {
     let mut discovery_tasks = DiscoveryTasks::default();
@@ -2273,8 +2273,8 @@ async fn start_discovery(
     let count = engine
         .filter(|_| watch.is_some() || mesh.is_some())
         .map(|engine| GatewayCount::new(move |hosts| engine.set_hosts(hosts)));
-    if let Some(((state, name), count)) = mesh.zip(count.clone()) {
-        let handle = count_by_mesh(count, state, name);
+    if let Some(((state, (name, gossip_started)), count)) = mesh.zip(count.clone()) {
+        let handle = count_by_mesh(count, state, name, gossip_started);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
@@ -3397,6 +3397,7 @@ async fn startup_with_inner(
     // For the shutdown task below: the mesh is told of the stop before the
     // listeners drain (`app_state` moves into the route groups first).
     let mesh_handler = app_state.mesh_handler.clone();
+    let (gossip_starts, gossip_started) = oneshot::channel();
     // Worker discovery and mesh-router discovery are independent lifetimes:
     // either may run without the other. Each is supervised for unexpected exit
     // and its abort handle held so shutdown cancels it.
@@ -3408,7 +3409,7 @@ async fn startup_with_inner(
             mesh_cluster_state,
             mesh_handler
                 .as_ref()
-                .map(|handler| handler.self_name.clone()),
+                .map(|handler| (handler.self_name.clone(), gossip_started)),
             mesh_port,
         )
         .await,
@@ -3541,6 +3542,7 @@ async fn startup_with_inner(
     // namespaces earlier, so gossip is safe to start. It serves from the
     // socket bound and prepared above.
     if let Some(mesh_server) = mesh_server {
+        gossip_starts.send(()).ok();
         #[expect(
             clippy::disallowed_methods,
             reason = "mesh server runs for the lifetime of the process; shutdown is handled by the mesh handler"
