@@ -889,18 +889,18 @@ impl StageRegistry {
         self.answers_refusal_blocks
     }
 
-    /// The registry of a host that asks the engine only by the placing calls
-    /// (`InProcess::place`, `place_by`, `place_overriding`, `place_asked`,
-    /// `place_asked_overriding`, and what their answers hand on, such as
-    /// `Placement::decode_again`) and makes no request by a maker of its own
-    /// (`RequestMaker`). It says each flag those calls keep with nothing more
-    /// asked of the host: [`Self::keying_by_binding`],
-    /// [`Self::following_first_decisions`], `Self::reading_holders_by_profile`,
-    /// `Self::stating_deciding_places` and `Self::estimating_uncached_tokens`.
-    /// A flag joins only once the calls keep it by themselves, shown by a case
-    /// through `InProcess::place`. A flag of what a host states, lends, hands
-    /// or holds stays its own to say, as does every flag of a host with a
-    /// maker or rows of its own. It says nothing of a request placed by no engine.
+    /// The registry of a host that asks the engine only by the placing calls (`InProcess::place`,
+    /// `place_by`, `place_overriding`, `place_asked`, `place_asked_overriding`, and what their
+    /// answers hand on, such as `Placement::decode_again`) and makes no request by a maker of its
+    /// own (`RequestMaker`). It says each flag those calls keep with nothing more asked of the
+    /// host: [`Self::keying_by_binding`], [`Self::following_first_decisions`],
+    /// `Self::reading_holders_by_profile`, `Self::stating_deciding_places` and
+    /// `Self::estimating_uncached_tokens`. A flag joins only once the calls keep it by
+    /// themselves, shown by a case through `InProcess::place`. The host's own flags
+    /// ([`Self::stating_tenants`], [`Self::stating_priorities`], [`Self::lending_rings`],
+    /// [`Self::naming_profiles`], [`Self::holding_labels`]) are its to say, as is every flag
+    /// of a host with a maker or rows of its own. It says nothing of a request placed by no
+    /// engine.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
