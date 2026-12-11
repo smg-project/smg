@@ -473,7 +473,8 @@ fn name_of(root: &Path, dir: &Path) -> Result<String> {
         "the cell's name `{}` is not a path of plain names",
         name.display()
     );
-    Ok(name.to_string_lossy().into_owned())
+    let text = name.to_str().map(str::to_string);
+    text.with_context(|| format!("the cell's name `{}` is not UTF-8", name.display()))
 }
 
 /// Whether `name` is a path of plain names, and not empty: joined to a

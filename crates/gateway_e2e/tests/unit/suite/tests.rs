@@ -107,7 +107,6 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
 /// name already, of another user or an earlier run, is passed over and kept
 /// as it is. The folder is open to its owner alone, and stays after the
 /// run.
-#[cfg(unix)]
 #[test]
 fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -134,7 +133,7 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&made).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(mode & 0o077, 0);
     }
 
     // The default stands under the system's temporary folder, and two runs
@@ -149,18 +148,6 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
         );
         fs::remove_dir(&dir).unwrap();
     }
-}
-
-/// Elsewhere than on a Unix no default run folder is made: it would not be
-/// its owner's alone.
-#[cfg(not(unix))]
-#[test]
-fn no_default_run_folder_is_made_where_it_cannot_be_private() {
-    let refused = format!("{:#}", new_run_folder().unwrap_err());
-    assert!(
-        refused.ends_with("name a run folder with `--out`"),
-        "{refused}"
-    );
 }
 
 #[tokio::test]
@@ -204,7 +191,6 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
 
 // On a unix alone: there a file is known by its device and file number
 // under each of its names, and a path through a file is a read that fails.
-#[cfg(unix)]
 #[test]
 fn a_run_folder_is_one_by_what_it_is_and_a_read_that_fails_is_no_answer() {
     let root = tempfile::tempdir().unwrap();
@@ -278,7 +264,6 @@ async fn two_names_that_differ_by_case_run_as_two_cells_or_refuse_the_run() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_folder_through_a_link_that_leads_to_nothing_is_refused() {
     use std::os::unix::fs::symlink;
@@ -316,7 +301,6 @@ async fn a_run_folder_through_a_link_that_leads_to_nothing_is_refused() {
     assert_eq!(through, deep.join("new"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     use std::os::unix::fs::symlink;
@@ -390,7 +374,6 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     use std::os::unix::fs::symlink;
@@ -506,7 +489,6 @@ async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
 
 /// What a run saw is written into a file of its own: a link that stands
 /// where the file goes takes no write, and the file takes its place.
-#[cfg(unix)]
 #[test]
 fn what_a_run_saw_is_written_through_no_link() {
     use std::os::unix::fs::symlink;
@@ -524,7 +506,6 @@ fn what_a_run_saw_is_written_through_no_link() {
 }
 
 /// What a run saw is written open to its owner alone, whatever the umask.
-#[cfg(unix)]
 #[test]
 fn what_a_run_saw_is_open_to_its_owner_alone() {
     use std::os::unix::fs::PermissionsExt;
@@ -535,7 +516,7 @@ fn what_a_run_saw_is_open_to_its_owner_alone() {
         .unwrap()
         .permissions()
         .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(mode & 0o077, 0);
 }
 
 /// Any number of jobs runs: more than there are cells runs them all at once.

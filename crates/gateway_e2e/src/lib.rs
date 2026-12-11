@@ -20,6 +20,11 @@
 //! decides, the mock workers answer, and the harness reads what both say
 //! through the routes they already serve.
 
+// The harness reads files by their device and file number, makes them
+// open to their owner alone, and its tests start Unix programs.
+#[cfg(not(unix))]
+compile_error!("gateway-e2e runs on Unix only");
+
 pub mod bed;
 pub mod cell;
 pub mod expect;

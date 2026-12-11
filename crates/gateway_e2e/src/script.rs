@@ -52,16 +52,26 @@ const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 /// The finish reasons of a choice that say its generation failed: the
 /// engines' own words, which the gateway passes on to its callers.
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
-/// The routes whose stream ends with a known last event, or was cut: its
-/// data is `[DONE]`, or its JSON is of that type.
-const LAST_EVENTS: [(&str, &str); 4] = [
-    (CHAT, DONE),
-    ("/v1/completions", DONE),
-    ("/generate", DONE),
-    ("/v1/messages", "message_stop"),
+/// The routes whose stream ends with a known last event, or was cut.
+const LAST_EVENTS: [(&str, Last); 4] = [
+    (CHAT, Last::Done),
+    ("/v1/completions", Last::Done),
+    ("/generate", Last::Done),
+    ("/v1/messages", Last::OfType("message_stop")),
 ];
 /// The data of the last event of an OpenAI stream.
 const DONE: &str = "[DONE]";
+/// The byte order mark that may open a stream, and is dropped there.
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The last event of a route's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// One whose data is `DONE` itself.
+    Done,
+    /// One whose data is JSON of this type.
+    OfType(&'static str),
+}
 /// How long the open requests may end by themselves before they are ended.
 const END_GRACE: Duration = Duration::from_millis(250);
 
@@ -242,31 +252,35 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         for byte in part {
             let whole = events.read(byte).map_err(|how| anyhow!(ended(how)))?;
             let Some(data) = whole else { continue };
-            let data = data.trim_ascii();
             if data == DONE.as_bytes() {
-                reached |= last == Some(DONE);
+                reached |= last == Some(Last::Done);
                 continue;
             }
-            let event: Value = serde_json::from_slice(data)
+            let event: Value = serde_json::from_slice(&data)
                 .map_err(|_| anyhow!(ended("an event that is no JSON")))?;
             ensure!(!fails(&event), ended("an error event"));
-            reached |= last.is_some_and(|last| event["type"] == last);
+            reached |= matches!(last, Some(Last::OfType(kind)) if event["type"] == kind);
         }
     }
     ensure!(!events.begun(), cut());
-    if let Some(last) = last {
-        ensure!(reached, ended(&format!("no `{last}` event")));
+    match last {
+        Some(Last::Done) => ensure!(reached, ended(&format!("no `{DONE}` event"))),
+        Some(Last::OfType(kind)) => ensure!(reached, ended(&format!("no `{kind}` event"))),
+        None => {}
     }
     Ok(())
 }
 
-/// The events of a streamed answer, read as the event-stream format reads
-/// them: a line ends at a CR, a LF or both, a line of no text ends an
-/// event, and an event's data is its `data` fields' values joined by line
-/// breaks. Of a field other than `data` only the first bytes of its name
+/// The events of a streamed answer, read by the rules of the event-stream
+/// format (`the_reader_follows_each_rule_of_the_event_stream_format` lists
+/// them). Of a field other than `data` only the first bytes of its name
 /// are kept, and of the data `EVENT_KEPT` bytes.
 #[derive(Debug, Default)]
 struct Events {
+    /// How many bytes of `BOM` open the stream so far, until a byte that is
+    /// not the next one, or the whole mark, ends the look.
+    bom: usize,
+    past_bom: bool,
     /// The name of the line's field, until its colon.
     field: Vec<u8>,
     line: Line,
@@ -292,6 +306,22 @@ enum Line {
 impl Events {
     /// Reads one byte: the data of the event it makes whole, if any.
     fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.past_bom {
+            if BOM.get(self.bom) == Some(&byte) {
+                self.bom += 1;
+                self.past_bom = self.bom == BOM.len();
+                return Ok(None);
+            }
+            self.past_bom = true;
+            // The bytes of a mark cut short are the name's; none ends a line.
+            for held in &BOM[..self.bom] {
+                self.read_after_bom(*held)?;
+            }
+        }
+        self.read_after_bom(byte)
+    }
+
+    fn read_after_bom(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
         let after_cr = std::mem::take(&mut self.after_cr);
         match byte {
             b'\n' if after_cr => return Ok(None),
@@ -448,6 +478,7 @@ async fn until_counted(
     at_least: u64,
     sent: u64,
 ) -> Result<()> {
+    let deadline = Instant::now() + COUNT_TIMEOUT;
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
@@ -455,7 +486,8 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
-            if count >= at_least {
+            // A count read after the step's time does not end the wait.
+            if count >= at_least && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;

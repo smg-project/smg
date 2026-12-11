@@ -1,12 +1,13 @@
 //! Files the harness reads, in bounded parts, and files and folders it
 //! makes, open to their owner alone.
 
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
+    process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -66,23 +67,38 @@ pub(crate) fn log_holds(path: &Path, text: &str) -> bool {
 pub(crate) fn create_own_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     options.mode(0o600);
     options.open(path)
 }
 
 /// Writes `text` into a new file at `path`, open to its owner alone. It
 /// takes the place of what stands there, a link included, only once the
-/// whole text is written.
+/// whole text is written. It writes through a file it makes new beside
+/// `path`, under a name no other file has, and removes that file where the
+/// write fails.
 pub(crate) fn publish(path: &Path, text: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().map(|name| name.to_string_lossy());
     let name = name.with_context(|| format!("{} names no file", path.display()))?;
-    let partial = path.with_file_name(format!(".{name}.partial"));
-    make_way(&partial)?;
-    create_own_file(&partial)
-        .and_then(|mut file| file.write_all(text))
-        .and_then(|()| fs::rename(&partial, path))
-        .with_context(|| format!("writing {}", path.display()))
+    let (partial, mut file) = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let partial = path.with_file_name(format!(".{name}.{}-{number}.partial", process::id()));
+        match create_own_file(&partial) {
+            Ok(file) => break (partial, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", partial.display()))
+            }
+        }
+    };
+    let written = file
+        .write_all(text)
+        .and_then(|()| fs::rename(&partial, path));
+    if written.is_err() {
+        // The write's own error is the one reported.
+        let _ = fs::remove_file(&partial);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 /// Removes the file an earlier run left at `path`, so that this run writes
@@ -100,7 +116,6 @@ pub(crate) fn make_way(path: &Path) -> Result<()> {
 /// The builder of folders open to their owner alone.
 pub(crate) fn own_folders() -> DirBuilder {
     let mut builder = DirBuilder::new();
-    #[cfg(unix)]
     builder.mode(0o700);
     builder
 }

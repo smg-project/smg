@@ -30,7 +30,6 @@ const SEEN_FILE: &str = "seen.json";
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
 /// How many names a new run folder is tried at before the run gives up.
-#[cfg(unix)]
 const NEW_FOLDER_TRIES: u32 = 16;
 /// The exit code of a run in which every cell passed.
 pub const ALL_PASSED: u8 = 0;
@@ -120,15 +119,12 @@ pub(crate) fn same(one: &Path, other: &Path) -> Result<bool> {
 
 /// What stands at `path`, by what it is on the file system and under
 /// whatever name, or none where nothing stands there: its device and its
-/// file number, or its whole path where the system gives no other name.
+/// file number.
 pub(crate) fn identity(path: &Path) -> Result<Option<impl Clone + Eq + Hash>> {
-    #[cfg(unix)]
     let read = {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(path).map(|is| (is.dev(), is.ino()))
     };
-    #[cfg(not(unix))]
-    let read = path.canonicalize();
     standing(path, read)
 }
 
@@ -285,7 +281,6 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
 /// A new run folder under the system's temporary folder, made for this run
 /// alone, open to its owner alone, and kept after the run. Its name holds
 /// the time and the process, and it is made where nothing stands yet.
-#[cfg(unix)]
 pub fn new_run_folder() -> Result<PathBuf> {
     use std::{
         env, process,
@@ -301,19 +296,10 @@ pub fn new_run_folder() -> Result<PathBuf> {
     new_folder(&env::temp_dir(), names)
 }
 
-/// A system other than a Unix makes no default run folder: a folder made
-/// there takes the access rules of the folder above it, so it is not known
-/// to be its owner's alone.
-#[cfg(not(unix))]
-pub fn new_run_folder() -> Result<PathBuf> {
-    bail!("the default run folder is private on Unix only: name a run folder with `--out`")
-}
-
 /// The first of `names` that a folder could be made at under `under`, made
 /// there, open to its owner alone. A name where anything stands already is
 /// passed over: the folder is made by this call, and no folder that stood
 /// before it, of another user or another run, is taken for it.
-#[cfg(unix)]
 fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<PathBuf> {
     use std::io::ErrorKind::AlreadyExists;
     let maker = files::own_folders();

@@ -661,3 +661,142 @@ async fn an_open_stream_is_read_as_the_event_stream_format_reads_it() {
         );
     }
 }
+
+/// What `Events` hands on for `bytes`, fed one at a time, and whether an
+/// event is still open at their end.
+fn events_of(bytes: &[u8]) -> (Vec<String>, bool) {
+    let mut events = Events::default();
+    let mut whole = Vec::new();
+    for byte in bytes {
+        if let Some(data) = events.read(*byte).unwrap() {
+            whole.push(String::from_utf8(data).unwrap());
+        }
+    }
+    (whole, events.begun())
+}
+
+/// The rules of the event-stream format's interpretation (WHATWG HTML,
+/// "Interpreting an event stream"), one case each, against the reader.
+/// Bytes are fed one at a time, so a case holds for any split into chunks.
+#[test]
+fn the_reader_follows_each_rule_of_the_event_stream_format() {
+    let rules: [(&str, &[u8], &[&str], bool); 15] = [
+        (
+            "one leading BOM is dropped",
+            b"\xEF\xBB\xBFdata: a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "a second BOM is part of the name",
+            b"\xEF\xBB\xBF\xEF\xBB\xBFdata: a\n\n",
+            &[],
+            false,
+        ),
+        (
+            "a BOM's first bytes alone are part of the name",
+            b"\xEF\xBBdata: a\n\n",
+            &[],
+            false,
+        ),
+        ("LF ends a line", b"data: a\n\n", &["a"], false),
+        ("CR ends a line", b"data: a\r\r", &["a"], false),
+        ("CRLF ends one line", b"data: a\r\n\r\n", &["a"], false),
+        (
+            "a line that begins with a colon is a comment",
+            b": data: a\n\n",
+            &[],
+            false,
+        ),
+        ("a comment opens no event", b": open", &[], false),
+        (
+            "a field with no colon has an empty value",
+            b"data\n\n",
+            &[""],
+            false,
+        ),
+        (
+            "one space after the colon is dropped",
+            b"data:  a\n\n",
+            &[" a"],
+            false,
+        ),
+        (
+            "no space after the colon is needed",
+            b"data:a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "data lines are joined by a LF",
+            b"data: a\ndata: b\n\n",
+            &["a\nb"],
+            false,
+        ),
+        (
+            "an event with no data is not handed on",
+            b"event: x\n\n",
+            &[],
+            false,
+        ),
+        (
+            "fields other than data are ignored",
+            b"id: 1\nretry: 5\nfoo: b\ndata: a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "the last event with no blank line is not handed on",
+            b"data: a\n",
+            &[],
+            true,
+        ),
+    ];
+    for (rule, bytes, handed, open) in rules {
+        let (whole, begun) = events_of(bytes);
+        assert_eq!(
+            (whole.as_slice(), begun),
+            (
+                handed
+                    .iter()
+                    .map(|data| data.to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                open
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// Each route's last event is of its own kind: the literal `[DONE]` on the
+/// OpenAI routes, and JSON of the type `message_stop` on `/v1/messages`.
+#[tokio::test]
+async fn a_routes_last_event_is_of_that_routes_kind_alone() {
+    let client = http::client().unwrap();
+    let held = |answer: &'static str, route: &str| {
+        let url = format!("{}{route}", hanging_up(answer));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    let typed = "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"[DONE]\"}\n\n";
+    let ended = format!("{:#}", held(typed, CHAT).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `[DONE]` event"
+    );
+    let done = "HTTP/1.1 200 OK\r\n\r\ndata: [DONE]\n\n";
+    let ended = format!("{:#}", held(done, "/v1/messages").await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `message_stop` event"
+    );
+    let stop = "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"message_stop\"}\n\n";
+    let ended = format!("{:#}", held(stop, CHAT).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `[DONE]` event"
+    );
+    let error = "HTTP/1.1 200 OK\r\n\r\n\u{feff}data: {\"error\": {}}\r\rdata: [DONE]\r\r";
+    let ended = format!("{:#}", held(error, CHAT).await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+}

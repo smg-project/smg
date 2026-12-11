@@ -39,7 +39,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 |---|---|
 | `gateway-e2e run` | Runs every cell. |
 | `gateway-e2e run plans/single-least-load` | Runs the cells named. |
-| `gateway-e2e run --jobs 2 --out e2e-out` | Runs two cells at once, and keeps the run folder at `e2e-out`. |
+| `gateway-e2e run --jobs 2 --out e2e-out` | Runs up to two cells at once, and keeps the run folder at `e2e-out`. |
 | `gateway-e2e run --cells my-cells` | Runs the cells of another folder. The folder may be one cell itself. |
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 
@@ -51,11 +51,12 @@ Those are the gateway's own key, the tenants' keys, the control plane's keys, an
 A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
-A run writes `seen.json` once its script has ended; a cell that failed before then leaves only the logs.
+A run writes `seen.json` once its script has ended and the write succeeds.
+A cell that failed before then leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
-On a Unix every folder and file a run makes is open to its owner alone.
-Without `--out`, on a Unix the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
-On another system a run makes no default folder, since it could not be kept private, and must name its folder with `--out`.
+The harness builds on Unix only.
+Every folder and file a run makes is open to its owner alone.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.

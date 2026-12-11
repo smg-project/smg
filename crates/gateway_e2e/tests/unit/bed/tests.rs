@@ -255,7 +255,6 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     bed.stop().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
     use std::os::unix::fs::symlink;
@@ -328,7 +327,6 @@ expect: [{ answers: { of: one, status: 200 } }]
 /// A run folder of its own whose spec is a link to the cell's spec, by a
 /// symbolic or a hard link, is no folder of the cell: the bed starts there,
 /// the link makes way for a copy, and the cell's spec is whole.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_bed_starts_where_the_run_folders_spec_is_a_link_to_the_cells_spec() {
     use std::os::unix::fs::symlink;
@@ -388,7 +386,6 @@ expect: [{ answers: { of: one, status: 200 } }]
 /// folder that is another path to that folder: the run folder's spec entry
 /// is the file the cell's spec leads to. Removing it would leave the cell
 /// with no spec, so the start is refused and the file is whole.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_bed_is_refused_where_the_run_folders_spec_is_the_file_the_cells_spec_leads_to() {
     use std::os::unix::fs::symlink;
@@ -429,7 +426,6 @@ expect: [{ answers: { of: one, status: 200 } }]
 /// As above, with a folder that holds the marker of a run folder: the
 /// start reads the spec before it makes way, so the file the cell's spec
 /// leads to holds the same bytes after the start, whatever the start ends in.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_that_file() {
     use std::os::unix::fs::symlink;
@@ -491,7 +487,6 @@ fn not_made_by_a_run(dir: &Path) -> String {
 /// A cell's spec that leads through a link in a folder to a file in
 /// another, and a run folder that is another path to the middle folder: a
 /// run would remove the middle link, and the cell would have no spec.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_folder_that_is_another_path_to_a_folder_on_the_specs_link_chain_is_refused() {
     use std::os::unix::fs::symlink;
@@ -522,7 +517,6 @@ async fn a_run_folder_that_is_another_path_to_a_folder_on_the_specs_link_chain_i
 
 /// A run folder that is a link to another cell's folder: a run would write
 /// its spec over that cell's spec.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_run_folder_that_is_another_cells_folder_is_refused_and_that_spec_is_whole() {
     use std::os::unix::fs::symlink;
@@ -551,7 +545,6 @@ async fn a_run_folder_that_is_another_cells_folder_is_refused_and_that_spec_is_w
 /// A folder that holds files and no marker is no run folder of the
 /// harness: the start is refused and nothing in it is removed or written.
 /// Nor does a marker count that is a link: a plain file alone is one.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_with_files_and_no_marker_is_refused_and_left_as_it_is() {
     use std::os::unix::fs::symlink;
@@ -695,7 +688,6 @@ async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
 /// a link on its way followed, and a folder is no program. A bare name is
 /// read in the folder the harness runs in and never on the search path: no
 /// file `sh` stands where a test runs.
-#[cfg(unix)]
 #[test]
 fn a_program_is_named_by_the_whole_path_of_its_file() {
     use std::os::unix::fs::symlink;
@@ -792,6 +784,7 @@ async fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_re
     let dir = root.path().join("run");
     own_run_folder(&dir).unwrap();
     fs::write(dir.join(SPEC_FILE), "earlier\n").unwrap();
+    fs::write(dir.join("gateway.log"), "an earlier run\n").unwrap();
     let client = http::client().unwrap();
     let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
         panic!("a stand-in worker came up");
@@ -803,12 +796,12 @@ async fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_re
         "earlier\n"
     );
     assert!(!dir.join("worker-only.log").exists());
+    assert!(!dir.join("gateway.log").exists());
 }
 
 /// What a run writes under a folder a user named is its owner's alone,
 /// whatever the umask and whatever the source's own mode: the run folder,
 /// its marker, the spec's copy and every log.
-#[cfg(unix)]
 #[tokio::test]
 async fn what_a_run_writes_is_open_to_its_owner_alone() {
     use std::os::unix::fs::PermissionsExt;
@@ -825,11 +818,12 @@ async fn what_a_run_writes_is_open_to_its_owner_alone() {
     let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
         panic!("a stand-in worker came up");
     };
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&root.path().join("out")), 0o700);
-    assert_eq!(mode(&dir), 0o700);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+    for folder in [root.path().join("out"), dir.clone()] {
+        assert_eq!(mode(&folder) & 0o077, 0, "{}", folder.display());
+    }
     for file in [RUN_MARKER, SPEC_FILE, "worker-only.log"] {
-        assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+        assert_eq!(mode(&dir.join(file)) & 0o077, 0, "{file}");
     }
 }
 
@@ -875,4 +869,35 @@ fn a_start_is_tried_again_for_a_taken_port_while_its_time_lasts() {
     assert!(!try_again(&taken, START_TRIES, later));
     assert!(!try_again(&anyhow!("worker-a ended"), 1, later));
     assert!(!try_again(&taken, 1, Instant::now()));
+}
+
+/// A publish writes through a file of its own: a file at any other name
+/// beside the target, one a user left at a partial file's name too, is
+/// left alone, and a publish that fails leaves no file of its own behind.
+#[test]
+fn a_publish_touches_no_file_but_its_own_and_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join(".spec.yaml.partial"), "the user's own\n").unwrap();
+    files::publish(&dir.join(SPEC_FILE), b"new\n").unwrap();
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), "new\n");
+    let names = || -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(),
+        BTreeSet::from([".spec.yaml.partial".to_string(), SPEC_FILE.to_string()])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".spec.yaml.partial")).unwrap(),
+        "the user's own\n"
+    );
+    // A folder in the target's place makes the rename fail.
+    fs::create_dir(dir.join("taken")).unwrap();
+    fs::write(dir.join("taken/inside"), "").unwrap();
+    files::publish(&dir.join("taken"), b"new\n").unwrap_err();
+    assert_eq!(names().len(), 3, "{:?}", names());
 }

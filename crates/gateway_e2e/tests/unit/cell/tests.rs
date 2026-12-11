@@ -571,7 +571,6 @@ expect: [{ answers: { of: one, status: 200 } }]
 /// path: a link that leads to nothing, and a folder of that name. Left out,
 /// its cell would be missing from a run of every cell, and the run would
 /// pass.
-#[cfg(unix)]
 #[test]
 fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -603,7 +602,6 @@ fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
 /// A link that leads to nothing where a cell folder could stand fails the
 /// search by its path: a run of every cell would leave out what it stands
 /// for. A link that leads to a file is no folder, and is passed over.
-#[cfg(unix)]
 #[test]
 fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -626,7 +624,6 @@ fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
 
 /// A link to a folder above it would have the search find the same cells
 /// again and again: the search fails and names the folder.
-#[cfg(unix)]
 #[test]
 fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
     use std::os::unix::fs::symlink;
@@ -803,4 +800,16 @@ fn a_second_kind_written_as_null_is_refused() {
         "  - { received: { idle: 20 }, metric: null }",
     ));
     assert!(refused.contains("an expectation is one of"), "{refused}");
+}
+
+/// A cell's name that is no UTF-8 is refused with its path: two such names
+/// would read as one.
+#[test]
+fn a_cell_name_that_is_no_utf8_is_refused() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = Path::new("/cells");
+    let dir = root.join(OsStr::from_bytes(b"plans/\xff"));
+    let refused = format!("{:#}", name_of(root, &dir).unwrap_err());
+    assert!(refused.contains("is not UTF-8"), "{refused}");
 }
