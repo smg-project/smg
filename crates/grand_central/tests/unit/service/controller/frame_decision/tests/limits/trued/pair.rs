@@ -313,7 +313,7 @@ fn holding_pairs() -> PolicySpec {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
         "rate_limits": sixty()
     });
@@ -431,7 +431,7 @@ fn a_charged_pair_is_judged_behind_its_charge() {
         "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": 0, "size": 8, "timeout_ms": 1000 }],
         },
         "rate_limits": sixty()
     });

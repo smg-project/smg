@@ -284,7 +284,7 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
-            "queues": [{ "priority": { "max": 0 }, "size": 1, "timeout_ms": 60_000 }],
+            "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
         },
     } });
     let binding = json!({ "match": { "model": "*" }, "profile": profile, "admission": "batch" });

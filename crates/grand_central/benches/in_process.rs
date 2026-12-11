@@ -88,7 +88,9 @@
 //! through its first ticket's band. `--order W` names the order by its
 //! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
-//! keep the other bands' cap and wait. `--put-out N` has the queue of the
+//! keep the other bands' cap and wait. `--queues N` has the scheduler of a
+//! run that times a ticket list `N` queues: the ones more stand over the
+//! requests' own, an entry each. `--put-out N` has the queue of the
 //! requests' band let that band put a placed request out (`can_preempt`),
 //! or asks the call that takes a host's wait for it: the bench's `waited`
 //! file says what each `N` is. `--reserve 1` has an admission that
@@ -2402,6 +2404,8 @@ struct Run {
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
+    /// How many queues a ticket run's scheduler lists (`--queues`), or 0.
+    queues: usize,
     /// Whether that other model's own list of the run's workers is asked
     /// once ahead of the run, so the workers stand in the admission's pool
     /// (`--admission elsewhere-asked`).
@@ -2534,6 +2538,7 @@ fn run() -> Run {
         first_fit: false,
         order: None,
         reserve: 0,
+        queues: 0,
         pooled: false,
         put_out: 0,
         callers: 1,
@@ -2644,6 +2649,12 @@ fn run() -> Run {
                 let stated = number();
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
                 run.put_out = stated as u8;
+            }
+            "--queues" => {
+                // Eight at the most, checked ahead of the validator.
+                let queues = number();
+                assert!((1..=8).contains(&queues), "--queues: 1 to 8");
+                run.queues = queues as usize;
             }
             "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),

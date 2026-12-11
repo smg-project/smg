@@ -219,14 +219,14 @@ Every other load limit refuses it.
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the scheduler holds requests, or only judges and counts. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
-| `queues` | list of queues | 1 to 4 | Required | The queues, each for a range of priority bands. |
+| `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits, unless the top queue leaves `priority` out. |
 | `refusal` | map | See [below](#refusal) | Status 429 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
 
 ### `admissions.<name>.scheduler.queues[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `priority` | map of `min` and `max` | Signed 32-bit integers, both inclusive; no band in two queues, and none left out between two queues | Every band | The queue's bands. |
+| `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
@@ -235,7 +235,8 @@ Every other load limit refuses it.
 | `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
 
 A request whose band no queue takes is never held.
-A queue that states no `priority` takes every band, so it is its scheduler's one queue.
+A queue that states no `priority` is the top queue: it takes every band above the other queues.
+One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
@@ -281,7 +282,7 @@ A spec that writes one of these words is refused at the word's path, and the ref
 The words stay known for one release.
 An eighth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
-An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
+An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
 The reader refuses `enabled` on an admission as an unknown field.
@@ -289,8 +290,8 @@ The reader refuses `enabled` on an admission as an unknown field.
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|
 | `admissions.<name>.mode` | null | A value is refused | `scheduler.mode` |
-| `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band. |
-| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: { max: -1 }` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
+| `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band alone, and beside `priority: 100` holds 101 and up. |
+| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: -1` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |

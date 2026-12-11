@@ -110,7 +110,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
             "admissions":{{"batch":{{
                 "load_limits":[{{{pool}"used":{{{used}}},"capacity_per_worker":1}}],
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
+                    "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
@@ -445,10 +445,10 @@ pub(crate) fn banded_spec(words: serde_json::Value) -> PolicySpec {
     for (word, value) in words.as_object().expect("a queue's words") {
         own[word.as_str()] = value.clone();
     }
-    own["priority"] = serde_json::json!({ "min": -100, "max": -100 });
-    let under = serde_json::json!({ "priority": { "max": -101 }, "size": 2, "timeout_ms": 60_000 });
+    own["priority"] = serde_json::json!(-100);
+    let under = serde_json::json!({ "priority": -101, "size": 2, "timeout_ms": 60_000 });
     let over = serde_json::json!({
-        "priority": { "min": -99, "max": 0 },
+        "priority": 0,
         "size": 2,
         "timeout_ms": 60_000,
     });
@@ -1172,7 +1172,7 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
         "admissions":{"batch":{"share":0.5,
             "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
             "scheduler":{"retry_after_s":{"min":10,"max":30},
-                "queues":[{"priority":{"max":-1},"size":500,"timeout_ms":60000}]}}},
+                "queues":[{"priority":-1,"size":500,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -1234,7 +1234,7 @@ fn keeping_spec() -> PolicySpec {
         "admissions":{"batch":{
             "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
-                "queues":[{"priority":{"max":0},"size":1,"timeout_ms":60000}]}}},
+                "queues":[{"priority":0,"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
             "sessions":"sticky"}]}"#;
     serde_json::from_str(text).expect("a policy spec")

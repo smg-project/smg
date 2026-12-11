@@ -73,7 +73,7 @@ fn holding(
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": queue_size, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
@@ -85,7 +85,8 @@ fn holding(
 
 /// `document`, whose admission `batch` holds its bands in `queues` in
 /// place of its one queue, under that queue's size as the cap of them all.
-/// The queues leave no band under zero between them.
+/// Each queue holds its priority and every band under it, down to the
+/// next queue.
 fn queued(mut document: PolicySpec, queues: Value) -> PolicySpec {
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
@@ -123,7 +124,7 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
         "load_limits": load_limits,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");

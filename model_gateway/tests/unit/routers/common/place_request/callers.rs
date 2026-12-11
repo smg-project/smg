@@ -332,7 +332,7 @@ fn a_request_states_its_band_to_an_admission_that_is_on() {
                 "admissions":{{"batch":{{
                     "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
                     "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
-                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
+                        "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p"{admission}}}]}}"#
         );
         read_off(&text, Class::System)

@@ -19,8 +19,8 @@ use crate::{
     service::proto::controller_frame,
 };
 
-/// An engine whose document gives the bands over 0 the right to put a
-/// placed request of a lower band out. Its host said that it holds
+/// An engine whose document gives bands 1 to 100 the right to put a
+/// placed request of the lower queue out. Its host said that it holds
 /// requests, as a gateway does.
 fn with_the_right() -> InProcess {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -45,7 +45,7 @@ fn later_with_the_right() -> InProcess {
 /// The engine of `document` as generation 1, whose first binding names an
 /// admission of `load_limits` that states the right ([`with_the_right`]):
 /// its first queue gives the bands from 1 to 100 the right, and its
-/// second holds the bands from -50 to 0. Eight requests wait at the most,
+/// second holds every band up to 0. Eight requests wait at the most,
 /// a second each.
 fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProcess {
     let written = json!({
@@ -56,12 +56,12 @@ fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProc
             "size": 8,
             "queues": [
                 {
-                    "priority": { "min": 1, "max": 100 },
+                    "priority": 100,
                     "size": 8,
                     "timeout_ms": 1000,
                     "can_preempt": true,
                 },
-                { "priority": { "min": -50, "max": 0 }, "size": 8, "timeout_ms": 1000 },
+                { "priority": 0, "size": 8, "timeout_ms": 1000 },
             ],
         },
     });

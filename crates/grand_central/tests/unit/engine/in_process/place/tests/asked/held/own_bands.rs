@@ -12,14 +12,14 @@ const OWN_WAIT: Duration = Duration::from_millis(250);
 
 /// An engine whose host holds requests, under the document of
 /// [`admitting`] with three queues: the band [`BAND`] holds two tickets,
-/// each for [`OWN_WAIT`]. Every other band waits a second, in a queue of
-/// eight, and the scheduler's cap is eight.
+/// each for [`OWN_WAIT`]. Every other band up to [`TOP`] waits a second
+/// in a queue of eight, and the scheduler's cap is eight.
 fn banded() -> InProcess {
     let mut document = admitting("enforce");
     let queues = json!([
-        { "priority": { "max": BAND - 1 }, "size": 8, "timeout_ms": 1000 },
-        { "priority": { "min": BAND, "max": BAND }, "size": 2, "timeout_ms": 250 },
-        { "priority": { "min": BAND + 1, "max": TOP }, "size": 8, "timeout_ms": 1000 },
+        { "priority": BAND - 1, "size": 8, "timeout_ms": 1000 },
+        { "priority": BAND, "size": 2, "timeout_ms": 250 },
+        { "priority": TOP, "size": 8, "timeout_ms": 1000 },
     ]);
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");

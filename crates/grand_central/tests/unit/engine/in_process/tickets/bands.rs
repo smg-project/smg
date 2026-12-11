@@ -216,7 +216,7 @@ fn a_later_documents_entries_count_the_tickets_on_file_and_put_none_out() {
 
     // The later document gives the band of both tickets a cap of one.
     let after = banded(&[entry((-100, -76), 3, 10_000), entry((-75, -1), 1, 10_000)]).later();
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     let full = tickets.admit(&asked(-60, 3), after.pool(), &after, now);
     assert!(matches!(full, Admitted::Full { .. }), "{full:?}");
     for id in waits {
@@ -230,7 +230,7 @@ fn a_later_documents_entries_count_the_tickets_on_file_and_put_none_out() {
 
     // A document that lists no entry counts by the admission's cap alone.
     let last = Spec::of(0).later().later();
-    tickets.applied(&last, now);
+    tickets.pushing().applied(&last, now);
     let over = tickets.admit(&asked(-60, 5), last.pool(), &last, now);
     assert!(
         matches!(over, Admitted::Full { .. }),

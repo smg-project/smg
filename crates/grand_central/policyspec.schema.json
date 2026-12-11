@@ -1610,7 +1610,7 @@
           "type": "null"
         },
         "priority": {
-          "description": "The word left the layout: each queue states its own range,\n`scheduler.queues[N].priority`. An admission that still writes it\nis refused by this path.",
+          "description": "The word left the layout: each queue states its own priority,\n`scheduler.queues[N].priority`. An admission that still writes it\nis refused by this path.",
           "type": "null"
         },
         "queue_size": {
@@ -1840,13 +1840,13 @@
           "maximum": 65535
         },
         "queues": {
-          "description": "The queues: from 1 to 4. Among them the list's order says nothing:\na higher band goes first, but for a starved ticket.",
+          "description": "The queues: from 1 to 8. Among them the list's order says nothing:\nthe queue of the higher priority goes first, but for a starved\nticket.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/AdmissionQueue"
           },
           "minItems": 1,
-          "maxItems": 4
+          "maxItems": 8
         },
         "refusal": {
           "description": "How a request is answered that a full queue refuses, or that waited\nits queue's `timeout_ms`: the status, 429 where none is written,\nand the headers added to the answer.",
@@ -1881,19 +1881,16 @@
       "additionalProperties": false
     },
     "AdmissionQueue": {
-      "description": "One queue of an admission's scheduler: the tickets of a range of\nbands, and the share of the load limits that the bands under them\nleave free. A request whose band stands in the queue's range may wait\nin it. A queue that states its `size` and its `timeout_ms` alone\nreserves nothing, does not age and is `fifo`.",
+      "description": "One queue of an admission's scheduler: the tickets of one priority and\nof every number under it, down to the next queue, and the share of the\nload limits that the bands under them leave free. A request's priority\npicks its queue and plays no part behind that: the queue's `order` says\nwhich of its waiting tickets goes next. A queue that states its `size`\nand its `timeout_ms` alone reserves nothing, does not age and is `fifo`.",
       "type": "object",
       "properties": {
         "priority": {
-          "description": "The queue's bands: `min` and `max`, both inclusive. Write one bound\nor both. Left out, the queue takes every band, and is its\nscheduler's one queue. No band stands in two queues, and the\nqueues' ranges leave no band between them.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Bounds_for_int32"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         },
         "size": {
           "description": "The most tickets of the queue's bands in one host: from 1 to 65535,\nand at most the scheduler's `size` where that is written. A queue\nthat leaves it out is refused.",
@@ -1933,7 +1930,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the waiting tickets of each of the queue's bands:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
+          "description": "The order of the queue's waiting tickets:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -1950,29 +1947,8 @@
       },
       "additionalProperties": false
     },
-    "Bounds_for_int32": {
-      "description": "A closed range with one or both bounds.",
-      "type": "object",
-      "properties": {
-        "min": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        },
-        "max": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        }
-      },
-      "additionalProperties": false
-    },
     "QueueOrder": {
-      "description": "The order in which the waiting tickets of one band take their turns\nwhere room opens, as a queue of an admission's scheduler states it.\nBands stay strict among themselves, but for a starved ticket.",
+      "description": "The order in which a queue's waiting tickets take their turns where\nroom opens. The queue of the higher priority goes first, but for a\nstarved ticket.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -1980,17 +1956,17 @@
           "const": "fifo"
         },
         {
-          "description": "The earliest of the band's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "description": "The earliest of the queue's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
           "type": "string",
           "const": "first-fit"
         },
         {
-          "description": "Of the band's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe band. A tie goes to the earliest. No ticket passes a starved\none.",
+          "description": "Of the queue's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe queue. A tie goes to the earliest. No ticket passes a starved\none.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "The smallest of the band's 32 smallest tickets whose part fits\ngoes: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest. No ticket passes a starved one.",
+          "description": "The smallest of the queue's 32 smallest tickets whose part fits\ngoes: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest. No ticket passes a starved one.",
           "type": "string",
           "const": "smallest-first"
         },
@@ -2236,6 +2212,27 @@
               "type": "null"
             }
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Bounds_for_int32": {
+      "description": "A closed range with one or both bounds.",
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         }
       },
       "additionalProperties": false

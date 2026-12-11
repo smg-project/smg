@@ -140,7 +140,7 @@ fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
         let room = "        capacity_per_worker: 4\n    scheduler:\n";
         let mode = format!("      mode: {mode}\n");
         let hint = "      retry_after_s: { min: 1, max: 2 }\n      queues:\n";
-        let queue = "        - priority: { max: -1 }\n          size: 8\n";
+        let queue = "        - priority: -1\n          size: 8\n";
         let wait = "          timeout_ms: 60000\n";
         let bindings = "bindings:\n  - profile: p\n    admission: batch\n";
         format!("{head}admissions:\n  batch:\n{lines}{room}{mode}{hint}{queue}{wait}{bindings}")

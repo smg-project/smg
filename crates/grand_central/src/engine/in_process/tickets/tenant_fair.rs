@@ -96,6 +96,8 @@ pub(super) struct Rings {
     tenants: FxHashMap<u64, u64>,
     /// How many times a tenant joined a ring's back.
     joined: u64,
+    /// Whether a push moved a ticket since the order last asked.
+    met: bool,
 }
 
 impl Rings {
@@ -138,6 +140,11 @@ impl Rings {
             self.joined += 1;
             self.joined
         });
+        self.stand(band, place, id, tenant);
+    }
+
+    /// Ticket `id` of `tenant` stands in its line at `place` of `band`.
+    fn stand(&mut self, band: i32, place: u64, id: u64, tenant: u64) {
         match self.lines.entry((band, place)) {
             btree_map::Entry::Occupied(line) => line.into_mut().file(id),
             btree_map::Entry::Vacant(free) => {
@@ -171,6 +178,49 @@ impl Rings {
             line.remove();
             place.remove();
         }
+    }
+
+    /// Ticket `id` moves from the ring of `from` to the ring of `to` at a
+    /// push ([`Order::refiled`]). Its tenant joins that ring at the place
+    /// it had, or keeps the lower of two places ([`Self::lower`]): one
+    /// count serves every ring. A push may so shift a turn by one round.
+    pub(super) fn moved(&mut self, from: i32, id: u64, to: i32) {
+        self.met = true;
+        let Some(&tenant) = self.tenants.get(&id) else {
+            return;
+        };
+        let Some(&stood) = self.places.get(&(from, tenant)) else {
+            return;
+        };
+        self.leave(from, id);
+        self.tenants.insert(id, tenant);
+        let place = self.lower(to, tenant, stood);
+        self.stand(to, place, id, tenant);
+    }
+
+    /// The lower of `stood` and the place `tenant` holds in `band`; its
+    /// line moves there. No other tenant's line holds that place.
+    fn lower(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
+        match self.places.entry((band, tenant)) {
+            hash_map::Entry::Vacant(free) => *free.insert(stood),
+            hash_map::Entry::Occupied(mut held) => {
+                let at = *held.get();
+                if at <= stood {
+                    return at;
+                }
+                held.insert(stood);
+                if let Some(line) = self.lines.remove(&(band, at)) {
+                    self.lines.insert((band, stood), line);
+                }
+                stood
+            }
+        }
+    }
+
+    /// Whether a push moved a ticket since the last call: the order then
+    /// holds each line to its tickets' waits ([`Order::keep_waiting`]).
+    pub(super) fn met(&mut self) -> bool {
+        std::mem::take(&mut self.met)
     }
 
     /// Sends the line at `place` of the ring of `band` to the ring's back:
