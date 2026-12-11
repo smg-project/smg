@@ -146,13 +146,13 @@ fn a_take_whose_term_the_log_followed_shows_no_lead_and_applies_no_document() {
     let now = Instant::now();
     let tick = elector.tick_taking(now, |term| super::super::taken(&store, term));
     assert_eq!(tick.expect("the take"), TickOutcome::Acquired { term: 2 });
-    assert_eq!(fence.leader_term(now), None);
+    assert_eq!((fence.term(), fence.leader_term(now)), (2, None));
     assert_eq!(door.generation(), 0, "the start's document was applied");
     // A renewal of the take leaves the fence closed too.
     let later = now + unhurried().renew_period;
     let tick = elector.tick_taking(later, |_| panic!("a renewal is no take"));
     assert_eq!(tick.expect("a renewal"), TickOutcome::Renewed { term: 2 });
-    assert_eq!(fence.leader_term(later), None);
+    assert_eq!((fence.term(), fence.leader_term(later)), (2, None));
     // The store follows term 2 still: its leader's cut lands.
     assert_eq!(store.followed(), Some(2));
     assert!(store.restore_from(cut_under(2)));

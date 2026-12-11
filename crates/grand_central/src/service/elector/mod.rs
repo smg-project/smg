@@ -133,8 +133,9 @@
 //! The election thread's loop is short: [`Elector::tick`] every renew period,
 //! the returned [`TickOutcome`] logged, a take's term handed to the store
 //! (`MemoryStore::set_term`) ahead of the fence's stamp
-//! (`Elector::tick_taking`). The fence shows a term only where the store's
-//! log started it. [`Elector::release`] on a planned
+//! (`Elector::tick_taking`). The fence's term is the lease this replica
+//! holds, and its lead opens only where the store's log started that term.
+//! [`Elector::release`] on a planned
 //! stop, [`Elector::step_down`] on a word to leave. A backend call blocks
 //! that thread alone; the shard threads read the fence's snapshot, never the
 //! backend. The identity is `controller-id@host:port`, dialable without a
@@ -558,8 +559,8 @@ pub struct Elector {
     /// a record was lost between the two, and no name binds to such a take.
     held_take: Option<(u64, bool, Instant)>,
     /// Whether the store's log started the term of the take this run holds
-    /// ([`Elector::tick_taking`]). A take it did not start never opens the
-    /// fence: its renewals leave the fence closed.
+    /// ([`Elector::tick_taking`]). A take it did not start shows its term on
+    /// the fence and no lead, at the take and at its renewals.
     started: bool,
     /// What this candidate's holder does at each take, behind the take's
     /// write and behind the fence's stamp ([`Elector::at_take`]).
@@ -828,8 +829,8 @@ impl Elector {
     /// write has landed and ahead of the fence's stamp: no reader finds
     /// the take's term on the fence before `taken` returns. `taken` says
     /// whether the store's log started the term. A take it did not start
-    /// holds the lease and never opens the fence, and runs no step
-    /// ([`Elector::at_take`]): its renewals leave the fence closed.
+    /// holds the lease and sets its term on the fence with no lead, and
+    /// runs no step ([`Elector::at_take`]): its renewals open no lead.
     pub(crate) fn tick_taking(
         &mut self,
         now: Instant,
@@ -1456,6 +1457,10 @@ impl Elector {
                     if let Some(step) = &self.at_take {
                         step();
                     }
+                } else {
+                    // The lease's term with no lead: a word under the term
+                    // held before is no word to this take.
+                    self.fence.set(term, None);
                 }
                 Ok(TickOutcome::Acquired { term })
             }

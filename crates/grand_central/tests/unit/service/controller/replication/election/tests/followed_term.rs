@@ -281,3 +281,40 @@ fn a_take_above_the_term_its_log_followed_leaves_nothing() {
     assert_eq!(said, 0, "{text}");
     assert_eq!(text.matches("stepped down").count(), 0, "{text}");
 }
+
+/// A hand-over under the term this replica held before is no word to the
+/// lease it keeps under a term its log did not start: the lease stands.
+#[test]
+fn a_hand_over_of_the_term_held_before_leaves_a_kept_lease_alone() {
+    let name = "b@127.0.0.1:2";
+    let mut lease = MemoryLease::new();
+    let released = LeaseRecord {
+        term: 1,
+        ..LeaseRecord::default()
+    };
+    assert_eq!(
+        lease.write(None, &released).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut candidate =
+        Elector::new(Box::new(lease.clone()), name, brisk()).expect("the settings are in order");
+    // Term 2 taken and released: the fence keeps its term.
+    let tick = candidate.tick(Instant::now()).expect("the take");
+    assert_eq!(tick, TickOutcome::Acquired { term: 2 });
+    assert!(candidate.release().expect("a release"));
+    assert_eq!(candidate.fence().term(), 2);
+    // Term 3 over a log that followed the last term: kept, and the word
+    // under term 2 is read behind that take.
+    let store = followed(TERM_CEILING - 1);
+    let (standing, mut stood) = watch::channel(ElectionObservation::default());
+    let words = vec![Word::HandOver(2, None)];
+    let looping = looping_behind(candidate, Arc::clone(&store), standing, words);
+    until("the take", || stood.borrow().holder == name);
+    looks(&mut stood, 3);
+    let record = lease.read().expect("a read").expect("a record");
+    assert_eq!(
+        (record.holder.as_str(), record.term, record.is_released()),
+        (name, 3, false)
+    );
+    looping.stopped_with("");
+}

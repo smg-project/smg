@@ -833,7 +833,7 @@ fn run_loop(
                     match left {
                         Some(left) => again = left.alone,
                         // A term that leaves none to take: the replica
-                        // keeps the lease, and its fence stays closed.
+                        // keeps the lease, and its lead stays closed.
                         None => warn!(
                             identity = elector.identity(),
                             term,
@@ -1080,7 +1080,7 @@ fn report(
     // with no wait to name. Such a take holds the lease and leads nothing
     // until a renewal lands under the deadline: it says so in one line.
     match tick {
-        // A take that started no term says no line of a lead: its fence
+        // A take that started no term says no line of a lead: its lead
         // stays closed, and the loop leaves it in this step or keeps it.
         TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
