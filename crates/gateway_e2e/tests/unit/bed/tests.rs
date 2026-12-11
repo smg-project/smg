@@ -868,6 +868,7 @@ const STANDINGS: &[Standing] = &[
 async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
     let client = http::client().unwrap();
     let later = Instant::now() + START_TIMEOUT;
+    let hangs_up = hanging_up("");
     for (row, standing) in STANDINGS.iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let mut bed = bed_of(&[]);
@@ -893,12 +894,9 @@ async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
                 bed.programs.last_mut().unwrap().child.wait().await.unwrap();
             }
         }
-        // A wait on an address that never answers ends only on a failure.
+        // A wait on a server that hangs up at once ends only on a failure.
         let stood = match standing.failure {
-            Some(_) => {
-                bed.until_ready(&client, "http://127.0.0.1:1", later, |_| false)
-                    .await
-            }
+            Some(_) => bed.until_ready(&client, &hangs_up, later, |_| false).await,
             None => bed.standing(),
         };
         match (standing.failure, &stood) {
