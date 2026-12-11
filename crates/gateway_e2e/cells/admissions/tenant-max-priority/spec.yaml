@@ -1,0 +1,15 @@
+# The tenant capped asks for no band above 0. Requests in band 100 and over
+# use the profile high; every other request uses rest.
+apiVersion: smg.policy/v1
+tenants:
+  "header:capped": { max_priority: 0 }
+profiles:
+  high:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", priority: { min: 100 } }
+    profile: high
+  - match: { model: "*" }
+    profile: rest

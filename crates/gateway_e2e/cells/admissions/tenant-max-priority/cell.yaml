@@ -1,0 +1,34 @@
+shows: A tenant's highest band cuts the band its requests ask for before a binding matches, while another tenant keeps the band it asks for.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header. A caller may
+  # state a class up to interactive, band 100.
+  args: [--trust-tenant-header, --priority-scheduler-default-max-class, interactive]
+
+workers:
+  - name: a
+
+script:
+  # Both tenants ask for interactive. Counts of 1 and 2: a cut of the wrong
+  # tenant would move a total.
+  - send:
+      as: capped
+      count: 1
+      headers: { x-smg-tenant-id: capped, x-smg-priority: interactive }
+  - send:
+      as: free
+      count: 2
+      headers: { x-smg-tenant-id: free, x-smg-priority: interactive }
+
+expect:
+  - answers: { of: capped, status: 200 }
+  - answers: { of: free, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: high }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 1
+  - received: { a: 3 }

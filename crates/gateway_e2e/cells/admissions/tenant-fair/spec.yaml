@@ -1,0 +1,34 @@
+# One worker may carry one request. One queue takes every band, and its
+# tenants take turns. The tenant b's requests use a profile of their own,
+# so the count of its selections shows when one was placed.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+tenants:
+  "header:b": {}
+profiles:
+  shared:
+    pick: round-robin
+  tenant-b:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      - used: { load.running: 1, sent.requests: 1 }
+        capacity_per_worker: 1
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          # Past the cell's end: no ticket starves and passes the others.
+          starvation_threshold_ms: 50000
+          order: tenant-fair
+bindings:
+  - match: { model: "*", tenant: "header:b" }
+    profile: tenant-b
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate
