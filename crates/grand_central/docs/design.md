@@ -9,6 +9,7 @@ This file is the design.
 It describes the crate as it stands on main and what is planned.
 It was read whole at commit `882be6f4f` (2026-11-22).
 Four subjects were read again at commit `ce421ddd3` (2026-11-23): the gateway's option (sections 1 and 9), who sends a worker's data (4.3, 4.5, 10.1 and 10.2), the one engine (5.7) and a gateway under a controller (11).
+Changes on main after those commits are not reflected here.
 Every part has one of three marks:
 
 - **[built]**: on main as described.

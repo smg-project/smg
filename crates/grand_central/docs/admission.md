@@ -28,7 +28,7 @@ None of it is built, so this page still states the step as main has it.
 
 [The spec's words](admission-spec.md) names the turned fields of an admission.
 
-**Status: the admission step is built, and so are four of the six parts proposed beyond it, whole or in part: [Build order](#build-order) says how far.**
+**Status: the admission step is built, and so are five of the six parts proposed beyond it, whole or in part: [Build order](#build-order) says how far.**
 Built on main: an admission judges, counts and holds the requests of its bands, in a host's own process, in an SMG gateway and under a controller.
 
 Ahead of this design main reserved two things: an `admission` block on a spec's binding, and a decision's third answer, the queue ticket.
@@ -2272,7 +2272,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     Recommended: that answer, sent at the close with `Retry-After`.
     A code of the hold's own gives one event two answers.
 
-16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees), the series labelled by the admission's name.
+16. The eight series and the five log lines of [What an operator sees](#what-an-operator-sees), the series labelled by the admission's name.
     Recommended: all of them, the series read at a scrape.
     The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted: decision 24 has their cost.
 
@@ -2432,7 +2432,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 Each piece lands alone.
 The crate comes first, count-only before enforce, and the wire late.
-Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are built in part, and pieces 14 and 15 are built.
+Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are built in part, and pieces 14 and 15 are built.
 
 1. **The section's shape.**
    On main: pull request #9834.
