@@ -119,6 +119,44 @@ fn names_ask_for_exactly_one_uri_name_that_passes_a_rule() {
     );
 }
 
+/// A list may hold a prefix and a pattern that one name passes both. The
+/// name holds the pattern's model whichever of the two is listed first: a
+/// prefix ahead of the pattern must not leave the peer with no model, and
+/// so with no check of the model it serves.
+#[test]
+fn a_name_holds_the_model_of_a_pattern_wherever_the_pattern_stands() {
+    let engine = "spiffe://example/engine/llama";
+    for rules in [
+        ["spiffe://example/*", "spiffe://example/engine/{model}"],
+        ["spiffe://example/engine/{model}", "spiffe://example/*"],
+    ] {
+        let names = Names::one_of(rules).expect("rules");
+        assert_eq!(
+            names.admit(vec![engine.to_owned()]),
+            Some((Some(engine.to_owned()), Some("llama".to_owned()))),
+            "{rules:?}"
+        );
+        // A name that passes the prefix alone holds no model.
+        let router = "spiffe://example/router";
+        assert_eq!(
+            names.admit(vec![router.to_owned()]),
+            Some((Some(router.to_owned()), None)),
+            "{rules:?}"
+        );
+    }
+
+    // Of two patterns a name passes, the first in the list reads the model.
+    let names = Names::one_of([
+        "spiffe://example/engine/{model}",
+        "spiffe://example/{model}",
+    ])
+    .expect("rules");
+    assert_eq!(
+        names.admit(vec![engine.to_owned()]),
+        Some((Some(engine.to_owned()), Some("llama".to_owned())))
+    );
+}
+
 #[test]
 fn an_empty_list_of_names_admits_nobody_and_any_admits_all() {
     let nobody = Names::OneOf(Vec::new());

@@ -110,7 +110,10 @@ pub enum Names {
     /// Any certificate that passes the other checks, whatever its names.
     Any,
     /// A certificate with exactly one URI name, which passes one of the
-    /// rules. An empty list admits nobody.
+    /// rules. An empty list admits nobody. A name that passes a pattern
+    /// with `{model}` holds that model, whatever other rules it passes and
+    /// in whatever order they are listed; of two such patterns, the first
+    /// in the list reads the model.
     OneOf(Vec<NameRule>),
 }
 
@@ -138,11 +141,26 @@ impl Names {
             (Self::Any, one) => Some((one, None)),
             (Self::OneOf(_), None) => None,
             (Self::OneOf(rules), Some(name)) => {
-                let model = rules
-                    .iter()
-                    .find_map(|rule| rule.admits(&name))?
-                    .map(str::to_owned);
-                Some((Some(name), model))
+                // Every rule is asked, not the first that passes alone: a
+                // name that passes a pattern holds its model wherever the
+                // pattern stands in the list. A prefix ahead of the
+                // pattern would otherwise leave the peer with no model,
+                // and its caller with nothing to hold against the model
+                // the peer serves.
+                let mut passed = false;
+                let mut model = None;
+                for rule in rules {
+                    match rule.admits(&name) {
+                        None => {}
+                        Some(None) => passed = true,
+                        Some(Some(held)) => {
+                            passed = true;
+                            model = Some(held.to_owned());
+                            break;
+                        }
+                    }
+                }
+                passed.then_some((Some(name), model))
             }
         }
     }
