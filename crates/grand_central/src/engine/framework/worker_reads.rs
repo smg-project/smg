@@ -404,9 +404,10 @@ impl Engine {
         let (charged, cut) = {
             let samples = self.explain_sample() != 0;
             let leases = self.hears_untrued().intersects(EventSet::LEASE);
+            let one_byte = u8::try_from(self.mask_place(self.labels_at(place.at))).is_ok();
             (
                 !self.trues_at(place.at) && !samples,
-                !leases && !samples && u8::try_from(self.mask_place(self.labels_at(place.at))).is_ok(),
+                !leases && !samples && one_byte,
             )
         };
         #[cfg(not(feature = "in-process"))]

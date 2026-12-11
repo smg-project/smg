@@ -272,7 +272,8 @@ fn a_picker_that_leaves_the_placement_to_its_rule_reads_every_worker_but_for_one
     );
     assert_eq!(drew(&engine, "any"), (false, Some(64)));
 
-    let rule = by_load["bindings"][0]["sessions"].as_str().expect("a named rule").to_owned();
+    let rule = by_load["bindings"][0]["sessions"].as_str();
+    let rule = rule.expect("a named rule").to_owned();
     by_load["sessions"][rule]["assignment"] = "min_load".into();
     let by_load: PolicySpec = serde_json::from_value(by_load).expect("a spec");
     let by_load = by_load.validate().expect("the spec validates");
