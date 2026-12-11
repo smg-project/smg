@@ -228,7 +228,8 @@ async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     let source = leader.replication();
     let held = source
         .restore(leader.term, leader.at)
-        .expect("the term is served");
+        .expect("the term is served")
+        .expect("a restore holds a slot");
     let mut stream = Driven::open(&leader, &source, leader.log.head()).await;
     assert!(
         stream.poll().is_pending(),
