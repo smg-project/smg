@@ -51,7 +51,7 @@ pub(crate) const PD_PREFILL_QUEUE_TIMEOUT: &str = "pd_prefill_queue_timeout";
 
 /// The client answer when the Prefill admission queue has no room.
 pub(crate) fn prefill_queue_full() -> Response {
-    with_shed_retry_after(error::too_many_requests(
+    final_queue_refusal(error::too_many_requests(
         PD_PREFILL_QUEUE_FULL,
         "Prefill admission queue is full",
     ))
@@ -60,19 +60,20 @@ pub(crate) fn prefill_queue_full() -> Response {
 /// The client answer when a queued request waited out its Prefill admission
 /// timeout.
 pub(crate) fn prefill_queue_timeout() -> Response {
-    with_shed_retry_after(error::too_many_requests(
+    final_queue_refusal(error::too_many_requests(
         PD_PREFILL_QUEUE_TIMEOUT,
         "Timed out waiting for Prefill admission",
     ))
 }
 
 /// A queue refusal asks the client to back off as long as the gateway's
-/// admission and selection queues do, not to retry at once into the same
-/// queue.
-fn with_shed_retry_after(mut response: Response) -> Response {
+/// admission and selection queues do, and is final for the gateway's own
+/// retries, which would wait in the same queue again.
+fn final_queue_refusal(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(SHED_RETRY_AFTER_SECS));
+    common::retry::mark_non_retryable(&mut response);
     response
 }
 
