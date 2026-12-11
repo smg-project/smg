@@ -121,6 +121,25 @@ def test_no_backend_reaches_the_native_constructor_as_none():
     assert constructor.call_args.kwargs["backend"] is None
 
 
+def test_the_peer_rules_reach_the_native_constructor():
+    """The peer rules of the listener and of grpcs:// workers, and the switch
+    that requires TLS at both ends, reach the native router as they were given."""
+    rules = {
+        "tls_client_peer_names": ["spiffe://example/client/*"],
+        "tls_client_deny_list_path": "/rules/clients.deny",
+        "tls_client_allow_list_path": "/rules/clients.allow",
+        "worker_peer_names": ["spiffe://example/engine/{model}"],
+        "worker_deny_list_path": "/rules/workers.deny",
+        "worker_allow_list_path": "/rules/workers.allow",
+        "require_peer_tls": True,
+    }
+    args = RouterArgs(worker_urls=["grpcs://worker:8443"], **rules)
+    with patch("smg.router._Router") as constructor:
+        Router.from_args(args)
+    passed = constructor.call_args.kwargs
+    assert {name: passed[name] for name in rules} == rules
+
+
 @pytest.mark.parametrize("settle", [None, 0, 30, 120])
 def test_shutdown_settle_reaches_native_constructor(settle):
     """The optional propagation window reaches the native router unchanged."""

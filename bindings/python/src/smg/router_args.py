@@ -689,6 +689,8 @@ class RouterArgs:
     # request to an HTTP worker, or over a ZMQ worker's link, from its dispatch
     # to its last message (a gRPC worker's bound is grpc_request_timeout_secs)
     request_timeout_secs: int = 1800
+    # Require TLS under the peer rules at both ends, and nothing beside it
+    require_peer_tls: bool = False
     # Retries (disable_retries switches them off)
     retry_backoff_multiplier: float = 1.5
     retry_initial_backoff_ms: int = 50
@@ -760,10 +762,19 @@ class RouterArgs:
     tenant_rate_limit_enabled: bool = False
     # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
     tenant_token_metrics_enabled: bool = False
+    # Peer rules of the HTTPS listener: the file of the certificate serial
+    # numbers an inbound client presents one of (None = no allow list)
+    tls_client_allow_list_path: str | None = None
     # Inbound mTLS client certificate verification mode ("required" or "optional")
     tls_client_auth: str | None = None
     # CA certificate paths (PEM) for verifying inbound client TLS certificates (mTLS)
     tls_client_ca_paths: list[str] = dataclasses.field(default_factory=list)
+    # Peer rules of the HTTPS listener: the file of the certificate serial
+    # numbers no inbound client may present (None = no deny list)
+    tls_client_deny_list_path: str | None = None
+    # Peer rules of the HTTPS listener: the URI names an inbound client's
+    # certificate may carry; one name or more puts the listener under the rules
+    tls_client_peer_names: list[str] = dataclasses.field(default_factory=list)
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -783,6 +794,12 @@ class RouterArgs:
     webrtc_bind_addr: str | None = None
     # WebRTC: the STUN server (host:port; "none" disables it)
     webrtc_stun_server: str | None = None
+    # Peer rules of grpcs:// workers: the file of the certificate serial
+    # numbers a worker presents one of (None = no allow list)
+    worker_allow_list_path: str | None = None
+    # Peer rules of grpcs:// workers: the file of the certificate serial
+    # numbers no worker may present (None = no deny list)
+    worker_deny_list_path: str | None = None
     # Worker overload protection is on by default; False switches both
     # thresholds off (--disable-worker-overload-protection)
     worker_overload_protection: bool = True
@@ -795,6 +812,10 @@ class RouterArgs:
     # the Rust CLI defaults them; None switches one signal off
     worker_overload_token_usage: float | None = 0.8
     worker_overload_waiting_requests: int | None = 8
+    # Peer rules of grpcs:// workers: the URI names a worker's certificate may
+    # carry; one name or more, with the client certificate, its key and the CA
+    # certificates, turns on grpcs:// workers
+    worker_peer_names: list[str] = dataclasses.field(default_factory=list)
     worker_ports_annotation: str = "smg.ai/worker-ports"
     # Liveness: seconds without any contact from a worker whose KV-event
     # stream pushes load records before it is vetoed as unreachable (0 = off)
@@ -3283,6 +3304,85 @@ class RouterArgs:
             help=(
                 "Inbound client certificate verification mode when --tls-client-ca-paths is set:"
                 " required (default when CAs are given) or optional."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-peer-names",
+            type=str,
+            nargs="+",
+            action="extend",
+            default=[],
+            help=(
+                "URI name(s) an inbound client's certificate may carry: an exact name, a name"
+                " that ends in * (any name with that start), or a pattern with {model}. With"
+                " --tls-cert-path, --tls-key-path and --tls-client-ca-paths it puts the HTTPS"
+                " listener under the peer rules: TLS 1.3 alone, a certificate from every client,"
+                " and a client that passes no more loses its connection."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-deny-list-path",
+            type=str,
+            default=None,
+            help=(
+                "File of certificate serial numbers, one per line in lowercase hexadecimal, that"
+                " no inbound client may present. Read again when it changes; a client on it loses"
+                " its connection. With --tls-client-peer-names."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-allow-list-path",
+            type=str,
+            default=None,
+            help=(
+                "File of certificate serial numbers, one per line in lowercase hexadecimal: an"
+                " inbound client presents one of them or is refused. An empty file admits no"
+                " client. Read again when it changes. With --tls-client-peer-names."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}worker-peer-names",
+            type=str,
+            nargs="+",
+            action="extend",
+            default=[],
+            help=(
+                "URI name(s) a grpcs:// worker's certificate may carry: an exact name, a name"
+                " that ends in * (any name with that start), or a pattern with {model} (the"
+                " worker's model at that place). With --client-cert-path, --client-key-path and"
+                " --ca-cert-paths it turns on grpcs:// workers."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}worker-deny-list-path",
+            type=str,
+            default=None,
+            help=(
+                "File of certificate serial numbers, one per line in lowercase hexadecimal, that"
+                " no grpcs:// worker may present. Read again when it changes; a worker on it"
+                " loses its connection."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}worker-allow-list-path",
+            type=str,
+            default=None,
+            help=(
+                "File of certificate serial numbers, one per line in lowercase hexadecimal: a"
+                " grpcs:// worker presents one of them or is refused. An empty file admits no"
+                " worker. Read again when it changes."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}require-peer-tls",
+            action="store_true",
+            help=(
+                "Require TLS under the peer rules at both ends, and nothing beside it. The"
+                " gateway starts only with the rules of its HTTPS listener (--tls-cert-path,"
+                " --tls-key-path, --tls-client-ca-paths, --tls-client-peer-names) and of its"
+                " workers (--client-cert-path, --client-key-path, --ca-cert-paths,"
+                " --worker-peer-names). It takes grpcs:// workers and no other, and refuses to"
+                " start with a feature that carries request text outside these connections."
             ),
         )
 

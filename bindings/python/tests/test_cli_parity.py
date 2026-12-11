@@ -69,13 +69,6 @@ CLI_ONLY = {
     "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-watch-secrets": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--print-policy-spec": "the binary prints its policy document and exits; the launcher does not",
-    "--require-peer-tls": "the binary starts a gateway under peer rules; the launcher does not",
-    "--tls-client-allow-list-path": "the binary starts a gateway under peer rules; the launcher does not",
-    "--tls-client-deny-list-path": "the binary starts a gateway under peer rules; the launcher does not",
-    "--tls-client-peer-names": "the binary starts a gateway under peer rules; the launcher does not",
-    "--worker-allow-list-path": "the binary starts a gateway under peer rules; the launcher does not",
-    "--worker-deny-list-path": "the binary starts a gateway under peer rules; the launcher does not",
-    "--worker-peer-names": "the binary starts a gateway under peer rules; the launcher does not",
 }
 
 # Options of the launcher with no Rust CLI flag of that spelling, with the reason.

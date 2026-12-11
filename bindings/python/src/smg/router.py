@@ -492,6 +492,24 @@ class Router:
         tls_client_auth: Inbound client certificate verification mode ("required" or
             "optional"). Defaults to "required" when tls_client_ca_paths is non-empty.
             Default: None
+        tls_client_peer_names: URI names an inbound client's certificate may carry.
+            With server_cert_path, server_key_path and tls_client_ca_paths, one name or
+            more puts the HTTPS listener under the peer rules. Default: []
+        tls_client_deny_list_path: File of certificate serial numbers no inbound
+            client may present; read again when it changes. Default: None
+        tls_client_allow_list_path: File of certificate serial numbers an inbound
+            client presents one of; read again when it changes. Default: None
+        worker_peer_names: URI names a grpcs:// worker's certificate may carry. With
+            client_cert_path, client_key_path and ca_cert_paths, one name or more turns
+            on grpcs:// workers. Default: []
+        worker_deny_list_path: File of certificate serial numbers no grpcs:// worker
+            may present; read again when it changes. Default: None
+        worker_allow_list_path: File of certificate serial numbers a grpcs:// worker
+            presents one of; read again when it changes. Default: None
+        require_peer_tls: Require TLS under the peer rules at both ends, and nothing
+            beside it: the gateway takes grpcs:// workers and no other, and refuses to
+            start with a feature that carries request text outside these connections.
+            Default: False
     """
 
     def __init__(self, router: _Router):
