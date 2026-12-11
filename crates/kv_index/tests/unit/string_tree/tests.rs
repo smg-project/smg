@@ -3394,3 +3394,95 @@ fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
     tree.clear();
     assert!(tree.entry_by_hash(77).is_none());
 }
+
+#[test]
+fn path_from_root_status_distinguishes_live_detached_and_replaced() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf),
+        PathLookup::Found("alpha".to_string())
+    );
+
+    // Concurrent split keeps `leaf` reachable through its new split parent.
+    tree.insert_text("alps", "t2");
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf),
+        PathLookup::Found("alpha".to_string())
+    );
+
+    // Replacing the root slot detaches the previous child with `same_link == true`.
+    let old_split = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let replacement = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("apex".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    tree.root.children.insert('a', replacement);
+    assert_eq!(
+        path_from_root_status(&tree.root, &old_split),
+        PathLookup::Detached
+    );
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf),
+        PathLookup::Detached
+    );
+}
+
+#[test]
+fn merge_tree_retries_concurrent_slot_changes_and_reciprocal_merges_do_not_deadlock() {
+    // Concurrent inserts/evictions racing with Case 3 splits must not drop the
+    // remote branch.
+    for round in 0..32 {
+        let local = Tree::new();
+        let remote = Tree::new();
+        local.insert_text("alpha/leaf", "t1");
+        remote.insert_text("alpine/branch", "t2");
+        remote.insert_text("alpine/second", "t2");
+
+        thread::scope(|s| {
+            let tl = &local;
+            let tr = &remote;
+            let h_merge = s.spawn(move || {
+                tl.merge_tree(tr);
+            });
+            let h_write = s.spawn(move || {
+                if round % 2 == 0 {
+                    tl.insert_text("alps/race", "t3");
+                } else {
+                    tl.remove_tenant_all(&intern_tenant("t1"));
+                }
+            });
+            h_merge.join().expect("merge local <- remote");
+            h_write.join().expect("concurrent writer");
+        });
+
+        let paths: std::collections::BTreeSet<String> =
+            local.iter_entries().map(|(p, _)| p).collect();
+        assert!(
+            paths.contains("alpine/branch") && paths.contains("alpine/second"),
+            "round {round}: remote branches must survive concurrent split/eviction: {paths:?}"
+        );
+    }
+
+    // Reciprocal concurrent merges must not deadlock on child shard locks.
+    for _ in 0..16 {
+        let a = Tree::new();
+        let b = Tree::new();
+        a.insert_text("alpha", "t1");
+        b.insert_text("alpine", "t2");
+
+        thread::scope(|s| {
+            let ta = &a;
+            let tb = &b;
+            let h1 = s.spawn(move || ta.merge_tree(tb));
+            let h2 = s.spawn(move || tb.merge_tree(ta));
+            h1.join().expect("merge a <- b");
+            h2.join().expect("merge b <- a");
+        });
+    }
+}
