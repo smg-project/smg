@@ -568,9 +568,11 @@ impl Controllers {
     }
 
     /// SIGKILL to the leader where `at` places it, and its exit waited for:
-    /// the instant of the kill, or an error where a renewal came first.
-    pub async fn kill_leader(&mut self, at: KillAt) -> Result<Instant, String> {
-        let (renewed, seen) = self.renewal().await?;
+    /// the instant of the kill and the longest its last renewal can have
+    /// stood in the lease file by then, or an error where a renewal came
+    /// first.
+    pub async fn kill_leader(&mut self, at: KillAt) -> Result<(Instant, Duration), String> {
+        let (renewed, unrenewed_last, seen) = self.renewal().await?;
         if let KillAt::BeforeRenewal = at {
             let due = seen + self.election.renew_period - AHEAD_OF_RENEWAL;
             tokio::time::sleep_until(due.into()).await;
@@ -584,18 +586,22 @@ impl Controllers {
                 killed - seen
             ));
         }
-        Ok(killed)
+        Ok((killed, killed - unrenewed_last))
     }
 
-    /// The lease file as the next renewal wrote it, and when it was seen.
-    async fn renewal(&self) -> Result<(Vec<u8>, Instant), String> {
-        let started = Instant::now();
+    /// The lease file as the next renewal wrote it, the start of the last
+    /// read that showed the one before, and when the new one was seen.
+    async fn renewal(&self) -> Result<(Vec<u8>, Instant, Instant), String> {
+        let mut unrenewed_last = Instant::now();
+        let started = unrenewed_last;
         let last = self.lease()?;
         loop {
+            let read_from = Instant::now();
             let now = self.lease()?;
             if now != last {
-                return Ok((now, Instant::now()));
+                return Ok((now, unrenewed_last, Instant::now()));
             }
+            unrenewed_last = read_from;
             if started.elapsed() > ROOM {
                 return Err(format!("the lease was not renewed in {ROOM:?}"));
             }

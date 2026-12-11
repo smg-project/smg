@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use openai_protocol::chat::ChatCompletionResponse;
 use parking_lot::Mutex;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -166,7 +167,8 @@ async fn chat(gateway: SocketAddr) -> Result<(u16, Option<String>), String> {
 }
 
 /// The status and the named worker of a whole answer. A 200 counts only
-/// with its whole body, as its head frames it, holding a chat answer.
+/// with its whole body, as its head frames it, holding a chat completion
+/// whose every choice is an assistant message.
 fn answer_of(response: &[u8]) -> Result<(u16, Option<String>), String> {
     let split = response
         .windows(4)
@@ -182,13 +184,15 @@ fn answer_of(response: &[u8]) -> Result<(u16, Option<String>), String> {
         header(&head, "x-smg-routed-worker-id").map(|value| value.trim_end_matches('/').to_owned());
     if status == 200 {
         let body = framed_body(&head, &response[split + 4..])?;
-        let chat: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|error| format!("a 200 with no whole JSON body: {error}"))?;
-        if !chat["choices"]
-            .as_array()
-            .is_some_and(|choices| !choices.is_empty())
-        {
-            return Err(format!("a 200 with no chat answer: {chat}"));
+        let chat: ChatCompletionResponse = serde_json::from_slice(&body)
+            .map_err(|error| format!("a 200 with no chat completion: {error}"))?;
+        let answered = chat.object == "chat.completion"
+            && !chat.choices.is_empty()
+            && chat.choices.iter().all(|choice| {
+                choice.message.role == "assistant" && choice.message.content.is_some()
+            });
+        if !answered {
+            return Err(format!("a 200 with no assistant message: {chat:?}"));
         }
     }
     Ok((status, worker))
@@ -219,34 +223,48 @@ fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     let mut at = 0;
     loop {
-        let line_end = rest
-            .get(at..)
-            .unwrap_or_default()
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or("a chunked body cut before its last chunk")?;
-        let line = String::from_utf8_lossy(&rest[at..at + line_end]);
+        let line = line_at(rest, at).ok_or("a chunked body cut before its end")?;
+        at += line.len() + 2;
+        let line = String::from_utf8_lossy(line);
         let size = line.split(';').next().unwrap_or_default().trim();
         let size =
             usize::from_str_radix(size, 16).map_err(|_| format!("a chunk size of {size:?}"))?;
         if size == 0 {
-            return Ok(body);
+            // The trailers, if any, end at an empty line.
+            loop {
+                let trailer = line_at(rest, at).ok_or("a chunked body cut before its end")?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+                at += trailer.len() + 2;
+            }
         }
-        at += line_end + 2;
         let chunk = rest
             .get(at..at + size)
             .ok_or("a chunked body cut inside a chunk")?;
         body.extend_from_slice(chunk);
-        at += size + 2;
+        at += size;
+        if rest.get(at..at + 2) != Some(&b"\r\n"[..]) {
+            return Err("a chunk with no line end after its data".to_owned());
+        }
+        at += 2;
     }
+}
+
+/// The bytes from `at` up to the next line end, or none where no line ends.
+fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
+    let from = rest.get(at..)?;
+    let end = from.windows(2).position(|window| window == b"\r\n")?;
+    from.get(..end)
 }
 
 #[test]
 fn only_a_whole_chat_answer_is_a_success() {
     const HEAD: &str = "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: http://127.0.0.1:9/\r\n";
-    const CHAT: &str = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
+    const CHAT: &str = r#"{"id":"c","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    const TEXT: &str = r#"{"id":"c","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
-    let rows: [(String, Option<u16>); 7] = [
+    let rows: [(String, Option<u16>); 9] = [
         (
             format!("{HEAD}content-length: {}\r\n\r\n{CHAT}", CHAT.len()),
             Some(200),
@@ -267,6 +285,17 @@ fn only_a_whole_chat_answer_is_a_success() {
             format!(
                 "{HEAD}transfer-encoding: chunked\r\n\r\n{}",
                 &chunked[..chunked.len() - 5]
+            ),
+            None,
+        ),
+        (
+            format!("{HEAD}content-length: {}\r\n\r\n{TEXT}", TEXT.len()),
+            None,
+        ),
+        (
+            format!(
+                "{HEAD}transfer-encoding: chunked\r\n\r\n{}",
+                &chunked[..chunked.len() - 2]
             ),
             None,
         ),

@@ -19,20 +19,20 @@ use crate::{
 /// A standby times the lease from its own first sight of the dead leader's
 /// last renewal, at a look once a renew period: it leads within the
 /// duration and one look of the kill, or three looks where it copies
-/// nothing, and no sooner than the duration less the time from that
-/// renewal to the kill (#11743).
-fn leads_between(lease: ElectionSettings, copies: bool, at: KillAt) -> (Duration, Duration) {
-    let renewed_before_kill = match at {
-        KillAt::AfterRenewal => Duration::ZERO,
-        KillAt::BeforeRenewal => lease.renew_period,
-    };
+/// nothing, and no sooner than the duration less the longest that renewal
+/// can have stood at the kill (#11743).
+fn leads_between(
+    lease: ElectionSettings,
+    copies: bool,
+    renewal_age: Duration,
+) -> (Duration, Duration) {
     let periods = if copies {
         1
     } else {
         1 + UNSYNCED_EXTRA_PERIODS
     };
     (
-        lease.duration - renewed_before_kill - EARLY_ROOM,
+        lease.duration - renewal_age,
         lease.duration + lease.renew_period * periods,
     )
 }
@@ -40,10 +40,6 @@ fn leads_between(lease: ElectionSettings, copies: bool, at: KillAt) -> (Duration
 /// A standby out of sync at its first sight of the lease may wait two
 /// renew periods more (#11570).
 const UNSYNCED_EXTRA_PERIODS: u32 = 2;
-
-/// The lower bound's room: the dead leader's loop woken late, and its last
-/// renewal's lock, write and rename.
-const EARLY_ROOM: Duration = Duration::from_millis(100);
 
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
@@ -211,9 +207,9 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             .await
             .expect("the load above the fleet's room");
 
-        let (earliest, latest) = leads_between(controllers.election(), copies, at);
         let before = decisions(&gateways).await;
-        let killed = controllers.kill_leader(at).await.expect("the kill");
+        let (killed, renewal_age) = controllers.kill_leader(at).await.expect("the kill");
+        let (earliest, latest) = leads_between(controllers.election(), copies, renewal_age);
         let killed_wall = SystemTime::now() - killed.elapsed();
         let led_after = controllers
             .promoted(latest + ROOM)
@@ -393,16 +389,24 @@ async fn decisions(gateways: &[Gateway]) -> Vec<Decisions> {
 #[test]
 fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
     let lease = ElectionSettings::default();
+    let ms = Duration::from_millis;
+    // The renewal's age at the kill, a takeover's time after it, and
+    // whether that time is in bounds.
+    let rows = [
+        (ms(1), ms(2_800), false),
+        (ms(1), ms(2_999), true),
+        (ms(200), ms(2_800), true),
+        (ms(200), ms(2_799), false),
+        (ms(951), ms(2_049), true),
+        (ms(951), ms(2_000), false),
+    ];
     for copies in [true, false] {
-        for (at, left) in [
-            (KillAt::AfterRenewal, lease.duration),
-            (KillAt::BeforeRenewal, lease.duration - lease.renew_period),
-        ] {
-            let (earliest, _) = leads_between(lease, copies, at);
+        for (renewal_age, led, in_bounds) in rows {
+            let (earliest, latest) = leads_between(lease, copies, renewal_age);
             assert_eq!(
-                earliest,
-                left - EARLY_ROOM,
-                "killed {at:?}, copies={copies}"
+                (earliest..=latest).contains(&led),
+                in_bounds,
+                "renewed {renewal_age:?} before the kill, led {led:?} after, copies={copies}"
             );
         }
     }
@@ -411,13 +415,13 @@ fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
 #[test]
 fn at_default_lease_settings_a_synced_standby_leads_within_4_s_an_unsynced_one_within_6_s() {
     let lease = ElectionSettings::default();
-    for at in [KillAt::AfterRenewal, KillAt::BeforeRenewal] {
+    for renewal_age in [Duration::ZERO, lease.renew_period] {
         for (copies, within) in [(true, 4), (false, 6)] {
-            let (_, latest) = leads_between(lease, copies, at);
+            let (_, latest) = leads_between(lease, copies, renewal_age);
             assert_eq!(
                 latest,
                 Duration::from_secs(within),
-                "killed {at:?}, copies={copies}"
+                "renewed {renewal_age:?} before the kill, copies={copies}"
             );
         }
     }
