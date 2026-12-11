@@ -17,6 +17,8 @@ script:
   - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: c, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
   - until:
+      gateway_reads: { worker: a, running: 0, waiting: 0 }
+  - until:
       gateway_reads: { worker: b, waiting: 1 }
   - until:
       gateway_reads: { worker: c, waiting: 2 }
