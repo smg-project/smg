@@ -497,9 +497,13 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
 /// Per state and event: the warnings the event writes, and what a scrape reads after it.
 #[test]
 fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
-    use Event::{FileChanged, FileRefused, Restore, Scrape, SyncGained, SyncLost, TermChanged};
+    use Event::{
+        Confirmed, DocumentLands, FileChanged, FileRefused, NumberOnly, Restore, Scrape,
+        SyncGained, SyncLost, TermChanged,
+    };
     use State::{
-        Leads, LedThenSynced, NotSynced, RestoredWithoutGeneration, Synced, TermJustChanged,
+        Leads, LedThenSynced, NotSynced, RestoredTookReleased, RestoredWithoutGeneration, Synced,
+        TermJustChanged,
     };
 
     let (no, warns, reads) = (Some((0, 0)), Some((1, 1)), Some((0, 1)));
@@ -510,15 +514,31 @@ fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
         Restore,
         SyncGained,
         SyncLost,
+        DocumentLands,
+        NumberOnly,
+        Confirmed,
         Scrape,
     ];
     let table = [
-        (Leads, [no, no, no, None, None, no, no]),
-        (NotSynced, [no, no, no, no, warns, no, no]),
-        (Synced, [warns, no, no, no, reads, no, reads]),
-        (LedThenSynced, [warns, no, no, no, reads, no, reads]),
-        (RestoredWithoutGeneration, [no, no, no, None, no, no, no]),
-        (TermJustChanged, [no, no, no, no, reads, no, no]),
+        (Leads, [no, no, no, None, None, no, None, None, None, no]),
+        (NotSynced, [no, no, no, no, warns, no, no, no, no, no]),
+        (
+            Synced,
+            [warns, no, no, no, reads, no, warns, reads, reads, reads],
+        ),
+        (
+            LedThenSynced,
+            [warns, no, no, no, reads, no, warns, reads, reads, reads],
+        ),
+        (
+            RestoredWithoutGeneration,
+            [no, no, no, None, no, no, warns, no, warns, no],
+        ),
+        (
+            RestoredTookReleased,
+            [warns, no, no, None, reads, no, warns, reads, reads, reads],
+        ),
+        (TermJustChanged, [no, no, no, no, reads, no, no, no, no, no]),
     ];
     let mut wrong = Vec::new();
     for (state, cells) in table {
@@ -549,6 +569,8 @@ enum State {
     /// A former leader whose successor replayed it nothing: its own generation is the leader's.
     LedThenSynced,
     RestoredWithoutGeneration,
+    /// Restored with no generation, then led and released, synced again.
+    RestoredTookReleased,
     /// Synced, then its standby's loop forgot the sync at a new term.
     TermJustChanged,
 }
@@ -562,13 +584,19 @@ enum Event {
     Restore,
     SyncGained,
     SyncLost,
+    /// The leader applies another document, and its event lands here with it.
+    DocumentLands,
+    /// An event of a generation's number alone, as a leader sends one it no longer holds.
+    NumberOnly,
+    /// The leader's standing generation sent again: the same number and bytes.
+    Confirmed,
     Scrape,
 }
 
 /// A standby whose file holds `LEAST_LOAD`, beside a leader that runs `RANDOM`.
 struct Standby {
     elector: Elector,
-    leader: (Arc<MemoryStore>, Arc<Log>),
+    leader: (Arc<MemoryStore>, Arc<Log>, Generations),
     door: Arc<Generations>,
     follower: Follower,
     lag: (LagWriter, Arc<Lag>),
@@ -595,10 +623,11 @@ impl Standby {
         leader_store.set_term(1);
         let leader = Generations::new(Arc::clone(&leader_store), stock());
         yaml(&leader, RANDOM).expect("a valid document");
-        if matches!(
+        let restored = matches!(
             state,
-            State::LedThenSynced | State::RestoredWithoutGeneration
-        ) {
+            State::RestoredWithoutGeneration | State::RestoredTookReleased
+        );
+        if restored || matches!(state, State::LedThenSynced) {
             elector.tick(Instant::now()).expect("a take");
             yaml(&door, RANDOM).expect("its own generation");
             elector.release().expect("a release");
@@ -608,13 +637,19 @@ impl Standby {
         door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
         let mut standby = Self {
             elector,
-            leader: (leader_store, leader_log),
+            leader: (leader_store, leader_log, leader),
             door,
             follower,
             lag,
         };
-        if matches!(state, State::RestoredWithoutGeneration) {
+        if restored {
             standby.event(Event::Restore);
+        }
+        if matches!(state, State::RestoredTookReleased) {
+            standby.elector.tick(Instant::now()).expect("a take");
+            standby.door.at_take();
+            standby.lag.0.forget();
+            standby.elector.release().expect("a release");
         }
         if !matches!(state, State::NotSynced) {
             standby.event(Event::SyncGained);
@@ -644,8 +679,18 @@ impl Standby {
             // As the standby's stream does at a frame at the head.
             Event::SyncGained => {
                 if self.lag.0.applied(Instant::now()) {
-                    self.door.sync_started();
+                    self.door.compare_now();
                 }
+            }
+            Event::DocumentLands => {
+                yaml(&self.leader.2, switched(Some(false), Some(false))).expect("a valid document");
+                followed(&self.door, &sent(&self.leader.2)).expect("above its own");
+            }
+            Event::NumberOnly => {
+                followed(&self.door, &worker_wire::generation_told(1)).expect("no document");
+            }
+            Event::Confirmed => {
+                followed(&self.door, &sent(&self.leader.2)).expect("the same bytes");
             }
             Event::Scrape => {}
         }

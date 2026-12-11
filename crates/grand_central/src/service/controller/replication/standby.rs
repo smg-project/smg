@@ -180,7 +180,7 @@ impl Follower {
         }
         match (following, &self.generations) {
             (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.restored_without_generation(),
+            (None, Some(generations)) => generations.runs_leaders_generation(false),
             (None, None) => {}
         }
         Ok(true)
@@ -1124,7 +1124,7 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head && self.lag.applied(now) {
-                self.shared.generations.sync_started();
+                self.shared.generations.compare_now();
             }
         }
     }

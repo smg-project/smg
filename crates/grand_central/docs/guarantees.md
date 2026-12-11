@@ -981,7 +981,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
 - A restore from a snapshot that holds no generation keeps the replica's own generation, which is not its leader's.
-  The replica compares its file with nothing until a generation of its leader's lands.
+  It compares its file with nothing until a leader's document lands, the leader confirms its bytes, or it takes the lease.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.

@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -267,8 +267,8 @@ pub(crate) struct Generations {
     warned: Mutex<Option<((Digest, u64), u64)>>,
     /// The standby's lag: whether this replica follows its leader in sync, read at each comparison.
     lag: Arc<Lag>,
-    /// The number of the generation a restore left standing because its snapshot held none; 0 for none.
-    kept_by_restore: AtomicU64,
+    /// Whether the generation this replica runs is its leader line's.
+    runs_leaders: AtomicBool,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -438,7 +438,7 @@ impl Generations {
             file: Mutex::new(None),
             warned: Mutex::new(None),
             lag,
-            kept_by_restore: AtomicU64::new(0),
+            runs_leaders: AtomicBool::new(true),
             entered: watch::Sender::new(0),
         }
     }
@@ -859,6 +859,7 @@ impl Generations {
     /// The start's deferred document goes through the source's entry here
     /// ([`Generations::deferred_now`]).
     pub(crate) fn at_take(&self) {
+        self.runs_leaders_generation(true);
         self.takes.send_modify(|takes| *takes += 1);
         self.deferred_now();
     }
@@ -1034,19 +1035,22 @@ impl Generations {
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
-        let leaders = number != self.kept_by_restore.load(Ordering::Relaxed);
+        let leaders = self.runs_leaders.load(Ordering::Relaxed);
         (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
-    /// The standby's sync started: it compares its file as a look does.
-    pub(crate) fn sync_started(&self) {
+    /// Compares the file with the generation that runs, as a look does.
+    pub(crate) fn compare_now(&self) {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
-    /// A restore whose snapshot held no generation: the one standing here is not its leader's.
-    pub(crate) fn restored_without_generation(&self) {
-        self.kept_by_restore
-            .store(self.generation(), Ordering::Relaxed);
+    /// Lost at a restore that states no generation; established, with a comparison, by a leader's
+    /// document or confirmed bytes landing here and by this replica's take.
+    pub(crate) fn runs_leaders_generation(&self, runs: bool) {
+        let ran = self.runs_leaders.swap(runs, Ordering::Relaxed);
+        if runs && !ran {
+            self.compare_now();
+        }
     }
 
     /// Warns of a new difference while this replica follows in sync. The caller holds the lock of the bytes held.
@@ -1137,14 +1141,15 @@ impl Generations {
             });
         }
         let turn = self.follower_turn();
-        let following = |turn, change| Following {
+        let following = |turn, change, confirms| Following {
             door: self,
             turn,
             number,
             change,
+            confirms,
         };
         let Some(push) = &told.document else {
-            return Ok(following(turn, None));
+            return Ok(following(turn, None, false));
         };
         let Some(format) = Format::named(&push.format) else {
             return Err(Unfollowed {
@@ -1186,7 +1191,7 @@ impl Generations {
             // The held bytes of the standing generation, compared as bytes.
             let same = number == standing && self.holds_bytes(standing, format, &push.document);
             if same {
-                return Ok(following(turn, None));
+                return Ok(following(turn, None, true));
             }
             warn!(
                 generation = number,
@@ -1211,7 +1216,7 @@ impl Generations {
                 audit,
                 ..
             }) => (digest, next, audit),
-            Ok(Checked { next: None, .. }) => return Ok(following(turn, None)),
+            Ok(Checked { next: None, .. }) => return Ok(following(turn, None, true)),
             Err(rejected) => {
                 warn!(
                     generation = number,
@@ -1242,7 +1247,7 @@ impl Generations {
             applied,
             audit,
         };
-        Ok(following(turn, Some((next, kept))))
+        Ok(following(turn, Some((next, kept)), false))
     }
 }
 
@@ -1317,6 +1322,8 @@ pub(crate) struct Following<'a> {
     /// The generation to enter, with the bytes it runs from; none where the
     /// event changes nothing here.
     change: Option<(AppliedSpec, Held)>,
+    /// The event's document is the one standing here, by its bytes.
+    confirms: bool,
 }
 
 impl Following<'_> {
@@ -1330,7 +1337,9 @@ impl Following<'_> {
             turn,
             number,
             change,
+            confirms,
         } = self;
+        let establishes = change.is_some() || confirms;
         let landed = match (change, at) {
             (Some((next, kept)), at) => {
                 // An audit's generation enters with its base: a file that
@@ -1355,8 +1364,8 @@ impl Following<'_> {
             }
             (None, None) => Ok(()),
         };
-        if landed.is_ok() {
-            door.kept_by_restore.store(0, Ordering::Relaxed);
+        if landed.is_ok() && establishes {
+            door.runs_leaders_generation(true);
         }
         landed
     }
