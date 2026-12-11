@@ -102,25 +102,14 @@ impl HealthSink for Counted {
     }
 }
 
-/// The probes of the replica's workers while it leads: the worker crate's
-/// health loop over the holder's registry. Each outcome moves the
-/// worker's object, and the health adapter tells the store the status
-/// that stands, under the term this replica leads.
+/// The probes of the replica's workers while it leads: the worker crate's health loop over
+/// the holder's registry. Each outcome moves the worker's object, and the [`HealthAdapter`]
+/// tells the store the current status under the term this replica leads.
 ///
-/// The loop probes what the holder holds. The registry tells it of each
-/// object laid, replaced and ended, and nothing here reads a row. An object
-/// carries its row's health policy: the row sets its own interval, timeout
-/// and thresholds, and a row whose policy turns probes off is not probed.
-/// A probe removes no row: a row leaves by its maker.
-///
-/// A row keeps its probe times across a change of leader. A term's loop
-/// arms each row that carries a verdict by the row's own grid
-/// ([`first_due`]), which every replica holds, and probes at once a row
-/// whose point found no loop.
-///
-/// The loop asks the replica's discovery queue for a label refresh where a
-/// worker comes into service ([`Self::asking`]). It asks for no removal:
-/// the configuration turns those off.
+/// An object carries its row's health policy (interval, timeout, thresholds); a row whose
+/// policy turns probes off is not probed. A probe removes no row, and the loop asks
+/// discovery's queue, if any ([`Self::asking`]), for a label refresh where a worker comes
+/// into service, but for no removal (the configuration turns those off).
 pub(crate) struct Prober {
     workers: Arc<WorkerObjects>,
     fence: Arc<Fence>,
@@ -179,24 +168,18 @@ impl Prober {
         move || counts.totals()
     }
 
-    /// Runs one loop a term this replica leads and none while it leads
-    /// none, until `stop` reads true. `led` is the role's word: the term
-    /// this replica leads, if it leads one.
+    /// Runs one loop per term this replica leads and none while it leads
+    /// none, until `stop` reads true. `led` holds the term led, if any; a
+    /// take under another term starts a new loop however soon it follows a
+    /// release. The ended term's loop is shut down and awaited first: two
+    /// loops never run at once.
+    /// An outcome that comes back after its term's end moves nothing: the
+    /// adapter checks the lead ([`ElectedLead`]) before handing it on and
+    /// again under the object's lock, the store checks behind its own lock,
+    /// and a move the store does not take is undone under the same hold of
+    /// the object's lock (the object takes the status its row holds).
     ///
-    /// A term is one value of the word, so a take under another term is
-    /// another word however soon it follows a release. The loop of a term
-    /// that ended is told to end, and its end is awaited before the next
-    /// starts: two loops never run at once.
-    ///
-    /// An outcome that comes back behind its term's end moves nothing.
-    /// The term's adapter asks the lead ([`ElectedLead`]) before it hands
-    /// the outcome on and again under the object's lock, and the store
-    /// asks it once more behind its own lock. A move the store takes no
-    /// word of is taken back in the tell's own turn of the object's lock:
-    /// the object takes the status its row holds.
-    ///
-    /// The task ends at the stop alone. Once the word's teller is gone
-    /// nothing leads here: the loop ends and the task waits for the stop.
+    /// Only the stop ends the task: once `led`'s sender is gone, the loop ends and the task waits.
     pub(crate) async fn run(
         &self,
         mut stop: watch::Receiver<bool>,
@@ -237,21 +220,11 @@ impl Prober {
         stopped.await;
     }
 
-    /// Starts the loop of `term`: the worker crate's health loop over the
-    /// holder's registry, with the term's adapter as its sink, behind the
-    /// count. The loop reads the registry as it stands and probes at once
-    /// each object that has no verdict yet.
-    ///
-    /// An object that carries a verdict is armed by its row's grid
-    /// ([`first_due`]). The grid was served until the later of two
-    /// instants: when this replica last heard a leader ([`Lag::heard`]),
-    /// and `ended`, when its own last loop ended. A replica that holds
-    /// neither knows of no loop before this one, and arms each such object
-    /// one interval out, as a start that states no time does. So does an
-    /// object the holder holds no row for.
-    ///
-    /// The loop starts with each KV worker marked as owed a read of its
-    /// engine's id ([`owe_engine_ids`]).
+    /// Starts `term`'s health loop over the holder's registry, its sink the counted adapter, with
+    /// each KV worker owed an engine-id read ([`owe_engine_ids`]). An object with no verdict yet
+    /// is probed at once; one with a verdict by [`first_due`], its grid served until the later of
+    /// [`Lag::heard`] and `ended` (this replica's last loop's end). With neither instant, or for an
+    /// object with no row, it is armed one interval out.
     fn start(&self, lead: Arc<dyn Lead>, term: u64, ended: Option<Instant>) -> WorkerManager {
         let sink = self.counted(lead, term);
         let holder = self.workers.holder();
@@ -295,20 +268,11 @@ fn clock() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
-/// Marks each KV worker of `registry` as owed a read of its engine's KV
-/// transfer id: a prefill or a decode worker on gRPC that names a KV
-/// connector, the kind whose id the worker crate's health loop reads. A
-/// term's loop starts with it. The three tests copy the ones that loop
-/// puts ahead of its read: a change of them there is owed here.
-///
-/// While this replica stood by it laid each object from its row and read
-/// no engine, and the mark of a read its last leader still owed is on no
-/// wire. An engine that came back as another process reports another id,
-/// so a change of leader inside that window would keep the earlier id on
-/// every replica until the worker's next outage. Marked, a ready worker's
-/// next probe that passes reads its engine once, and the tell behind it
-/// writes the row again where the id moved. A take costs that one read of
-/// each such worker.
+/// Marks each KV worker (prefill or decode, on gRPC, naming a KV connector) as owed a read of
+/// its engine's KV transfer id; the three tests copy those the worker crate's health loop puts
+/// ahead of that read and must change with them. A standby reads no engine, and a leader's owed
+/// read is not replicated, so a restarted engine's new id could stay unread on every replica
+/// until the worker's next outage. Marked, a ready worker's next passing probe reads it once.
 fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
     for worker in registry.get_all() {
         let spec = &worker.metadata().spec;
@@ -320,27 +284,11 @@ fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
     }
 }
 
-/// How long from `now` a row's first probe waits under a term's new loop,
-/// by the row's own grid: the instants a whole number of intervals behind
-/// `admitted`. A row is probed at once where it is admitted, and each probe
-/// that starts arms the next one interval later, so its leader's probes
-/// fell on those instants. Every replica holds a row's admitted instant and
-/// its interval: the grid crosses a change of leader with nothing told.
-///
-/// `served` is the last instant a loop is known to have served the grid. A
-/// row whose last point fell behind it was probed by no loop there, and is
-/// due at once. Every other row waits for its next point, less than one
-/// interval away. `None` for an interval of nothing, which no object
-/// counts.
-///
-/// The grid is not the leader's schedule to the instant. A loop arms each
-/// probe from the pass that launched the last, so each probe's delay
-/// carries into the next: a term drifts off the grid for as long as it
-/// lasts. A probe at once starts a leader's count from its own instant,
-/// which no other replica holds: a row laid again in place, a row made up
-/// at a take, a probe brought forward. So a row whose leader left between
-/// its point and its late probe is taken as served: it waits for its next
-/// point, and close to two intervals pass between its probes.
+/// How long from `now` a row's first probe under a new loop waits, by its grid (whole intervals
+/// after `admitted`, held by every replica): due at once if its last point is at or after `served`,
+/// the last instant a loop is known to have served the grid, else at its next point. `None` for a
+/// zero interval. Loops drift off the grid, so a row whose leader left between its point and its
+/// late probe waits for its next point, close to two intervals after its last probe.
 fn first_due(
     now: Instant,
     served: Instant,
