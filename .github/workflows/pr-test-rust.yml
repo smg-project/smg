@@ -3,7 +3,7 @@ name: PR Test (SMG)
 on:
   schedule:
     # Run full coverage on main every 6h instead of per-push, staggered off
-    # :00/:30 peaks, nightly-pd (09:45, 22:35), and rust-cache-warmer (17 */6 * * *).
+    # :00/:30 peaks and nightly-pd (09:45, 22:35).
     - cron: '11 5,11,17,23 * * *'
   push:
     branches: [ release/** ]
@@ -348,12 +348,17 @@ jobs:
   # --- Rust lint and tests (CPU) ---
 
   # The Rust checks of a pull request run side by side: this job lints, and
-  # rust-tests below runs the test shards of scripts/ci_rust_tests.sh. Both
-  # restore the Rust cache entry the Rust Cache Warmer saves on main under the
-  # key `unit-tests` (every shard's test profile and every lint leg's
-  # dependency artifacts; see rust-cache-warmer.yml), so each of their jobs
-  # compiles only the workspace crates it checks. A failed or cancelled job
-  # of either fails finish.
+  # rust-tests below runs the test shards of scripts/ci_rust_tests.sh. Neither
+  # uses the Rust cache. The entry they shared was 5 GB, and restoring it
+  # took four to five minutes of every job, about what it saved a heavy shard
+  # in compile time and more than it saved a light one. It was also never
+  # whole: on main the first shard to finish saved the entry it had restored
+  # plus its own crates, and every later job, the scheduled warmer included,
+  # found the exact key and saved nothing, so each job still recompiled about
+  # 75 dependency crates. Measured on 2026-12-10, with the entry evicted: the
+  # median job of each of nine kinds finished 2 to 10 minutes sooner than the
+  # day before (42 jobs against 374). A failed or cancelled job of either
+  # fails finish.
   rust-lint:
     name: rust-lint (${{ matrix.leg }})
     needs: [detect-changes]
@@ -398,7 +403,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: unit-tests
+          cache: 'false'
 
       - name: Install OpenCV build dependencies
         if: matrix.opencv
@@ -461,7 +466,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: unit-tests
+          cache: 'false'
 
       - name: Build WASM test fixtures
         if: contains(matrix.needs, 'wasm-fixtures')
@@ -2252,9 +2257,7 @@ jobs:
       # No Rust cache: the job builds one crate in the dev profile, about two
       # minutes cold on the CPU pool and four and a half on the hosted runner.
       # On the CPU pool an entry of its own took 0.6 GB of the repository's
-      # 10 GB cache to save under a minute of that, and an entry under the
-      # unit-test shards' key would be a fragment the shards and the cache
-      # warmer then restore as up to date.
+      # 10 GB cache to save under a minute of that.
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:

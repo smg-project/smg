@@ -1,4 +1,4 @@
-//! The membership door (design 5.1 and 5.2) for control calls and provider
+//! The membership door for control calls and provider
 //! writes. Control calls answer with a wire event at the log's place or
 //! with a refusal. A provider states all ranks in one turn and gets the
 //! outcome of each row in the store's terms.
@@ -412,7 +412,7 @@ impl MembershipCalls {
     /// One call of the door, admitted from `by`: its turn, the term
     /// `leading` (the service's read of the fence) tells once the turn is
     /// held, its write under that term, and the audit line of a refusal.
-    /// Every call leaves a line with its caller (design 5.2): a write's is
+    /// Every call leaves a line with its caller: a write's is
     /// [`told`]'s, a refusal's says its code and its words, which hold no
     /// URL.
     ///

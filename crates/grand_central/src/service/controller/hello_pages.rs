@@ -1,4 +1,5 @@
-//! The pages of a `Hello` (design 4.3 and 5.2): the leases a gateway still
+//! The pages of a `Hello` (`docs/design-controller.md`, "On main, call
+//! by call"): the leases a gateway still
 //! holds, said behind its `Hello` and ahead of its `Welcome`. A controller
 //! that took the lead holds none of the leases an earlier leader issued,
 //! and learns the gateway's requests in flight here.

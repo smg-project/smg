@@ -317,7 +317,7 @@ impl PluginBinding {
         let mut on_thread = plugin.runtime.decisions.on_this_thread();
         let decision = on_thread.open(facts.budget_micros);
         open.decision = decision;
-        let budget = on_thread.budget();
+        let budget = &mut *on_thread;
         if plugin.note_open(decision) {
             // The plugin already failed this decision (the other side of a
             // pair, another binding): its part in the decision is over, with
@@ -592,7 +592,7 @@ impl PluginBinding {
             }
             decision = open.decision;
             open.reset();
-            last = plugin.note_close(decision, on_thread.budget());
+            last = plugin.note_close(decision, &on_thread);
         }
         walk.returned = true;
         let emptied = plugin.emptied.get_or_default().replace(false);
@@ -604,8 +604,7 @@ impl PluginBinding {
         // asks the plugin, which instantiates it under its own remainder as
         // a thread's first does.
         let rebuilds = emptied
-            && (!framework::ShadowRun::on_this_thread()
-                || on_thread.budget().take_whole(INIT_FRAME_MICROS));
+            && (!framework::ShadowRun::on_this_thread() || on_thread.take_whole(INIT_FRAME_MICROS));
         drop(on_thread);
         // A slot this decision emptied (a call interrupted or trapped, an
         // answer outside the contract, a destructor that ran out) is rebuilt
@@ -659,7 +658,7 @@ impl PluginBinding {
         let mut guard = plugin.slot().borrow_mut();
         let resource = open.live(guard.as_ref())?;
         let mut on_thread = plugin.runtime.decisions.on_this_thread();
-        let frame = open.frame(on_thread.budget(), plugin.frame.fuel_per_micro);
+        let frame = open.frame(&mut on_thread, plugin.frame.fuel_per_micro);
         let answer = plugin.call(&mut guard, frame, |inst| call(inst, resource));
         Ok((answer, guard))
     }

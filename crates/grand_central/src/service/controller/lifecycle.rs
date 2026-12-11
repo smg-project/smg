@@ -1,4 +1,5 @@
-//! The lifecycle frames of a `Session` (design 4.3 and 5.2): `Dispatched`,
+//! The lifecycle frames of a `Session` (`docs/design-controller.md`, "On
+//! main, call by call"): `Dispatched`,
 //! `Completed` and `Released`, a gateway's report of each request it sent
 //! to a worker.
 //!

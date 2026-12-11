@@ -1,9 +1,8 @@
-//! The one-process store: plain tables behind
-//! mutexes. The controller's own store once its drivers move in (soft state
-//! its sources republish, no log), and the double the contract tests and the
-//! controller's tests run over. Nothing here is on a decision path: a decision
-//! reads the world the store publishes ([`MemoryStore::snapshot`]), not
-//! through these locks.
+//! The one-process store: plain tables behind mutexes. The controller's
+//! store, a gateway watcher's copy of the controller's workers, and the
+//! double the contract tests run over. A controller's decision takes its
+//! candidates from worker objects and its spec and vetoes from the world
+//! the store publishes ([`MemoryStore::deciding`]); its lease is filed here.
 
 use std::{
     collections::{HashMap, VecDeque},
