@@ -261,12 +261,21 @@ impl Bed {
         })
     }
 
-    /// Fails where a program has ended or found a port taken. The logs are
-    /// read after the look at the programs and name a taken port first.
+    /// Fails where a program has ended or found a port taken. An end counts
+    /// as a taken port only where the ended program's own log names one, read
+    /// after the end: any other end is the failure, whatever the other logs say.
     fn standing(&mut self) -> Result<()> {
-        let alive = self.all_alive();
-        self.on_their_ports()?;
-        alive
+        for program in &mut self.programs {
+            if let Some(status) = program.child.try_wait()? {
+                ensure!(
+                    program.port_taken(),
+                    "{} ended: {status}\n{}",
+                    program.name,
+                    program.tail()
+                );
+            }
+        }
+        self.on_their_ports()
     }
 
     /// Fails where a program's log says that a port it was given was taken.

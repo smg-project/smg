@@ -732,11 +732,14 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         gateway: stand_in.clone(),
         mock_worker: stand_in,
     };
+    // Three programs start: a worker on each try, then the gateway.
     let (sent, mut words) = mpsc::unbounded_channel();
-    thread::spawn(move || {
-        while let Ok(text) = fs::read_to_string(&started) {
-            for line in text.lines() {
-                let _ = sent.send(line.to_string());
+    let reader = thread::spawn(move || {
+        let mut read = 0;
+        while read < 3 {
+            for line in fs::read_to_string(&started).unwrap().lines() {
+                sent.send(line.to_string()).unwrap();
+                read += 1;
             }
         }
     });
@@ -777,39 +780,123 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
     assert_eq!(bed.workers[0].url, url);
     assert_ne!(url, format!("http://{}", taken.local_addr().unwrap()));
     bed.stop().await;
+    reader.join().unwrap();
 }
 
-/// A worker that ended of a taken port, its log running on past what a
-/// failure's text quotes, is started again all the same.
+/// How a stand-in program of a bed stands when the bed looks at it.
+enum StandIn {
+    Running,
+    Ended,
+    RunningOnATakenPort,
+    EndedOfATakenPort,
+}
+
+/// A bed's named programs, the first words of the failure they make, if
+/// any, and whether the start is tried again for it.
+struct Standing {
+    programs: &'static [(&'static str, StandIn)],
+    failure: Option<&'static str>,
+    tried_again: bool,
+}
+
+const STANDINGS: &[Standing] = &[
+    Standing {
+        programs: &[("worker-a", StandIn::Running)],
+        failure: None,
+        tried_again: false,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::Ended)],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::RunningOnATakenPort)],
+        failure: Some("worker-a found a port taken"),
+        tried_again: true,
+    },
+    Standing {
+        programs: &[("worker-a", StandIn::EndedOfATakenPort)],
+        failure: Some("worker-a found a port taken"),
+        tried_again: true,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::Ended),
+            ("worker-b", StandIn::RunningOnATakenPort),
+        ],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-b", StandIn::RunningOnATakenPort),
+            ("worker-a", StandIn::Ended),
+        ],
+        failure: Some("worker-a ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::EndedOfATakenPort),
+            ("worker-b", StandIn::Ended),
+        ],
+        failure: Some("worker-b ended"),
+        tried_again: false,
+    },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::Running),
+            ("worker-b", StandIn::EndedOfATakenPort),
+        ],
+        failure: Some("worker-b found a port taken"),
+        tried_again: true,
+    },
+];
+
+/// A start is tried again only where every program that ended names a taken
+/// port in its own log, however long that log ran on after the line.
 #[tokio::test]
-async fn a_program_that_ended_of_a_taken_port_is_started_again_however_long_its_log_ran_on() {
-    let root = tempfile::tempdir().unwrap();
-    let only = cell_in(
-        &root.path().join("cells/only"),
-        "apiVersion: smg.policy/v1\n",
-    );
-    let tries = root.path().join("tries");
-    let script = format!(
-        "echo try >> '{}'\necho 'http bind {HOST}:1 failed: {PORT_TAKEN} (os error 98)'\n\
-         seq 30\nexit 1",
-        tries.display()
-    );
-    let programs = Programs {
-        gateway: PathBuf::from("true"),
-        mock_worker: script_file(root.path(), &script),
-    };
-    let client = http::client().unwrap();
-    let dir = root.path().join("run");
-    let Err(ended) = Bed::start(&only, &programs, &dir, &client).await else {
-        panic!("a stand-in worker came up");
-    };
-    let ended = format!("{ended:#}");
-    assert!(
-        ended.starts_with("worker-only found a port taken"),
-        "{ended}"
-    );
-    let tried = fs::read_to_string(&tries).unwrap().lines().count();
-    assert_eq!(tried, START_TRIES as usize);
+async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
+    let later = Instant::now() + START_TIMEOUT;
+    for (row, standing) in STANDINGS.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bed = bed_of(&[]);
+        for (name, stand_in) in standing.programs {
+            let ends = matches!(stand_in, StandIn::Ended | StandIn::EndedOfATakenPort);
+            let mut command = Command::new(if ends { "true" } else { "sleep" });
+            if !ends {
+                command.arg("30");
+            }
+            bed.spawn((*name).to_string(), command, dir.path()).unwrap();
+            let mut log = format!("{name} log\n");
+            if matches!(
+                stand_in,
+                StandIn::RunningOnATakenPort | StandIn::EndedOfATakenPort
+            ) {
+                log.push_str(&format!("http bind {HOST}:1 failed: {PORT_TAKEN}\n"));
+            }
+            for line in 1..=30 {
+                log.push_str(&format!("line {line}\n"));
+            }
+            fs::write(dir.path().join(format!("{name}.log")), log).unwrap();
+            if ends {
+                bed.programs.last_mut().unwrap().child.wait().await.unwrap();
+            }
+        }
+        let stood = bed.standing();
+        match (standing.failure, &stood) {
+            (None, Ok(())) => {}
+            (Some(first), Err(error)) => {
+                let text = format!("{error:#}");
+                assert!(text.starts_with(first), "row {row}: {text}");
+                let again = try_again(error, 1, later);
+                assert_eq!(again, standing.tried_again, "row {row}: {text}");
+            }
+            _ => panic!("row {row}: {stood:?}"),
+        }
+        bed.stop().await;
+    }
 }
 
 /// A publish writes through a file of its own: a file at any other name
