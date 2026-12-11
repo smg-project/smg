@@ -305,7 +305,10 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// part on an admission's load limits ([`PickRecord::booked`]), on the pools it
 /// names. A controller keeps that booking under the lease's number from
 /// the filing on. The teller makes this value ahead of a word of such a
-/// lease ([`tell`]), so the booking ends behind the word.
+/// lease ([`tell`]), so the booking ends behind the word. A part that
+/// comes off a worker there may give that worker room again: an order of
+/// tickets that is owed a wake is woken behind the end
+/// (`Loaded::wake_owed_orders`).
 ///
 /// A single's lease ends its one pool at every word. A dispatch entered
 /// the request in the count of sends by then, a release gave it up, and
@@ -349,6 +352,8 @@ impl Drop for Unbooks<'_> {
         if pools != 0 || settles.is_none() {
             if let Some(admitted) = world.spec().engine().admitted() {
                 admitted.unbook(key, pools);
+                // A part that came off a worker may give it room again.
+                world.front().wake_owed_orders();
             }
         }
         if let Some(settles) = settles {
@@ -520,6 +525,8 @@ impl Drop for PairEnds<'_> {
         if found.record.picked.booked() {
             if let Some(admitted) = engine.admitted() {
                 admitted.unbook(key, ended_by(said, decode));
+                // A part that came off a worker may give it room again.
+                world.front().wake_owed_orders();
             }
         }
         if let Some(settles) = Settles::of_pair(engine, said, decode) {

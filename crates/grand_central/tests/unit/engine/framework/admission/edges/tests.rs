@@ -11,14 +11,11 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{
-        booked::Under, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, LoadLimits, Part,
-        FIRST,
-    },
+    super::{over_bit, Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, UNCOUNTED},
     Edge, Said,
 };
 use crate::{
-    engine::{records::DecisionClock, view::RequestFacts},
+    engine::records::DecisionClock,
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
 };
 
@@ -35,8 +32,8 @@ const COUNT_ONLY: Hold = Hold {
 };
 
 /// One admission, `batch`, with its one load limit for one model. The load
-/// limit sums a queue depth, each worker holds 4, and it clears at half its
-/// ceiling.
+/// limit sums a queue depth, each worker holds 4, and a worker has room
+/// again at half of that.
 fn admitted() -> (Admitted, Arc<LoadLimits>) {
     admitted_over(0)
 }
@@ -44,22 +41,6 @@ fn admitted() -> (Admitted, Arc<LoadLimits>) {
 /// [`admitted`], with its one load limit on the pool `pool`.
 fn admitted_over(pool: usize) -> (Admitted, Arc<LoadLimits>) {
     admitted_holding(pool, COUNT_ONLY)
-}
-
-/// [`admitted`], whose admission lists one entry of `bands` that reserves
-/// half of the load limit: the bands from -10 to -1. The bands under them
-/// read a ceiling of 2 where the load limit's is 4.
-fn admitted_reserving() -> (Admitted, Arc<LoadLimits>) {
-    let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.5,
-        ..BandTerms::default()
-    };
-    let hold = Hold {
-        entries: BandEntries::of([entry]),
-        ..COUNT_ONLY
-    };
-    admitted_holding(0, hold)
 }
 
 /// [`admitted_over`], under the words `hold` of its admission.
@@ -86,22 +67,13 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
     (admitted, load_limits)
 }
 
-/// Restates the one load limit by its one worker's part, as a restate does, and
-/// sets the pass's latch behind it. `now` is what the worker holds and
-/// what it can hold, in the place of `was`: `None` where the pool counts
-/// the worker no more.
-fn restated(load_limits: &LoadLimits, was: &mut Option<(f64, f64)>, now: Option<(f64, f64)>) {
-    summed(load_limits, was, now);
+/// Writes the word of the one worker of `pool` as a restate writes it: the
+/// load limit counts the worker from here, or counts it no more, and the
+/// pass's latch is set behind the write.
+fn counted(load_limits: &LoadLimits, pool: usize, counts: bool) {
+    let word = |counts: bool| if counts { 0 } else { UNCOUNTED };
+    load_limits.moved(pool, word(!counts), word(counts));
     load_limits.latched();
-}
-
-/// [`restated`] with no pass behind it: the sums alone move. No part of
-/// these cases states a send of its host, so the sums' third word stays
-/// at zero.
-fn summed(load_limits: &LoadLimits, was: &mut Option<(f64, f64)>, now: Option<(f64, f64)>) {
-    let stated = |(used, bound)| (used, bound, 0.0);
-    load_limits.sums[0].restated(&mut was.map(stated), now.map(stated));
-    *was = now;
 }
 
 /// The turns `load_limits` tells since `said`.
@@ -111,259 +83,74 @@ fn told(load_limits: &LoadLimits, said: &mut [Said]) -> Vec<(usize, Edge)> {
     told
 }
 
-/// A load limit under its ceiling over a pool that counts a worker tells
-/// nothing, at its first restate and at every later one.
+/// A load limit over a pool that counts a worker tells nothing, at its
+/// first restate and at every later one.
 #[test]
-fn an_open_load_limit_over_a_counted_pool_tells_nothing() {
+fn a_load_limit_over_a_counted_pool_tells_nothing() {
     let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
+    let mut said = [Said::default()];
+    counted(&load_limits, 0, true);
     for _ in 0..2 {
-        restated(&load_limits, &mut worker, Some((1.0, 4.0)));
         assert_eq!(told(&load_limits, &mut said), []);
     }
 }
 
-/// A load limit that counts no worker is told once, and that word is its
-/// crossing's. The worker it counts again is told once, and then the
-/// clearing: its first counted worker ends that crossing, and the load limit
-/// stands under its ceiling.
+/// A load limit that counts no worker is told once. The worker it counts
+/// again is told once too.
 #[test]
-fn a_load_limit_that_counts_no_worker_is_told_once_and_its_return_with_the_clearing() {
+fn a_load_limit_that_counts_no_worker_is_told_once_and_so_is_its_return() {
     let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
+    let mut said = [Said::default()];
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
     assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    let turns = [(0, Edge::Fresh), (0, Edge::Cleared(1.0, 4.0))];
-    assert_eq!(told(&load_limits, &mut said), turns);
-    assert_eq!(told(&load_limits, &mut said), []);
-}
-
-/// A load limit is told where its use reaches its ceiling and where it falls to
-/// its reopen mark, each with the use and the ceiling of that restate.
-/// Between the two it stays crossed and tells nothing.
-#[test]
-fn a_load_limit_is_told_where_it_crosses_and_where_it_clears() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, Some((4.0, 4.0)));
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Crossed(4.0, 4.0))]
-    );
-    restated(&load_limits, &mut worker, Some((3.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, Some((2.0, 4.0)));
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Cleared(2.0, 4.0))]
-    );
-}
-
-/// Under an entry that reserves a share a load limit is told once for each
-/// level of bands: where its use reaches the ceiling of the bands under the
-/// reserve, and again where it reaches its whole ceiling. Each clearing is
-/// told at its own ceiling's reopen mark, the whole ceiling's first. Each
-/// line states the ceiling it speaks of, and a line of the bands under the
-/// reserve states the least band of the entry over them.
-#[test]
-fn a_load_limit_under_a_reserve_is_told_by_each_levels_own_ceiling() {
-    let (_, load_limits) = admitted_reserving();
-    let (mut said, mut worker) = ([Said::default()], None);
-    let mut turns = |held: f64| {
-        restated(&load_limits, &mut worker, Some((held, 4.0)));
-        told(&load_limits, &mut said)
-    };
-    assert_eq!(turns(1.0), []);
-    assert_eq!(turns(2.0), [(0, Edge::CrossedUnder(2.0, 2.0, -10))]);
-    assert_eq!(turns(3.0), []);
-    assert_eq!(turns(4.0), [(0, Edge::Crossed(4.0, 4.0))]);
-    assert_eq!(turns(3.0), []);
-    // Each ceiling reopens at its half.
-    assert_eq!(turns(2.0), [(0, Edge::Cleared(2.0, 4.0))]);
-    assert_eq!(turns(1.0), [(0, Edge::ClearedUnder(1.0, 2.0, -10))]);
-}
-
-/// A request of a band under a reserve that finds the load limit at its
-/// band's ceiling marks it crossed for that band, and tells nothing. The
-/// load limit stays open to the bands over the reserve, and the next
-/// restate tells the crossing with the band's ceiling.
-#[test]
-fn a_request_under_a_reserve_marks_the_crossing_of_its_own_band() {
-    let (_, load_limits) = admitted_reserving();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    // The worker's part reaches the lower bands' ceiling, and no pass sets
-    // the latch yet.
-    summed(&load_limits, &mut worker, Some((2.0, 4.0)));
-    let request = RequestFacts {
-        model: MODEL,
-        priority: -100,
-        prompt_tokens: 100,
-        ..RequestFacts::default()
-    };
-    let part = Under {
-        part: Part::of(&request),
-        level: 1,
-    };
-    assert!(!load_limits.book(part, FIRST), "it books nothing");
-    assert_eq!(
-        load_limits.sums[0].crossed.load(Relaxed),
-        0b10,
-        "the request marked its band's level"
-    );
-    assert!(load_limits.open_at(0), "open to the bands over the reserve");
-    assert!(!load_limits.open_at(1));
-    assert_eq!(said, [Said::default()]);
-    load_limits.latched();
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::CrossedUnder(2.0, 2.0, -10))]
-    );
-}
-
-/// A request that finds a load limit at its ceiling marks it crossed and tells
-/// nothing: the judge takes no word of what was said. The next restate
-/// tells the crossing.
-#[test]
-fn a_request_that_finds_a_load_limit_at_its_ceiling_leaves_the_telling_to_the_next_restate() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    // The worker's part reaches the ceiling, and no pass sets the latch yet.
-    summed(&load_limits, &mut worker, Some((4.0, 4.0)));
-    let request = RequestFacts {
-        model: MODEL,
-        priority: -100,
-        prompt_tokens: 100,
-        ..RequestFacts::default()
-    };
-    assert!(
-        !load_limits.book(Part::of(&request), FIRST),
-        "it books nothing"
-    );
-    assert_eq!(
-        load_limits.sums[0].crossed.load(Relaxed),
-        1,
-        "the request marked it"
-    );
-    assert_eq!(said, [Said::default()]);
-    load_limits.latched();
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Crossed(4.0, 4.0))]
-    );
-}
-
-/// A crossing a request marked that is gone at the next restate leaves no
-/// line: that restate finds the load limit as it was said last.
-#[test]
-fn a_marked_crossing_that_is_gone_at_the_next_restate_is_not_told() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    load_limits.sums[0].crossed.store(1, Relaxed);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-}
-
-/// A crossed load limit that then counts no worker keeps its word of the
-/// crossing. Where it counts a worker again under its ceiling, that is told
-/// and then the clearing.
-#[test]
-fn a_crossed_load_limit_keeps_its_word_while_it_counts_no_worker() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((4.0, 4.0)));
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Crossed(4.0, 4.0))]
-    );
-    restated(&load_limits, &mut worker, None);
-    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    let turns = [(0, Edge::Fresh), (0, Edge::Cleared(1.0, 4.0))];
-    assert_eq!(told(&load_limits, &mut said), turns);
-}
-
-/// A load limit that was open, counted no worker and counts one again between
-/// its reopen mark and its ceiling is open again. Its first counted worker
-/// ends the crossing of its empty pool, and the load limit is read against its
-/// ceiling. The return is told and then the clearing, and its fall to the
-/// mark tells nothing.
-#[test]
-fn a_load_limit_that_counts_a_worker_again_under_its_ceiling_tells_its_clearing_there() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, None);
-    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
-    restated(&load_limits, &mut worker, Some((3.0, 4.0)));
-    let turns = [(0, Edge::Fresh), (0, Edge::Cleared(3.0, 4.0))];
-    assert_eq!(told(&load_limits, &mut said), turns);
-    restated(&load_limits, &mut worker, Some((2.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-}
-
-/// A load limit that counts a worker again at its ceiling stands crossed on, by
-/// its use. Its warning was the crossing's word, so no crossing is told
-/// beside the worker's return, and the clearing is told at the mark.
-#[test]
-fn a_load_limit_that_counts_a_worker_again_at_its_ceiling_tells_its_clearing_at_the_mark() {
-    let (_, load_limits) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, None);
-    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
-    restated(&load_limits, &mut worker, Some((4.0, 4.0)));
+    counted(&load_limits, 0, true);
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
-    restated(&load_limits, &mut worker, Some((3.0, 4.0)));
     assert_eq!(told(&load_limits, &mut said), []);
-    restated(&load_limits, &mut worker, Some((2.0, 4.0)));
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Cleared(2.0, 4.0))]
-    );
+    counted(&load_limits, 0, false);
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+}
+
+/// A worker that stands over its mark tells nothing, and neither does its
+/// return under the mark: a load limit judges each worker by itself, and
+/// the log says no line a worker. The pool counts the worker throughout.
+#[test]
+fn a_worker_over_its_mark_tells_nothing() {
+    let (_, load_limits) = admitted();
+    let mut said = [Said::default()];
+    counted(&load_limits, 0, true);
+    load_limits.moved(0, 0, over_bit(0, 0));
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
+    load_limits.moved(0, over_bit(0, 0), 0);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
 }
 
 /// A load limit of the encoders whose pool holds no list with a worker closes
-/// nothing. That turn is told once, in its own word, and is no crossing:
-/// where a list's worker is counted under the ceiling, the return alone is
-/// told. At its ceiling the load limit then crosses as any load limit does.
+/// nothing. That turn is told once, in its own word. Where a list's worker
+/// is counted, the return alone is told.
 #[test]
-fn an_encoders_line_with_no_list_is_told_in_its_own_word_and_no_crossing() {
+fn an_encoders_line_with_no_list_is_told_in_its_own_word() {
     let (_, load_limits) = admitted_over(LoadLimits::ENCODERS);
-    let (mut said, mut worker) = ([Said::default()], None);
+    let mut said = [Said::default()];
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Idle)]);
     assert_eq!(told(&load_limits, &mut said), []);
-    // A list with one worker, counted under the ceiling.
+    // A list with one worker, which the load limit counts.
     load_limits.members[LoadLimits::ENCODERS].store(2, Relaxed);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
+    counted(&load_limits, LoadLimits::ENCODERS, true);
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
-    restated(&load_limits, &mut worker, Some((4.0, 4.0)));
-    assert_eq!(
-        told(&load_limits, &mut said),
-        [(0, Edge::Crossed(4.0, 4.0))]
-    );
 }
 
-/// A list of the encoders whose workers are not counted keeps the older
-/// warning: the load limit stands crossed. Where that list goes the load
-/// limit closes nothing, and its own word is told. The crossing that was
-/// told clears where the next list's worker is counted under the ceiling.
+/// A list of the encoders whose workers are not counted is told as any
+/// pool's: the load limit counts no worker. Where that list goes the load
+/// limit closes nothing, and its own word is told. The next list's worker
+/// is told where it is counted.
 #[test]
-fn an_encoders_list_that_counts_no_worker_keeps_the_crossings_warning() {
+fn an_encoders_list_that_counts_no_worker_is_told_as_any_pools() {
     let (_, load_limits) = admitted_over(LoadLimits::ENCODERS);
-    let (mut said, mut worker) = ([Said::default()], None);
+    let mut said = [Said::default()];
     load_limits.members[LoadLimits::ENCODERS].store(2, Relaxed);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
@@ -371,9 +158,8 @@ fn an_encoders_list_that_counts_no_worker_keeps_the_crossings_warning() {
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Idle)]);
     load_limits.members[LoadLimits::ENCODERS].store(2, Relaxed);
-    restated(&load_limits, &mut worker, Some((1.0, 4.0)));
-    let turns = [(0, Edge::Fresh), (0, Edge::Cleared(1.0, 4.0))];
-    assert_eq!(told(&load_limits, &mut said), turns);
+    counted(&load_limits, LoadLimits::ENCODERS, true);
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
 }
 
 /// The load limits a case's own subscriber wrote.
@@ -435,49 +221,28 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
 
 /// Each turn is written at its own level and in its own words: a warning
 /// where the load limit counts no worker, and a line of information for a
-/// crossing, for a worker counted again and for a clearing. A crossing
-/// and a clearing bear the use and the ceiling of their restate.
+/// worker counted again.
 #[test]
-fn each_turn_is_written_at_its_level_with_its_use_and_its_limit() {
+fn each_turn_is_written_at_its_level_in_its_own_words() {
     let (_, lines) = admitted();
-    let (mut said, mut worker) = ([Said::default()], None);
+    let mut said = [Said::default()];
     let text = logged(|| {
-        for now in [Some((4.0, 4.0)), None, Some((1.0, 4.0))] {
-            restated(&lines, &mut worker, now);
-            lines.say(&mut said, "batch", MODEL);
-        }
+        lines.latched();
+        lines.say(&mut said, "batch", MODEL);
+        counted(&lines, 0, true);
+        lines.say(&mut said, "batch", MODEL);
     });
     let wants = [
         (
-            "INFO",
-            "an admission's load limit crossed",
-            "used=4.0 ceiling=4.0",
-        ),
-        (
             "WARN",
-            "an admission's load limit counts no worker: it stands crossed",
-            "",
+            "an admission's load limit counts no worker: no worker has capacity under it",
         ),
-        (
-            "INFO",
-            "an admission's load limit counts a worker again",
-            "",
-        ),
-        (
-            "INFO",
-            "an admission's load limit cleared",
-            "used=1.0 ceiling=4.0",
-        ),
+        ("INFO", "an admission's load limit counts a worker again"),
     ];
     assert_eq!(text.lines().count(), wants.len(), "{text}");
-    for (line, (level, words, numbers)) in text.lines().zip(wants) {
-        let names = [
-            "admission=batch",
-            "model=model-a",
-            "role=single",
-            "load_limit=0",
-        ];
-        for word in [level, words, numbers].into_iter().chain(names) {
+    for (line, (level, words)) in text.lines().zip(wants) {
+        let names = ["admission=batch", "model=model-a", "load_limit=0"];
+        for word in [level, words].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
     }

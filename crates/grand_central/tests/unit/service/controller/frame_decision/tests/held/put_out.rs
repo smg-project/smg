@@ -11,8 +11,9 @@ use crate::{engine::in_process::Turned, service::proto::completed::Class};
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// [`full_at_two`] under a load limit that reopens at a quarter of its
-/// ceiling: it stands crossed while one of the two requests is out.
+/// [`full_at_two`] under a load limit that reopens at a quarter of a
+/// worker's limit: a worker that one send filled has room again where a
+/// restate reads no send of it.
 fn crossed_at_two(right: bool) -> AppliedSpec {
     full_at_two(right, serde_json::json!(25))
 }
@@ -258,9 +259,10 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
 
 /// A lease that was named and ends behind its first byte was put out by
 /// nobody: its gateway sent a byte first. The try is counted as lost,
-/// nothing is counted as put out and no room is owed. The load limit
-/// stands crossed behind that end, so the ticket waits on as any held
-/// request does.
+/// nothing is counted as put out and no room is owed: the call that hears
+/// the end tells no turn. The ticket waits on as any held request does,
+/// until the upkeep reads no send on that lease's worker, which has room
+/// again from there.
 #[test]
 fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let bed = bed_of(crossed_at_two(true));
@@ -268,25 +270,24 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
     let sent = two_sent(&bed, &hand);
-    let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(session.take_named(), [sent[1].id.0]);
+    let turns = session_of(store, OTHER);
 
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    assert!(turns.take().is_empty(), "the end owes no turn");
     pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
-    assert!(
-        turned(store, OTHER).is_empty(),
-        "the load limit stands crossed"
-    );
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
 }
 
 /// A lease that no arrival named ends as any lease does: it leaves the
 /// list, and nothing is counted of it. Of the two leases that were sent,
 /// the one heard last ends so. A request that is filed and not sent then
-/// takes its room, and an arrival names the one lease that stands listed:
-/// the first.
+/// takes the room on that lease's worker, and an arrival names the one
+/// lease that stands listed: the other one.
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     // The load limit reopens under its ceiling, as by default.
@@ -294,17 +295,25 @@ fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
-    let sent = two_sent(&bed, &hand);
-    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    // Round robin comes back to its first pick's worker at its third
+    // pick. That first lease is sent last and ends, so the request that
+    // is filed behind its end lands on the worker that has room again.
+    let ends = leased(&bed, 1);
+    let stays = leased(&bed, 2);
+    send(&bed, &hand, &stays);
+    send(&bed, &hand, &ends);
+    let ended = ended_with_no_byte(&ends);
+    completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0], "nobody named it");
     assert_eq!(counted_out(store), None);
 
     pass(store);
-    let _unsent = leased(&bed, 4);
+    let unsent = leased(&bed, 4);
+    assert_eq!(unsent.booked, ends.booked, "the worker that reopened");
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(
         session.take_named(),
-        [sent[0].id.0],
+        [stays.id.0],
         "the lease that ended stands on no list"
     );
 }
@@ -432,8 +441,9 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
 
 /// Under a document whose admission states no right nobody is named. A
 /// lease that ends cancelled with no byte sent is any request's end there:
-/// nothing is counted, no room is owed, and the ticket waits on behind the
-/// crossed load limit.
+/// nothing is counted and no room is owed, so the call that hears the end
+/// tells no turn. The ticket's turn comes at the upkeep, which reads no
+/// send on that lease's worker.
 #[test]
 fn under_a_document_that_states_no_right_nobody_is_named() {
     let bed = bed_of(crossed_at_two(false));
@@ -441,14 +451,14 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
     let sent = two_sent(&bed, &hand);
-    let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert!(session.take_named().is_empty(), "no entry states the right");
+    let turns = session_of(store, OTHER);
 
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
+    assert_eq!(counted_out(store), None);
+    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
     pass(store);
-    assert!(
-        turned(store, OTHER).is_empty(),
-        "the load limit stands crossed"
-    );
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
 }

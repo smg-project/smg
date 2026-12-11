@@ -69,18 +69,25 @@ const WAIT: Family = Family {
     kind: "histogram",
     help: "How long a ticket waited.",
 };
-/// A load limit's use over its ceiling in one model's pool, by `admission`,
-/// `model`, `role` and `load_limit`, its index in the role's list.
+/// The summed load of the workers that a load limit counts in one model's
+/// pool over their summed limits, by `admission`, `model`, `role` and
+/// `load_limit`, its index in the role's list. No request is judged by it.
 const LOAD_LIMIT_USE: Family = Family {
     name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
-    help: "A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.",
+    help: "The summed load of the workers that a load limit counts, over their summed limits. Each worker is judged by itself, so a value under 1 does not say that every worker has capacity. An encoders' load limit with no list that holds a worker reads 0.",
 };
 /// The workers a load limit counts in that pool.
 const LOAD_LIMIT_WORKERS: Family = Family {
     name: "smg_policy_admission_load_limit_workers",
     kind: "gauge",
     help: "The workers a load limit counts. Zero says its reports are stale.",
+};
+/// Those of a load limit's workers that state no running window where the load limit reads it.
+const LOAD_LIMIT_WITHOUT_WINDOW: Family = Family {
+    name: "smg_policy_admission_load_limit_workers_without_window",
+    kind: "gauge",
+    help: "The workers a load limit counts that state no running window. Each always has capacity, and the use ratio leaves it out.",
 };
 /// Requests at their first decision by a limit's answer, by `admission`,
 /// `rate_limit` and `result`, and under a refusal's two results by `amount`
@@ -139,6 +146,13 @@ const HOSTS: Family = Family {
     kind: "gauge",
     help:
         "Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).",
+};
+/// How long the policy spec in force waited for its first count of hosts under `share: auto`,
+/// in seconds, as the engine's upkeep measured it.
+const HOSTS_WAIT: Family = Family {
+    name: "smg_policy_hosts_wait_seconds",
+    kind: "gauge",
+    help: "How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).",
 };
 /// The sheds an engine answered, by `reason` and `name`: why the request
 /// was shed ([`shed_reason`]), and the stage or the check that stopped its
@@ -245,19 +259,21 @@ impl Engine {
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
         let mut load_limits = Vec::new();
-        admitted.uses_told(|load_limit, idle, reached| {
+        admitted.uses_told(|load_limit, idle| {
             let names = (
                 load_limit.admission.to_owned(),
                 load_limit.model.to_owned(),
                 load_limit.role.to_owned(),
             );
-            // A load limit of the encoders that closes nothing reads 0.
-            let ratio = if idle {
+            let workers = (load_limit.workers, load_limit.without_window);
+            // A load limit of the encoders that closes nothing reads 0, and so
+            // does one whose every counted worker states no window.
+            let ratio = if idle || (workers.0 > 0 && workers.0 == workers.1) {
                 0.0
             } else {
-                ratio(load_limit.used, load_limit.ceiling, reached)
+                ratio(load_limit.used, load_limit.ceiling)
             };
-            load_limits.push((names, load_limit.load_limit, ratio, load_limit.workers));
+            load_limits.push((names, load_limit.load_limit, ratio, workers));
         });
         for ((admission, model, role), load_limit, ratio, workers) in &load_limits {
             text.load_limit((admission, model, role, *load_limit), *ratio, *workers);
@@ -289,29 +305,23 @@ pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mu
 /// head lines and its one row, `hosts`, a zero too. The count is its
 /// caller's: the engine over worker lists keeps the one its host stated
 /// last.
-pub(crate) fn render_hosts(hosts: u32, out: &mut String) {
+pub(crate) fn render_hosts(hosts: u32, waited_micros: u64, out: &mut String) {
     let Family { name, kind, help } = HOSTS;
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
     let _ = writeln!(out, "{name} {hosts}");
+    let Family { name, kind, help } = HOSTS_WAIT;
+    let seconds = waited_micros as f64 / 1_000_000.0;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {seconds}");
 }
 
-/// A load limit's use over its ceiling. A use at its ceiling reads 1 at the
-/// least: `reached` is the latch's own test of the two
-/// ([`admission::reaches`]), made where the use is read
-/// ([`admission::Admitted::uses_told`]). A sum that stands a step under
-/// its ceiling is crossed, and its ratio says so. A load limit that
-/// counts no worker has no ceiling to stand under: it reads 1, the ratio
-/// a crossed load limit begins at. A load limit of the encoders that
-/// closes nothing is not read here: its caller writes 0 for it
-/// ([`Engine::render_series`]).
-fn ratio(used: f64, ceiling: f64, reached: bool) -> f64 {
+/// The summed load of a load limit's workers over their summed limits. A
+/// load limit that counts no worker has no limit to stand under: it reads
+/// 1. A load limit of the encoders that closes nothing is not read here:
+/// its caller writes 0 for it ([`Engine::render_series`]).
+fn ratio(used: f64, ceiling: f64) -> f64 {
     if ceiling > 0.0 {
-        let plain = used / ceiling;
-        if reached {
-            plain.max(1.0)
-        } else {
-            plain
-        }
+        used / ceiling
     } else {
         1.0
     }
@@ -327,6 +337,7 @@ struct Text {
     wait: String,
     load_limit_use: String,
     load_limit_workers: String,
+    load_limit_without_window: String,
     limit_requests: String,
     limit_counters: String,
     limit_tokens: String,
@@ -421,7 +432,7 @@ impl Text {
         &mut self,
         (admission, model, role, load_limit): (&str, &str, &str, usize),
         ratio: f64,
-        workers: u32,
+        (workers, without_window): (u32, u32),
     ) {
         let labels = format!(
             "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
@@ -433,6 +444,11 @@ impl Text {
         let _ = writeln!(
             self.load_limit_workers,
             "{load_limit_workers}{labels} {workers}"
+        );
+        let without = LOAD_LIMIT_WITHOUT_WINDOW.name;
+        let _ = writeln!(
+            self.load_limit_without_window,
+            "{without}{labels} {without_window}"
         );
     }
 
@@ -489,6 +505,7 @@ impl Text {
             (WAIT, self.wait),
             (LOAD_LIMIT_USE, self.load_limit_use),
             (LOAD_LIMIT_WORKERS, self.load_limit_workers),
+            (LOAD_LIMIT_WITHOUT_WINDOW, self.load_limit_without_window),
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
             (LIMIT_TOKENS, self.limit_tokens),

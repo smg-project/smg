@@ -157,7 +157,10 @@ fn a_pair_put_out_between_its_sends_is_counted_at_its_last_word() {
 /// word: a byte of its answer went, and nobody puts it out from there. A
 /// try that named it is lost. Its host then ends the prefill by a
 /// completion of the class cancelled, which is the pair's last word:
-/// nothing is counted as put out, and no room is owed.
+/// nothing is counted as put out, and no room is owed. Neither word tells
+/// a turn. The waiting pair's turn comes at the upkeep, which reads no
+/// send on that prefill: it has room again, and each decode stands under
+/// its four.
 #[test]
 fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     let bed = full_at_two_pairs();
@@ -167,7 +170,7 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     let [_, (named, decode)] = two_sent(&bed, &hand, false);
     let decode = decode.expect("the decode is issued with its prefill");
     send(&bed, &hand, &named, proto::Side::Decode);
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
     assert_eq!(session.take_named(), [named.id.0]);
 
     let ran = proto::Completed {
@@ -176,12 +179,14 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     };
     completed(store, &hand, &ran).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    assert!(session.take().is_empty(), "both prefills are full");
     let prefill = given_up(&named, proto::Side::Prefill, named.booked);
     completed(store, &hand, &prefill).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the pair left the list before");
     assert_eq!(counted_out(store), None, "a byte of its answer went");
+    assert!(session.take().is_empty(), "the last word owes no turn");
     pass(store);
-    assert!(turned(store, GATEWAY).is_empty(), "no room is owed");
+    assert_eq!(session.take(), [ticket], "one prefill has room again");
 }
 
 /// A pair that sends its decode later stands chosen on that side. Its

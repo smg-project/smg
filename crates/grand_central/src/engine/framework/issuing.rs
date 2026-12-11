@@ -370,10 +370,10 @@ impl Engine {
         }
     }
 
-    /// The load limits' part of a send, behind its count: the load limits'
-    /// sums take it, by its worker as a count of sends names it and by the
-    /// size one counts, and a part its request booked ends on the pool of
-    /// the side that went. A send its stages hear of
+    /// The load limits' part of a send, behind its count: each member of
+    /// its worker takes it, by its worker as a count of sends names it and
+    /// by the size one counts, and a part its request booked moves among
+    /// the sends of the one member that it stood on. A send its stages hear of
     /// ([`Self::credit_admitted`]) and one its sessions rule keeps from the
     /// profile ([`Self::credit_untold`]) reach the load limits by this one
     /// road, in line at both.
@@ -388,27 +388,33 @@ impl Engine {
         held: Option<u32>,
     ) {
         let (worker, rank) = counted_on(target, side);
+        // A part that the send's request booked stands on its picked
+        // worker already: it moves among that worker's sends, and the
+        // worker's load does not move. The word of a booked part is asked
+        // behind the admissions' own word that one of them keeps a
+        // booking: under any other document the pick is not read for it.
+        // What the dispatch states of the send: its whole prompt, and what
+        // its worker holds of that under load limits that read the tokens
+        // left to prefill. A decode's send counts whole in every count: a
+        // decode worker prefills nothing. A booked part moves among its
+        // worker's sends as the dispatch states it.
         let part = super::admission::Part {
             tokens: lease.prompt_size(),
             uncached: 0,
         };
-        match held {
-            // A decode's send counts whole in every count: a decode
-            // worker prefills nothing. Load limits that read no tokens left to
-            // prefill take the send whole, behind one test.
-            Some(held) if admitted.sized() => {
-                let held = if side == Side::Decode { 0 } else { held };
-                admitted.sent_left(worker, rank, part, held);
-            }
-            _ => admitted.sent(worker, rank, part),
-        }
-        // The word of a booked part is asked behind the admissions' own
-        // word that one of them keeps a booking: under any other document
-        // the pick is not read for it.
+        let whole = side == Side::Decode;
+        let held = held.filter(|_| admitted.sized());
+        let held = held.map(|held| if whole { 0 } else { held });
         if admitted.holds() {
             if let Some(key) = stated.booked() {
-                admitted.unbook(key, pool_of(side));
+                if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
+                    return;
+                }
             }
+        }
+        match held {
+            Some(held) => admitted.sent_left(worker, rank, part, held),
+            None => admitted.sent(worker, rank, part),
         }
     }
 
@@ -443,9 +449,10 @@ impl Engine {
     }
 
     /// Out of line, as [`Self::credit_dispatch`] is, and by the same
-    /// order: the count first, the load limits' sums second, and the end of a
-    /// part the send's request booked last, on the pool of the side that
-    /// went. The count is the admissions' own
+    /// order: the count first, the worker's load under the load limits
+    /// second ([`Self::load_limits_take`]): a part that the send's request
+    /// booked stands on its picked worker already, and moves among that
+    /// worker's sends. The count is the admissions' own
     /// ([`Admitted::dispatched_untold`]): it takes the send whole, by its
     /// worker as a count of sends names it.
     ///

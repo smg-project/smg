@@ -474,7 +474,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
-| A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
 | No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | An admission's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |

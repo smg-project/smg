@@ -6,20 +6,25 @@
 use super::*;
 use crate::service::controller::frame_decision::{self, FrameBuffers};
 
-/// A leading bed whose document holds every band under zero, with its one
-/// load limit full. The load limit's whole ceiling is under a request's
-/// part, so the first request of such a band takes the idle load limit
-/// whole. The bed asks that one at the engine, where no lease is filed and
-/// its booking stands. Each request of such a band behind it takes a
-/// ticket.
+/// A leading bed whose document holds every band under zero, with every
+/// worker over its one load limit: a single request fills that limit on
+/// its worker. The bed asks one request for each of its three workers at
+/// the engine, where no lease is filed and each pick's part stands on its
+/// worker: round robin gives each a worker of its own. Each request of
+/// such a band behind them takes a ticket.
 fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
     let load_limits = serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests", "multiplier": 8 }] }] });
     let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let bed = bed(Some(spec), true, (1, 8), steps);
-    let fills = at_the_engine(&bed, held_frame(9, None));
-    assert!(fills.pick().is_some(), "the idle line's room: {fills:?}");
+    let mut workers = BTreeSet::new();
+    for id in 7..=9 {
+        let fills = at_the_engine(&bed, held_frame(id, None));
+        let pick = fills.pick().expect("an idle worker has room");
+        let target = pick.targets.first().expect("the pick names a worker");
+        assert!(workers.insert(target.id), "one filler per worker");
+    }
     bed
 }
 

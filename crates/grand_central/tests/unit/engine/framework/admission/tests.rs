@@ -19,8 +19,8 @@ use smg_worker::{
 };
 
 use super::{
-    percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
+    booked::Key, percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -36,9 +36,9 @@ use crate::{
 };
 
 mod charged;
-mod churn;
 mod drift;
 mod follows;
+mod interleaved;
 mod limited;
 pub(super) mod look;
 mod measure;
@@ -46,6 +46,8 @@ mod reserved;
 mod shared;
 mod signals;
 mod window;
+
+pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
@@ -208,6 +210,17 @@ impl Room {
         first.expect("a load limit of a model that was asked")
     }
 
+    /// One pick of `part` for `worker`, kept under the seed `seed`, as a placing call records it.
+    fn pick(&self, seed: u64, worker: usize, part: Part) -> bool {
+        let target = Target {
+            id: self.ids[worker],
+            ..Target::default()
+        };
+        let load_limits = &self.load_limits;
+        self.admitted
+            .record(Key::Seed(seed), load_limits, part, FIRST, &target)
+    }
+
     /// One send of `tokens` tokens to `worker`, told to `tally` and then
     /// to the load limits, as the engine tells a dispatch.
     fn send(&self, tally: &DispatchCredit, worker: usize, tokens: u32, at: Instant) {
@@ -280,21 +293,16 @@ fn request(priority: i32) -> RequestFacts<'static> {
     }
 }
 
-/// Whether `part` fits `load_limits` on both pools, as the step of an admission
-/// that keeps no booking judges it ([`LoadLimits::fits`]).
-fn fits(load_limits: &LoadLimits, part: Part) -> bool {
-    load_limits.fits(part, FIRST | DECODES)
-}
-
 /// The judgment of the request `facts` state under an admission that
-/// keeps no booking, as the step makes it over load limits that count a worker:
-/// the latch, then the booking's own rule with nothing booked. The answer
-/// is counted. `None` for a request the admission does not hold.
+/// keeps no booking, as the step makes it over load limits that count a
+/// worker: the latch alone, which each restate, pick and send sets by the
+/// workers that have room. The answer is counted. `None` for a request the
+/// admission does not hold.
 fn judge(load_limits: &LoadLimits, facts: &RequestFacts<'_>) -> Option<Judged> {
     if !load_limits.holds(facts.priority) || facts.attempt != 0 {
         return None;
     }
-    let judged = if load_limits.open() && fits(load_limits, Part::of(facts)) {
+    let judged = if load_limits.open() {
         Judged::Passed
     } else {
         Judged::WouldHold
@@ -304,14 +312,14 @@ fn judge(load_limits: &LoadLimits, facts: &RequestFacts<'_>) -> Option<Judged> {
 }
 
 #[test]
-fn a_load_limit_sums_its_pool_and_a_report_restates_its_own_workers_part() {
+fn a_load_limit_tells_its_workers_together_and_a_report_restates_its_own_workers_part() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1), (1, 2)], start), start);
     assert_eq!(
         room.first(),
         (3.0, 8.0, 2),
-        "the pool's sum, and two workers' limits"
+        "what the two workers hold together, and two capacities"
     );
     // The second worker's report is the one it was told: its part stands
     // though the snapshot states another depth under the same sample.
@@ -322,7 +330,7 @@ fn a_load_limit_sums_its_pool_and_a_report_restates_its_own_workers_part() {
 }
 
 #[test]
-fn a_load_limit_is_crossed_at_its_ceiling_and_clears_at_its_reopen_mark() {
+fn a_worker_is_overloaded_at_its_limit_and_has_room_again_at_its_reopen_mark() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     let judged = |queued, second| {
@@ -336,7 +344,7 @@ fn a_load_limit_is_crossed_at_its_ceiling_and_clears_at_its_reopen_mark() {
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    assert_eq!(judged(4, 1), Some(Judged::WouldHold), "at its ceiling");
+    assert_eq!(judged(4, 1), Some(Judged::WouldHold), "at its limit");
     assert_eq!(
         judged(3, 2),
         Some(Judged::WouldHold),
@@ -455,6 +463,103 @@ fn the_tests_of_a_bound_read_sums_and_weighted_uses_as_whole_numbers_do() {
     }
 }
 
+/// A load within the slack of a mark is at it. One worker is bounded at
+/// 2.97, and each queued request weighs 0.99: three of them read a step
+/// under 2.97, and the worker is overloaded all the same. With two it is
+/// back: under its mark, which is its reopen mark too.
+#[test]
+fn a_load_a_step_under_its_mark_is_at_the_mark() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(QUEUED, 0.99)], 2.97, None)
+    };
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        judge(&room.load_limits, &request(-100))
+    };
+    room.staffed(&room.loads(&[(0, 3)], start), start);
+    let picked = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, picked);
+    let (member, _) = member.expect("a counted worker");
+    let ((load, _), bound) = member.stated[0].read();
+    assert!(load < bound, "{load} reads under {bound}");
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold),
+        "three requests of 0.99 are at 2.97"
+    );
+    assert_eq!(judged(2, 1), Some(Judged::Passed), "under its mark");
+    assert_eq!(judged(3, 2), Some(Judged::WouldHold), "at it again");
+}
+
+/// Under a share the same holds: both sides of the test stand at the scale
+/// of the mark. A host keeps a half of a worker bounded at 2.97, and has
+/// sent it nothing. Three queued requests of 0.99 read a step under 2.97:
+/// the worker's whole load is at its mark, so it is overloaded for this
+/// host too. With two it has room.
+#[test]
+fn a_load_a_step_under_its_mark_is_at_the_mark_under_a_share() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(QUEUED, 0.99)], 2.97, None)
+    };
+    let half = Hold {
+        share: 0.5,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(half, |_| vec![rule], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        judge(&room.load_limits, &request(-100))
+    };
+    room.staffed(&room.loads(&[(0, 3)], start), start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold),
+        "three requests of 0.99 are at 2.97, whatever the share"
+    );
+    assert_eq!(judged(2, 1), Some(Judged::Passed), "under its mark");
+    assert_eq!(judged(3, 2), Some(Judged::WouldHold), "at it again");
+}
+
+/// A host's own side is read at the scale of the mark too. A host keeps a
+/// half of a worker bounded at 5.94: its share is 2.97. Each of its own
+/// sends weighs 0.99. Two leave the worker room for it, and three read a
+/// step under 2.97: the host is at its share.
+#[test]
+fn own_sends_a_step_under_a_share_of_the_mark_are_at_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 0.99)], 5.94, Some(&tally));
+    let half = Hold {
+        share: 0.5,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(half, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    for _ in 0..2 {
+        room.send(&tally, 0, 0, start);
+    }
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed),
+        "two sends of 0.99 stand under 2.97"
+    );
+    room.send(&tally, 0, 0, start);
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::WouldHold),
+        "three sends of 0.99 are at the host's share"
+    );
+}
+
 #[test]
 fn a_send_counts_at_once_and_ends_at_the_report_that_states_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -535,60 +640,29 @@ fn a_request_of_a_held_band_is_judged_and_any_other_reads_its_band_alone() {
     assert_eq!(counts, told, "each band the range holds, a zero too");
 }
 
-#[test]
-fn a_part_over_a_load_limits_whole_ceiling_fits_at_its_reopen_mark() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let room = room(
-        vec![load_limit(
-            &[(CostTerm::SentTokens, 1.0)],
-            1000.0,
-            Some(&tally),
-        )],
-        1,
-    );
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 0)], start), start);
-    let large = |tokens| Part {
-        tokens,
-        uncached: 0,
-    };
-    assert!(
-        fits(&room.load_limits, large(5000)),
-        "a quiet load limit takes it"
-    );
-    room.send(&tally, 0, 500, start);
-    assert!(fits(&room.load_limits, large(5000)), "at the reopen mark");
-    room.send(&tally, 0, 1, start);
-    assert!(
-        !fits(&room.load_limits, large(5000)),
-        "over the reopen mark"
-    );
-    assert!(fits(&room.load_limits, large(499)), "a part that fits");
-}
-
-/// One rule judges a part with it booked, with nothing booked, and at a
-/// look ([`LoadLimits::book`], [`LoadLimits::fits`],
-/// [`LoadLimits::candidate`]). Over load limits that nobody books, the
-/// three give the same answer, mark the same crossing, leave the same use
-/// and count alike: a request of an admission that keeps no booking is
-/// judged as one that keeps it, and a look says what the booking behind
-/// it would. The rule's body stands once in the source, and each of the
-/// three hands it its own words.
+/// A request is judged alike by a turn, by the latch alone and by a look
+/// ([`LoadLimits::book`], [`LoadLimits::open`], [`LoadLimits::candidate`]).
+/// Over load limits on which no turn is out, the three give the same
+/// answer, leave the same latch and the same use, and count alike: a
+/// request of an admission that keeps no booking is judged as one that
+/// takes a turn, and a look says what the turn behind it would. No number
+/// of the part is read: a worker under its mark takes the next request
+/// whatever its size, and a worker at its mark takes none.
 #[test]
 fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
-    // A load limit of 1000 tokens that clears at 500: what was sent ahead, the
-    // part's tokens, and whether the part holds.
+    // One worker under a load limit of 1000 tokens: what was sent ahead,
+    // the part's tokens, and whether the request passes.
     let table = [
         (0, 499, true),
         (0, 5000, true),
         (500, 5000, true),
-        (501, 5000, false),
-        (501, 499, true),
-        (501, 500, false),
+        (501, 5000, true),
+        (999, 5000, true),
         (1000, 1, false),
     ];
-    for (sent, tokens, holds) in table {
-        // The three ways: a booking, a judgment with nothing booked, a look.
+    for (sent, tokens, passes) in table {
+        // The three ways: a turn that is given back, the latch alone, a
+        // look.
         let judged = |way: u8| {
             let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
             let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
@@ -606,12 +680,12 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
                 0 => {
                     let booked = room.load_limits.book(part, FIRST);
                     if booked {
-                        room.load_limits.unbook(part, FIRST);
+                        room.load_limits.unbook(FIRST);
                     }
                     booked
                 }
-                1 => room.load_limits.fits(part, FIRST),
-                _ => room.load_limits.candidate(part, FIRST),
+                1 => room.load_limits.open(),
+                _ => room.load_limits.candidate(part),
             };
             let judged = if answer {
                 Judged::Passed
@@ -627,75 +701,52 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         let (booked, free, looked) = (judged(0), judged(1), judged(2));
         assert_eq!(booked, free, "{sent} sent, {tokens} asked");
         assert_eq!(booked, looked, "{sent} sent, {tokens} asked: the look");
-        assert_eq!(free.0, holds, "{sent} sent, {tokens} asked");
+        assert_eq!(free.0, passes, "{sent} sent, {tokens} asked");
     }
-    // One body: no copy of the rule stands beside it. The share's bound
-    // is stated once, and the look for a request to put out reads it
-    // where the booking does.
-    let booking = include_str!("../../../../../src/engine/framework/admission/booked.rs");
-    let load_limits = include_str!("../../../../../src/engine/framework/admission.rs");
-    let look = include_str!("../../../../../src/engine/framework/admission/put_out.rs");
-    let sources = [booking, load_limits, look];
-    let stands = |text: &str| {
-        sources
-            .iter()
-            .map(|source| source.matches(text).count())
-            .sum::<usize>()
-    };
-    assert_eq!(stands("fn holds_booked("), 1, "one body");
-    assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
-    assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
-    assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    let reopen = "super::fits(used + rest, percent_of(ceiling, rule.reopen), 0.0)";
-    assert_eq!(stands(reopen), 1, "one reopen compare");
-    let fit = "super::fits(held + with, ceiling, 0.0)";
-    assert_eq!(stands(fit), 1, "one fit of a room");
-    assert_eq!(
-        stands("+ (1.0 - share) * sent"),
-        1,
-        "one bound under a share"
-    );
-    assert_eq!(stands("self.own_sides("), 1, "the booking");
-    assert_eq!(
-        stands("super::share_sides("),
-        2,
-        "the booking's sides and the look's, at the share it read once"
-    );
 }
 
-/// A look judges a part beside every part that stands booked, and writes
-/// no sum ([`LoadLimits::candidate`]). The judgment of an admission that
-/// keeps no booking reads no booked part ([`LoadLimits::fits`]), so it is
-/// no look. A second look says what the first said, and the booking
-/// behind a look that said yes holds.
+/// A look judges beside every turn that is out, and writes no count
+/// ([`LoadLimits::candidate`]): one request goes for each worker that has
+/// room. A second look says what the first said, and the turn behind a
+/// look that said yes stands. A turn is no load on a worker.
 #[test]
-fn a_look_judges_beside_every_booked_part_and_writes_no_sum() {
+fn a_look_judges_beside_every_turn_out_and_writes_no_count() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
-    let room = room(vec![rule], 1);
+    let room = room(vec![rule], 2);
     let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 0)], start), start);
+    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
+    let part = Part {
+        tokens: 600,
+        uncached: 0,
+    };
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "the first turn");
+    for _ in 0..3 {
+        assert!(room.load_limits.candidate(part), "one out, two with room");
+    }
+    assert_eq!(out(), 1, "no look wrote");
+    assert!(room.load_limits.book(part, FIRST), "the second turn");
+    assert!(!room.load_limits.candidate(part), "two out, two with room");
+    assert!(!room.load_limits.book(part, FIRST), "and no third turn");
+    assert_eq!(out(), 2, "a turn that does not stand is taken back");
+    assert_eq!(room.first(), (0.0, 2000.0, 2), "a turn is no load");
+}
+
+/// The sized look sets a part over a load limit's whole cap against the worker's reopen mark:
+/// the part's own size stands on no side of the compare. A turn sizes nothing.
+#[test]
+fn a_part_over_the_whole_cap_fits_a_worker_at_its_reopen_mark() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
     };
-    assert!(room.load_limits.book(of(600), FIRST), "600 of 1000");
-
-    assert!(!room.load_limits.candidate(of(500), FIRST), "600 and 500");
-    assert!(room.load_limits.fits(of(500), FIRST), "no booked part read");
-    for _ in 0..3 {
-        assert!(room.load_limits.candidate(of(400), FIRST), "600 and 400");
-    }
-    assert!(room.load_limits.book(of(400), FIRST), "no look wrote");
-    assert!(!room.load_limits.candidate(of(1), FIRST), "it is full");
-}
-
-/// The part's own size stands on no side of the compare.
-#[test]
-fn a_part_over_the_whole_ceiling_is_judged_beside_what_others_try() {
-    let of = |tokens| Part {
-        tokens,
-        uncached: 0,
+    let waited = |rule: LoadLimitRule, queued: i32| {
+        let room = room(vec![rule], 1);
+        room.load_limits.waits(true);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, queued)], start), start);
+        room
     };
     for (reopen, holds) in [(50_u8, true), (49, false)] {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -703,34 +754,30 @@ fn a_part_over_the_whole_ceiling_is_judged_beside_what_others_try() {
             reopen,
             ..load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally))
         };
-        let room = room(vec![rule], 1);
-        let start = Instant::now();
-        room.staffed(&room.loads(&[(0, 0)], start), start);
-        assert!(room.load_limits.book(of(1), FIRST), "{reopen}: one token");
-        let booked = room.load_limits.book(of(40_960), FIRST);
-        assert_eq!(booked, holds, "{reopen}: the others at 0.1");
+        let room = waited(rule, 0);
+        assert!(room.pick(1, 0, of(1)), "{reopen}: one token");
+        let fits = room.load_limits.fits(of(40_960), FIRST);
+        assert_eq!(fits, holds, "{reopen}: the worker at 0.1");
     }
     for (queued, holds) in [(3, false), (2, true)] {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let terms = [(QUEUED, 0.25), (CostTerm::SentTokens, 1000.0)];
-        let room = room(vec![load_limit(&terms, 1.0, Some(&tally))], 1);
-        let start = Instant::now();
-        room.staffed(&room.loads(&[(0, queued)], start), start);
+        let room = waited(load_limit(&terms, 1.0, Some(&tally)), queued);
         let large = of(1_000_000_000);
-        let looked = room.load_limits.candidate(large, FIRST);
-        assert_eq!(looked, holds, "{queued} in the queue: the look");
-        let booked = room.load_limits.book(large, FIRST);
-        assert_eq!(booked, holds, "{queued} in the queue: the booking");
+        let fits = room.load_limits.fits(large, FIRST);
+        assert_eq!(fits, holds, "{queued} in the queue: the sized look");
+        assert!(
+            room.load_limits.candidate(large),
+            "{queued}: a turn sizes nothing"
+        );
     }
 }
 
-/// Worked as the room's part less the host's sends, the share's bound read a step under 0.
+/// A share's mark is the load and the share of the mark, two sums and no difference: five sends
+/// at 0.99 reach three quarters of 6.6, and three picks at a tenth reach half of 0.6, where their
+/// sum reads a step over.
 #[test]
-fn a_host_at_its_share_is_judged_on_two_sums() {
-    let of = |tokens| Part {
-        tokens,
-        uncached: 0,
-    };
+fn a_host_at_its_share_of_a_worker_is_overloaded_there() {
     let shared = |share: f64, weight: f64, limit: f64| {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let sends = Arc::clone(&tally);
@@ -749,26 +796,30 @@ fn a_host_at_its_share_is_judged_on_two_sums() {
     };
     let (room, sends, start) = shared(0.75, 0.99, 6.6);
     let at = start + Duration::from_secs(1);
-    for _ in 0..5 {
+    for _ in 0..4 {
         room.send(&sends, 0, 1, at);
     }
     room.admitted.swept(&room.clock, at);
-    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
-    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
-    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
+    assert!(room.load_limits.open(), "four sends, under its share");
+    room.send(&sends, 0, 1, at);
+    assert!(!room.load_limits.open(), "the fifth reaches it");
+    room.admitted.swept(&room.clock, at);
+    assert!(!room.load_limits.open(), "and restated, it stands there");
 
     let (room, _, _) = shared(0.5, 0.1, 0.6);
-    for _ in 0..3 {
-        assert!(room.load_limits.book(of(1), FIRST), "inside its share");
-    }
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, part) && room.pick(2, 0, part));
+    assert!(room.load_limits.open(), "two tenths, under its share");
+    assert!(room.pick(3, 0, part));
     assert!(room.first().0 > 0.3, "their sum reads a step over");
-    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
-    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
-    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
+    assert!(!room.load_limits.open(), "three tenths reach it");
 }
 
 #[test]
-fn a_stale_report_and_a_worker_that_is_not_ready_leave_both_sums() {
+fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
@@ -779,7 +830,7 @@ fn a_stale_report_and_a_worker_that_is_not_ready_leave_both_sums() {
     assert_eq!(
         room.first(),
         (1.0, 4.0, 1),
-        "the worker that is not ready is in no sum"
+        "the worker that is not ready is counted no more"
     );
     room.admitted
         .swept(&room.clock, start + MAX_AGE + Duration::from_secs(1));
@@ -1182,42 +1233,26 @@ fn a_list_that_holds_an_object_outside_its_cut_keeps_no_entry_on_it() {
     assert_eq!(room.first(), (2.0, 10.0, 1), "the object a list counts");
 }
 
-/// A restate takes a member's sends out of its pool's sum behind their new
-/// part. Taken, they still stand in the pool's sum: a request judged
-/// between the two steps reads them twice, and never in neither.
-#[test]
-fn a_members_sends_stay_in_its_pools_sum_until_they_are_given_back() {
-    let read = |sums: &Sums| (sums.requests.load(Relaxed), sums.tokens.load(Relaxed));
-    let (member, pool) = (Sums::default(), Sums::default());
-    let part = Part {
-        tokens: 7,
-        uncached: 0,
-    };
-    member.add(part);
-    pool.add(part);
-    let taken = member.take();
-    assert_eq!((taken, read(&member)), ((1, 7), (0, 0)));
-    assert_eq!(read(&pool), (1, 7), "still in the pool's sum");
-    pool.less(taken);
-    assert_eq!(read(&pool), (0, 0));
-}
-
 thread_local! {
-    /// What a case runs between the first two words of a load limit's sums,
-    /// at each read of them and at each write, and between a send's read
-    /// of its table and its adds: it judges inside a restate, restates
-    /// inside a judgment, or lets a member leave under a send.
+    /// What a case runs where two writers of a worker's state may meet:
+    /// between a send's read of its table and its adds, inside a worker's
+    /// restate behind what it states, and inside a turn behind its count.
+    /// It sends or judges inside a restate, takes a turn inside a turn, or
+    /// lets a member leave under a send.
     static BETWEEN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 /// Runs the case's step, where one is set. The step is taken out while it
-/// runs, so a read or a write of its own runs none.
+/// runs, so a send, a restate or a turn of its own runs none.
 ///
 /// Four places of the source call it under the test gate:
-/// `LoadLimitSums::whole`, `LoadLimitSums::whole_and_sent`,
-/// `LoadLimitSums::restated` and `Admitted::sent_as`. A case reaches the
-/// instant between two words by those calls alone. A hook that every
-/// build kept would cost each judgment and each send a load and a branch.
+/// `Admitted::sent_as`, between the table's read and the adds;
+/// `Held::restate`, between what the restate states of a worker and its
+/// read of what the host put on that worker; `LoadLimits::book`, between
+/// a turn's count and its judgment; and `Tally::shift`, behind each of
+/// its two moves. A case reaches the instant
+/// between two writers by those calls alone. A hook that every build kept
+/// would cost each turn and each send a load and a branch.
 pub(super) fn run_the_set_step() {
     if let Some(mut step) = BETWEEN.with(RefCell::take) {
         step();
@@ -1225,116 +1260,20 @@ pub(super) fn run_the_set_step() {
     }
 }
 
-/// Runs `step` between the first two words of a load limit's sums, at each
-/// read and at each write of them on this thread, until the case takes it
-/// back.
+/// Runs `step` at each place of the source that runs a case's step
+/// ([`run_the_set_step`]) on this thread, until the case takes it back.
 fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
-/// A removal lowers a load limit's use and its ceiling, by two writes. A
-/// request judged between the two reads the sums that stood ahead of the
-/// removal. The lowered use under the ceiling that stood would pass it,
-/// where the pool holds it ahead of the removal and behind it.
-#[test]
-fn a_judgment_inside_a_removal_reads_the_sums_that_stood() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to the load limit.
-    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
-    let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
-    assert_eq!(room.first(), (14.0, 20.0, 2));
-    let held = Some(Judged::WouldHold);
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        held,
-        "14 and 7, over 20"
-    );
-    // The second worker leaves. A request is judged inside each restate of
-    // the pass, and at the read that sets its latch.
-    room.workers[1].set_status(WorkerStatus::NotReady);
-    let judged = Rc::new(RefCell::new(Vec::new()));
-    let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&judged));
-    between(move || {
-        inside
-            .borrow_mut()
-            .push(judge(&load_limits, &request(-100)));
-    });
-    room.admitted.swept(&room.clock, start);
-    drop(BETWEEN.with(RefCell::take));
-    assert_eq!(
-        *judged.borrow(),
-        [held; 3],
-        "no use under another's ceiling"
-    );
-    assert_eq!(room.first(), (5.0, 10.0, 1));
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        held,
-        "5 and 7, over 10"
-    );
-}
-
-/// A worker that leaves its pool takes its part and its limit out of the
-/// sums first, and its sends since its last restate out of the pool's sum
-/// behind them. A request judged between the two reads those sends still,
-/// under the ceiling that counts the worker no more. The other order would
-/// pass it: the lowered use under the ceiling that stood.
-#[test]
-fn a_judgment_inside_a_leaving_reads_the_leavers_sends_under_the_new_limit() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 7 to the load limit, and so does a request.
-    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
-    let mut room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
-    let start = Instant::now();
-    let loads = room.loads(&[(0, 5), (1, 2)], start);
-    room.staffed(&loads, start);
-    let sent = start + Duration::from_secs(1);
-    room.send(&tally, 1, 100, sent);
-    assert_eq!(room.first(), (14.0, 20.0, 2), "5 and 2, and one send");
-    let held = Some(Judged::WouldHold);
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        held,
-        "14 and 7, over 20"
-    );
-    // The second worker leaves: the next list holds the first alone, and
-    // the list that held both falls. A request is judged inside the
-    // leaving, inside the first worker's restate and at the latch's read.
-    let stays: Arc<[Arc<dyn Worker>]> = room.workers[..1].iter().cloned().collect();
-    drop(std::mem::replace(&mut room.workers, stays));
-    room.ids.truncate(1);
-    let judged = Rc::new(RefCell::new(Vec::new()));
-    let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&judged));
-    between(move || {
-        inside
-            .borrow_mut()
-            .push(judge(&load_limits, &request(-100)));
-    });
-    room.staffed(&loads, sent);
-    drop(BETWEEN.with(RefCell::take));
-    assert_eq!(
-        *judged.borrow(),
-        [held; 3],
-        "no use under another's ceiling"
-    );
-    assert_eq!(room.first(), (5.0, 10.0, 1));
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        held,
-        "5 and 7, over 10"
-    );
-}
-
 /// A send reads the table of senders and then adds its part, under no lock.
 /// Its member may leave between the two, and the upkeep may pass. The send
-/// still lands in the pool's sum, and in the sums of the member that left.
-/// Those sums are held by every table that names the member, and they take
-/// what they hold out of the pool's sum when the last of them falls. So no
-/// send stays in a pool's sum behind its member.
+/// still lands on the member that left, whose tallies take the part. No
+/// load limit counts that member any more: the part moves no count, and
+/// nothing of it is told. So no send stands among the counted workers'
+/// loads behind its member.
 #[test]
-fn a_send_that_lands_behind_its_members_leaving_leaves_the_pools_sum() {
+fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     // A send adds 7 to the load limit.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
@@ -1367,51 +1306,24 @@ fn a_send_that_lands_behind_its_members_leaving_leaves_the_pools_sum() {
     };
     room.admitted.sent(second, 0, part);
     drop(BETWEEN.with(RefCell::take));
-    // The send's table was the last to name the member that left: as it
-    // fell, the member's sums took the send out of the pool's.
+    // The send landed on the member that left, which no load limit counts:
+    // nothing of it is told.
     assert_eq!(room.first(), (5.0, 10.0, 1), "no send behind its member");
     room.admitted.swept(&room.clock, start);
     assert_eq!(room.first(), (5.0, 10.0, 1));
 }
 
-/// A join raises a load limit's use and its ceiling. A judgment whose read
-/// of the two a join overtakes reads them again. The use that stood under
-/// the raised ceiling would pass a request that the pool holds ahead of the
-/// join and behind it.
+/// One report of one worker restates the worker under each load limit of
+/// its pool, and writes the worker's word once, behind them all. So a
+/// request judged inside the restate reads the worker as the report before
+/// left it, and the next one as this report leaves it. None reads one load
+/// limit as the report leaves it and the other as it stood: none passes
+/// where the worker has room neither ahead of the report nor behind it.
 #[test]
-fn a_judgment_that_a_restate_overtakes_reads_the_sums_again() {
+fn a_judgment_inside_a_restate_reads_the_worker_as_it_stood() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
-    let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 1);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 5)], start), start);
-    assert_eq!(room.first(), (5.0, 10.0, 1));
-    // A worker that holds 9 of its 10 joins between the judgment's two
-    // reads, as its restate writes it.
-    let (load_limits, mut joins) = (Arc::clone(&room.load_limits), Some((9.0, 10.0, 0.0)));
-    between(move || {
-        if let Some(part) = joins.take() {
-            load_limits.sums[0].restated(&mut None, Some(part));
-        }
-    });
-    let judged = judge(&room.load_limits, &request(-100));
-    drop(BETWEEN.with(RefCell::take));
-    assert_eq!(judged, Some(Judged::WouldHold), "14 and 7, over 20");
-    assert_eq!(room.first(), (14.0, 20.0, 2));
-}
-
-/// One report of one worker restates each load limit of its pool by a write
-/// of its own, a pair each. A request judged between two of them reads one
-/// load limit as the report leaves it and the other as it stood. So it may
-/// pass where it fits neither the state before nor the state behind. The
-/// module's rule is one load limit's, and two load limits of a pool may be
-/// read one restate apart: the design reads one number a load limit, and a
-/// report may be seconds old. This case pins that bound as it stands.
-#[test]
-fn a_judgment_between_two_load_limits_writes_reads_them_one_restate_apart() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to the first load limit and nothing to the second, which
-    // reads the requests that run.
+    // The first load limit reads the queue and this host's sends, and the
+    // second the requests that run.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
     let running = [(CostTerm::Load(LoadField::Running), 1.0)];
     let first = load_limit(&terms, 20.0, Some(&tally));
@@ -1424,33 +1336,46 @@ fn a_judgment_between_two_load_limits_writes_reads_them_one_restate_apart() {
         LoadSnapshot::from_loads_for_test(vec![(url, report)])
     };
     let start = Instant::now();
-    room.staffed(&report(14, 12, start), start);
-    let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
+    // The worker stands at the first load limit's mark, and under the
+    // second's.
+    room.staffed(&report(20, 12, start), start);
+    let (member, _) = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    assert_eq!(member.over.load(Relaxed), super::over_bit(0, 0));
+    let held = Some(Judged::WouldHold);
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         held,
-        "14 and 7, over 20"
+        "the first, at 20"
     );
-    // The next report lowers the first load limit to 7 and raises the second to
-    // its ceiling of 20: the request fits the first then, and not the
-    // second. A request is judged inside each load limit's write, at each
-    // load limit's read as the latch is set, and at the log's read of the
-    // second load limit, whose crossing the restate says.
+    // The next report lowers the first load limit to 7, under its reopen
+    // mark of 10, and raises the second to its mark of 20. A request is
+    // judged and a look is taken inside the worker's restate under each
+    // load limit: the first load limit states 7 there already.
+    let part = Part::of(&request(-100));
     let judged = Rc::new(RefCell::new(Vec::new()));
     let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&judged));
     between(move || {
-        inside
-            .borrow_mut()
-            .push(judge(&load_limits, &request(-100)));
+        let looked = load_limits.candidate(part);
+        let answer = judge(&load_limits, &request(-100));
+        inside.borrow_mut().push((answer, looked));
     });
     let next = start + Duration::from_secs(1);
     room.admitted
         .reported(&report(7, 20, next), &room.clock, next);
     drop(BETWEEN.with(RefCell::take));
-    // Inside the first load limit's write both load limits read as they
-    // stood. Inside the second's the first reads 7, and the second reads 12
-    // still.
-    assert_eq!(*judged.borrow(), [held, passed, held, held, held]);
+    assert_eq!(
+        *judged.borrow(),
+        [(held, false), (held, false)],
+        "inside the restate the worker reads as it stood"
+    );
+    assert_eq!(
+        member.over.load(Relaxed),
+        super::over_bit(1, 0),
+        "the word, written once"
+    );
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         held,
@@ -1458,65 +1383,62 @@ fn a_judgment_between_two_load_limits_writes_reads_them_one_restate_apart() {
     );
 }
 
-/// The pass that sets the latch reads a load limit's flag and its use, and
-/// stores the flag where its word differs. A request may mark the load
-/// limit between the read and the store: a send took the load limit to its
-/// ceiling behind the pass's read. The pass stores its word over no such
-/// mark: the store is an exchange from the value it read, and one that
-/// fails found a mark. So a load limit that crossed at its ceiling clears
-/// at its reopen mark, and not under its ceiling at the next pass.
+/// A send that lands inside its worker's restate, behind what the restate
+/// states and ahead of its read of what the host put on the worker, is
+/// read twice and never in neither: the send judges the worker by the
+/// restate's words, and the restate reads the send. So a worker that a
+/// send brought to its mark stays overloaded behind that restate. It has
+/// room again at its reopen mark, and not under its mark at its next
+/// restate.
 #[test]
-fn a_pass_stores_a_load_limits_flag_over_no_mark_that_a_request_set_inside_it() {
+fn a_send_inside_a_restate_is_read_by_it_and_marks_its_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 8 to the load limit, and so does a request.
+    // A send adds 8 to the worker's load.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
     let room = Rc::new(room(vec![load_limit(&terms, 20.0, Some(&tally))], 1));
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 12)], start), start);
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        passed,
-        "12 and 8, at 20"
-    );
-    // The upkeep's pass runs the step twice: at the load limit's restate,
-    // and at its read as the latch is set, behind the pass's read of its
-    // flag. There a send takes the load limit to its ceiling, and a request
-    // finds it there and marks it.
-    let (inside, mut steps) = (Rc::clone(&room), 0);
+    assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
+    // The upkeep's pass runs the step once, inside the worker's restate:
+    // behind the 12 that it states. There a send brings the worker to its
+    // mark, and a request finds it there.
+    let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
     between(move || {
         steps += 1;
-        if steps == 2 {
-            let send = Part {
-                tokens: 0,
-                uncached: 0,
-            };
-            inside.load_limits.since[0].add(send);
+        if steps == 1 {
+            inside.send(&sender, 0, 0, start);
             assert_eq!(judge(&inside.load_limits, &request(-100)), held, "20 of 20");
         }
     });
     room.admitted.swept(&room.clock, start);
     drop(BETWEEN.with(RefCell::take));
-    // The send ends, and the next pass reads the load limit under its ceiling.
-    room.load_limits.since[0].less((1, 0));
-    room.admitted.swept(&room.clock, start);
+    assert_eq!(room.first(), (20.0, 20.0, 1), "the restate read the send");
+    let judged = judge(&room.load_limits, &request(-100));
+    assert_eq!(judged, held, "the worker stands at its mark");
+    // A report sampled behind the send states the worker at 12 again: over
+    // the reopen mark of 10.
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 12)], later);
+    room.admitted.reported(&loads, &room.clock, later);
     assert_eq!(room.first(), (12.0, 20.0, 1));
     let judged = judge(&room.load_limits, &request(-100));
     assert_eq!(judged, held, "12, over the reopen mark of 10");
 }
 
-/// A pass stores each load limit's flag and writes the latch behind them
-/// all. A request may mark a load limit between the two: it read the load
-/// limit at its ceiling, by a send that a restate was taking out. The pass
-/// opens the latch over no such mark: behind its open it reads the flags
-/// once more, and closes the latch where one is set. So a request behind
-/// the mark is held, as the one that marked was, and as the next pass holds
-/// it.
+/// A restate judges a worker under each load limit of its pool, and writes
+/// the worker's word behind them all. A send may mark the worker between
+/// the two: it lands behind the restate's read of what the host put on the
+/// worker. The restate writes its word over no such mark: the write is an
+/// exchange from the word it read, and one that fails found a mark, which
+/// stands beside the restate's word. So a request behind the mark would
+/// be held, as the one that the send's own judgment held, and as the
+/// worker's next restate holds it.
 #[test]
-fn a_pass_opens_the_latch_over_no_mark_that_a_request_set_inside_it() {
+fn a_restate_writes_its_word_over_no_mark_that_a_send_set_inside_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A send adds 8 to the first load limit, and so does a request. The second
-    // load limit stands far under its ceiling.
+    // A send adds 8 to the worker's load under the first load limit. The
+    // second load limit stands far under its mark.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 8.0)];
     let first = load_limit(&terms, 20.0, Some(&tally));
     let room = Rc::new(room(
@@ -1527,82 +1449,88 @@ fn a_pass_opens_the_latch_over_no_mark_that_a_request_set_inside_it() {
     room.staffed(&room.loads(&[(0, 12)], start), start);
     assert_eq!(room.first(), (12.0, 20.0, 1));
     let (passed, held) = (Some(Judged::Passed), Some(Judged::WouldHold));
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        passed,
-        "12 and 8, at 20"
-    );
-    // The upkeep's pass runs the step four times: at each load limit's
-    // restate, and at each load limit's read as the latch is set. The
-    // fourth is the second load limit's read: the first load limit's flag
-    // is stored clear, and the latch is not written yet. There a request
-    // reads the first load limit with a send that a restate takes out
-    // behind the read: it finds the load limit at its ceiling, and it marks
-    // it.
-    let (inside, mut steps) = (Rc::clone(&room), 0);
+    assert_eq!(judge(&room.load_limits, &request(-100)), passed, "12 of 20");
+    // The upkeep's pass runs the step twice, inside the worker's restate
+    // under each load limit. At the second the first load limit is judged
+    // already, with no send read, and the worker's word is not written
+    // yet. There a send brings the worker to the first load limit's mark.
+    let (inside, sender, mut steps) = (Rc::clone(&room), Arc::clone(&tally), 0);
     between(move || {
         steps += 1;
-        if steps == 4 {
-            let send = Part {
-                tokens: 0,
-                uncached: 0,
-            };
-            inside.load_limits.since[0].add(send);
+        if steps == 2 {
+            inside.send(&sender, 0, 0, start);
             assert_eq!(judge(&inside.load_limits, &request(-100)), held, "20 of 20");
-            inside.load_limits.since[0].less((1, 0));
         }
     });
     room.admitted.swept(&room.clock, start);
     drop(BETWEEN.with(RefCell::take));
-    assert_eq!(room.first(), (12.0, 20.0, 1), "under its ceiling again");
+    assert_eq!(room.first(), (20.0, 20.0, 1), "the send is on the worker");
     let judged = judge(&room.load_limits, &request(-100));
-    assert_eq!(judged, held, "the latch is closed over the mark");
-    room.admitted.swept(&room.clock, start);
+    assert_eq!(judged, held, "the mark stands beside the restate's word");
+    // A report sampled behind the send states the worker at 12 again: over
+    // the reopen mark of 10.
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 12)], later);
+    room.admitted.reported(&loads, &room.clock, later);
+    assert_eq!(room.first(), (12.0, 20.0, 1));
     let judged = judge(&room.load_limits, &request(-100));
     assert_eq!(judged, held, "12, over the reopen mark of 10");
 }
 
-/// A load limit is crossed from the moment its use reaches its ceiling, and
-/// the pass that restates it sets the latch behind every restate. A request
-/// judged between the two finds the load limit at its ceiling. It does not
-/// fit, though it adds nothing to that load limit, and it marks the load
-/// limit crossed for the requests behind it.
+/// A worker is overloaded from the restate that reads its load at its
+/// mark. The restate writes the worker's word, which takes the worker out
+/// of those that have room, and its pass sets the latch behind every
+/// restate. A request behind the pass would be held, though it adds
+/// nothing to that load limit.
 #[test]
 fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
+    let (member, _) = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    assert_eq!(
+        (member.over.load(Relaxed), free()),
+        (0, 1),
+        "under its mark"
+    );
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    // The worker's part reaches its limit, as its restate writes it,
-    // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
+    // The worker's next report reads its load at its mark.
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 4)], later);
+    room.admitted.reported(&loads, &room.clock, later);
     assert_eq!(
+        (member.over.load(Relaxed), free()),
+        (super::over_bit(0, 0), 0),
+        "the worker's word, and nobody has room"
+    );
+    let ((used, _), cap) = member.stated[0].read();
+    assert_eq!((used, cap), (4.0, 4.0), "what the restate stated");
+    assert_ne!(
         room.load_limits.latch.load(Relaxed),
         0,
-        "the latch is the pass's"
+        "the pass closed the latch"
     );
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::WouldHold)
     );
-    assert_ne!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "marked for the next"
-    );
 }
 
-/// A load limit that counts no worker has no room. A pool's last worker leaves,
-/// and a request judged ahead of the pass's latch finds the load limit with
-/// nobody. It is counted as one the admission would hold, as every request
-/// behind the latch is. This build holds no request: it is placed at once
-/// all the same. The request makes no mark: an empty load limit's crossing is
-/// its pass's word, which the load limit's first counted worker ends.
+/// A pool that counts no worker has nobody with room. A pool's one worker
+/// is not ready, and its restate says that no load limit counts it: a
+/// request behind the pass is counted as one the admission would hold.
+/// This build holds no request: it is placed at once all the same. The
+/// crossing of a pool with nobody is its pass's word, which the pool's
+/// first counted worker ends.
 #[test]
-fn a_request_that_finds_its_pool_emptied_has_no_room_ahead_of_the_latch() {
+fn a_request_that_finds_its_pool_emptied_has_no_room() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
@@ -1610,84 +1538,79 @@ fn a_request_that_finds_its_pool_emptied_has_no_room_ahead_of_the_latch() {
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    // The worker's part leaves the sums, as its restate writes it, and no
-    // pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
+    let (member, _) = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("the worker is a member of its pool");
+    // The worker is not ready: its restate counts it no more.
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    room.admitted.swept(&room.clock, start);
+    assert_eq!(member.over.load(Relaxed), super::uncounted_bit(0));
+    assert_eq!(room.load_limits.pools[0].free[0].load(Relaxed), 0);
+    assert_eq!(room.first(), (0.0, 0.0, 0), "nobody is counted");
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
         Some(Judged::WouldHold)
     );
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "the latch is the pass's"
-    );
 }
 
-/// A load limit is crossed while it counts no worker, and its first worker
-/// ends that crossing: the load limit is open under its ceiling, though
-/// over its reopen mark. That mark clears a crossing by use alone. A pool
-/// whose reports all grew stale counts nobody, and the next report is its
-/// first worker again.
+/// No request passes while a load limit counts no worker. Its first counted
+/// worker has room where it stands under its limit, though over its reopen
+/// mark: that mark is the way back of a worker that stood over its limit,
+/// and of no other. A pool whose reports all grew stale counts nobody, and
+/// the next report counts its first worker again.
 #[test]
-fn a_pools_first_worker_ends_the_crossing_of_an_empty_pool() {
-    // The ceiling is 4 and the reopen mark 2.
+fn a_pools_first_worker_has_room_under_its_limit_though_over_its_reopen_mark() {
+    // The limit is 4 and the reopen mark 2.
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     let judged = || judge(&room.load_limits, &request(-100));
     assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
     room.staffed(&room.loads(&[(0, 3)], start), start);
     assert_eq!(room.first(), (3.0, 4.0, 1));
-    assert_eq!(judged(), Some(Judged::Passed), "under its ceiling");
+    assert_eq!(judged(), Some(Judged::Passed), "under its limit");
     let stale = start + MAX_AGE + Duration::from_secs(1);
     room.admitted.swept(&room.clock, stale);
     assert_eq!(room.first(), (0.0, 0.0, 0));
     assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
     let fresh = room.loads(&[(0, 3)], stale);
     room.admitted.reported(&fresh, &room.clock, stale);
-    assert_eq!(judged(), Some(Judged::Passed), "under its ceiling again");
+    assert_eq!(judged(), Some(Judged::Passed), "under its limit again");
 }
 
-/// A request that finds a load limit at its ceiling books nothing
-/// ([`LoadLimits::book`]), though it adds nothing to that load limit, and
-/// it marks the load limit crossed for the requests behind it. No part
-/// stays on the load limits.
+/// A request that finds its pool's one worker at its mark takes no turn
+/// ([`LoadLimits::book`]), though it adds nothing to that load limit: the
+/// turn it counted is taken back, and nothing of it stays on the load
+/// limits.
 #[test]
-fn a_request_that_finds_a_load_limit_at_its_ceiling_books_nothing() {
+fn a_request_that_finds_a_load_limit_at_its_ceiling_takes_no_turn() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
     let part = Part::of(&request(-100));
-    assert!(room.load_limits.book(part, FIRST), "under its ceiling");
-    room.load_limits.unbook(part, FIRST);
-    // The worker's part reaches its limit, as its restate writes it,
-    // and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "the latch is the pass's"
-    );
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "under its mark");
+    assert_eq!(out(), 1, "its turn is out");
+    room.load_limits.unbook(FIRST);
+    assert_eq!(out(), 0, "the turn ended");
+    // The worker's next report reads its load at its mark.
+    let later = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 4)], later);
+    room.admitted.reported(&loads, &room.clock, later);
     assert!(
         !room.load_limits.book(part, FIRST),
-        "the load limit is at its ceiling"
+        "the worker is at its mark"
     );
-    assert_ne!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "marked for the next"
-    );
-    assert_eq!(room.first(), (4.0, 4.0, 1), "nothing stays booked");
+    assert_eq!(out(), 0, "no turn stays out");
+    assert_eq!(room.first(), (4.0, 4.0, 1), "nothing stays on the worker");
 }
 
-/// A load limit that counts no worker has no room. A pool's last worker
-/// leaves, and a request that books ahead of the pass's latch finds the
-/// load limit with nobody: it books nothing there, on a load limit that
-/// prices its send and on one that does not. It makes no mark, as a
-/// judgment makes none: an empty load limit's crossing is its pass's word,
-/// which the load limit's first counted worker ends.
+/// A pool that counts no worker has nobody with room. A pool's one worker
+/// is not ready, and a request finds the pool with nobody: it takes no
+/// turn there, under a load limit that prices its send and under one that
+/// does not.
 #[test]
-fn a_request_that_finds_its_pool_emptied_books_nothing() {
+fn a_request_that_finds_its_pool_emptied_takes_no_turn() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let load_limits = vec![
         load_limit(&[(QUEUED, 1.0)], 4.0, None),
@@ -1697,121 +1620,53 @@ fn a_request_that_finds_its_pool_emptied_books_nothing() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1)], start), start);
     let part = Part::of(&request(-100));
-    assert!(room.load_limits.book(part, FIRST), "under both ceilings");
-    room.load_limits.unbook(part, FIRST);
-    // The worker's part leaves both load limits' sums, as its restates write
-    // it, and no pass has set the latch yet.
-    room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), None);
-    room.load_limits.sums[1].restated(&mut Some((0.0, 4.0, 0.0)), None);
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "the latch is the pass's"
-    );
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert!(room.load_limits.book(part, FIRST), "under both marks");
+    room.load_limits.unbook(FIRST);
+    // The worker is not ready: neither load limit counts it.
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    room.admitted.swept(&room.clock, start);
     assert!(!room.load_limits.book(part, FIRST), "nobody is counted");
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "and so is the mark"
-    );
+    assert_eq!(out(), 0, "no turn stays out");
     let mut used = Vec::new();
     room.admitted.uses(|load_limit| used.push(load_limit.used));
-    assert_eq!(
-        used,
-        [0.0, 0.0],
-        "nothing stays booked on either load limit"
-    );
+    assert_eq!(used, [0.0, 0.0], "nothing stays on either load limit");
 }
 
-/// A removal lowers a load limit's use and its ceiling, by two writes. A part
-/// booked between the two is judged by the sums that stood ahead of the
-/// removal, as a judgment is: the lowered use under the ceiling that stood
-/// would book a part the pool holds neither ahead of the removal nor
-/// behind it. No part stays on the load limits.
+/// A turn counts ahead of its judgment, and is judged behind its own
+/// count. Two requests come together to a pool where one worker has room:
+/// the second counts its turn inside the first one's, and reads both
+/// counts. One turn stands and never both, and the turn that does not
+/// stand is taken back. A turn is no load on a worker: it sets no worker's
+/// mark.
 #[test]
-fn a_booking_inside_a_removal_reads_the_sums_that_stood() {
+fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to the load limit.
+    // A request adds 7 to a worker's load. The first worker stands at 5 of
+    // 10, and the second at its mark.
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
     let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
     let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
-    assert_eq!(room.first(), (14.0, 20.0, 2));
+    room.staffed(&room.loads(&[(0, 5), (1, 10)], start), start);
+    assert_eq!(room.first(), (15.0, 20.0, 2));
+    let free = || room.load_limits.pools[0].free[0].load(Relaxed);
+    let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
+    assert_eq!((free(), out()), (1, 0), "one worker has room");
+    assert_eq!(room.load_limits.latch.load(Relaxed), 0);
     let part = Part::of(&request(-100));
-    assert!(!room.load_limits.book(part, FIRST), "14 and 7, over 20");
-    // The second worker leaves. A part is booked inside each restate of
-    // the pass, and at the read that sets its latch.
-    room.workers[1].set_status(WorkerStatus::NotReady);
+    // A second request asks its turn inside the first one's, behind the
+    // first one's count.
     let booked = Rc::new(RefCell::new(Vec::new()));
     let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&booked));
     between(move || inside.borrow_mut().push(load_limits.book(part, FIRST)));
-    room.admitted.swept(&room.clock, start);
+    assert!(room.load_limits.book(part, FIRST), "the first turn stands");
     drop(BETWEEN.with(RefCell::take));
-    assert_eq!(
-        *booked.borrow(),
-        [false; 3],
-        "no use under another's ceiling"
-    );
-    assert_eq!(room.first(), (5.0, 10.0, 1), "nothing stays booked");
-    assert!(!room.load_limits.book(part, FIRST), "5 and 7, over 10");
-}
-
-/// A part is tried ahead of its judgment, and a part that is tried is in no
-/// load limit's use. A request that books while another's part is tried is
-/// held back by that part, and finds no load limit at its ceiling by it: it
-/// marks none. Neither part fits here and each is taken back, so the load
-/// limit stands open under what its workers hold. Read as booked, the first
-/// part would cross the load limit for the second: 14 and 7 and 7 of 20.
-#[test]
-fn a_part_that_is_tried_holds_back_a_booking_and_marks_no_load_limit() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to the load limit.
-    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
-    let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
-    assert_eq!(room.first(), (14.0, 20.0, 2));
-    assert_eq!(room.load_limits.latch.load(Relaxed), 0, "14 of 20");
-    let part = Part::of(&request(-100));
-    // A second request books inside the first one's judgment.
-    let booked = Rc::new(RefCell::new(Vec::new()));
-    let (load_limits, inside) = (Arc::clone(&room.load_limits), Rc::clone(&booked));
-    between(move || inside.borrow_mut().push(load_limits.book(part, FIRST)));
-    assert!(!room.load_limits.book(part, FIRST), "14 and 7, over 20");
-    drop(BETWEEN.with(RefCell::take));
-    assert_eq!(*booked.borrow(), [false], "held back by the part tried");
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "no load limit at its ceiling"
-    );
-    assert_eq!(room.first(), (14.0, 20.0, 2), "no part stays");
-}
-
-/// No pass reads a part that is tried. A pass inside a booking's judgment
-/// finds the load limit under its ceiling, by what its workers hold, and
-/// leaves the latch open. Read as booked, a part that is taken back the
-/// next instant would cross the load limit for that pass: 14 and 7 of 20.
-#[test]
-fn a_pass_reads_no_part_that_is_tried() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // A request adds 7 to the load limit.
-    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 7.0)];
-    let room = room(vec![load_limit(&terms, 10.0, Some(&tally))], 2);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 5), (1, 9)], start), start);
-    assert_eq!(room.first(), (14.0, 20.0, 2));
-    let part = Part::of(&request(-100));
-    let load_limits = Arc::clone(&room.load_limits);
-    between(move || load_limits.latched());
-    assert!(!room.load_limits.book(part, FIRST), "14 and 7, over 20");
-    drop(BETWEEN.with(RefCell::take));
-    assert_eq!(
-        room.load_limits.latch.load(Relaxed),
-        0,
-        "the pass read 14 of 20"
-    );
-    assert_eq!(room.first(), (14.0, 20.0, 2), "no part stays");
+    assert_eq!(*booked.borrow(), [false], "the second reads both counts");
+    assert_eq!((free(), out()), (1, 1), "one turn out, no mark set");
+    assert_ne!(room.load_limits.latch.load(Relaxed), 0, "nobody is left");
+    assert_eq!(room.first(), (15.0, 20.0, 2), "a turn is no load");
+    room.load_limits.unbook(FIRST);
+    assert_eq!(room.load_limits.latch.load(Relaxed), 0, "the turn ended");
 }
 
 /// A pool between two lists of its host is no pool with no worker. The
@@ -2093,9 +1948,9 @@ fn a_worker_that_leaves_takes_its_sends_out_of_the_admissions_own_count() {
 /// with a worker: no list of it was asked, the list that stands is empty,
 /// or none stands between two. Beside a prefills' load limit with room the
 /// latch is open and a part fits, and that pool says neither word of the
-/// file of tickets. Over a list that holds a worker the load limit gates. Its
-/// flag clears with its list: at its next list the load limit is open while
-/// its use is under its ceiling, above its reopen mark too.
+/// file of tickets. Over a list that holds a worker the load limit gates. An
+/// encoder's word goes with its list: the next list's encoder has room while
+/// its load is under its limit, above its reopen mark too.
 #[test]
 fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() {
     let encoders = LoadLimitRule {
@@ -2133,7 +1988,7 @@ fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() 
     };
     let closes_nothing = |why: &str| {
         assert!(
-            room.load_limits.open() && fits(&room.load_limits, part),
+            room.load_limits.open() && room.load_limits.candidate(part),
             "{why}"
         );
         let (unstaffed, unlisted) = (room.load_limits.unstaffed(), room.load_limits.unlisted());
@@ -2147,13 +2002,13 @@ fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() 
     asked(&empty, &reports(&[]));
     closes_nothing("the encoders' list stands empty");
 
-    // A list with one encoder: the load limit gates, and is crossed at its
-    // ceiling.
+    // A list with one encoder: the load limit gates, and the encoder is
+    // overloaded at its limit.
     let one = list(10, 1);
     asked(&one, &reports(&[(&one[0], 4)]));
     assert!(!room.load_limits.open(), "four wait where four fit");
 
-    // No list of the encoders stands: the flag clears with the list.
+    // No list of the encoders stands: the encoder's word went with the list.
     drop((empty, one));
     room.admitted.swept(&room.clock, start);
     closes_nothing("between two lists of the encoders");
@@ -2161,12 +2016,12 @@ fn a_load_limit_of_the_encoders_closes_nothing_while_its_pool_holds_no_worker() 
     closes_nothing("and at each later pass");
 
     // The next list's encoder reports three: over the reopen mark of two,
-    // and under the ceiling of four.
+    // and under the limit of four.
     let next = list(20, 1);
     asked(&next, &reports(&[(&next[0], 3)]));
     assert!(
-        room.load_limits.open() && fits(&room.load_limits, part),
-        "under its ceiling the load limit is open at its next list"
+        room.load_limits.open() && room.load_limits.candidate(part),
+        "under its limit the next list's encoder has room"
     );
 }
 
@@ -2290,4 +2145,62 @@ fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
     room.admitted.membership(&Membership::Snapshot(&some));
     assert_eq!(listed(), [true, false, true, false, true, false]);
     assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
+}
+
+/// A send whose request's part stood on its picked worker reaches every
+/// load limit that counts that worker. Two admissions count one worker
+/// here. A request of the first is picked for it: its part stands on the
+/// first admission's member alone. Its send moves that part among the
+/// member's sends, and the second admission's member takes the send as it
+/// takes any send to its worker. A send that booked nothing reaches both.
+#[test]
+fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rules = || {
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            4.0,
+            Some(&tally),
+        )]
+    };
+    let mut admitted = Admitted::new(2, max_age);
+    admitted.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
+    admitted.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [1]);
+    let rooms = [0, 1].map(|admission| admitted.load_limits(admission, MODEL));
+    let rooms = rooms.map(|room| room.expect("the admission is on"));
+    let workers = list(0, 1);
+    let ids: Vec<_> = workers.iter().map(|worker| worker_id(&**worker)).collect();
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+    for room in &rooms {
+        admitted.staffed(room, 0, (&workers, &*ids, None), None, &clock, now);
+    }
+    let loads = || super::booked::tests::on_workers(&admitted).0;
+    let part = Part {
+        tokens: 100,
+        uncached: 0,
+    };
+    let picked = Target {
+        id: ids[0],
+        ..Target::default()
+    };
+    let key = Key::Seed(7);
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert_eq!(
+        loads(),
+        [[1.0], [0.0]],
+        "the pick stands on its own admission's member"
+    );
+    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert_eq!(
+        loads(),
+        [[1.0], [1.0]],
+        "the other admission's member takes the send"
+    );
+    admitted.sent(ids[0], 0, part);
+    assert_eq!(
+        loads(),
+        [[2.0], [2.0]],
+        "a send that booked nothing reaches both"
+    );
 }

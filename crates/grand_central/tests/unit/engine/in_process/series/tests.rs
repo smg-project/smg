@@ -145,6 +145,9 @@ fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_
         "# HELP smg_policy_hosts Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).\n\
          # TYPE smg_policy_hosts gauge\n\
          smg_policy_hosts 0\n\
+         # HELP smg_policy_hosts_wait_seconds How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).\n\
+         # TYPE smg_policy_hosts_wait_seconds gauge\n\
+         smg_policy_hosts_wait_seconds 0\n\
          # HELP smg_policy_spec_generation The generation of the policy spec the engine runs.\n\
          # TYPE smg_policy_spec_generation gauge\n\
          {number}\n\
@@ -243,8 +246,8 @@ fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The admission's four, then the count of hosts and the spec's two.
-    assert_eq!(told.matches("# TYPE ").count(), 7, "{told}");
+    // The admission's four, then the hosts' two and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 8, "{told}");
     assert!(!told.contains("smg_policy_admission_load_limit_"), "{told}");
 }
 
@@ -270,11 +273,12 @@ fn a_page_shows_what_the_engine_counted() {
         r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="passed"} 1"#,
         &format!("smg_policy_admission_load_limit_use_ratio{labels} 0.25"),
         &format!("smg_policy_admission_load_limit_workers{labels} 2"),
+        &format!("smg_policy_admission_load_limit_workers_without_window{labels} 0"),
     ] {
         assert_eq!(times(&told, row), 1, "{row}: {told}");
     }
-    // The admission's six, then the count of hosts and the spec's two.
-    assert_eq!(told.matches("# TYPE ").count(), 9, "{told}");
+    // The admission's seven, then the hosts' two and the spec's two.
+    assert_eq!(told.matches("# TYPE ").count(), 11, "{told}");
     drop(placement);
 }
 
@@ -393,10 +397,13 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     let low = held(-100);
     held(-50);
 
-    // Room opens for one, and the upkeep's pass comes past the threshold:
-    // it finds the low band's ticket starved.
-    drop(fitted.pop());
-    engine.sweep(Instant::now() + Duration::from_millis(5));
+    // The low band's ticket waits past its threshold. Then room opens for
+    // one: the wake behind the give-up finds that ticket starved. The
+    // profile places by turns, so the request behind the first two goes
+    // where the first went: the first is the one given up, and the higher
+    // band's ticket waits on.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    drop(fitted.remove(0));
     assert_eq!(engine.turn(low).await, Turn::Now);
     let placed = place(-100, Some(low)).expect("its turn came");
 

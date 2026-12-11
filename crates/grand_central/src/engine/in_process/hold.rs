@@ -2,9 +2,10 @@
 //! enforce`), in a host's own process.
 //!
 //! A request of a band the admission holds is judged ahead of its decision
-//! ([`step`]). It passes while no load limit is crossed, no ticket of its
-//! model waits and its part fits every load limit: its part is then booked
-//! on those load limits at once, with no lock taken. Any other request of a
+//! ([`step`]). It passes while a worker of each of its pools has room
+//! beyond the turns out and no ticket of its model waits: one read of the
+//! latch, with no lock taken and nothing written ([`LoadLimits::open`]).
+//! An arrival takes no turn. Any other request of a
 //! held band goes to the engine's file of tickets ([`Tickets::admit`]): it
 //! takes a ticket, or it is refused at the cap and behind the close. The
 //! decision's third answer, a queue ticket, names it to the host, which
@@ -12,18 +13,21 @@
 //!
 //! **Under `count-only`** a request of a held band takes the same step and
 //! no ticket. Where an admission that holds requests sends it to the file
-//! of tickets, it is counted `would-hold` and decided at once with no part
-//! booked. At a pool that holds no worker it passes with nothing booked,
-//! as that file answers it. Under an admission that keeps a booking
-//! ([`Hold::keeps`]) a pass books its part and holds it to its send, as
-//! the next paragraph says. One at the whole `share` judges the part by
-//! the booking's own rule and books nothing ([`LoadLimits::fits`]).
+//! of tickets, it is counted `would-hold` and decided at once. At a pool
+//! that holds no worker it passes, as that file answers it. Under an
+//! admission that keeps a booking ([`Hold::keeps`]) the part of a request
+//! that passes stands on its picked workers to its send, as the next
+//! paragraph says. One at the whole `share` reads the latch alone, and
+//! keeps nothing.
 //!
-//! **A booking's end.** A request that passes stays in each load limit's use
-//! until its send is counted there. Ahead of its decision the part is its
-//! step's own ([`Booking`]), which ends it at its drop: a decision that
-//! unwinds leaves no part booked. Behind the decision its pick bears the
-//! word ([`Targets::book`]), and the booking is kept by the key of its
+//! **A turn's end, and a booking's.** A turn is a waiting request's: its
+//! ticket's turn counts as out until its placing call picks its workers
+//! ([`LoadLimits::book`]). Ahead of its decision a request that passes
+//! bears its step's word ([`Booking`]), which ends a ticket's turn at its
+//! drop: a decision that unwinds leaves no turn out. Behind the decision
+//! its pick bears the word ([`Targets::book`]): a ticket's turn ends, the
+//! request's part goes on the workers that the pick names and stays there
+//! until its send is counted, and that booking is kept by the key of its
 //! request ([`Admitted::record`]): a single request's seed, a pair's
 //! lease. The words of the lease end it, a pool at a time: a side's
 //! dispatch, where the count of sends takes it, a side's release, and a
@@ -34,7 +38,7 @@
 //! ([`Booking::keep_pair`]) or that call ([`decode_taken`]), and only a
 //! decode that stands chosen books on to its send. A decode call that
 //! takes no decode leaves the pair as it stood, its decode chosen again,
-//! and its part stands on the decodes' load limits again
+//! and its part stands on its decode's worker again
 //! ([`decode_stands_again`]). A request the decision places nowhere ends
 //! its booking at once. A side its sessions rule keeps
 //! from the profile is in no profile's count of sends: the admissions' own
@@ -133,10 +137,7 @@ use crate::{
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
-            admission::{
-                booked::{Booked, Key, Left, Under},
-                Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
-            },
+            admission::{booked::Key, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST},
             limits::Charged,
         },
         lease_events,
@@ -215,31 +216,50 @@ pub(super) enum Step<'m> {
     /// The request is decided as ever: it is not its call's first
     /// decision, or it passes with no part booked.
     Go,
-    /// The request passes, and its part stands booked on the load limits.
+    /// The request passes, and its part goes on the workers that its
+    /// decision picks. At its ticket's turn it holds that turn too.
     Booked(Booking<'m>),
     /// The request is answered here: a ticket, or a refusal.
     Answer(Decision),
 }
 
-/// A part that stands booked on an admission's load limits, ahead of its
-/// request's decision. It ends the booking at its drop, on every pool it
-/// still books: a decision that unwinds leaves no part on the load limits.
-/// Behind the decision the booking is kept under its request's key or
-/// ended ([`Self::keep`]).
+/// What a request that passes bears ahead of its decision: the part that
+/// goes on its picked workers, and its ticket's turn where it took one up
+/// ([`LoadLimits::book`]). An arrival takes no turn. The value ends a
+/// turn at its drop, on every pool the turn counts on: a decision that
+/// unwinds leaves no turn out. Behind the decision the request's part
+/// goes on its picked workers under its key, or on none ([`Self::keep`]).
 pub(super) struct Booking<'m> {
     load_limits: &'m Arc<LoadLimits>,
     part: Part,
-    /// The pools the part still stands on by this value's word alone.
+    /// The pools that the part goes on, and that a turn counts on.
     pools: u8,
+    /// Whether the request took its ticket's turn up: that turn is out on
+    /// `pools` until this value's drop.
+    turn: bool,
 }
 
 impl Drop for Booking<'_> {
     fn drop(&mut self) {
-        self.load_limits.unbook(self.part, self.pools);
+        if self.turn {
+            self.load_limits.unbook(self.pools);
+        }
     }
 }
 
 impl Booking<'_> {
+    /// Ends the value behind its decision. A ticket's turn ends on every
+    /// pool, and the order's next ticket may take its turn: the orders are
+    /// woken where that is owed. An arrival took no turn, and wakes nobody.
+    #[inline(always)]
+    fn end(self, own: Loaded<'_, '_>) {
+        let turn = self.turn;
+        drop(self);
+        if turn {
+            own.wake_owed(own.document);
+        }
+    }
+
     /// Keeps the booking behind `decision`, under `key`, or ends it:
     /// `later` are the pools whose send a count takes behind this
     /// decision. It is kept on the pools of `later`, and on the pool of a
@@ -255,7 +275,7 @@ impl Booking<'_> {
     ///
     /// [`Targets::book`]: crate::engine::decision::Targets::book
     /// [`Admitted::books_to_send`]: crate::engine::framework::admission::Admitted::books_to_send
-    fn keep(mut self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
+    fn keep(self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
         // A side its sessions rule keeps from the profile is counted at
         // its dispatch, by the admissions' own count: a decode's too,
         // which no issue counted. Its pool books on to that dispatch,
@@ -281,20 +301,22 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
-            if heard != 0 && admitted.record(key, self.load_limits, self.part, heard) {
-                // The record's pools are its own from here.
-                self.pools &= !heard;
+            let picked = pick.targets.first().filter(|_| heard != 0);
+            let kept = picked
+                .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
+            if kept {
                 if !pick.targets.book() {
                     // A pick that takes no word tells no end: its record
-                    // goes, and the pools it kept end with it.
+                    // goes, and its part comes off its workers with it.
                     admitted.unbook(key, heard);
                 } else if to_send {
                     admitted.books_to_send(key);
                 }
             }
         }
-        // The pools no record keeps end at this value's drop: all of them
-        // where none is kept.
+        // A ticket's turn ends here on every pool, behind the part that
+        // the pick's workers took: the request is placed, or goes nowhere.
+        self.end(own);
     }
 
     /// [`Self::keep`] under a document that states a limit of tokens:
@@ -311,7 +333,7 @@ impl Booking<'_> {
     /// [`Admitted::record_charged`]: crate::engine::framework::admission::Admitted::record_charged
     /// [`Admitted::charged`]: crate::engine::framework::admission::Admitted::charged
     fn keep_charged(
-        mut self,
+        self,
         own: Loaded<'_, '_>,
         later: u8,
         key: Key,
@@ -336,23 +358,25 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
-            if heard == 0 {
+            let picked = pick.targets.first().copied().filter(|_| heard != 0);
+            let Some(on) = picked else {
                 // No pool books on: the word stands alone.
                 admitted.charged(key, charged);
-            } else if admitted.record_charged(key, (self.load_limits, self.part, heard), charged) {
-                // The record's pools are its own from here.
-                self.pools &= !heard;
+                return self.end(own);
+            };
+            if admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged) {
                 if !pick.targets.book() {
                     // A pick that takes no word tells no end: its record
-                    // goes, and the pools it kept end with it.
+                    // goes, and its part comes off its workers with it.
                     admitted.unbook(key, heard);
                 } else if to_send {
                     admitted.books_to_send(key);
                 }
             }
         }
-        // The pools no record keeps end at this value's drop: all of them
-        // where none is kept.
+        // A ticket's turn ends here on every pool, behind the part that
+        // the pick's workers took: the request is placed, or goes nowhere.
+        self.end(own);
     }
 
     /// Behind a pair's first decision and its issue: the booking is kept
@@ -366,12 +390,15 @@ impl Booking<'_> {
     /// issue counted it ([`Self::keep`]).
     pub(super) fn keep_pair(self, own: Loaded<'_, '_>, later: bool, of: &mut DecideOutcome) {
         let on = if later { FIRST | DECODES } else { FIRST };
-        if let Some(key) = of
+        let key = of
             .lease
             .as_ref()
-            .map(|leased| Key::Lease(leased.lease.id.0))
-        {
-            self.keep(own, on, key, &mut of.decision);
+            .map(|leased| Key::Lease(leased.lease.id.0));
+        match key {
+            Some(key) => self.keep(own, on, key, &mut of.decision),
+            // A ticket's turn ends with nothing kept: the next ticket may
+            // take it.
+            None => self.end(own),
         }
     }
 
@@ -568,6 +595,11 @@ pub(super) fn keep_pair_charged(
         .as_ref()
         .map(|leased| Key::Lease(leased.lease.id.0))
     else {
+        // A ticket's turn ends with nothing kept: the next ticket may
+        // take it.
+        if let Some(booking) = booking {
+            booking.end(own);
+        }
         return;
     };
     match booking {
@@ -699,8 +731,8 @@ impl<'m> Unfiled<'m> {
 /// ([`LoadLimits::unstaffed_on`]): its decision sheds it there. A pool off its
 /// road sheds it nowhere, so a request with no item does not pass by the
 /// encoders' pool. An
-/// admission that keeps no booking judges the part by the booking's own
-/// rule and books nothing ([`LoadLimits::fits`]).
+/// admission that keeps no booking reads the latch alone, and takes no
+/// turn.
 ///
 /// `keeps` is the admission's own word ([`Hold::keeps`]), as the caller
 /// read it: each caller stands on one side of it. The step
@@ -789,37 +821,24 @@ fn step_as<'m>(
     // The pools its part books, of those of its road: no request books on
     // a load limit of the encoders.
     let booked_on = road & (FIRST | DECODES);
-    // No load limit is crossed and no ticket waits: the request books its part
-    // where it fits, and takes no lock. An admission that keeps no booking
-    // is judged by the booking's own rule, and writes no sum. Load limits that
-    // read the tokens left to prefill book by a body of their own.
+    // A worker of each pool has room beyond the turns out, and no ticket
+    // waits: the request passes behind the latch alone. It takes no turn
+    // and no lock, and writes no count. Under an admission that keeps a
+    // booking its part goes on the workers that its decision picks.
     if ticket.is_none() && load_limits.open() {
-        let (booked, fits) = match left {
-            Some(_) => judged(load_limits, Left(part), booked_on, keeps),
-            None => judged(load_limits, part, booked_on, keeps),
-        };
-        if fits {
-            return passed(
-                load_limits,
-                facts,
-                true,
-                booked.then_some((part, booked_on)),
-            );
-        }
-    } else if ticket.is_none() && load_limits.hold().entries.banded() {
+        let booked = keeps.then_some((part, booked_on));
+        return passed(load_limits, facts, true, booked, false);
+    }
+    if ticket.is_none() && load_limits.hold().entries.banded() {
         // An admission whose entries reserve room, or may put a request
         // out, is never open by that word ([`LoadLimits::open`]): its
-        // request is judged here, by its band's own ceiling
+        // request is judged here, by its band's own marks
         // ([`under_reserve`]). Any other admission reads the entries' word
         // behind a latch that is not open, and none where it is.
         let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts);
         if fits {
-            return passed(
-                load_limits,
-                facts,
-                true,
-                booked.then_some((part, booked_on)),
-            );
+            let booked = booked.then_some((part, booked_on));
+            return passed(load_limits, facts, true, booked, false);
         }
         // Under entries that may put a request out, an arrival that does
         // not fit goes on to the file's road as any request does. Its
@@ -853,7 +872,7 @@ fn step_as<'m>(
         // file passes a request at a pool that holds no worker, with
         // nothing booked. The pool is one of the request's own road.
         if load_limits.unstaffed_on(road) {
-            return passed(load_limits, facts, true, None);
+            return passed(load_limits, facts, true, None, false);
         }
         load_limits.count(facts.priority, Judged::WouldHold);
         return Step::Go;
@@ -864,28 +883,18 @@ fn step_as<'m>(
     // decision sheds it there. One that comes back with a ticket takes
     // its turn's booking at the file.
     if ticket.is_none() && road & ENCODERS != 0 && load_limits.unstaffed_on(ENCODERS) {
-        return passed(load_limits, facts, true, None);
+        return passed(load_limits, facts, true, None, false);
     }
     filed(own, load_limits, facts, (part, booked_on), late, asker, now)
 }
 
-/// The step's judgment of `part` on the load limits of `pools`: whether it
-/// stands booked, and whether it passes. An admission that keeps a
-/// booking books the part where it fits ([`LoadLimits::book`]). One that keeps
-/// none judges it by the same rule and books nothing ([`LoadLimits::fits`]).
-/// The part's type is its load limits' word of the tokens left to prefill
-/// ([`Booked`]), so each kind of load limits has a body of its own.
-#[inline(always)]
-fn judged(load_limits: &LoadLimits, part: impl Booked, pools: u8, keeps: bool) -> (bool, bool) {
-    let booked = keeps && load_limits.book(part, pools);
-    (booked, booked || (!keeps && load_limits.fits(part, pools)))
-}
-
-/// [`judged`] of the request of `facts` under an admission whose entries
-/// reserve room (`reserved_share`): its part is read under its band's own
-/// ceiling on every load limit ([`Under`]), behind the band's own word of
-/// the latch ([`LoadLimits::open_at`]). So a load limit that is crossed for
-/// the bands under a reserve passes a band over it. Out of line and cold:
+/// The step's judgment of the request of `facts` under an admission whose
+/// entries reserve room (`reserved_share`): whether its part goes on its
+/// picked workers, and whether it passes. It passes by its band's own word
+/// of the latch ([`LoadLimits::open_at`]), which stands by the band's own
+/// mark on every load limit, and it takes no turn. So a pool whose workers
+/// have no room for the bands under a reserve passes a band over it. Out
+/// of line and cold:
 /// the step stands in line at each caller, and the hint lays this call's
 /// arm out of the road of a request whose admission reserves nothing, which
 /// holds no instruction of a level.
@@ -910,33 +919,20 @@ fn under_reserve(
         return under_right(load_limits, part, pools, keeps, facts);
     }
     let level = entries.level_under(facts.priority);
-    by_level(load_limits, part, pools, keeps, level)
+    by_level(load_limits, keeps, level)
 }
 
 /// The judgment of [`under_reserve`] for a request whose band stands at
-/// `level`: behind that level's word of the latch, under its ceiling.
+/// `level`: that level's word of the latch.
 #[inline(always)]
-fn by_level(
-    load_limits: &LoadLimits,
-    part: Part,
-    pools: u8,
-    keeps: bool,
-    level: usize,
-) -> (bool, bool) {
-    if !load_limits.open_at(level) {
-        return (false, false);
-    }
-    if load_limits.sized() {
-        let part = Left(part);
-        judged(load_limits, Under { part, level }, pools, keeps)
-    } else {
-        judged(load_limits, Under { part, level }, pools, keeps)
-    }
+fn by_level(load_limits: &LoadLimits, keeps: bool, level: usize) -> (bool, bool) {
+    let passes = load_limits.open_at(level);
+    (passes && keeps, passes)
 }
 
 /// [`under_reserve`] under entries that may put a placed request out
 /// (`can_preempt`): such an admission is never open by its latch's one
-/// word either. The request is judged by its band's own ceiling, at the
+/// word either. The request is judged by its band's own marks, at the
 /// level the entries' reserves give it, and at the highest where none
 /// reserves.
 ///
@@ -958,7 +954,7 @@ fn under_right(
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
-    let judged = by_level(load_limits, part, pools, keeps, level);
+    let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, band, facts.seed);
     }
@@ -966,15 +962,17 @@ fn under_right(
 }
 
 /// The step's answer to a request that passes: `booked` is the part that
-/// stands booked for it and the pools it stands on, and `counted` says
-/// whether the pass is counted. A pass at a ticket's turn is not: it is
-/// the ticket's.
+/// goes on its picked workers and the pools it goes on, `counted` says
+/// whether the pass is counted, and `turn` whether the request took its
+/// ticket's turn up, which is out on those pools. A pass at a ticket's
+/// turn is not counted: it is the ticket's.
 #[inline(always)]
 fn passed<'m>(
     load_limits: &'m Arc<LoadLimits>,
     facts: &RequestFacts<'_>,
     counted: bool,
     booked: Option<(Part, u8)>,
+    turn: bool,
 ) -> Step<'m> {
     if counted {
         load_limits.count(facts.priority, Judged::Passed);
@@ -986,12 +984,13 @@ fn passed<'m>(
         load_limits,
         part,
         pools,
+        turn,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
     }
     // A part that weighs on no load limit is no booking: no count of sends
-    // would end it, so it ends here, at the value's drop.
+    // would end it. A ticket's turn ends here, at the value's drop.
     Step::Go
 }
 
@@ -1070,8 +1069,8 @@ fn first_answer(asked: &Asked<'_>, stated: Option<u64>) -> bool {
 }
 
 /// The step's road through the engine's file of tickets, under `enforce`:
-/// a load limit is crossed, a ticket waits, the part did not fit, or the
-/// request comes back with a ticket. `part` is the request's, with the
+/// no worker of a pool has room, a ticket waits, the turn did not stand, or
+/// the request comes back with a ticket. `part` is the request's, with the
 /// pools it books. `late` and `asker` are the step's own: the file reads
 /// the whole word of the request's asker, a controller's or the host's
 /// own ([`Asker::own`]). Out of line: the step's first rows stand in line
@@ -1150,12 +1149,13 @@ fn filed<'m>(
                 facts,
                 first_answer(&asked, asker.ticket),
                 booked,
+                false,
             )
         }
         // A turn's pass is its ticket's, and so is the pass of an earlier
         // document's request that states one.
         tickets::Admitted::Passed { booked } => {
-            passed(load_limits, facts, asker.ticket.is_none(), booked)
+            passed(load_limits, facts, asker.ticket.is_none(), booked, true)
         }
         tickets::Admitted::Held {
             id,

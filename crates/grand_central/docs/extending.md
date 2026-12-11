@@ -112,7 +112,7 @@ A host that links the library runs an admission under `mode: count-only`, and un
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
-  `InProcess::admission_load_limits` tells each load limit's use, its ceiling and the workers it counts.
+  `InProcess::admission_load_limits` tells each load limit's sums over the workers it counts, which judge no request: their loads, their ceilings and their number.
   `InProcess::render_series` writes both as a scrape's text, and the engine logs a load limit's turns.
 
 - A placing call judges its request once, at its first ask.

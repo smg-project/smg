@@ -111,9 +111,10 @@ fn sent<'a>(
 
 /// A load limit of the encoders reads what they report, and gates every request
 /// of the bands its admission holds: one with an item, and one with none,
-/// which goes to no encoder. It is crossed while the reports stand at its
-/// limit, and reopens by a later report. No request books on it and no
-/// send is counted to it: its use is the reports' alone.
+/// which goes to no encoder. Its encoder is overloaded while its report
+/// stands at its limit, and has room again by a later report. No request
+/// books on it and no send is counted to it: an encoder's load is its
+/// report's alone.
 #[tokio::test(start_paused = true)]
 async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
     let engine = gating();
@@ -145,11 +146,7 @@ async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
     settle().await;
     assert_eq!(load_limits_of(engine)[1], (5.0, 4.0, 1));
     let second = sent(engine, &three, said, Some(item)).expect("placed at once");
-    assert_eq!(
-        counted(engine),
-        (1, 1),
-        "the encoders' load limit is crossed"
-    );
+    assert_eq!(counted(engine), (1, 1), "the encoder is overloaded");
     let bare = sent(engine, &three, said, None).expect("placed at once");
     assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
     assert_eq!(counted(engine), (1, 2), "a request with no item reads it");

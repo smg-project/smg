@@ -445,17 +445,17 @@ impl Loaded<'_, '_> {
     ///   just as its worker's answer ends: that request was put out, and
     ///   its lease counts as a lost try.
     ///
-    /// The end of a send moves no load limit's use: a request that was
-    /// sent stands in its workers' parts until they are restated. So the
-    /// workers that `went` states are restated first, and the order is
-    /// judged by sums that read the request no more, as at the end of a
-    /// request that a host's own engine listed. `went` states the workers
-    /// that the lease's sides stood on, as its file read them ahead of the
-    /// word: it is called for a lease that was put out, and for no other.
-    /// Nothing is booked in the place of another part: the ticket's one
-    /// booking is tried against every sum, as any booking is. A room that
-    /// no ticket takes here is owed, and the upkeep's next pass hands it
-    /// on.
+    /// The end of a send moves no worker's load by itself: a request that
+    /// was sent stands in its workers' parts until they are restated. So
+    /// the workers that `went` states are restated first, and the order is
+    /// judged by workers whose loads read the request no more, as at the
+    /// end of a request that a host's own engine listed. `went` states the
+    /// workers that the lease's sides stood on, as its file read them ahead
+    /// of the word: it is called for a lease that was put out, and for no
+    /// other. Nothing is booked in the place of another part: the ticket
+    /// takes its turn as any ticket does, where a worker of each pool has
+    /// room. A room that no ticket takes here is owed, and the upkeep's
+    /// next pass hands it on.
     ///
     /// The word comes here under a turn of the leases' files. Under it this
     /// call takes the restates' lock and lets it go, and then the lock of
@@ -504,8 +504,7 @@ impl Loaded<'_, '_> {
                 Said::Dispatched(dispatch, _),
             ) => {
                 let waker = Waker::from(Arc::new(Names { gateway, lease }));
-                let list = room.put_out_list();
-                let listed = list.and_then(|list| list.list_named(part, pools, band, waker));
+                let listed = admitted.list_named(&room, (part, pools, band), &went(), waker);
                 if let Some(listed) = listed {
                     let (side, held) = sent(*dispatch);
                     room.sent_listed(&listed, side, held);
@@ -535,7 +534,7 @@ impl Loaded<'_, '_> {
                 if let Some(by) = listed.named_by() {
                     room.count_put_out(listed.band(), by);
                 }
-                // The request's own workers are restated first: the sums
+                // The request's own workers are restated first: their loads
                 // then read its ended sends no more.
                 let now = Instant::now();
                 admitted.restated_of(&went(), &self.object.clock, now);
@@ -752,11 +751,13 @@ impl InProcess {
         // The call's own request by its seed, and the lease it holds. A
         // request that the call did not place, or placed under no lease, is
         // listed nowhere: a listing ends at its lease's last word.
-        let own = placed.as_ref().ok().and_then(Placement::seed_and_lease);
-        let left = consent.left(own.map(|(seed, _)| seed));
-        let wait = left.zip(own).and_then(|(offer, (_, lease))| {
-            let list = offer.room.put_out_list()?;
-            let listed = list.list(offer.part, offer.pools, offer.band)?;
+        let own = placed.as_ref().ok().and_then(Placement::listed_as);
+        let left = consent.left(own.map(|(seed, ..)| seed));
+        let wait = left.zip(own).and_then(|(offer, (_, lease, on))| {
+            let rooms = self.in_force();
+            let admitted = rooms.spec.engine().admitted()?;
+            let stated = (offer.part, offer.pools, offer.band);
+            let listed = admitted.list_placed(&offer.room, stated, on)?;
             // No lease's number is given twice: a listing that stood under
             // this one is of a lease that ended with no word.
             if let Some(before) = self.listings.keep(lease, &offer.room, &listed) {
@@ -830,13 +831,13 @@ impl InProcess {
     /// room stands owed: no ticket took it here, and the upkeep's pass
     /// offers it again.
     ///
-    /// The end of a send moves no load limit's use: a request that was
-    /// sent stands in its workers' parts until they are restated. So the
-    /// workers that `went` names, the request's target, are restated first
-    /// ([`Admitted::restated_of`]), and the order is judged by sums that
-    /// read what the request left no more. Nothing is booked in the place
-    /// of another part: the one booking is tried against every sum, as any
-    /// booking is.
+    /// The end of a send moves no worker's load by itself: a request that
+    /// was sent stands in its workers' parts until they are restated. So
+    /// the workers that `went` names, the request's target, are restated
+    /// first ([`Admitted::restated_of`]), and the order is judged by
+    /// workers whose loads read what the request left no more. Nothing is
+    /// booked in the place of another part: the ticket takes its turn as
+    /// any ticket does, where a worker of each pool has room.
     ///
     /// A listing that owes takes one owed room back first, and offers that.
     /// Where the upkeep's pass handed the room on meanwhile, nothing is

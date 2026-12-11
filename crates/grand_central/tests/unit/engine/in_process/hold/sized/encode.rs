@@ -57,6 +57,14 @@ impl Three {
         }
     }
 
+    /// [`Self::new`] with one prefill that is ready ([`Sides::one_prefill`]).
+    fn one_prefill() -> Self {
+        Self {
+            sides: Sides::one_prefill(),
+            encoders: PublishedList::new(pool(1)),
+        }
+    }
+
     /// The lists as their caller hands them, with what it says of its one
     /// encoder and of the encode class of its two prefills.
     fn lists(&self) -> EncodeLists<'_> {
@@ -98,13 +106,15 @@ fn encoding<'a>(
 /// boundary at every block, for a request that states `encode`: one item,
 /// or none. The prefills' record of sent prefixes holds the whole prompt
 /// for its prefill, so a held request of that prompt books the floor on
-/// the prefills, and its whole prompt on the decodes. A request with no
-/// room takes a ticket: it leaves no entry in the record, and its turn
-/// books the part the ticket was issued for. Each placed request names an
-/// encoder for its item, and none where it states no item.
+/// that prefill, and its whole prompt on the decodes. A request that finds
+/// the one prefill that is ready at its limit takes a ticket: it leaves no
+/// entry in the record, its turn holds no part, and the pick of its turn
+/// puts on the prefill the part the ticket was issued for. Each placed
+/// request names an encoder for its item, and none where it states no
+/// item.
 async fn encode_told(encode: Option<EncodeItems<'static>>) {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(encode_presets()))));
-    let three = Three::new();
+    let three = Three::one_prefill();
     let prefills = Arc::clone(three.sides.published[0].workers());
     let stored = |tokens: &[u32]| -> u32 {
         let held = recorded_at(engine, &prefills, tokens, Phase::Prefill);
@@ -125,7 +135,6 @@ async fn encode_told(encode: Option<EncodeItems<'static>>) {
     assert_eq!(held(engine), (vec![whole, whole], 0), "a miss counts whole");
 
     let mut again = place(-100, None, &seen).expect("room");
-    assert!(Arc::ptr_eq(&again.worker, &first.worker), "its holder");
     let stated = again.overlap;
     assert!(stated.of != 0 && stated.blocks == stated.of, "{stated:?}");
     assert_eq!(again.encoders.workers().len(), items, "an encoder an item");
@@ -141,12 +150,13 @@ async fn encode_told(encode: Option<EncodeItems<'static>>) {
         (vec![full, 3.0 * whole], 2),
         "nobody holds this one"
     );
+    assert_eq!(loads(engine), [full], "the one prefill that is counted");
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
 
     let before = stored(&unseen);
     let waits = place(-100, None, &unseen).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the prefills' load limit has no room for it: {waits:?}");
+        panic!("the prefill stands at its limit: {waits:?}");
     };
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
     assert_eq!(stored(&unseen), before, "a ticket stores nothing");
@@ -177,12 +187,21 @@ async fn encode_told(encode: Option<EncodeItems<'static>>) {
     );
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
-    assert_eq!(held(engine).0[0], full, "the turn books the ticket's part");
+    assert_eq!(
+        (held(engine).0[0], stood(engine).1),
+        (whole + FLOOR, 2),
+        "the turn is out on both sides, and no prefill holds its part yet"
+    );
     let mut turned = place(-100, Some(ticket), &unseen).expect("its turn came");
     assert_eq!(turned.overlap.blocks, 0, "nobody held its prompt");
     assert_eq!(turned.encoders.workers().len(), items, "an encoder an item");
+    assert_eq!(
+        (held(engine).0[0], stood(engine).1),
+        (full, 0),
+        "the pick ended the turn, and put on the part of its issue"
+    );
     turned.sent(Side::Prefill);
-    assert_eq!(held(engine).0[0], full, "a miss counts whole");
+    assert_eq!(held(engine).0[0], full, "the send counts that part");
     assert_ne!(stored(&unseen), before, "a placed request is kept");
     assert_eq!(
         counted(engine, AdmissionResult::Passed),
@@ -229,28 +248,31 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 1);
 }
 
-/// One judgment, as a pair's: an admission that keeps no booking, under
-/// `count-only` at the whole share, judges an encode request by the part
-/// that `enforce` books, its estimate off its prefills' column. Over one
-/// trace the two count the same passes, and `count-only` counts
+/// One count, as a pair's: an admission that keeps no booking, under
+/// `count-only` at the whole share, counts an encode request on its prefill
+/// at the part that `enforce` books, its estimate off its prefills' column.
+/// Over one trace the two count the same passes, and `count-only` counts
 /// `would-hold` where `enforce` holds.
 ///
-/// Three prefill sends stand first, of 9,216 tokens together: two of
-/// prompts nobody held, and one to the holder of its prompt at the floor.
-/// A held request of the prompt that a prefill holds whole then fits by
-/// its estimate, the floor, where its whole prompt would not. A request of
-/// a prompt nobody holds has no room behind it.
+/// The one prefill that is ready is overloaded at two whole prompts and two
+/// floors ([`TRACED`]). Three prefill sends stand first, of 9,216 tokens
+/// together: two of prompts nobody held, and one to the holder of its
+/// prompt at the floor. A held request of the prompt that the prefill holds
+/// whole then passes, for the prefill stands a floor under its limit:
+/// counted whole, the third send would have taken it over. Behind that
+/// request the prefill has no room, for a request of any prompt.
 #[test]
-fn an_encode_request_is_judged_by_its_estimate_under_count_only_as_under_enforce() {
+fn an_encode_request_counts_at_its_estimate_under_count_only_as_under_enforce() {
     let presets = || keyed_by_block(encode_presets());
-    let enforced = hosted(&holding(presets(), 1, pair_load_limits(), 8));
-    let logged = log_hosted(&logging(presets(), 1, pair_load_limits(), 1.0));
+    let limits = || pair_limits_of(TRACED);
+    let enforced = hosted(&holding(presets(), 1, limits(), 8));
+    let logged = log_hosted(&logging(presets(), 1, limits(), 1.0));
     let whole = f64::from(PROMPT);
     for (engine, over) in [
         (enforced, AdmissionResult::Held),
         (logged, AdmissionResult::WouldHold),
     ] {
-        let three = Three::new();
+        let three = Three::one_prefill();
         let place = |priority: i32, tokens: &[u32]| {
             let entry = Entry(tokens);
             let asked = encoding(priority, None, &three, &entry, Some(item()));
@@ -266,16 +288,16 @@ fn an_encode_request_is_judged_by_its_estimate_under_count_only_as_under_enforce
         assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR, "{over:?}");
         assert_eq!(counted(engine, AdmissionResult::Passed), 2, "{over:?}");
 
-        let mut fits = place(-100, &seen).expect("its estimate fits");
+        let mut fits = place(-100, &seen).expect("the prefill has room");
         assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
         fits.sent(Side::Prefill);
-        assert_eq!(held(engine).0[0], 2.0 * whole + 2.0 * FLOOR, "{over:?}");
+        assert_eq!(held(engine).0[0], f64::from(TRACED), "{over:?}");
 
         let last = place(-100, &unseen).map(|_| ());
         assert_eq!(
             counted(engine, over),
             1,
-            "{over:?}: no room for a whole prompt"
+            "{over:?}: the prefill has no room"
         );
         assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
         match over {
@@ -303,36 +325,45 @@ fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (D
 }
 
 /// The lists' own decision judges an encode request as the placing call
-/// does: under `count-only` a held request of a prompt that a prefill holds
-/// whole is judged by its estimate off its prefills' column, the floor, at
-/// the whole `share` and at a `share` under 1. That decision issues no
-/// lease, so what its step books ends behind it: three such requests in a
-/// row pass, where the whole prompt of one has no room, and the load limits
-/// read as they did. A request of a prompt nobody holds is counted
-/// `would-hold`. Each is decided with its item's encoder.
+/// does under `count-only`, at the whole `share` and at a `share` under 1,
+/// as it judges a pair: the request passes while a prefill has room, and is
+/// counted `would-hold` where none has. That decision issues no lease, so
+/// what its step puts on a prefill ends behind it: three requests in a row
+/// pass on the room that the part of one would take, and the load limits
+/// read as they did. Each is decided with its item's encoder.
 ///
-/// Three prefill sends stand first, of 9,216 tokens together under a
-/// ceiling of 12,288. At a `share` of three quarters they are this host's
-/// whole part of the ceiling. A request at the floor passes beside them as
-/// the host's one part more, and a kept booking would hold the next. A
-/// whole prompt is more than the room that is left, at either share.
+/// This host's part of the one prefill that is ready is 6,144 tokens at
+/// either share ([`HOSTS_PART`]): the whole of a limit of as many, and
+/// three quarters of a limit of two whole prompts. Two prefill sends stand
+/// first, a miss and a send to its holder at the floor: the prefill stands
+/// a floor under that part, and the floor is the part of a request whose
+/// prompt it holds whole. Behind one more such send the prefill has no
+/// room, and a request of either prompt is counted `would-hold`.
 #[test]
-fn the_lists_own_decision_judges_an_encode_request_by_its_estimate_under_count_only() {
-    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
-    let trace = [(0, &seen), (-100, &other), (-100, &seen)];
-    for share in [1.0, 0.75] {
+fn the_lists_own_decision_judges_an_encode_request_as_the_placing_call_does_under_count_only() {
+    let (seen, unseen) = (prompt(0), prompt(1_000_000));
+    let whole = f64::from(PROMPT);
+    for (share, limit) in [(1.0, HOSTS_PART), (0.75, 2 * PROMPT)] {
         let presets = keyed_by_block(encode_presets());
-        let engine = log_hosted(&logging(presets, 1, pair_load_limits(), share));
-        let three = Three::new();
+        let engine = log_hosted(&logging(presets, 1, pair_limits_of(limit), share));
+        let three = Three::one_prefill();
         let mut sent = Vec::new();
-        for (priority, tokens) in trace {
-            let entry = Entry(tokens);
+        let mut send = |priority: i32| {
+            let entry = Entry(&seen);
             let asked = encoding(priority, None, &three, &entry, Some(item()));
-            let mut request = engine.place(&asked).map(Placement::kept).expect("room");
+            let placed = engine.place(&asked).map(Placement::kept);
+            let mut request = placed.expect("the prefill has room");
             request.sent(Side::Prefill);
             sent.push(request);
-        }
-        let (stood, passed) = (held(engine), counted(engine, AdmissionResult::Passed));
+        };
+        send(0);
+        send(-100);
+        assert_eq!(
+            loads(engine),
+            [whole + FLOOR],
+            "share {share}: a floor under this host's part"
+        );
+        let (before, passed) = (stood(engine), counted(engine, AdmissionResult::Passed));
 
         let decide = |tokens: &[u32]| {
             let (decision, encoders) = decided_by_the_lists(engine, &three, tokens);
@@ -343,16 +374,24 @@ fn the_lists_own_decision_judges_an_encode_request_by_its_estimate_under_count_o
         assert_eq!(
             counted(engine, AdmissionResult::Passed),
             passed + 3,
-            "share {share}: its estimate fits"
+            "share {share}: the prefill has room"
         );
+        assert_eq!(
+            stood(engine),
+            before,
+            "share {share}: nothing stays on the prefill, and no turn is out"
+        );
+
+        send(-100);
+        decide(&seen);
         decide(&unseen);
         assert_eq!(
             counted(engine, AdmissionResult::WouldHold),
-            1,
-            "share {share}: no room for a whole prompt"
+            2,
+            "share {share}: the prefill has no room"
         );
-        assert_eq!(held(engine), stood, "share {share}: nothing stays booked");
-        drop(sent);
+        let passes = counted(engine, AdmissionResult::Passed);
+        assert_eq!(passes, passed + 4, "share {share}: the one send more");
     }
 }
 
@@ -501,12 +540,15 @@ fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
 /// that is sized by its prefills' column is asked of its own road's pools:
 /// its pair's two, and the encoders' too. While three wait there, a held
 /// request of a prompt that a prefill holds whole books the floor, with an
-/// item as with none. Once five wait, the encoders' load limit is crossed,
-/// and each such request takes a ticket and books nothing. A later report
-/// reopens it: both tickets have their turn, each with its estimate booked,
-/// and the first one's request is placed with its item's encoder.
+/// item as with none. Once five wait, the encoder has no room, and each
+/// such request takes a ticket and books nothing. A later report gives the
+/// encoder room again: both tickets have their turn, and a turn holds no
+/// part. A turn counts on the two sides whose load limits read a send, and
+/// not among the encoders, whose load limit reads a report alone. Each
+/// request's pick puts its estimate on its prefill, and the first one's
+/// request is placed with its item's encoder.
 #[tokio::test(start_paused = true)]
-async fn a_crossed_line_of_the_encoders_holds_a_sized_request_with_an_item_and_one_with_none() {
+async fn an_encoder_with_no_room_holds_a_sized_request_with_an_item_and_one_with_none() {
     let lines = json!({
         "prefill": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
         "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
@@ -562,13 +604,12 @@ async fn a_crossed_line_of_the_encoders_holds_a_sized_request_with_an_item_and_o
     settle().await;
     let waits = place(-100, Some(item()), None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the encoders' load limit is crossed: {waits:?}");
+        panic!("the encoder has no room: {waits:?}");
     };
     let none = place(-100, None, None).map(|_| ());
-    assert!(
-        matches!(none, Err(Unplaced::Held(_))),
-        "a request with no item reads it: {none:?}"
-    );
+    let Err(Unplaced::Held(second)) = none else {
+        panic!("a request with no item reads it: {none:?}");
+    };
     assert_eq!(counted(engine, AdmissionResult::Held), 2);
     let (used, booked) = held(engine);
     assert_eq!(
@@ -580,15 +621,21 @@ async fn a_crossed_line_of_the_encoders_holds_a_sized_request_with_an_item_and_o
     feed.publish(&queued(1));
     settle().await;
     assert_eq!(engine.turn(ticket).await, Turn::Now);
-    let turned = held(engine).0[0];
+    assert_eq!(engine.turn(second).await, Turn::Now);
     assert_eq!(
-        turned,
-        whole + 4.0 * FLOOR,
-        "each ticket's turn books its estimate"
+        (held(engine).0[0], stood(engine).1),
+        (whole + 2.0 * FLOOR, 4),
+        "two turns are out on the pair's two sides, and neither holds a part"
     );
     let placed = place(-100, Some(item()), Some(ticket)).expect("its turn came");
     assert_eq!(placed.encoders.workers().len(), 1, "the item's encoder");
-    drop((first, with_an_item, bare, placed));
+    let last = place(-100, None, Some(second)).expect("its turn came");
+    assert_eq!(
+        (held(engine).0[0], stood(engine).1),
+        (whole + 4.0 * FLOOR, 0),
+        "each pick puts its request's estimate on its prefill"
+    );
+    drop((first, with_an_item, bare, placed, last));
     task.abort();
 }
 

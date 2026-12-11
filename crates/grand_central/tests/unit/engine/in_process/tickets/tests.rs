@@ -235,6 +235,13 @@ impl Room for Pool {
         self.fits(part, band)
     }
 
+    /// An arrival that passes puts its part on its worker at its pick: the
+    /// room's one load limit holds the part from here, as it holds a
+    /// turn's.
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.book(part, pools, band)
+    }
+
     /// The room's one load limit: its ceiling for the band less what is
     /// booked, in requests or in tokens, as the load limit counts.
     fn measure(&self, band: i32) -> Measure {

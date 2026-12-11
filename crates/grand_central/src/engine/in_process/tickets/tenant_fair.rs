@@ -311,7 +311,7 @@ impl Chooses for TenantFair {
     }
 
     /// The earliest ticket of the ring's next tenant, where its part
-    /// would fit: a look ([`Room::candidate`]), which writes no sum. A
+    /// would fit: a look ([`Room::candidate`]), which writes no count. A
     /// tenant whose ticket would not fit is passed, and keeps its place.
     ///
     /// A ticket that does not fit is looked at once a pass: no room opens

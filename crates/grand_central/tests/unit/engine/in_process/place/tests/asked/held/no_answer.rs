@@ -302,10 +302,11 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     drop((second, taken));
 }
 
-/// The two series of a load limit, by their names.
+/// The two series of a load limit that every limit tells, by their names with the brace
+/// that ends each: a third counts the workers with no running window.
 const LOAD_LIMIT_SERIES: [&str; 2] = [
-    "smg_policy_admission_load_limit_use_ratio",
-    "smg_policy_admission_load_limit_workers",
+    "smg_policy_admission_load_limit_use_ratio{",
+    "smg_policy_admission_load_limit_workers{",
 ];
 
 /// No row of a load limit ([`load_limit_rows`]).
@@ -501,7 +502,7 @@ async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker
     };
     assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 0")];
     assert_eq!(rows, shown, "the load limit as it stands");
@@ -529,7 +530,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     };
     assert!(!said.contains("counts no worker"), "it counts two: {said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 2")];
     assert_eq!(rows, shown, "the load limit as it stands");

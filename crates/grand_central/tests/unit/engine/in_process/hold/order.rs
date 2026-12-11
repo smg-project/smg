@@ -1,15 +1,16 @@
 //! The order inside a queue in a host's own process, from the document to
-//! the turn. Under `first-fit`, a request that fits passes a waiting
-//! ticket of the same queue that does not. Under a queue that says
-//! `best-fit`, the waiting ticket that fills the room goes ahead of the
-//! queue's earliest one. Under one that says `tenant-fair`, the queue's
-//! tenants take turns.
+//! the turn. A waiting ticket's size is set against one worker's own room.
+//! Under `first-fit`, a request that fits there passes a waiting ticket of
+//! the same queue that does not. Under a queue that says `best-fit`, the
+//! waiting ticket that fills that room goes ahead of the queue's earliest
+//! one. Under one that says `tenant-fair`, the queue's tenants take turns.
 
 use super::*;
 
 /// The engine of a document whose admission holds the band -100 in a
 /// queue of its own, which ages and states `order`, or no order. Its one
-/// load limit reads the tokens sent: two workers of a hundred tokens each.
+/// load limit reads the tokens sent: a worker holds a hundred, and has room
+/// again under ninety.
 /// Its host states each request's band and its tenant, and holds requests:
 /// an order by tenant is taken under a host that states tenants alone.
 fn ordered(order: Option<&str>) -> &'static InProcess {
@@ -42,18 +43,18 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     )))
 }
 
-/// A request that fits arrives behind a waiting ticket of its band that
-/// does not fit. It passes no waiting ticket, so it reads a ticket. Under
-/// `first-fit` the order then chooses it: its turn comes at once, with
-/// its part booked, and the request placed again with the ticket passes
-/// on that booking. The first ticket waits on. Under a queue that states
-/// no order the same request waits, and books nothing.
+/// A worker has room again, and the waiting ticket of its band does not
+/// fit there. A request that fits arrives behind it: it passes no waiting
+/// ticket, so it reads a ticket. Under `first-fit` the order then chooses
+/// it: its turn comes at once, and the first ticket waits on. Under a
+/// queue that states no order the first ticket took the turn, whatever
+/// its size, and the request behind it waits.
 #[tokio::test]
 async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
     let ids = [7_u32; 150];
     for order in [Some("first-fit"), Some("fifo"), None] {
         let engine = ordered(order);
-        let members = PublishedList::new(pool(2));
+        let members = PublishedList::new(pool(1));
         let place = |tokens: usize, ticket: Option<Ticket>| {
             let prompt = Prompt {
                 tokens: Some(&ids[..tokens]),
@@ -69,37 +70,44 @@ async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
             Err(Unplaced::Held(ticket)) => ticket,
             other => panic!("no room for it: {other:?}"),
         };
-        let fitted = place(150, None).expect("room");
-        let _large = waits(place(100, None));
-        assert_eq!(held(engine), (vec![150.0], 1));
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        let stays = place(60, None).expect("room");
+        let ends = place(40, None).expect("room");
+        let large = waits(place(50, None));
+        assert_eq!(held(engine), (vec![100.0], 2));
 
-        let small = waits(place(30, None));
-        if order != Some("first-fit") {
-            assert_eq!(held(engine), (vec![150.0], 1), "{order:?}: it waits");
+        // 60 of the worker's 100 stand: 50 more do not fit, and 15 do.
+        drop(ends);
+        let sized = order == Some("first-fit");
+        assert_eq!(turned(large), !sized, "{order:?}: by its size alone");
+        let small = waits(place(15, None));
+        if !sized {
+            assert!(!turned(small), "{order:?}: it waits behind the turn out");
+            assert_eq!((held(engine), stood(engine).1), ((vec![60.0], 1), 1));
             continue;
         }
-        assert_eq!(held(engine).0, [180.0], "its turn booked its part");
+        let turns = [small, large].map(turned);
+        assert_eq!(turns, [true, false], "it fits, and the first does not");
         assert_eq!(engine.turn(small).await, Turn::Now);
-        let placed = place(30, Some(small)).expect("its turn came");
-        assert_eq!(held(engine), (vec![180.0], 2), "on the turn's booking");
+        let placed = place(15, Some(small)).expect("its turn came");
+        assert_eq!(held(engine), (vec![75.0], 2), "its pick put its part on");
         assert_eq!(counted(engine, AdmissionResult::Held), 2);
-        drop((fitted, placed));
+        drop((stays, placed));
     }
 }
 
-/// Room opens that two waiting tickets of a band fit, each alone and not
-/// both. Under `best-fit` the larger one goes: it fills the room best, and
-/// it passes the band's earliest ticket, which fits too. A third request
-/// that fits passes no waiting ticket and reads one, and the band's pass
-/// runs behind that filing: the new ticket takes the room that is left,
-/// and the earliest one fits there no more. Under `first-fit` the earliest
-/// ticket goes, and the larger one waits on.
+/// A worker has room again that two waiting tickets of a band fit, each
+/// alone and not both. Under `best-fit` the larger one goes: it fills the
+/// room best, and it passes the band's earliest ticket, which fits too. A
+/// third request that fits reads a ticket, and takes the room that is left
+/// behind the first turn's pick: the one that waited fits there no more.
+/// Under `first-fit` the earliest ticket goes, and the larger one waits on.
 #[tokio::test]
 async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
     let ids = [7_u32; 150];
     for order in ["best-fit", "first-fit"] {
         let engine = ordered(Some(order));
-        let members = PublishedList::new(pool(2));
+        let members = PublishedList::new(pool(1));
         let place = |tokens: usize, ticket: Option<Ticket>| {
             let prompt = Prompt {
                 tokens: Some(&ids[..tokens]),
@@ -115,37 +123,41 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
             Err(Unplaced::Held(ticket)) => ticket,
             other => panic!("no room for it: {other:?}"),
         };
-        // 160 of the 200 tokens are booked: neither ticket fits.
-        let stays = place(60, None).expect("room");
-        let ends = place(100, None).expect("room");
-        let small = waits(place(50, None));
-        let large = waits(place(100, None));
-        assert_eq!(held(engine), (vec![160.0], 2));
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        // The worker stands at its 100: neither ticket has room.
+        let stays = place(30, None).expect("room");
+        let ends = place(70, None).expect("room");
+        let small = waits(place(25, None));
+        let large = waits(place(50, None));
+        assert_eq!(held(engine), (vec![100.0], 2));
 
-        // The larger booking is given up: 140 tokens are free.
+        // The larger part is given up: 70 tokens are free on the worker.
         drop(ends);
-        let last = waits(place(10, None));
-        // The ticket of 100 leaves 40, and the one of 50 leaves 90.
-        let (goes, tokens, used) = if order == "best-fit" {
-            (large, 100, 170.0)
+        let last = waits(place(5, None));
+        // The ticket of 50 leaves 20, and the one of 25 leaves 45.
+        let (goes, stands, tokens, used) = if order == "best-fit" {
+            (large, small, 50, 85.0)
         } else {
-            (small, 50, 120.0)
+            (small, large, 25, 60.0)
         };
-        assert_eq!(held(engine).0, [used], "{order}: the turns' parts");
+        let turns = [goes, stands, last].map(turned);
+        let one = [true, false, false];
+        assert_eq!(turns, one, "{order}: one turn a worker with room");
         assert_eq!(engine.turn(goes).await, Turn::Now, "{order}");
+        let first = place(tokens, Some(goes)).expect("its turn came");
+        // 5 more fit beside it, and the part of the ticket that waited does not.
+        let turns = [last, stands].map(turned);
+        assert_eq!(turns, [true, false], "{order}: what is left");
         assert_eq!(engine.turn(last).await, Turn::Now, "{order}");
-        let placed = [
-            place(tokens, Some(goes)).expect("its turn came"),
-            place(10, Some(last)).expect("its turn came"),
-        ];
-        assert_eq!(held(engine), (vec![used], 3), "{order}: on the turns");
+        let placed = [first, place(5, Some(last)).expect("its turn came")];
+        assert_eq!(held(engine), (vec![used], 3), "{order}: on the worker");
         drop((stays, placed));
     }
 }
 
 /// A band's tenants take turns from the request to the turn. One tenant's
-/// two requests wait ahead of another's one, and room opens for two of the
-/// three. Under `tenant-fair` each tenant's first request goes, and the
+/// two requests wait ahead of another's one, and two workers have room
+/// again. Under `tenant-fair` each tenant's first request goes, and the
 /// first tenant's second one waits. Under `fifo` the two that came first
 /// go. A request's tenant is its own, as its host states it. The order
 /// alone has the document read it: a host that reads a caller's tenant
@@ -173,9 +185,10 @@ fn tenants_take_turns_under_tenant_fair_alone() {
         };
         let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
             Err(Unplaced::Held(ticket)) => ticket,
-            other => panic!("no room for it: {other:?}"),
+            other => panic!("no worker has room for it: {other:?}"),
         };
-        let fitted = place(150, None).expect("room");
+        // Each worker takes one request of its whole limit.
+        let fitted = [100, 100].map(|tokens| place(tokens, None).expect("room"));
         let first = waits(place(100, Some("a")));
         let second = waits(place(100, Some("a")));
         let other = waits(place(100, Some("b")));
@@ -188,6 +201,7 @@ fn tenants_take_turns_under_tenant_fair_alone() {
             [true, !by_tenant, by_tenant],
             "{order}"
         );
-        assert_eq!(held(engine).0, [200.0], "{order}: two turns booked");
+        // A turn puts no part on a worker: its request's pick does.
+        assert_eq!(held(engine), (vec![0.0], 0), "{order}: two turns out");
     }
 }

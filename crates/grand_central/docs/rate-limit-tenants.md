@@ -22,16 +22,16 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 ## A rate limit and a load limit
 
 A *load limit* is the admission's other tool, and its hold works by it.
-It reads how full a *pool* is, the workers that serve one model, and can make low-priority requests wait while that pool is full.
+It reads how full each worker of a *pool* is, the workers that serve one model, and can make low-priority requests wait while every one is full.
 The two differ like this:
 
 | | A load limit | A rate limit |
 |---|---|---|
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
-| Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
+| Whose number | Each worker's, against what that worker reports. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
 | What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back. |
-| Counted over | One model's pool. | Every model that the admission's bindings match. |
+| Counted over | Each worker of one model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
 
