@@ -89,7 +89,8 @@ fn a_priority_header_alone_keeps_the_stock_values_and_default() {
             ..PrioritySpec::default()
         }
     );
-    assert!(spec.validate().is_ok());
+    // A build without the engine over worker lists holds no table.
+    assert_eq!(spec.validate().is_ok(), cfg!(feature = "in-process"));
 }
 
 #[test]

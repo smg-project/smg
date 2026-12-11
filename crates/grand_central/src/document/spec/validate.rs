@@ -776,10 +776,10 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
 /// asks of a request beside its model, as the engine asks it
 /// ([`Engine::match_requests`]). A range's bound left out stands at the end
 /// of its numbers. A field this build does not hold is noted by its path
-/// and asks nothing: the tenant under a host that states none, and the
+/// and asks nothing: the tenant under a host that states none, the
 /// estimate under a host that takes none of a request of the binding's
-/// plan ([`Stated::estimates_under`]). The band is the engine's own to
-/// make: every host holds it.
+/// plan ([`Stated::estimates_under`]), and the band in a build without the
+/// `in-process` feature, which holds no table to cut it by.
 fn check_matcher(
     b: &BindingSpec,
     cx: &BindingContext<'_>,

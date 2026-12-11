@@ -650,9 +650,10 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         bad_field(&matching(r#"{"priority":{"min":5,"max":1}}"#)),
         "bindings[0].match.priority.min"
     );
-    // Every catalog takes a match by a priority band: the engine makes a
-    // request's band itself.
-    assert!(matching(r#"{"priority":{"max":-1}}"#).validate().is_ok());
+    // Every catalog takes a match by a priority band in a build with the
+    // engine over worker lists, which makes a request's band itself.
+    let band = matching(r#"{"priority":{"max":-1}}"#).validate();
+    assert_eq!(band.is_ok(), cfg!(feature = "in-process"));
     // A header is honoured: its name is checked in shape and each of its
     // values is named once, and a binding that states it validates, with
     // values and with none.
