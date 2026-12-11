@@ -20,7 +20,7 @@ use crate::{
         http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{engine_dial, ConnectionMode, RuntimeType},
+        basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
@@ -249,7 +249,7 @@ pub async fn discover_engine_labels_guarded(
             Ok((labels, None))
         }
         ConnectionMode::Grpc => {
-            let dial = engine_dial(api_key);
+            let dial = EngineDial::for_key(api_key);
             fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial, policy_guard)
                 .await
                 .map(|(labels, runtime)| (labels, Some(runtime)))

@@ -325,6 +325,29 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert_eq!(ctx.data.connection_mode, None);
 }
 
+/// A failed gRPC check names a stated key that no gRPC header carries, so
+/// the refusal of an engine that asks for it reads as the key's, in words
+/// that hold no part of it. A key that was sent is not named.
+#[tokio::test]
+async fn a_failed_grpc_check_names_a_key_it_did_not_send() {
+    let refused = RefusedAddress::reserve();
+    let bare = format!("127.0.0.1:{}", refused.port());
+    for (url, key, named) in [
+        ("grpc://worker-a:9000", "made-up-key\n", true),
+        (bare.as_str(), "made-up-key ", true),
+        ("grpc://worker-a:9000", "made-up-key", false),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.api_key = Some(key.to_owned());
+        let mut ctx = local_context(host(false), spec);
+
+        let err = DetectConnectionModeStep.execute(&mut ctx).await;
+        let message = err.unwrap_err().to_string();
+        assert_eq!(message.contains(UNSENT_KEY), named, "{url}: {message}");
+        assert!(!message.contains("made-up"), "{message}");
+    }
+}
+
 #[tokio::test]
 async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_policy() {
     use std::collections::HashMap;

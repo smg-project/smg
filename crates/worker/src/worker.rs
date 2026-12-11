@@ -1210,9 +1210,15 @@ impl std::str::FromStr for MmProcessingMode {
 #[non_exhaustive]
 pub struct EngineDial {
     api_key: Option<String>,
+    key_unsent: bool,
 }
 
 impl EngineDial {
+    /// The dial of a worker whose registration states `key`, or none.
+    pub fn for_key(key: Option<&str>) -> Self {
+        key.map_or_else(Self::default, |key| Self::default().with_api_key(key))
+    }
+
     /// This dial with `key` as the worker's API key. The dial keeps none for
     /// an empty key, which states no key, and none for a key that a gRPC
     /// header cannot carry (a space or tab at its end, a control character):
@@ -1220,13 +1226,21 @@ impl EngineDial {
     #[must_use]
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
-        self.api_key = header_carries(&key).then_some(key);
+        let carried = header_carries(&key);
+        self.key_unsent = !key.is_empty() && !carried;
+        self.api_key = carried.then_some(key);
         self
     }
 
     /// The worker's API key, `None` for a worker that states none.
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
+    }
+
+    /// Whether the worker states a key that this dial does not send, because
+    /// a gRPC header cannot carry it.
+    pub fn key_unsent(&self) -> bool {
+        self.key_unsent
     }
 }
 
@@ -1244,6 +1258,7 @@ impl std::fmt::Debug for EngineDial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EngineDial")
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED_API_KEY))
+            .field("key_unsent", &self.key_unsent)
             .finish()
     }
 }
@@ -3040,16 +3055,22 @@ mod debug_tests {
         }
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
-        assert_eq!(format!("{bare:?}"), "EngineDial { api_key: None }");
-        // An empty key, and keys a gRPC header cannot carry, leave no key.
+        assert_eq!(
+            format!("{bare:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
+        // An empty key states none; keys a gRPC header cannot carry are
+        // stated and not sent.
+        let empty = EngineDial::for_key(Some(""));
+        assert_eq!((empty.api_key(), empty.key_unsent()), (None, false));
         for key in [
-            "",
             "made-up-key ",
             "made-up-key\t",
             "made-up\nkey",
             "made-up\u{7f}key",
         ] {
-            assert_eq!(EngineDial::default().with_api_key(key).api_key(), None);
+            let dial = EngineDial::for_key(Some(key));
+            assert_eq!((dial.api_key(), dial.key_unsent()), (None, true), "{key:?}");
         }
         let inner = EngineDial::default().with_api_key("made up\tkey");
         assert_eq!(

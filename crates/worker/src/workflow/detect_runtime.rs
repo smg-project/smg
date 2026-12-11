@@ -30,7 +30,7 @@ use crate::{
         http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{engine_dial, ConnectionMode, RuntimeType},
+        basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
     },
     worker::EngineDial,
@@ -393,7 +393,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             ConnectionMode::Grpc => {
                 let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
                 let connector = host.engine_connector();
-                let dial = engine_dial(config.api_key.as_deref());
+                let dial = EngineDial::for_key(config.api_key.as_deref());
                 detect_grpc_runtime_with(
                     connector.as_ref(),
                     &config.url,

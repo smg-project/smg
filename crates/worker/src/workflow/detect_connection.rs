@@ -23,9 +23,10 @@ use super::{
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
     identity::{
-        basic::{engine_dial, ConnectionMode},
+        basic::{ConnectionMode, UNSENT_KEY},
         endpoint::Endpoint,
     },
+    worker::EngineDial,
 };
 
 /// Detects the connection mode (HTTP or gRPC).
@@ -139,6 +140,16 @@ fn record_http<H: WorkflowHost>(
     context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
+/// A gRPC check's `error`, naming the worker's key where the dial left it
+/// unsent: an engine that asks for it refuses the check.
+fn naming_unsent_key(error: String, dial: &EngineDial) -> String {
+    if dial.key_unsent() {
+        format!("{error} ({UNSENT_KEY})")
+    } else {
+        error
+    }
+}
+
 #[async_trait]
 impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for DetectConnectionModeStep {
     async fn execute(
@@ -156,7 +167,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         let url = config.url.clone();
         // The worker's key rides each gRPC health call, as on every later
         // call to the worker.
-        let dial = engine_dial(config.api_key.as_deref());
+        let dial = EngineDial::for_key(config.api_key.as_deref());
         // The address as the step's lines and messages write it: a secret in
         // its userinfo masked.
         let shown = Endpoint::redacted_str(&url);
@@ -191,7 +202,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                                 &dial,
                                 guard.as_ref(),
                             )
-                            .await;
+                            .await
+                            .map_err(|err| naming_unsent_key(err, &dial));
                             if res.is_ok() {
                                 context.data.pool_tls_policy_guard = guard;
                             }
@@ -221,16 +233,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             let (http_result, grpc_result) =
                 tokio::join!(probe_http(host.as_ref(), &context.data, timeout), async {
                     match &grpc_guard {
-                        Ok(guard) => {
-                            try_grpc_reachable_guarded(
-                                connector.as_ref(),
-                                &url,
-                                timeout,
-                                &dial,
-                                guard.as_ref(),
-                            )
-                            .await
-                        }
+                        Ok(guard) => try_grpc_reachable_guarded(
+                            connector.as_ref(),
+                            &url,
+                            timeout,
+                            &dial,
+                            guard.as_ref(),
+                        )
+                        .await
+                        .map_err(|err| naming_unsent_key(err, &dial)),
                         Err(err) => Err(err.clone()),
                     }
                 });

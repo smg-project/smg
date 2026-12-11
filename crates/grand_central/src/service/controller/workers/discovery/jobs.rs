@@ -267,9 +267,7 @@ async fn implements_no_model_info(
     let Ok(runtime) = runtime.parse::<RuntimeType>() else {
         return false;
     };
-    let dial = key.map_or_else(EngineDial::default, |key| {
-        EngineDial::default().with_api_key(key)
-    });
+    let dial = EngineDial::for_key(key);
     let grpc_url = grpc_base_url(url);
     let connected = connector.connect_grpc_with(&grpc_url, runtime, &dial);
     let Ok(engine) = connected.await else {

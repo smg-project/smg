@@ -105,6 +105,70 @@ async fn a_key_no_grpc_header_carries_is_not_sent_and_said_once() {
     });
 }
 
+/// A connector whose first gRPC connect fails, as one to an engine still
+/// starting does, and whose later connects succeed.
+#[derive(Debug, Default)]
+struct RefusesFirst {
+    connects: AtomicUsize,
+}
+
+#[async_trait]
+impl EngineConnector for RefusesFirst {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        match self.connects.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("the engine is starting".to_string()),
+            _ => Ok(Arc::new(NoEngine)),
+        }
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("a gRPC connector".to_string())
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A connect that fails says nothing of a key no gRPC header carries: the
+/// one warning comes with the connection that is made.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_connect_says_nothing_of_an_unsent_key() {
+    let connector = Arc::new(RefusesFirst::default());
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .api_key("made-up-key ")
+        .build();
+    assert!(
+        worker.engine_connection().await.is_err(),
+        "the first connect"
+    );
+    assert!(
+        !logs_contain(UNSENT_KEY),
+        "said before a connection was made"
+    );
+    for _ in 0..2 {
+        let connected = worker.engine_connection().await.expect("the connection");
+        assert!(connected.is_some(), "the worker is dialed");
+    }
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|line| line.contains(UNSENT_KEY))
+            .count()
+        {
+            1 => Ok(()),
+            said => Err(format!("{said} warnings for one connection")),
+        }
+    });
+}
+
 /// A gRPC worker built without a connector refuses its connect and says so.
 #[tokio::test]
 async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {

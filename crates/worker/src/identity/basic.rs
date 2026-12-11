@@ -85,18 +85,10 @@ pub const NIXL_CONNECTOR: &str = "NixlConnector";
 /// The MoRI-IO KV connector's name
 pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";
 
-/// The dial of a worker whose registration states `key`: the key rides every
-/// gRPC call, where a header can carry it ([`EngineDial::with_api_key`]).
-pub(crate) fn engine_dial(key: Option<&str>) -> EngineDial {
-    key.map_or_else(EngineDial::default, |key| {
-        EngineDial::default().with_api_key(key)
-    })
-}
-
 /// The one warning of a gRPC worker whose API key a gRPC header cannot carry
 /// (a space or tab at its end, a control character): its engine is dialed
-/// with no key. It is said at each connect that is tried, once for a
-/// connection that is made. The words name no part of the key.
+/// with no key. It is said once for each connection that is made, and a
+/// registration's failed gRPC check names it. The words name no part of the key.
 pub(crate) const UNSENT_KEY: &str =
     "the worker's API key cannot travel in a gRPC header; its engine is dialed with no key";
 
@@ -2313,24 +2305,22 @@ impl Worker for BasicWorker {
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
                                     // The worker's key rides every call.
-                                    let dial = engine_dial(self.api_key().map(String::as_str));
-                                    // A key that a gRPC header cannot carry is
-                                    // not sent: said at each connect tried.
-                                    if self.api_key().is_some_and(|key| !key.is_empty())
-                                        && dial.api_key().is_none()
-                                    {
-                                        tracing::warn!(
-                                            worker = %self.metadata.redacted_url,
-                                            "{UNSENT_KEY}"
-                                        );
-                                    }
-                                    connector
+                                    let dial =
+                                        EngineDial::for_key(self.api_key().map(String::as_str));
+                                    let connected = connector
                                         .connect_grpc_with(
                                             self.metadata.base_url(),
                                             self.metadata.spec.runtime_type,
                                             &dial,
                                         )
-                                        .await
+                                        .await;
+                                    if connected.is_ok() && dial.key_unsent() {
+                                        tracing::warn!(
+                                            worker = %self.metadata.redacted_url,
+                                            "{UNSENT_KEY}"
+                                        );
+                                    }
+                                    connected
                                 }
                                 None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };
