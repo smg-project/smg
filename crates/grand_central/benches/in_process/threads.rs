@@ -333,12 +333,13 @@ impl<'h> Mixed<'h> {
     /// no waiting ticket.
     fn wake(&mut self) {
         let host = self.host;
+        // Read ahead of the clock, as a turn reads its `stated`.
+        let lowest = self.among.1 .1.iter().min().copied().unwrap_or(0);
         let read = self.read();
         let answer = if self.plain() {
             admitted::asked(host, None)
         } else {
             let (cut, tenant, _) = self.stated;
-            let lowest = self.among.1 .1.iter().min().copied().unwrap_or(0);
             admitted::asked_of(host, None, (cut, tenant, lowest))
         };
         let span = Self::since(read);
