@@ -21,7 +21,7 @@
 //!
 //! Series: the apply routine's under the worker's URL, plus the adapter's pace, index-blocks gauge
 //! (moved only at a batch), stale, gap and reset counts. None for a batch the adapter passes over
-//! by itself, nor for a cursor's own state: gaps kept or cleared, batches missed, degraded ranks.
+//! by itself, nor a cursor's own state: restarts or gaps it read, missed batches, degraded ranks.
 //!
 //! # Invariants
 //!
@@ -312,13 +312,13 @@ impl<G: Generation> Ranks for Objects<G> {
 }
 
 /// What a row's feed was opened with: one record a row, kept from a feed's opening until the
-/// removal of the row's last open feed is told. A stream writes only while its record stands.
-/// A cut that names a row under another address can open a feed there before the first one's
-/// removal, and a collector orders nothing across two addresses, so the record counts open feeds.
-/// A removal that leaves a feed open takes nothing: no record, no row and no mark. The last one
-/// takes the record and marks the rows in one hold of the rows' lock, and an opening counts in the
-/// hold that begins its row: ahead of that hold, so the removal takes nothing, or behind it, having
-/// waited out any mark the removal put on the row.
+/// removal of the row's last open feed is told. A cut naming a row under another address can open a
+/// feed there before the first one's removal, and a collector orders nothing across two addresses,
+/// so the record counts open feeds. Both streams then write the row, at every rank, on its one
+/// cursor: one's sequence can read as a restart to the other's, which empties the row. A removal
+/// that leaves a feed open takes nothing. The last takes the record and marks the rows in one hold
+/// of the rows' lock; an opening counts in the hold that begins its row: ahead of it, so the
+/// removal takes nothing, or behind it, having waited out any mark the removal put on the row.
 struct Feed {
     /// The model the feed's rows stream for: their stored blocks name its block size.
     model: Arc<str>,
