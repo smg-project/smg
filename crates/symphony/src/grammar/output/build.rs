@@ -78,54 +78,6 @@ pub(super) trait Build {
     fn value(&self, json: Json<'_>, root: Root<'_>, excludes: &[String]) -> Self::Node;
 }
 
-/// Tracks which definitions of a tool's schema have already been proven free of dropped patterns
-/// while checking the tool's non-string JSON parameters under `strict: true`, so each definition
-/// is walked at most once across all parameters.
-pub(super) struct PatternCheck<'a> {
-    root: Root<'a>,
-    parts: Parts,
-    checked: RefCell<Vec<Vec<bool>>>,
-}
-
-impl<'a> PatternCheck<'a> {
-    pub(super) fn new(root: Root<'a>) -> Self {
-        Self {
-            root,
-            parts: Parts::default(),
-            checked: RefCell::new(Vec::new()),
-        }
-    }
-
-    /// Whether the JSON schema emitted for `json` under `self.root` drops an uncompilable
-    /// `pattern` from its own schema or from any definition it reaches.
-    pub(super) fn drops_pattern(&self, json: Json<'_>) -> bool {
-        let own = self.parts.own(json);
-        if own.dropped_pattern {
-            return true;
-        }
-        if own.refs.to.is_empty() && !own.refs.any {
-            return false;
-        }
-        let definitions = self.parts.definitions(self.root);
-        if !definitions.any_dropped_pattern {
-            return false;
-        }
-        let held = |key: &str| {
-            own.schema
-                .as_object()
-                .is_some_and(|map| map.contains_key(key))
-        };
-        if DEFINITIONS.iter().any(|key| held(key)) {
-            return Document::of(&own, &definitions).dropped_pattern();
-        }
-        let mut checked = self.checked.borrow_mut();
-        if checked.is_empty() {
-            *checked = definitions.empty_seen();
-        }
-        definitions.reaches_dropped(&own, &mut checked)
-    }
-}
-
 /// The parts of a turn's JSON values, each read once: a value's own schema, and each definition
 /// of a tool's schema.
 #[derive(Default)]
@@ -169,25 +121,22 @@ impl Parts {
 }
 
 /// A part of a value's schema as it is written: without its annotations and the patterns
-/// xgrammar does not compile; its length; the definitions it refers to; and whether any dropped
-/// pattern could apply to a string value.
+/// xgrammar does not compile; its length; and the definitions it refers to.
 struct Part {
     schema: Value,
     len: usize,
     refs: Refs,
-    dropped_pattern: bool,
 }
 
 impl Part {
     fn of(schema: Value) -> Self {
         let mut schema = without_annotations(&schema);
-        let dropped_pattern = values::drop_uncompiled_patterns(&mut schema);
+        values::drop_uncompiled_patterns(&mut schema);
         let refs = Refs::of(&schema);
         Self {
             len: json_len(&schema),
             schema,
             refs,
-            dropped_pattern,
         }
     }
 }
@@ -243,7 +192,6 @@ fn definition(pointer: &str) -> Option<(usize, String)> {
 /// maps names to schemas is a part; any other group is written whole.
 struct Definitions {
     groups: Vec<(usize, Group)>,
-    any_dropped_pattern: bool,
 }
 
 enum Group {
@@ -276,7 +224,7 @@ pub(super) fn values_measured() -> usize {
 
 impl Definitions {
     fn of(root: &Value) -> Self {
-        let groups: Vec<_> = DEFINITIONS
+        let groups = DEFINITIONS
             .iter()
             .enumerate()
             .filter_map(|(at, key)| {
@@ -295,66 +243,20 @@ impl Definitions {
                 Some((at, group))
             })
             .collect();
-        let any_dropped_pattern = groups.iter().any(|(_, group)| match group {
-            Group::Named(named, _) => named.iter().any(|(_, part)| part.dropped_pattern),
-            Group::Whole(part) => part.dropped_pattern,
-        });
-        Self {
-            groups,
-            any_dropped_pattern,
-        }
-    }
-
-    fn empty_seen(&self) -> Vec<Vec<bool>> {
-        self.groups
-            .iter()
-            .map(|(_, group)| match group {
-                Group::Named(named, _) => vec![false; named.len()],
-                Group::Whole(_) => Vec::new(),
-            })
-            .collect()
-    }
-
-    /// Whether `own` reaches any definition that dropped a pattern, reusing `seen` across
-    /// parameters of the same tool when no definition group is shadowed by `own`.
-    fn reaches_dropped(&self, own: &Part, seen: &mut [Vec<bool>]) -> bool {
-        if own.refs.any {
-            return self.any_dropped_pattern;
-        }
-        let mut todo: Vec<&(usize, String)> = own.refs.to.iter().collect();
-        while let Some((at, name)) = todo.pop() {
-            for ((group_at, group), seen) in self.groups.iter().zip(seen.iter_mut()) {
-                let Group::Named(named, by_name) = group else {
-                    continue;
-                };
-                if group_at != at {
-                    continue;
-                }
-                let found = by_name.binary_search_by(|&index| {
-                    #[cfg(test)]
-                    NAMES_READ.with(|read| read.set(read.get() + 1));
-                    named[index].0.cmp(name)
-                });
-                if let Ok(found) = found {
-                    let index = by_name[found];
-                    if !seen[index] {
-                        seen[index] = true;
-                        let part = &named[index].1;
-                        if part.dropped_pattern || (part.refs.any && self.any_dropped_pattern) {
-                            return true;
-                        }
-                        todo.extend(part.refs.to.iter());
-                    }
-                }
-            }
-        }
-        false
+        Self { groups }
     }
 
     /// The definitions `own` reaches, directly or through others, per group: the indices of
     /// the named ones in the group's order (all of them where a reference may reach any).
     fn reached(&self, own: &Part) -> Vec<Vec<usize>> {
-        let mut seen = self.empty_seen();
+        let mut seen: Vec<Vec<bool>> = self
+            .groups
+            .iter()
+            .map(|(_, group)| match group {
+                Group::Named(named, _) => vec![false; named.len()],
+                Group::Whole(_) => Vec::new(),
+            })
+            .collect();
         let mut any = own.refs.any;
         let mut todo: Vec<&(usize, String)> = own.refs.to.iter().collect();
         while let Some((at, name)) = todo.pop() {
@@ -429,14 +331,6 @@ impl<'a> Document<'a> {
             })
             .collect();
         Self { own, carried }
-    }
-
-    fn dropped_pattern(&self) -> bool {
-        self.own.dropped_pattern
-            || self.carried.iter().any(|(_, carried)| match carried {
-                Carried::Whole(part) => part.dropped_pattern,
-                Carried::Named(named) => named.iter().any(|(_, part)| part.dropped_pattern),
-            })
     }
 
     fn schema(&self) -> Value {

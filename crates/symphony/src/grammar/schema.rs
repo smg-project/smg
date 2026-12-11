@@ -464,7 +464,7 @@ impl<'a> Definitions<'a> {
 /// The keywords that annotate a schema and constrain nothing.
 const ANNOTATIONS: [&str; 4] = ["title", "description", "examples", "$comment"];
 /// The keywords whose value is one schema, or a list of schemas (`items` in its tuple form).
-pub(super) const ONE_SCHEMA: [&str; 11] = [
+pub(super) const ONE_SCHEMA: [&str; 12] = [
     "items",
     "additionalItems",
     "additionalProperties",
@@ -472,6 +472,7 @@ pub(super) const ONE_SCHEMA: [&str; 11] = [
     "unevaluatedItems",
     "contains",
     "propertyNames",
+    "contentSchema",
     "not",
     "if",
     "then",

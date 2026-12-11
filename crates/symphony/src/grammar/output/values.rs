@@ -12,7 +12,10 @@
 //! that only lead back into the value, take any value; [`Root::options_loosely`] tells which of
 //! those take a value the schema refuses.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+};
 
 use serde_json::{json, Map, Value};
 
@@ -160,14 +163,12 @@ pub(super) fn narrowed(schema: &Map<String, Value>, kind: Kind) -> Cow<'_, Map<S
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Root<'a>(pub(super) &'a Value);
 
-/// The reference targets one value's options expanded, whether one was skipped as expanded,
-/// whether uncompilable string patterns should be flagged as loose, and the first part of the
-/// schema the options take more loosely than it does.
+/// The reference targets one value's options expanded, whether one was skipped as expanded, and
+/// the first part of the schema the options take more loosely than it does.
 #[derive(Default)]
 struct Expanded {
     targets: HashSet<*const Value>,
     skipped: bool,
-    check_patterns: bool,
     loose: Option<&'static str>,
 }
 
@@ -227,30 +228,18 @@ impl<'a> Root<'a> {
 
     /// Every option of a value under `schema`.
     pub(super) fn options(self, schema: &'a Value) -> Vec<ValueOption<'a>> {
-        self.options_with(schema, false).0
+        self.options_loosely(schema).0
     }
 
     /// Every option of a value under `schema`, and the first part of it that the options take as
     /// any value though it constrains the value, if one does: a `$ref` that does not resolve, an
     /// `allOf` of several schemas, a type name no JSON type is (`any` names every one), keywords
-    /// without a type, references nested too deep or leading only back into the value, or a
-    /// string `pattern` xgrammar does not compile.
+    /// without a type, references nested too deep or leading only back into the value.
     pub(super) fn options_loosely(
         self,
         schema: &'a Value,
     ) -> (Vec<ValueOption<'a>>, Option<&'static str>) {
-        self.options_with(schema, true)
-    }
-
-    fn options_with(
-        self,
-        schema: &'a Value,
-        check_patterns: bool,
-    ) -> (Vec<ValueOption<'a>>, Option<&'static str>) {
-        let mut expanded = Expanded {
-            check_patterns,
-            ..Expanded::default()
-        };
+        let mut expanded = Expanded::default();
         let mut options = self.options_at(schema, 0, &mut expanded);
         if options.is_empty() && expanded.skipped {
             options = expanded.loosely("references that lead only back into the value");
@@ -278,27 +267,6 @@ impl<'a> Root<'a> {
             Value::Bool(true) => return ValueOption::any(),
             _ => return expanded.loosely("a schema that is not an object"),
         };
-        let options = self.options_in(schema, depth, expanded);
-        if expanded.check_patterns
-            && options.iter().any(|option| option.kind == Kind::String)
-            && schema
-                .get("pattern")
-                .and_then(Value::as_str)
-                .is_some_and(|pattern| !pattern.is_empty() && !compiles(pattern))
-        {
-            expanded
-                .loose
-                .get_or_insert("a pattern xgrammar does not compile");
-        }
-        options
-    }
-
-    fn options_in(
-        self,
-        schema: &'a Map<String, Value>,
-        depth: usize,
-        expanded: &mut Expanded,
-    ) -> Vec<ValueOption<'a>> {
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
             let Some(target) = self.target(reference) else {
                 return expanded.loosely("a $ref that does not resolve");
@@ -818,6 +786,11 @@ fn parse_char_class(s: &str) -> Option<&str> {
                 }
             }
             c => {
+                // Keep `compiles` a strict subset of the prior `(?`-only rule so patterns
+                // previously refused on `main` (such as `^[(?]$`) are never newly admitted.
+                if c == '(' && cur[1..].starts_with('?') && !cur[2..].starts_with(':') {
+                    return None;
+                }
                 if was_open && c.is_ascii_hexdigit() {
                     return None;
                 }
@@ -864,78 +837,356 @@ fn parse_ebnf_uint(s: &str) -> Option<(u64, &str)> {
     (cur.len() != s.len()).then_some((value, cur))
 }
 
-/// Whether `map` rules out JSON strings on its own (`type`, `const`, or `enum`), so a `pattern`
-/// keyword on it has no effect in JSON Schema.
-fn rules_out_string(map: &Map<String, Value>) -> bool {
-    let non_string_type = match map.get("type") {
-        Some(Value::String(name)) => Kind::parse(name).is_some_and(|kind| kind != Kind::String),
+/// Whether `map` rules out JSON values of `target` kind on its own (`type`, `const`, `enum`, a
+/// non-empty `anyOf`/`oneOf` whose branches all rule out `target`, or an `allOf` with any branch
+/// that rules out `target`).
+fn rules_out_kind(map: &Map<String, Value>, target: Kind, depth: usize) -> bool {
+    let type_rules_out = match map.get("type") {
+        Some(Value::String(name)) => Kind::parse(name).is_some_and(|kind| kind != target),
         Some(Value::Array(names)) => {
             !names.is_empty()
                 && names.iter().all(|name| {
                     name.as_str()
                         .and_then(Kind::parse)
-                        .is_some_and(|kind| kind != Kind::String)
+                        .is_some_and(|kind| kind != target)
                 })
         }
         _ => false,
     };
-    let non_string_const = map.get("const").is_some_and(|value| !value.is_string());
-    let non_string_enum = map
+    let const_rules_out = map
+        .get("const")
+        .is_some_and(|value| Kind::of(value) != target);
+    let enum_rules_out = map
         .get("enum")
         .and_then(Value::as_array)
-        .is_some_and(|values| !values.iter().any(Value::is_string));
-    non_string_type || non_string_const || non_string_enum
+        .is_some_and(|values| !values.iter().any(|value| Kind::of(value) == target));
+    if type_rules_out || const_rules_out || enum_rules_out {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = map.get(key).and_then(Value::as_array) {
+            if !branches.is_empty()
+                && branches.iter().all(|branch| match branch {
+                    Value::Bool(false) => true,
+                    Value::Object(branch) => rules_out_kind(branch, target, depth - 1),
+                    _ => false,
+                })
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
+        if branches.iter().any(|branch| match branch {
+            Value::Bool(false) => true,
+            Value::Object(branch) => rules_out_kind(branch, target, depth - 1),
+            _ => false,
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a local JSON Pointer (`#...`, without the leading `#`) against the active parameter
+/// document `doc` or the tool `root`, respecting shadowed `$defs`/`definitions` groups.
+fn resolve_local_ref<'a>(
+    doc: &'a Value,
+    root: &'a Value,
+    pointer: &str,
+) -> Option<(&'a Value, &'a Value)> {
+    if pointer.is_empty() {
+        return Some((doc, doc));
+    }
+    let top = pointer.strip_prefix('/')?.split('/').next()?;
+    if matches!(top, "$defs" | "definitions") {
+        if doc.as_object().is_some_and(|map| map.contains_key(top)) {
+            doc.pointer(pointer).map(|target| (doc, target))
+        } else {
+            root.pointer(pointer).map(|target| (target, target))
+        }
+    } else if let Some(target) = doc.pointer(pointer) {
+        Some((doc, target))
+    } else {
+        root.pointer(pointer).map(|target| (root, target))
+    }
+}
+
+/// Position of a node during [`has_uncompiled_pattern`]: at the tool's parameters schema (`Root`),
+/// at a top-level parameter or union branch (`Param`, which becomes its own emitted JSON Schema
+/// document root in `build.rs`), or nested inside an emitted schema (`Inside`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Scope {
+    Root,
+    Param,
+    Inside,
+}
+
+/// Whether any schema reachable from `root` (following schema-valued keywords and local `$ref`
+/// pointers, while skipping unreferenced `$defs`/`definitions` and unreferenced extension
+/// metadata) holds an uncompilable `pattern` that can apply to a string value.
+///
+/// Visits each `(document, node, scope)` triple at most once so shared or recursive `$defs` stay
+/// linear.
+pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
+    let mut visited: HashSet<(*const Value, *const Value, Scope)> = HashSet::new();
+    let mut stack: Vec<(&Value, &Value, Scope)> = vec![(root, root, Scope::Root)];
+    while let Some((doc, node, scope)) = stack.pop() {
+        let Value::Object(map) = node else {
+            continue;
+        };
+        if !visited.insert((std::ptr::from_ref(doc), std::ptr::from_ref(node), scope)) {
+            continue;
+        }
+        if map
+            .get("pattern")
+            .and_then(Value::as_str)
+            .is_some_and(|pattern| !pattern.is_empty() && !compiles(pattern))
+            && !rules_out_kind(map, Kind::String, MAX_DEPTH)
+        {
+            return true;
+        }
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+            if let Some(pointer) = reference.strip_prefix('#') {
+                if let Some((target_doc, target)) = resolve_local_ref(doc, root, pointer) {
+                    stack.push((target_doc, target, scope));
+                }
+            }
+        }
+        if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
+            for group_key in ["$defs", "definitions"] {
+                let holder = if doc.as_object().is_some_and(|m| m.contains_key(group_key)) {
+                    doc
+                } else {
+                    root
+                };
+                if let Some(Value::Object(named)) = holder.get(group_key) {
+                    for sub in named.values() {
+                        let sub_doc = if std::ptr::eq(holder, root) {
+                            sub
+                        } else {
+                            holder
+                        };
+                        stack.push((sub_doc, sub, Scope::Inside));
+                    }
+                }
+            }
+        }
+        let mut no_object: Option<bool> = None;
+        let mut no_array: Option<bool> = None;
+        for (key, member) in map {
+            match key.as_str() {
+                // Definitions are visited only when reached through a `$ref`.
+                "$defs" | "definitions" => {}
+                "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
+                    let excluded = *no_object
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, MAX_DEPTH));
+                    if !excluded {
+                        if let Value::Object(named) = member {
+                            let is_param_map = scope == Scope::Root && key == "properties";
+                            for sub in named.values() {
+                                if is_param_map {
+                                    stack.push((sub, sub, Scope::Param));
+                                } else {
+                                    stack.push((doc, sub, Scope::Inside));
+                                }
+                            }
+                        }
+                    }
+                }
+                "additionalProperties" | "unevaluatedProperties" | "propertyNames" => {
+                    let excluded = *no_object
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, MAX_DEPTH));
+                    if !excluded {
+                        if scope == Scope::Root && key == "additionalProperties" {
+                            stack.push((member, member, Scope::Param));
+                        } else {
+                            stack.push((doc, member, Scope::Inside));
+                        }
+                    }
+                }
+                "items" | "additionalItems" | "unevaluatedItems" | "contains" => {
+                    let excluded = *no_array
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, MAX_DEPTH));
+                    if !excluded {
+                        match member {
+                            Value::Array(items) => {
+                                stack.extend(items.iter().map(|sub| (doc, sub, Scope::Inside)));
+                            }
+                            one => stack.push((doc, one, Scope::Inside)),
+                        }
+                    }
+                }
+                "prefixItems" => {
+                    let excluded = *no_array
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, MAX_DEPTH));
+                    if !excluded {
+                        if let Value::Array(items) = member {
+                            stack.extend(items.iter().map(|sub| (doc, sub, Scope::Inside)));
+                        }
+                    }
+                }
+                "contentSchema" => {
+                    if !rules_out_kind(map, Kind::String, MAX_DEPTH) {
+                        stack.push((doc, member, Scope::Inside));
+                    }
+                }
+                "not" | "if" | "then" | "else" => {
+                    stack.push((doc, member, Scope::Inside));
+                }
+                "anyOf" | "oneOf" | "allOf" => {
+                    if let Value::Array(items) = member {
+                        for sub in items {
+                            let branch_doc = if scope == Scope::Param { sub } else { doc };
+                            stack.push((branch_doc, sub, scope));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every schema
-/// position; whether any dropped pattern could apply to a string value.
+/// position and every local `$ref` target within `schema`; whether any dropped pattern could apply
+/// to a string value.
 ///
 /// Empty `pattern: ""` constrains nothing in JSON Schema (whereas xgrammar's JSON-schema path
 /// matches it against the full string, admitting only `""`), so it is stripped without reporting
 /// a lost constraint. Likewise, an uncompilable `pattern` on a schema that already rules out
 /// strings is stripped without reporting a lost constraint. Only schema-valued keywords
-/// ([`ONE_SCHEMA`], [`NAMED_SCHEMAS`], [`LISTED_SCHEMAS`]) are traversed, so value keywords
-/// (`const`/`enum`/`default`/`examples`) and extension metadata (e.g. `x-ui`) are left untouched.
+/// ([`ONE_SCHEMA`], [`NAMED_SCHEMAS`], [`LISTED_SCHEMAS`]) and resolved local `$ref` targets are
+/// traversed, so unreferenced extension metadata (e.g. `x-ui`) and value keywords
+/// (`const`/`enum`/`default`/`examples`) are left untouched.
 pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
-    let Value::Object(map) = schema else {
-        return false;
-    };
     let mut changed = false;
-    match map.get("pattern").and_then(Value::as_str) {
-        Some("") => {
-            map.remove("pattern");
+    let mut visited: HashMap<String, bool> = HashMap::new();
+    let mut dropped_inactive: HashSet<String> = HashSet::new();
+    let mut pending: VecDeque<(String, bool)> = VecDeque::new();
+    visited.insert(String::new(), true);
+    pending.push_back((String::new(), true));
+
+    while let Some((pointer, active)) = pending.pop_front() {
+        if active && dropped_inactive.contains(&pointer) {
+            changed = true;
         }
-        Some(pattern) if !compiles(pattern) => {
-            changed |= !rules_out_string(map);
-            map.remove("pattern");
+        let mut refs = Vec::new();
+        if let Some(target) = schema.pointer_mut(&pointer) {
+            let (dropped_active, dropped_any) = clean_schema_patterns(target, active, &mut refs);
+            changed |= dropped_active;
+            if !active && dropped_any {
+                dropped_inactive.insert(pointer);
+            }
         }
-        _ => {}
-    }
-    for (key, member) in map.iter_mut() {
-        if ONE_SCHEMA.contains(&key.as_str()) {
-            match member {
-                Value::Array(items) => {
-                    for item in items {
-                        changed |= drop_uncompiled_patterns(item);
-                    }
-                }
-                one => changed |= drop_uncompiled_patterns(one),
-            }
-        } else if NAMED_SCHEMAS.contains(&key.as_str()) {
-            if let Value::Object(named) = member {
-                for subschema in named.values_mut() {
-                    changed |= drop_uncompiled_patterns(subschema);
-                }
-            }
-        } else if LISTED_SCHEMAS.contains(&key.as_str()) {
-            if let Value::Array(items) = member {
-                for item in items {
-                    changed |= drop_uncompiled_patterns(item);
+        for (ref_ptr, ref_active) in refs {
+            let needs_visit = match visited.get(&ref_ptr).copied() {
+                None => true,
+                Some(false) if ref_active => true,
+                _ => false,
+            };
+            if needs_visit {
+                visited.insert(ref_ptr.clone(), ref_active);
+                if ref_active {
+                    pending.push_front((ref_ptr, true));
+                } else {
+                    pending.push_back((ref_ptr, false));
                 }
             }
         }
     }
     changed
+}
+
+fn clean_schema_patterns(
+    schema: &mut Value,
+    active: bool,
+    refs: &mut Vec<(String, bool)>,
+) -> (bool, bool) {
+    let Value::Object(map) = schema else {
+        return (false, false);
+    };
+    let mut dropped_active = false;
+    let mut dropped_any = false;
+    match map.get("pattern").and_then(Value::as_str) {
+        Some("") => {
+            map.remove("pattern");
+        }
+        Some(pattern) if !compiles(pattern) => {
+            if !rules_out_kind(map, Kind::String, MAX_DEPTH) {
+                dropped_any = true;
+                if active {
+                    dropped_active = true;
+                }
+            }
+            map.remove("pattern");
+        }
+        _ => {}
+    }
+    if let Some(pointer) = map
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.strip_prefix('#'))
+    {
+        refs.push((pointer.to_string(), active));
+    }
+    let no_object = rules_out_kind(map, Kind::Object, MAX_DEPTH);
+    let no_array = rules_out_kind(map, Kind::Array, MAX_DEPTH);
+    let no_string = rules_out_kind(map, Kind::String, MAX_DEPTH);
+    for (key, member) in map.iter_mut() {
+        let child_active = active
+            && match key.as_str() {
+                "properties"
+                | "patternProperties"
+                | "dependentSchemas"
+                | "dependencies"
+                | "additionalProperties"
+                | "unevaluatedProperties"
+                | "propertyNames" => !no_object,
+                "items" | "additionalItems" | "prefixItems" | "unevaluatedItems" | "contains" => {
+                    !no_array
+                }
+                "contentSchema" => !no_string,
+                _ => true,
+            };
+        if ONE_SCHEMA.contains(&key.as_str()) {
+            match member {
+                Value::Array(items) => {
+                    for item in items {
+                        let (a, any) = clean_schema_patterns(item, child_active, refs);
+                        dropped_active |= a;
+                        dropped_any |= any;
+                    }
+                }
+                one => {
+                    let (a, any) = clean_schema_patterns(one, child_active, refs);
+                    dropped_active |= a;
+                    dropped_any |= any;
+                }
+            }
+        } else if NAMED_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Object(named) = member {
+                for subschema in named.values_mut() {
+                    let (a, any) = clean_schema_patterns(subschema, child_active, refs);
+                    dropped_active |= a;
+                    dropped_any |= any;
+                }
+            }
+        } else if LISTED_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Array(items) = member {
+                for item in items {
+                    let (a, any) = clean_schema_patterns(item, child_active, refs);
+                    dropped_active |= a;
+                    dropped_any |= any;
+                }
+            }
+        }
+    }
+    (dropped_active, dropped_any)
 }
 
 #[cfg(test)]
@@ -1137,6 +1388,9 @@ mod tests {
             // Escaped `^` first in a non-negated class is emitted unescaped and negates the class.
             r"[\^a]",
             r"[\u005ea]",
+            // Keep `(?` (non-`:`) inside `[...]` rejected to remain a strict subset of `main`.
+            r"^[(?]$",
+            r"[(?!]",
         ] {
             assert!(!compiles(pattern), "expected rejected: {pattern:?}");
         }
@@ -1182,11 +1436,35 @@ mod tests {
                 "n": {"type": "integer", "pattern": "a^b"},
                 "c": {"const": 42, "pattern": "a^b"},
                 "e": {"enum": [1, 2], "pattern": "a^b"},
+                "u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"},
+                "p": {"type": "integer", "properties": {"v": {"type": "string", "pattern": "a^b"}}},
             }
         });
         assert!(!drop_uncompiled_patterns(&mut non_string));
         assert_eq!(non_string["x-ui"]["pattern"], "*.csv");
         assert!(non_string["properties"]["n"].get("pattern").is_none());
+        assert!(non_string["properties"]["u"].get("pattern").is_none());
+        assert!(non_string["properties"]["p"]["properties"]["v"]
+            .get("pattern")
+            .is_none());
+
+        // Local `$ref` targets under extension keys and `contentSchema` are cleaned.
+        let mut ref_target = json!({
+            "type": "object",
+            "properties": {"v": {"$ref": "#/x-shared"}},
+            "x-shared": {"type": "string", "pattern": "(?=x)x"},
+            "x-ui": {"pattern": "*.csv"},
+        });
+        assert!(drop_uncompiled_patterns(&mut ref_target));
+        assert!(ref_target["x-shared"].get("pattern").is_none());
+        assert_eq!(ref_target["x-ui"]["pattern"], "*.csv");
+
+        let mut content_schema = json!({
+            "type": "string",
+            "contentSchema": {"type": "string", "pattern": "(?=x)x"},
+        });
+        assert!(drop_uncompiled_patterns(&mut content_schema));
+        assert!(content_schema["contentSchema"].get("pattern").is_none());
 
         // `items` does not exclude strings in JSON Schema when `type` is absent.
         let mut union_with_items = json!({

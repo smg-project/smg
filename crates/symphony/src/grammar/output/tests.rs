@@ -1048,10 +1048,20 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         format.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start))
     };
 
-    // Empty patterns constrain nothing: strict tools are not refused, and top-level string
-    // parameters omit the empty `regex` leaf (falling back to `any_text`).
+    // Empty patterns constrain nothing: strict tools are not refused, top-level plain string
+    // parameters emit `any_text` rather than `const_string: ""`, and nested JSON schemas omit
+    // `"pattern":""`.
+    let plain_empty = json!({"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]});
+    let plain_text = run(plain_empty.clone(), true)
+        .expect("strict plain empty pattern")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        plain_text.contains(r#"{"type":"tag","begin":"v\">\n","content":{"type":"any_text""#),
+        "expected any_text content for plain empty pattern parameter v: {plain_text}"
+    );
     for schema in [
-        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]}),
+        plain_empty,
         json!({"type": "object", "properties": {"v": {"type": "string", "const": "ok", "pattern": ""}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "enum": ["a", "b"], "pattern": ""}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]}}, "required": ["o"]}),
@@ -1088,17 +1098,26 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         );
     }
 
-    // Unreferenced definitions, non-string schemas, and extension metadata carrying non-regex
-    // `pattern` strings do not cause a strict tool to be refused.
+    // Unreferenced definitions (including escaped `$defs` keys, sub-definition pointers, shadowed
+    // local `$defs`, and `$ref` strings inside literal `const` values), non-string schemas (both
+    // top-level and nested, including `anyOf` of non-strings and object keywords on integers), and
+    // unreferenced extension metadata do not cause a strict tool to be refused.
     for schema in [
         json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/Ok"}}}}, "required": ["o"], "$defs": {"Ok": {"type": "string", "pattern": "^[a-z]+$"}, "default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A~1B"}}}}, "required": ["o"], "$defs": {"A/B": {"type": "string"}, "default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/D/properties/Good"}}}}, "required": ["o"], "$defs": {"D": {"type": "object", "properties": {"Good": {"type": "string"}, "Bad": {"type": "string", "pattern": "(?=x)x"}}}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}}}, "required": ["o"], "$defs": {"A": {"$ref": "#/definitions/B"}}, "definitions": {"B": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"c": {"const": {"$ref": "#/$defs/Unused"}}}}}, "required": ["o"], "$defs": {"Unused": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}, "required": ["n"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}, "required": ["n"]}),
+        json!({"type": "object", "properties": {"n": {"type": "integer", "properties": {"v": {"type": "string", "pattern": "a^b"}}}}, "required": ["n"]}),
         json!({"type": "object", "properties": {"c": {"const": 42, "pattern": "a^b"}}, "required": ["c"]}),
         json!({"type": "object", "properties": {"e": {"enum": [1, 2], "pattern": "a^b"}}, "required": ["e"]}),
+        json!({"type": "object", "properties": {"u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"}}, "required": ["u"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"}}}}, "required": ["o"]}),
     ] {
         assert!(
             run(schema.clone(), true)
@@ -1147,8 +1166,15 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["(", "x"], "pattern": "^[(?]$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"anyOf": [{"type": "string"}], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
+        json!({"allOf": [{"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]}], "properties": {"color": {"pattern": "^(?=red$).*$"}}}),
+        json!({"type": "object", "properties": {"o": {"allOf": [{"type": "object", "properties": {"v": {"type": "string"}}}], "properties": {"v": {"pattern": "(?=x)x"}}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"o": {"enum": [{"s": "red"}, {"s": "blue"}], "properties": {"s": {"pattern": "^(?=red$).*$"}}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"v": {"oneOf": [{"$ref": "#/$defs/S"}, {"allOf": [{"$ref": "#/$defs/S"}], "pattern": "^(?=red$).*$"}]}}, "required": ["v"], "$defs": {"S": {"type": "string"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/Message/contentSchema"}}}}, "required": ["o"], "$defs": {"Message": {"type": "string", "contentSchema": {"type": "string", "pattern": "(?=x)x"}}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"$ref": "#/x-shared"}}, "x-shared": {"type": "string", "pattern": "(?=x)x"}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"v": {"anyOf": [{}], "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "any", "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "array"}], "items": {"type": "integer"}, "pattern": "a^b"}}}}, "required": ["o"]}),
@@ -1172,9 +1198,13 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
             err.contains("a pattern xgrammar"),
             "unexpected strict refusal for {schema}: {err}"
         );
+        let non_strict = run(schema.clone(), false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected non-strict grammar for {schema}"));
+        let non_strict_text = non_strict.payload_text();
         assert!(
-            run(schema.clone(), false).unwrap().is_some(),
-            "expected non-strict grammar for {schema}"
+            !non_strict_text.contains("(?=x)x"),
+            "uncompilable lookahead pattern survived non-strict emission for {schema}: {non_strict_text}"
         );
     }
 }
