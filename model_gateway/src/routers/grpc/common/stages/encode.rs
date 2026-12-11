@@ -312,7 +312,8 @@ impl PreparedEncodeItem {
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(worker.url().to_string(), request).await
+                        let models: Vec<&str> = worker.metadata().spec.model_names().collect();
+                        send_tokenspeed_encode_rpc(worker.url().to_string(), &models, request).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request).await

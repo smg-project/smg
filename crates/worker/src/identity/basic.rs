@@ -1527,19 +1527,10 @@ impl BasicWorker {
         self.engine_connection.adopt(&other.engine_connection);
     }
 
-    /// The names a gRPC connection of this worker is bound to: each model's
-    /// id and its aliases. A connection that reads a model from its
-    /// engine's certificate serves an engine named for one of them, and no
-    /// other.
+    /// The names a gRPC connection of this worker is bound to
+    /// ([`WorkerSpec::model_names`]).
     fn bound_model_names(&self) -> Vec<&str> {
-        self.metadata
-            .spec
-            .models
-            .iter()
-            .flat_map(|model| {
-                std::iter::once(model.id.as_str()).chain(model.aliases.iter().map(String::as_str))
-            })
-            .collect()
+        self.metadata.spec.model_names().collect()
     }
 }
 

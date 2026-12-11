@@ -567,7 +567,7 @@ async fn dial_pooled_encode_connection(
 
     let send = tokio::time::timeout(
         Duration::from_millis(200),
-        send_tokenspeed_encode_rpc(url.to_string(), EncodeRequest::default()),
+        send_tokenspeed_encode_rpc(url.to_string(), &[], EncodeRequest::default()),
     );
     let accept = tokio::time::timeout(Duration::from_secs(2), listener.accept());
     let (_, dialled) = tokio::join!(send, accept);

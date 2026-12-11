@@ -20,7 +20,8 @@ use std::{
 use futures::StreamExt;
 use smg_grpc_client::{
     connect_channel_with_tls, dial_failure_without_peer, is_transport_failure, peer_refusal,
-    set_tls_dial, vllm_proto as proto, Channel, VllmEngineClient, TLS_ALPN,
+    set_tls_dial, tokenspeed_encoder_proto, vllm_proto as proto, Channel, TokenSpeedEncoderClient,
+    VllmEngineClient, TLS_ALPN,
 };
 use smg_peer_tls::{
     refusal_of,
@@ -254,6 +255,55 @@ async fn a_grpcs_worker_serves_a_streamed_call() {
     );
     assert_eq!(pair.dialer_trust.live_connections(), 1);
     assert_eq!(pair.listener_trust.live_connections(), 1);
+
+    // The encoder's pooled channels are made by the endpoint alone too,
+    // and are bound to their worker's models as its engine client is. An
+    // engine named for another model is refused at the dial, on each
+    // channel of the pool; the one named for the worker's model answers
+    // the call itself (the mock serves no encoder).
+    let encode = |models: &'static [&'static str]| {
+        let client = TokenSpeedEncoderClient::connect_cached_for(&engine.url, models);
+        async move {
+            client
+                .expect("a pooled channel")
+                .encode(tokenspeed_encoder_proto::EncodeRequest::default())
+                .await
+        }
+    };
+    for call in 0..5 {
+        let status = encode(&["org/model-b"])
+            .await
+            .expect_err("a call to an encoder of another model");
+        assert_eq!(
+            peer_refusal(&status),
+            Some(Refusal::WrongName),
+            "call {call}: {status:?}"
+        );
+    }
+    for call in 0..5 {
+        let status = encode(&["model-a", "org/model-a"])
+            .await
+            .expect_err("the mock serves no encoder");
+        assert_eq!(
+            status.code(),
+            Code::Unimplemented,
+            "call {call}: {status:?}"
+        );
+    }
+    // A pool bound to its worker's models stays bound for a caller that
+    // names none.
+    let unbound = TokenSpeedEncoderClient::connect_cached(&engine.url)
+        .await
+        .expect("a pooled channel");
+    let status = unbound
+        .encode(tokenspeed_encoder_proto::EncodeRequest::default())
+        .await
+        .expect_err("the mock serves no encoder");
+    assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+    assert!(encode(&["org/model-b"])
+        .await
+        .is_err_and(|status| peer_refusal(&status) == Some(Refusal::WrongName)));
+    TokenSpeedEncoderClient::forget_cached(&engine.url);
 
     // A plain worker beside it, by the same process.
     let (plain, state) = common::spawn_mock().await.expect("a plain mock");
