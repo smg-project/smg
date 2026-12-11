@@ -167,11 +167,14 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 A send states `body` or `prompt_tokens`, not both.
 
 A held request reaches a worker when the gateway lets it, at any later step.
-So the `until` behind a held send waits for its series to rise by the send's requests from its value before the send, as well as for the value it names.
+So the `until` behind a held send ends when the value it names holds and the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, has risen by the send's requests since before the send.
+That count only rises, so a request that leaves the hold as another comes does not hide the new one.
 And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
+A `metric` behind a held send, in an `until` or in `expect`, may read what a request does at its hold: the held gauge, the count of held requests, a refusal.
+A total of what a request does once placed or answered, as `smg_router_request_body_path_total`, depends on timing until an `until` has waited for every held request's turn: the harness does not check this.
 
-The step of an open send ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
-So no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
+The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
+So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
 A worker counts a generation request when it arrives, and no other request: an open send on another route fails its step.
 So does one whose requests the gateway holds back, since such a request reaches no worker: the step fails after ten seconds.
 For a send to the gateway, the wait counts on each request reaching one worker, once.
@@ -205,7 +208,8 @@ A `gateway_reads` names `running`, `waiting` or both.
 An open request that fails while an `until` of a metric waits fails the step.
 
 **`state_load`** makes a worker state a load in its reports from the step on, in the place of its own counts: `state_load: { worker: a, load: { num_waiting_reqs: 8 } }`.
-The `load` is the body of the mock worker's `POST /admin/load`, which its README lists: a field it does not take refuses the cell.
+The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its README lists: a field it does not take refuses the cell.
+The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 
 ### The entries of `expect`
 

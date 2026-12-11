@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,7 @@ use tokio::{
 
 use crate::{
     bed::{Bed, Load},
-    cell::{Cell, Condition, LoadRead, SendStep, Step, Until, REQUEST_NUMBER},
+    cell::{Cell, Condition, LoadRead, SendStep, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Metric, Sample},
 };
@@ -146,8 +147,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
-    // The series that the `until` behind a held send waits on, as it read
-    // before the send, and the requests the send holds.
+    // The count of requests held before a held send, and the requests the
+    // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
@@ -165,17 +166,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 };
                 let sent = u64::from(send.count);
                 if send.held {
-                    let next = cell.script.get(index + 1);
-                    let Some(Step::Until(Until {
-                        condition: Condition::Metric(want),
-                        ..
-                    })) = next
-                    else {
-                        bail!("{}: no wait on a metric follows the held send", at());
-                    };
-                    let page = metrics::parse(&http::get_text(client, &bed.metrics).await?);
-                    let before = metrics::value(want, &page, &|text| fill(text, None, bed));
-                    held = Some((before.unwrap_or(0.0), sent));
+                    let page = page_beside(&mut open, client, bed).await.with_context(at)?;
+                    held = Some((held_so_far(&page), sent));
                 }
                 if send.open {
                     for (number, request) in requests.into_iter().enumerate() {
@@ -189,7 +181,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     // by that step's own requests alone. Held requests reach
                     // a worker when the gateway lets them, so the cell reads
                     // no worker's count behind them; the `until` behind their
-                    // step waits for its series to rise by their number.
+                    // step waits for the count of held requests to rise by
+                    // their number.
                     if !send.held {
                         until_counted(bed, client, &mut open, to, before + sent, sent)
                             .await
@@ -228,9 +221,11 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     .with_context(at)?;
             }
             Step::Until(until) => match &until.condition {
-                Condition::GatewayReads(want) => until_reads(want, until.within_ms, bed, client)
-                    .await
-                    .with_context(at)?,
+                Condition::GatewayReads(want) => {
+                    until_reads(want, until.within_ms, bed, client, &mut open)
+                        .await
+                        .with_context(at)?;
+                }
                 Condition::Metric(want) => {
                     let rise = held.take();
                     until_metric(want, until.within_ms, rise, bed, client, &mut open)
@@ -247,7 +242,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         seen.received
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
-    seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+    seen.metrics = page_beside(&mut open, client, bed).await?;
     end_open(&mut open).await?;
     Ok(seen)
 }
@@ -521,7 +516,7 @@ async fn until_counted(
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
-            let count = counted(bed, client, to).await?;
+            let count = beside_open(open, counted(bed, client, to)).await??;
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
@@ -530,7 +525,7 @@ async fn until_counted(
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            sleep(POLL).await;
+            beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
@@ -728,6 +723,7 @@ async fn until_reads(
     within_ms: u64,
     bed: &mut Bed,
     client: &Client,
+    open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
     let worker = bed.worker(&want.worker)?.clone();
     let mut last = None;
@@ -737,12 +733,12 @@ async fn until_reads(
     // after it does not end the wait.
     let reads = async {
         loop {
-            last = bed.load_read(client, &worker).await?;
+            last = beside_open(open, bed.load_read(client, &worker)).await??;
             if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            sleep(POLL).await;
+            beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(within, reads).await {
@@ -761,10 +757,47 @@ async fn until_reads(
     }
 }
 
+/// The count of requests ever held, over every admission and band: it
+/// rises once for each request at its hold, and never falls.
+const EVER_HELD: &str = "smg_policy_admission_requests_total";
+
+/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
+fn held_so_far(page: &[Sample]) -> f64 {
+    let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
+    metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
+}
+
+/// Drives `work` to its end while the open requests end beside it: one
+/// that failed ends the wait with its error, and one that ended well
+/// neither stops nor restarts `work`.
+async fn beside_open<T>(
+    open: &mut JoinSet<Result<()>>,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        select! {
+            biased;
+            Some(ended) = open.join_next() => ended??,
+            done = &mut work => return Ok(done),
+        }
+    }
+}
+
+/// The gateway's metrics page, read beside the open requests.
+async fn page_beside(
+    open: &mut JoinSet<Result<()>>,
+    client: &Client,
+    bed: &Bed,
+) -> Result<Vec<Sample>> {
+    let page = beside_open(open, http::get_text(client, &bed.metrics)).await??;
+    Ok(metrics::parse(&page))
+}
+
 /// Waits until a series of the gateway's metrics page holds the value the
-/// step names and, behind a held send, has risen by the send's requests
-/// from what it read before them (`rise`). An open request that has failed
-/// fails the step at once, while a read of the page waits too.
+/// step names and, behind a held send, [`EVER_HELD`] has risen by the send's
+/// requests from what it read before them (`rise`). An open request that
+/// has failed fails the step at once.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
@@ -778,22 +811,14 @@ async fn until_metric(
     let mut last = None;
     let reads = async {
         loop {
-            let page = select! {
-                page = http::get_text(client, &bed.metrics) => metrics::parse(&page?),
-                Some(ended) = open.join_next() => {
-                    ended??;
-                    continue;
-                }
-            };
-            let fill = |text: &str| fill(text, None, bed);
-            last = metrics::series(want, &page, &fill);
+            let page = page_beside(open, client, bed).await?;
+            last = metrics::series(want, &page, &|text| fill(text, None, bed));
             if let Some((before, held)) = rise.filter(|_| last.is_none()) {
-                let now = metrics::value(want, &page, &fill).unwrap_or(0.0);
+                let now = held_so_far(&page);
                 if now < before + held as f64 {
                     last = Some(format!(
-                        "{} read {before} before the {held} held requests of the step before, \
-                         and {now} now",
-                        want.name
+                        "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
+                         requests of the step before, and {now} now"
                     ));
                 }
             }
@@ -801,10 +826,7 @@ async fn until_metric(
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            select! {
-                () = sleep(POLL) => {}
-                Some(ended) = open.join_next() => ended??,
-            }
+            beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(within, reads).await {

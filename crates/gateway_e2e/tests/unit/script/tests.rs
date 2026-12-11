@@ -456,7 +456,7 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
     let want: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
     // The second read stands behind a pause that is longer than the step's
     // time: the report it would read does not end the wait.
-    let late = until_reads(&want, 20, &mut bed, &client).await;
+    let late = until_reads(&want, 20, &mut bed, &client, &mut JoinSet::new()).await;
     let late = format!("{:#}", late.unwrap_err());
     assert!(
         late.starts_with(
@@ -464,7 +464,9 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
         ),
         "{late}"
     );
-    until_reads(&want, 5000, &mut bed, &client).await.unwrap();
+    until_reads(&want, 5000, &mut bed, &client, &mut JoinSet::new())
+        .await
+        .unwrap();
 }
 
 /// A metrics page whose held gauge reads 0 at its first read and 8 at every
@@ -969,21 +971,95 @@ async fn a_wait_for_a_metric_names_a_failed_open_request_while_the_page_stalls()
 }
 
 #[tokio::test]
-async fn a_wait_behind_a_held_send_needs_the_series_to_rise_by_its_requests() {
+async fn a_wait_behind_a_held_send_needs_the_count_held_to_rise_by_its_requests() {
     let mut bed = bed();
-    bed.metrics = format!("{}/metrics", writing(held_page));
+    let page = "smg_held{admission=\"gate\"} 8\n\
+                smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 6\n\
+                smg_policy_admission_requests_total{admission=\"gate\",band=\"100\",result=\"held\"} 2\n";
+    bed.metrics = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     let want: Metric =
         serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
-    // Eight held from none: the page's 8 holds.
+    // Eight held from none, over both bands.
     until_metric(&want, 5000, Some((0.0, 8)), &mut bed, &client, &mut open)
         .await
         .unwrap();
-    // One more held where 8 already stood: the same 8 is no rise.
+    // One more held where eight were counted already: no rise.
     let stale = until_metric(&want, 300, Some((8.0, 1)), &mut bed, &client, &mut open).await;
     assert_eq!(
         format!("{:#}", stale.unwrap_err()),
-        "within 300 ms smg_held read 8 before the 1 held requests of the step before, and 8 now"
+        "within 300 ms smg_policy_admission_requests_total{result=\"held\"} read 8 before the 1 \
+         held requests of the step before, and 8 now"
+    );
+}
+
+/// A metrics page as an answer: `body`, written after `delay`.
+fn page_after(delay: Duration, body: &'static str) -> impl Fn(usize) -> String {
+    move |_| {
+        std::thread::sleep(delay);
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+}
+
+#[tokio::test]
+async fn open_requests_that_end_well_do_not_restart_a_slow_read_of_the_page() {
+    let mut bed = bed();
+    let page = "smg_held{admission=\"gate\"} 8\n";
+    bed.metrics = format!(
+        "{}/metrics",
+        writing(page_after(Duration::from_millis(300), page))
+    );
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    // An open request ends well every 100 ms, past the step's time.
+    for at in 1..=20 {
+        open.spawn(async move {
+            sleep(Duration::from_millis(100 * at)).await;
+            Ok(())
+        });
+    }
+    let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 8 }").unwrap();
+    until_metric(&want, 1500, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_wait_behind_a_held_send_counts_the_requests_held_not_the_gauge() {
+    // An older ticket left as the new one came: the gauge reads 1 before
+    // and after, while the count of requests held rose from 1 to 2.
+    let mut bed = bed();
+    let page = "smg_policy_admission_held{admission=\"gate\"} 1\n\
+                smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 2\n";
+    bed.metrics = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let want: Metric = serde_yaml::from_str(
+        "{ name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }",
+    )
+    .unwrap();
+    until_metric(&want, 1000, Some((1.0, 1)), &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_wait_for_a_report_ends_at_once_where_an_open_request_failed() {
+    // A worker list that never names the worker: the report never comes.
+    let mut bed = bed();
+    bed.gateway = serving(|_| json!({ "workers": [] }));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    let want: LoadRead = serde_yaml::from_str("{ worker: busy, running: 1 }").unwrap();
+    let failed = until_reads(&want, 5000, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "`queued`: open request 1 ended with status 429"
     );
 }

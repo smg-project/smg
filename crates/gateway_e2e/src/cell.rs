@@ -203,7 +203,8 @@ pub struct Wait {
 }
 
 /// A load that a mock worker states in its reports, in the place of its own
-/// counts, from the step on: the body of its admin API's `POST /admin/load`.
+/// counts, from the step on: the body of its admin API's
+/// `POST /admin/load/{name}`, `{name}` the worker's name in its process.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateLoad {
@@ -213,7 +214,7 @@ pub struct StateLoad {
     pub load: serde_json::Map<String, Value>,
 }
 
-/// The fields a mock worker's `POST /admin/load` takes.
+/// The fields a mock worker's `POST /admin/load/{name}` takes.
 const LOAD_FIELDS: [&str; 11] = [
     "num_running_reqs",
     "num_waiting_reqs",
