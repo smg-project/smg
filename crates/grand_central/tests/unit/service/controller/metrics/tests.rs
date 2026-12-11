@@ -700,7 +700,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
         .expect("above its own")
         .land(None)
         .expect("it lands");
-    standby.sync_starts(1);
+    standby.streams_under(1);
     let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
     assert_eq!(scraped(&metrics, State::Follower), read(1));
     assert_eq!(

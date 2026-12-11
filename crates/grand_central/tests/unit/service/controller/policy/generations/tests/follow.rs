@@ -408,6 +408,12 @@ fn warnings() -> (
     (said, (second, kept))
 }
 
+/// A frame at the head of a stream under `term` starts `door`'s sync, as the standby's does.
+fn synced(door: &Generations, term: u64) {
+    door.streams_under(term);
+    door.compare_now();
+}
+
 /// What a scrape reads of `door` where its standby is synced whenever it does not lead.
 fn differs(door: &Generations) -> bool {
     door.file_differs(door.lead().is_none())
@@ -418,7 +424,7 @@ fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Gener
     let (_, door) = generations_under(elector.fence());
     door.shown(Some(file), Format::Yaml);
     followed(&door, &sent(leader)).expect("above no generation");
-    door.sync_starts(9);
+    synced(&door, 9);
     door
 }
 
@@ -458,7 +464,7 @@ fn a_file_under_its_leaders_number_with_another_document_differs() {
 
     let (_, door) = generations_under(election().fence());
     followed(&door, &sent(&leader)).expect("above no generation");
-    door.sync_starts(9);
+    synced(&door, 9);
     door.shown(Some(&file), Format::Yaml);
     assert!(differs(&door), "the generation, then the file");
     yaml(&leader, LEAST_LOAD).expect("a changed document");
@@ -488,8 +494,22 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
     let mut elector = election();
     let (_, leader) = generations();
     yaml(&leader, RANDOM).expect("a valid document");
-    let door = following_with(&elector, &leader, RANDOM.as_bytes());
-    elector.tick(Instant::now()).expect("a take");
+    let (store, _, _) = journaled(&LeasePlace::File("shared".into()), 1);
+    let door = Generations::validating(
+        Arc::clone(&store),
+        stock(),
+        one_switch,
+        Some(elector.fence()),
+    );
+    door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
+    followed(&door, &sent(&leader)).expect("above no generation");
+    synced(&door, 1);
+    let now = Instant::now();
+    elector.step_down(Some(1), now).expect("a term said");
+    match elector.tick(now) {
+        Ok(TickOutcome::Acquired { term }) => store.set_term(term),
+        other => panic!("no take: {other:?}"),
+    }
     door.at_take();
     let read = door.apply_under(door.lead(), with_line(LEAST_LOAD, 1), Format::Yaml);
     assert!(matches!(
@@ -497,6 +517,8 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
         Err(SpecRejected::ChangedUnderItsLine { .. })
     ));
     elector.release().expect("a release");
+    assert!(!differs(&door), "the last leader's sync counts for nothing");
+    synced(&door, elector.fence().term() + 1);
     assert!(differs(&door), "the file names 1 under another document");
 }
 
@@ -524,14 +546,14 @@ fn a_comparison_reads_the_term_it_led_once() {
         said() - before
     };
     lag.applied(Instant::now());
-    let first = warned(&|| door.sync_starts(3));
+    let first = warned(&|| synced(&door, 3));
     journal.takes.store(true, Ordering::Relaxed);
     let inside = warned(&|| door.compare_now());
     // Behind the take, before the loop forgets the sync it had of the last leader.
     let stale = warned(&|| door.compare_now());
     lag.forget();
     lag.applied(Instant::now());
-    let successor = warned(&|| door.sync_starts(4));
+    let successor = warned(&|| synced(&door, 4));
     assert_eq!(
         [first, inside, stale, successor],
         [1, 0, 0, 1],
@@ -543,7 +565,7 @@ fn a_comparison_reads_the_term_it_led_once() {
 /// above every term it led and no restore's loss stands above them.
 #[test]
 fn a_file_is_reported_by_the_rule_in_every_case() {
-    for (led, lost, synced, differs) in cases() {
+    for (led, lost, stream, differs) in cases() {
         let (journal, door, lag) = synced_door();
         if !differs {
             door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
@@ -551,9 +573,9 @@ fn a_file_is_reported_by_the_rule_in_every_case() {
         door.restored_without_generation(lost);
         journal.led.store(led, Ordering::Relaxed);
         lag.applied(Instant::now());
-        door.sync_starts(synced);
-        let rule = differs && synced > led && (lost == 0 || lost < led);
-        let case = (led, lost, synced, differs);
+        synced(&door, stream);
+        let rule = differs && stream > led && (lost == 0 || lost < led);
+        let case = (led, lost, stream, differs);
         assert_eq!(
             door.file_differs(true),
             rule,
@@ -583,10 +605,10 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     };
     lag.applied(Instant::now());
     journal.led.store(4, Ordering::Relaxed);
-    let behind = warned(&|| door.sync_starts(3));
+    let behind = warned(&|| synced(&door, 3));
     lag.forget();
     lag.applied(Instant::now());
-    let successor = warned(&|| door.sync_starts(5));
+    let successor = warned(&|| synced(&door, 5));
     assert_eq!(
         [behind, successor],
         [0, 1],

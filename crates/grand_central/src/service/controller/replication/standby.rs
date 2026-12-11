@@ -187,12 +187,13 @@ impl Follower {
         Ok(true)
     }
 
-    /// A frame of a stream under the leader's `term` left this replica at its leader's head.
+    /// A frame of a stream under the leader's `term` left this replica at its leader's head. The
+    /// term stands before the frame makes the sync visible; a sync that starts compares the file.
     pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
+        let generations = self.generations.as_deref();
+        generations.inspect(|generations| generations.streams_under(term));
         if lag.applied(now) {
-            self.generations
-                .iter()
-                .for_each(|generations| generations.sync_starts(term));
+            generations.inspect(|generations| generations.compare_now());
         }
     }
 

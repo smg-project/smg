@@ -270,7 +270,7 @@ pub(crate) struct Generations {
     /// The cut's term of a restore that stated no generation, `0` once a leader's document lands.
     lost: AtomicU64,
     /// The highest leader's term a sync started under: a sync counts only above every term this
-    /// replica led ([`Generations::sync_starts`]).
+    /// replica led ([`Generations::streams_under`]).
     synced_term: AtomicU64,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
@@ -1050,10 +1050,9 @@ impl Generations {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
-    /// The standby's sync starts on a stream under the leader's `term`, and the file is compared.
-    pub(crate) fn sync_starts(&self, term: u64) {
+    /// The standby applies a stream under the leader's `term`.
+    pub(crate) fn streams_under(&self, term: u64) {
         self.synced_term.fetch_max(term, Ordering::Relaxed);
-        self.compare_now();
     }
 
     /// A restore under `term` that stated no generation: what runs is not known to be the
