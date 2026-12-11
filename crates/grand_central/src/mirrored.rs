@@ -248,6 +248,7 @@ pub fn load_row() -> &'static [&'static str] {
             resident_counted,
             active_kv_tokens,
             active_kv_tokens_counted,
+            active_kv_invalid,
             report_age_ms,
             source,
             max_running,

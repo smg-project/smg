@@ -372,6 +372,12 @@ pub struct LoadRow {
     /// reports ratios alone sends none, which is not a count of zero. The
     /// host's own reading of the report, in no plugin's view.
     pub active_kv_tokens_counted: bool,
+    /// Whether the report's active KV pressure reading is absent (`NaN`):
+    /// expected-wait scoring treats such a row as having no readable report,
+    /// matching classic `LeastLoadPolicy`, without disabling active KV pricing
+    /// on healthy decode peers. The host's own reading of the report, in no
+    /// plugin's view.
+    pub active_kv_invalid: bool,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's

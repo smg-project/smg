@@ -1391,6 +1391,30 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "once light reaches 182k credited tokens, heavy (136.6k) takes the 5th turn: {scores:?}"
     );
 
+    // Poll-release continuity: a fresher report on light sampled at 3_000
+    // releases all 4 credited dispatches and moves their 182k tokens into
+    // `active_kv_tokens`; light must stay heavier than heavy instead of
+    // dropping to `4 * 1024`.
+    let mut light_after = pool[1];
+    light_after.in_flight = 4;
+    light_after.load = Some(LoadRow {
+        running: 4,
+        kv_usage_permille: 825,
+        active_kv_permille: 825,
+        live_rate: 800,
+        active_kv_tokens: 182_076,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    light_after.load_sampled_at_micros = 3_000;
+    let pool_after = [pool[0], light_after];
+    ll.score(&facts, &pool_after, &kept(2), &mut scores);
+    assert_eq!(ll.held(light_after.id), 0);
+    assert!(
+        scores[0] > scores[1],
+        "after poll releases credit into active_kv_tokens, heavy (136.6k) must still beat light (182k): {scores:?}"
+    );
+
     // Unaccounted in-transit requests on decode are priced at mean active context:
     // worker 0 has 2 reported (90k -> 45k/req) + 2 unaccounted = 180k tokens;
     // worker 1 has 3 reported (135k) + 0 unaccounted = 135k tokens.
@@ -1472,4 +1496,110 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         front_scores[1] > front_scores[0],
         "score_front must match whole pass when a ratio-only decode peer sits outside asked: {front_scores:?}"
     );
+
+    // Monotonicity: adding a queued waiter while keeping one unaccounted
+    // request must raise the decode worker's owed work instead of halving its
+    // per-running active context estimate.
+    let mono_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut no_waiter = candidate(0, 2);
+    no_waiter.role = Role::Decode;
+    no_waiter.load = Some(LoadRow {
+        running: 1,
+        queued: 0,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 90_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut with_waiter = candidate(1, 3);
+    with_waiter.role = Role::Decode;
+    with_waiter.load = Some(LoadRow {
+        running: 1,
+        queued: 1,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 90_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mono_pool = [no_waiter, with_waiter];
+    let mut mono_scores = [0.0f32; 2];
+    mono_ll.score(&facts, &mono_pool, &kept(2), &mut mono_scores);
+    assert!(
+        mono_scores[0] > mono_scores[1],
+        "adding a waiter must increase cost (lower normalized score): {mono_scores:?}"
+    );
+
+    // One NaN active-usage row (`active_kv_invalid`) must be treated as missing
+    // without disabling active KV pricing on healthy decode peers, must release
+    // its dispatch credit, and must request ScoreFront::Whole when asked.
+    let nan_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut healthy_heavy = candidate(0, 1);
+    healthy_heavy.role = Role::Decode;
+    healthy_heavy.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 500,
+        active_kv_permille: 500,
+        active_kv_tokens: 100_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    healthy_heavy.load_sampled_at_micros = 1_000;
+    let mut healthy_light = candidate(1, 2);
+    healthy_light.role = Role::Decode;
+    healthy_light.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 50,
+        active_kv_permille: 50,
+        active_kv_tokens: 10_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    healthy_light.load_sampled_at_micros = 1_000;
+    let mut nan_peer = candidate(2, 5);
+    nan_peer.role = Role::Decode;
+    nan_peer.load = Some(LoadRow {
+        running: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: false,
+        active_kv_invalid: true,
+        ..LoadRow::default()
+    });
+    nan_peer.load_sampled_at_micros = 2_000;
+    send_to(&nan_ll, &nan_peer, 1_500, 64_000);
+    assert_eq!(nan_ll.held(nan_peer.id), 1);
+
+    let nan_pool = [healthy_heavy, healthy_light, nan_peer];
+    let mut nan_scores = [0.0f32; 3];
+    nan_ll.score(&facts, &nan_pool, &kept(3), &mut nan_scores);
+    // Healthy light (10k active KV, 2 running) beats healthy heavy (100k active
+    // KV, 1 running) — proving active KV pricing stayed active despite nan_peer.
+    assert!(
+        nan_scores[1] > nan_scores[0],
+        "NaN peer must not disable active KV pricing on healthy decode peers: {nan_scores:?}"
+    );
+    // nan_peer scores from healthy_light's baseline + 5 * 1024 / 2000 (below healthy_light).
+    assert!(
+        nan_scores[1] > nan_scores[2],
+        "NaN peer must score as unreported over peer_baseline: {nan_scores:?}"
+    );
+    assert_eq!(
+        nan_ll.held(nan_peer.id),
+        0,
+        "NaN report must still release dispatch credit at or before its sample"
+    );
+
+    // score_front on healthy peers alone stays Unsaid and keeps active KV pricing.
+    let mut healthy_front = [0.0f32; 2];
+    let (_, word) = nan_ll.score_front(&facts, &nan_pool, &kept(3), &[0, 1], &mut healthy_front);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert!(
+        healthy_front[1] > healthy_front[0],
+        "score_front must keep active KV pricing when NaN peer sits outside asked: {healthy_front:?}"
+    );
+    // score_front asking the NaN peer requests ScoreFront::Whole.
+    let mut with_nan_front = [0.0f32; 2];
+    let (_, word) = nan_ll.score_front(&facts, &nan_pool, &kept(3), &[0, 2], &mut with_nan_front);
+    assert_eq!(word, ScoreFront::Whole);
 }

@@ -34,6 +34,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "resident_counted",
                 "active_kv_tokens",
                 "active_kv_tokens_counted",
+                "active_kv_invalid",
             ],
             before: &[],
             beside: &[],

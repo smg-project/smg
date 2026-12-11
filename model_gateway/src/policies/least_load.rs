@@ -225,7 +225,7 @@ impl SincePollDispatch {
 ///   decode candidate reports absolute KV token capacity, running work is
 ///   floored at the worker's non-evictable active KV tokens
 ///   (`max(active_kv_tokens, running_reqs · p̄)`), and unaccounted in-transit
-///   requests are priced at the worker's mean active context per reported
+///   requests are priced at the worker's mean active context per running
 ///   request (floored at `p̄`). This prevents long-context decode requests from
 ///   dropping from their prompt length to `p̄` at poll release and pulling new
 ///   long-context arrivals onto a nearly full decode worker; mixed pools with
@@ -369,6 +369,8 @@ struct ReportFacts {
     queued_tokens: f64,
     /// Running requests priced at the mean prefill.
     running_estimated_tokens: f64,
+    /// Running requests reported on the worker.
+    running_requests: u64,
     /// Running plus waiting requests: what the report says the worker holds.
     reported_requests: u64,
     kv_pressure: f64,
@@ -577,17 +579,42 @@ impl LeastLoadPolicy {
         load: &WorkerLoadResponse,
         pressure_scored: bool,
     ) -> Option<ReportFacts> {
+        let is_decode = worker.worker_type() == &WorkerType::Decode;
+        let reported_waiting: i64 = if is_decode {
+            // Cover engines that report PD decode handoff queues separately
+            // from `num_waiting_reqs` without double-counting engines that
+            // already include them in `num_waiting_reqs`.
+            load.loads
+                .iter()
+                .map(|rank| {
+                    i64::from(rank.num_waiting_reqs).max(i64::from(rank.fresh_decode_queue_reqs()))
+                })
+                .sum()
+        } else {
+            load.total_waiting_reqs()
+        };
+        let active_kv_tokens = if is_decode {
+            let expected_ranks = match (worker.dp_rank(), worker.dp_size()) {
+                (None, Some(width)) => width.max(1),
+                _ => 1,
+            };
+            load.total_active_kv_tokens(expected_ranks)
+                .map(|tokens| tokens as f64)
+        } else {
+            None
+        };
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: self.running_estimated_tokens(load),
-            reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
+            running_requests: u64::try_from(load.total_running_reqs()).unwrap_or(0),
+            reported_requests: u64::try_from(load.total_running_reqs() + reported_waiting)
                 .unwrap_or(0),
             kv_pressure: load.effective_kv_pressure(),
             token_usage: load.effective_token_usage(),
             resident_tokens: load
                 .total_resident_tokens()
                 .map(|tokens| tokens.max(0) as f64),
-            active_kv_tokens: load.total_active_kv_tokens().map(|tokens| tokens as f64),
+            active_kv_tokens,
             live_rate: Self::live_drain_rate(worker, load),
         };
         (!(pressure_scored && facts.kv_pressure.is_nan())).then_some(facts)
@@ -923,7 +950,8 @@ impl LeastLoadPolicy {
     /// floored at `active_kv_tokens` so long-context prompts do not collapse
     /// to `running * mean_prefill_tokens` on poll release, and unaccounted
     /// in-transit requests are priced at the worker's mean active context per
-    /// reported request. Other roles and mixed ratio-only decode pools keep
+    /// running request (keeping the score monotone as queued waiters arrive).
+    /// Other roles and mixed ratio-only decode pools keep
     /// `running * mean_prefill_tokens` and `mean_prefill_tokens`.
     fn running_and_unaccounted_unit(
         &self,
@@ -935,8 +963,8 @@ impl LeastLoadPolicy {
         if decode_uses_active_kv && worker.worker_type() == &WorkerType::Decode {
             if let Some(active_kv) = report.active_kv_tokens {
                 let running = active_kv.max(report.running_estimated_tokens);
-                let unaccounted_unit = if report.reported_requests > 0 {
-                    (active_kv / report.reported_requests as f64).max(mean_prefill)
+                let unaccounted_unit = if report.running_requests > 0 {
+                    (active_kv / report.running_requests as f64).max(mean_prefill)
                 } else {
                     mean_prefill
                 };
@@ -1689,6 +1717,72 @@ mod tests {
             vec![Some(1), Some(1), Some(1), Some(1), Some(0)],
             "light decode worker must absorb long-context burst until KV catches up"
         );
+
+        // Poll-release continuity: once a newer report sampled after the
+        // dispatches releases light's 4 x 45.5k credit and moves those tokens
+        // into `num_used_tokens`, light must remain heavier than heavy (4 vs 3)
+        // instead of dropping back to `4 * 1024`.
+        for _ in 0..4 {
+            workers[1].increment_load();
+        }
+        for _ in 0..3 {
+            workers[0].increment_load();
+        }
+        let mut heavy_after = one_rank_load(0, 0.6185, 600.0);
+        heavy_after.loads[0].num_running_reqs = 3;
+        heavy_after.loads[0].num_used_tokens = 136_557;
+        heavy_after.loads[0].max_total_num_tokens = 220_783;
+        let mut light_after = one_rank_load(0, 0.8247, 800.0);
+        light_after.loads[0].num_running_reqs = 4;
+        light_after.loads[0].num_used_tokens = 182_076;
+        light_after.loads[0].max_total_num_tokens = 220_783;
+        feed.publish(&HashMap::from([
+            (workers[0].url().to_string(), heavy_after),
+            (workers[1].url().to_string(), light_after),
+        ]));
+        assert_eq!(policy.load_state_for_test(workers[1].url()), (true, 0, 0));
+        assert_eq!(
+            policy.select_worker(&workers, &info),
+            Some(0),
+            "after poll releases credit into num_used_tokens, light (182k) must not drop below heavy (136.6k)"
+        );
+
+        // PD decode handoff queue (`decode_queue_reqs > 0` with `running == 0,
+        // waiting == 0`): active KV stays visible after poll release and the
+        // handoff requests are not double-billed as unaccounted.
+        let handoff_policy = LeastLoadPolicy::new();
+        let handoff_feed = TestFeed::attached_to(|rx| handoff_policy.set_load_receiver(rx));
+        let handoff_workers: Vec<Arc<dyn Worker>> = vec![
+            worker_of("http://decode-transfer:8000", WorkerType::Decode),
+            worker_of("http://decode-idle:8000", WorkerType::Decode),
+        ];
+        for _ in 0..4 {
+            handoff_workers[0].increment_load();
+        }
+        let mut transfer = one_rank_load(0, 0.3545, 0.0);
+        transfer.loads[0].num_running_reqs = 0;
+        transfer.loads[0].num_waiting_reqs = 0;
+        transfer.loads[0].decode_queue_reqs = Some(4);
+        transfer.loads[0].num_used_tokens = 260_000;
+        transfer.loads[0].max_total_num_tokens = 733_386;
+        let mut idle = one_rank_load(0, 0.0, 0.0);
+        idle.loads[0].num_running_reqs = 0;
+        idle.loads[0].num_used_tokens = 0;
+        idle.loads[0].max_total_num_tokens = 733_386;
+        handoff_feed.publish(&HashMap::from([
+            (handoff_workers[0].url().to_string(), transfer),
+            (handoff_workers[1].url().to_string(), idle),
+        ]));
+        let hc = handoff_policy.resolve_for_test(&handoff_workers, &[0, 1]);
+        let hi = handoff_policy.score_inputs(&handoff_workers, &hc);
+        let transfer_score = handoff_policy.score(&handoff_workers[0], &hc[0], &hi);
+        // 260k active KV / 2000 + kv barrier (~0.082s), with 0 unaccounted.
+        assert!(
+            (transfer_score - (260_000.0 / DEFAULT_THROUGHPUT + 0.15 * 0.3545 / (1.0 - 0.3545)))
+                .abs()
+                < 1e-4,
+            "transfer-queue worker must price exact active KV without double-billing: {transfer_score}"
+        );
     }
 
     /// Unaccounted in-transit requests on a decode worker with active KV
@@ -1733,6 +1827,115 @@ mod tests {
             score_a > score_b,
             "unaccounted long-context requests must be priced at mean active context: a={score_a}, b={score_b}"
         );
+
+        // Monotonicity: adding a queued waiter while keeping one unaccounted
+        // request must raise the estimate rather than diluting active_kv across
+        // waiting requests (90k + 1*90k = 180k -> 1024 + 90k + 1*90k = 181,024).
+        let mono_policy = LeastLoadPolicy::new();
+        let mono_feed = TestFeed::attached_to(|rx| mono_policy.set_load_receiver(rx));
+        let mono_workers: Vec<Arc<dyn Worker>> =
+            vec![worker_of("http://decode-mono:8000", WorkerType::Decode)];
+        for _ in 0..2 {
+            mono_workers[0].increment_load();
+        }
+        let mut no_waiter = one_rank_load(0, 0.4, 200.0);
+        no_waiter.loads[0].num_running_reqs = 1;
+        no_waiter.loads[0].num_waiting_reqs = 0;
+        no_waiter.loads[0].num_used_tokens = 90_000;
+        no_waiter.loads[0].max_total_num_tokens = 220_000;
+        mono_feed.publish(&HashMap::from([(
+            mono_workers[0].url().to_string(),
+            no_waiter.clone(),
+        )]));
+        let c0 = mono_policy.resolve_for_test(&mono_workers, &[0]);
+        let i0 = mono_policy.score_inputs(&mono_workers, &c0);
+        let s_no_waiter = mono_policy.score(&mono_workers[0], &c0[0], &i0);
+
+        mono_workers[0].increment_load(); // 3 in-flight = 1 running + 1 waiting + 1 unaccounted
+        let mut with_waiter = no_waiter;
+        with_waiter.loads[0].num_waiting_reqs = 1;
+        mono_feed.publish(&HashMap::from([(
+            mono_workers[0].url().to_string(),
+            with_waiter,
+        )]));
+        let c1 = mono_policy.resolve_for_test(&mono_workers, &[0]);
+        let i1 = mono_policy.score_inputs(&mono_workers, &c1);
+        let s_with_waiter = mono_policy.score(&mono_workers[0], &c1[0], &i1);
+        assert!(
+            s_with_waiter > s_no_waiter,
+            "adding a waiter must strictly increase wait: before={s_no_waiter}, after={s_with_waiter}"
+        );
+        assert!(
+            ((s_with_waiter - s_no_waiter) - (1024.0 / DEFAULT_THROUGHPUT)).abs() < 1e-6,
+            "expected +1024/2000s delta, got {}",
+            s_with_waiter - s_no_waiter
+        );
+    }
+
+    /// A partial DP report where `dp_rank_count == loads.len() < dp_size`
+    /// disables active KV pricing for an unpinned multi-rank decode worker so
+    /// missing ranks cannot underprice it, while a rank-pinned worker still
+    /// uses its single rank's active KV count.
+    #[test]
+    fn decode_partial_dp_report_disables_active_kv_but_rank_pinned_worker_keeps_it() {
+        use smg_worker::worker::LoadTelemetry;
+
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let unpinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode-dp4:8000")
+                .worker_type(WorkerType::Decode)
+                .zmq_engine_group(4)
+                .build(),
+        );
+        let pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode-dp4-r0:8000")
+                .worker_type(WorkerType::Decode)
+                .dp_config(0, 4)
+                .build(),
+        );
+
+        // Two ranks reported with dp_rank_count = 2 on a 4-rank unpinned worker.
+        let mut r0 = one_rank_load(0, 0.5, 200.0).loads.pop().unwrap();
+        r0.dp_rank = 0;
+        r0.num_running_reqs = 1;
+        r0.num_used_tokens = 100_000;
+        r0.max_total_num_tokens = 200_000;
+        let mut r1 = r0.clone();
+        r1.dp_rank = 1;
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![r0.clone(), r1],
+            ..Default::default()
+        };
+        let single = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![r0],
+            ..Default::default()
+        };
+        feed.publish(&HashMap::from([
+            (unpinned.url().to_string(), partial),
+            (pinned.url().to_string(), single),
+        ]));
+        let c_unpinned = policy.resolve_for_test(std::slice::from_ref(&unpinned), &[0]);
+        assert_eq!(c_unpinned[0].report.unwrap().active_kv_tokens, None);
+        let c_pinned = policy.resolve_for_test(std::slice::from_ref(&pinned), &[0]);
+        assert_eq!(
+            c_pinned[0].report.unwrap().active_kv_tokens,
+            Some(100_000.0)
+        );
+
+        // Idle-to-busy pushed core-only record (kept USED_TOKENS with stale 0
+        // from prior idle heartbeat) derives 45k active KV from fresh token_usage.
+        let mut kept_load = one_rank_load(0, 0.225, 100.0);
+        kept_load.loads[0].num_running_reqs = 1;
+        kept_load.loads[0].num_used_tokens = 0;
+        kept_load.loads[0].max_total_num_tokens = 200_000;
+        kept_load.loads[0].kept = LoadTelemetry::USED_TOKENS;
+        kept_load.loads[0].kept_used_tokens_age_ms = Some(500);
+        feed.publish(&HashMap::from([(pinned.url().to_string(), kept_load)]));
+        let c_kept = policy.resolve_for_test(&[pinned], &[0]);
+        assert_eq!(c_kept[0].report.unwrap().active_kv_tokens, Some(45_000.0));
     }
 
     /// Reclaimable prefix cache does not inflate active KV work on decode

@@ -1452,7 +1452,13 @@ impl Held {
             return false;
         }
         self.sampled_at = Some(sampled_at);
-        self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        self.report = Some(stated_report(
+            report,
+            sampled_at,
+            self.role,
+            usize::from(self.ranks),
+            clock,
+        ));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);

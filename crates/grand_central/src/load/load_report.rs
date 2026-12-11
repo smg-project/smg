@@ -35,6 +35,21 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
+    load_row_for_ranks(report, role, 1, now, sampled_at, source)
+}
+
+/// [`load_row`] with the worker's expected DP rank count: `active_kv_tokens`
+/// is marked counted only when the report covers at least `expected_ranks`
+/// ranks as well as `report.dp_rank_count`, preventing a partial DP report
+/// from underpricing a multi-rank decode worker.
+pub(crate) fn load_row_for_ranks(
+    report: &WorkerLoadResponse,
+    role: Role,
+    expected_ranks: usize,
+    now: Instant,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> LoadRow {
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -43,12 +58,23 @@ pub fn load_row(
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
+    let complete_for_kv = complete && report.loads.len() >= expected_ranks.max(1);
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = complete.then_some(0);
+    let mut active_kv_tokens: Option<u64> = complete_for_kv.then_some(0);
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
-        queued += i64::from(rank.num_waiting_reqs);
+        let rank_queued = if role == Role::Decode {
+            // Some engines report PD decode handoff queues (prealloc/transfer/
+            // retracted) in `decode_queue_reqs` separately from
+            // `num_waiting_reqs`, while others already fold them into
+            // `num_waiting_reqs`; taking the per-rank max covers both without
+            // double-counting.
+            i64::from(rank.num_waiting_reqs).max(i64::from(rank.fresh_decode_queue_reqs()))
+        } else {
+            i64::from(rank.num_waiting_reqs)
+        };
+        queued += rank_queued;
         uncached += i64::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
         kv_usage += rank.token_usage;
@@ -95,6 +121,7 @@ pub fn load_row(
         active_kv_tokens: active_kv_tokens
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
         active_kv_tokens_counted: active_kv_tokens.is_some(),
+        active_kv_invalid: active_kv.is_nan(),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,

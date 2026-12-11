@@ -59,6 +59,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "resident_counted",
                 "active_kv_tokens",
                 "active_kv_tokens_counted",
+                "active_kv_invalid",
             ],
             wire_only: &[],
             wire: &[

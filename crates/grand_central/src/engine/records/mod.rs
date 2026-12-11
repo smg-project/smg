@@ -113,7 +113,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{load_row_for_ranks, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -767,7 +767,7 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 /// Writes `worker`'s report of `loads` into `row`, with the sample's
 /// instant on `clock`, and says whether the snapshot holds a report of the
 /// worker: one look-up of the worker's address, one conversion
-/// ([`load_row`]). The report's age is left at rest: it is a decision's to
+/// ([`crate::load::load_row`]). The report's age is left at rest: it is a decision's to
 /// state ([`Live::age`]). The report is the snapshot's own, or the last
 /// one it keeps of a worker whose load fetch fails
 /// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
@@ -781,7 +781,13 @@ fn report_into(
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    let (load, sampled_at_micros) = stated_report(
+        report,
+        sampled_at,
+        row.role,
+        stated_ranks(&worker.metadata().spec),
+        clock,
+    );
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true
@@ -804,7 +810,7 @@ pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
 /// width it states where it registers no rank, and one where it registers
 /// a rank or states no width. One reading for a list's cells and for the
 /// report a stage is told ([`whole`]).
-pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
+pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     match (spec.dp_rank, spec.dp_size) {
         (None, Some(width)) => width.max(1),
         _ => 1,
@@ -812,7 +818,7 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`load_row`]), and the sample's
+/// converted at the report's own sample ([`crate::load::load_row`]), and the sample's
 /// instant on `clock`. One conversion for a list's record and for the
 /// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
 #[inline]
@@ -820,10 +826,18 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
+    expected_ranks: usize,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
     // The conversion is asked the age of a report at its own sample.
-    let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
+    let row = load_row_for_ranks(
+        report,
+        role,
+        expected_ranks,
+        sampled_at,
+        sampled_at,
+        SignalSource::Poll,
+    );
     (row, clock.micros(sampled_at))
 }
 

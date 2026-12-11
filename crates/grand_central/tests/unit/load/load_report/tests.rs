@@ -489,12 +489,64 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (0, false)
     );
 
-    // Incomplete DP report is uncounted too.
-    let mut incomplete = report(vec![busy]);
+    // Incomplete DP report is uncounted too, including when dp_rank_count
+    // equals loads.len() on a partial multi-rank push/poll report.
+    let mut incomplete = report(vec![busy.clone()]);
     incomplete.dp_rank_count = 2;
     let partial = load_row(&incomplete, Role::Decode, now, now, SignalSource::Poll);
     assert_eq!(
         (partial.active_kv_tokens, partial.active_kv_tokens_counted),
         (0, false)
+    );
+    let partial_for_4 = load_row_for_ranks(
+        &report(vec![busy.clone(), busy.clone()]),
+        Role::Decode,
+        4,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            partial_for_4.active_kv_tokens,
+            partial_for_4.active_kv_tokens_counted,
+            partial_for_4.active_kv_invalid,
+        ),
+        (0, false, false)
+    );
+
+    // NaN active_token_usage marks active_kv_invalid so expected-wait skips it.
+    let mut nan_rank = busy.clone();
+    nan_rank.active_token_usage = Some(f64::NAN);
+    let invalid = load_row(
+        &report(vec![nan_rank]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert!(invalid.active_kv_invalid);
+    assert!(!invalid.active_kv_tokens_counted);
+
+    // Decode handoff-queue requests (`decode_queue_reqs > 0` with running == 0
+    // and waiting == 0) keep active KV visible and surface in `queued`.
+    let mut transfer = rank(0, 0, 0.3545, 0.0, None);
+    transfer.decode_queue_reqs = Some(4);
+    transfer.num_used_tokens = 260_000;
+    transfer.max_total_num_tokens = 733_386;
+    let handoff = load_row(
+        &report(vec![transfer]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            handoff.queued,
+            handoff.active_kv_tokens,
+            handoff.active_kv_tokens_counted
+        ),
+        (4, 260_000, true)
     );
 }

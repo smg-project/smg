@@ -336,9 +336,9 @@ fn rows_named_in_the_columns_place_read_what_each_holds() {
 
 #[test]
 fn the_load_row_holds_its_resident_count_flag_in_its_padding() {
-    // 39 bytes of fields in a row aligned to four: both counted flags sit
-    // in the padding, an optional row needs no tag beside it, and Candidate
-    // stays 128 bytes.
+    // 40 bytes of fields in a row aligned to four: all three host-only bool
+    // flags pack alongside SignalSource without growing the row, an optional
+    // row needs no tag beside it, and Candidate stays 128 bytes.
     assert_eq!(size_of::<LoadRow>(), 40);
     assert_eq!(size_of::<Option<LoadRow>>(), 40);
 }
