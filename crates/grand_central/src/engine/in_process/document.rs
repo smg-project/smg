@@ -243,10 +243,10 @@ pub(super) enum SingleFirst {
     Decision,
     /// The request's place by one pick, ahead of the request's maker: one pick decides every single
     /// place ([`Engine::singles_alone`](crate::engine::Engine::singles_alone), a charged one
-    /// included but for one under a limit of tokens, [`FirstAsk::picks_charged`]) or each by a fact
-    /// of the request ([`FirstAsk::picked_by_request`]), and is a plain request's whole answer
-    /// ([`InForce::leases_or_samples`]), so nothing of it is built. One whose pick keeps nobody is
-    /// asked a decision behind that pick.
+    /// included) or each by a fact of the request ([`FirstAsk::picked_by_request`]), and is a plain
+    /// request's whole answer ([`InForce::leases_or_samples`]), so nothing of it is built. One
+    /// whose pick keeps nobody is asked a decision behind that pick, as is one whose charged place
+    /// is under a limit of tokens ([`FirstAsk::picks_charged`]).
     Place,
     /// The worker the request names, its number read ahead of a decision: the spec names a target
     /// source ([`AppliedSpec::names_target`]).
@@ -261,11 +261,13 @@ pub(super) enum SingleFirst {
     ///   key's settled pin with no request made, owing the table the dispatch under no lease.
     /// - Else a keyed request is made with the key that test derived, and decided.
     Key,
-    /// The request's place by its picker's draw of two rows, ahead of the request's maker.
+    /// The request's place by its picker's draw of two rows, ahead of its maker; not where every
+    /// single place is under a limit of tokens.
     /// # Invariants
     /// - The draw decides every single place, or each by a fact of the request
     ///   ([`FirstAsk::drawn_by_request`]).
-    /// - A charged place counts, but for one under a limit of tokens ([`FirstAsk::draws_charged`]).
+    /// - A charged place counts, one under a limit of tokens too, but that one is not drawn: its
+    ///   request is asked its whole decision ([`FirstAsk::draws_charged`]).
     /// - No binding reads a source of a routing value ([`AppliedSpec::names_key_source`]), so no
     ///   request states a key.
     /// - A count of sends is all that takes a word of a lease ([`InForce::owes_sends_alone`]), so
