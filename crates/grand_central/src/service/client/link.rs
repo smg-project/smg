@@ -283,13 +283,18 @@ impl Link {
     /// lease is kept until its end is reported (a host that does not dispatch reports a release),
     /// or with no dispatch reported until the first hello 120 seconds past its dispatch deadline.
     /// An ask whose session ended with no answer read marks the next ask under its id once
-    /// (`DecideRequest.again`, 4,096 ids at most); a frame that already states it is left as it
-    /// is. The mark is spent with its frame, even where the controller answers it busy before a
-    /// decider takes it, and kept where the ask is [`DecisionUnavailable::Unsent`]. Two requests
-    /// under one id read as one: a mark one left can end the other's lease while that lease waits
-    /// for its dispatch. A request the controller's range check refuses is refused here unsent, as
-    /// it would end the shared stream; so are demands and decode calls outside a welcome of
-    /// protocol 2 to the newest offered, and a named profile is dropped outside 3 to the newest.
+    /// (`DecideRequest.again`, 4,096 ids at most); a frame already stating it is left as is. The
+    /// mark is spent with its frame, even where the controller answers it busy before a decider
+    /// takes it. Two requests under one id read as one: a mark one left can end the other's lease
+    /// while that lease waits for its dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Among the [`DecisionUnavailable`] outcomes: an ask that ends `Unsent` keeps the mark. A
+    /// request the controller's range check refuses is refused here unsent (`Ended` with no
+    /// session open), as it would end the shared stream; so are demands and decode calls outside
+    /// a welcome of protocol 2 to the newest offered. A named profile is dropped outside 3 to the
+    /// newest, not refused.
     pub async fn ask(
         &self,
         request: DecideRequest,
