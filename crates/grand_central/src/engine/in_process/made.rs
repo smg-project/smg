@@ -73,7 +73,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) of_call: Option<&'r Call<'r>>,
     /// The headers of the document's view that the request carries, made
     /// at the request's first making.
-    pub(super) headers: OnceCell<Vec<Header<'a>>>,
+    pub(super) headers: OnceCell<super::request::ShownHeaders<'a>>,
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     pub(super) key: Cell<Option<&'a str>>,
@@ -687,7 +687,9 @@ impl<'r, 'a> Made<'r, 'a> {
             return &[];
         }
         let read = self.request.headers;
-        self.headers.get_or_init(|| shown(spec, read, |_| None))
+        self.headers
+            .get_or_init(|| shown(spec, read, |_| None))
+            .as_slice()
     }
 
     /// Whether the binding found with no request made ([`Self::matched`])

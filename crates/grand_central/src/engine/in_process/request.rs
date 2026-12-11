@@ -162,7 +162,7 @@ pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
-) -> Vec<Header<'a>> {
+) -> ShownHeaders<'a> {
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
@@ -172,6 +172,52 @@ pub(super) fn shown<'a>(
     };
     let listed = spec.view_headers_kept().zip(0..=u8::MAX);
     listed.filter_map(stated).collect()
+}
+
+/// How many of a request's [`shown`] headers are kept without an allocation.
+const HEADERS_KEPT_INLINE: usize = 4;
+
+/// The headers [`shown`] finds, in the view's order: up to
+/// [`HEADERS_KEPT_INLINE`] kept in place, and all of them on the heap past
+/// that, in one allocation for up to twice as many.
+#[derive(Debug)]
+pub(super) enum ShownHeaders<'a> {
+    Inline {
+        len: usize,
+        headers: [Header<'a>; HEADERS_KEPT_INLINE],
+    },
+    Spilled(Vec<Header<'a>>),
+}
+
+impl<'a> ShownHeaders<'a> {
+    pub(super) fn as_slice(&self) -> &[Header<'a>] {
+        match self {
+            Self::Inline { len, headers } => &headers[..*len],
+            Self::Spilled(headers) => headers,
+        }
+    }
+}
+
+impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
+    fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
+        let mut found = found.into_iter();
+        let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
+        for (len, slot) in headers.iter_mut().enumerate() {
+            match found.next() {
+                Some(header) => *slot = header,
+                None => return Self::Inline { len, headers },
+            }
+        }
+        let Some(past_inline) = found.next() else {
+            let len = HEADERS_KEPT_INLINE;
+            return Self::Inline { len, headers };
+        };
+        let mut spilled = Vec::with_capacity(2 * HEADERS_KEPT_INLINE);
+        spilled.extend_from_slice(&headers);
+        spilled.push(past_inline);
+        spilled.extend(found);
+        Self::Spilled(spilled)
+    }
 }
 
 /// A prompt's entry in a tree its caller lends, as the caller names it: the

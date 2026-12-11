@@ -77,6 +77,7 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `turn-fifo`, `turn-first-fit`, `turn-best-fit`, `turn-smallest-first`, `turn-tenant-fair` | A queued turn under each order: a request fills the load limit, two take tickets, one is given up and the other is placed in its turn. |
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
+| `sessions-no-key` | That document with a request that carries no session header. |
 
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
