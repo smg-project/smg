@@ -78,11 +78,14 @@ impl Line {
         next.is_some()
     }
 
-    /// A line of `tenant` that holds `ids`, sorted: none where `ids` is
-    /// empty.
-    fn of(tenant: u64, ids: &[u64]) -> Option<Self> {
-        let (&first, rest) = ids.split_first()?;
-        let rest = rest.iter().copied().collect();
+    /// A line of `tenant` that holds `ids`, sorted, in their buffer: none
+    /// where `ids` is empty. A line of one ticket keeps no buffer.
+    fn of(tenant: u64, ids: Vec<u64>) -> Option<Self> {
+        let mut rest = VecDeque::from(ids);
+        let first = rest.pop_front()?;
+        if rest.is_empty() {
+            rest = VecDeque::new();
+        }
         Some(Self {
             tenant,
             first,
@@ -93,14 +96,15 @@ impl Line {
     /// Files the tickets of `ids`, sorted, where their numbers stand.
     #[expect(
         clippy::stable_sort_primitive,
-        reason = "the stable sort merges the sorted runs in linear time"
+        reason = "the stable sort merges the two sorted runs in linear time"
     )]
     fn file_all(&mut self, ids: &[u64]) {
-        let mut held = Vec::from(std::mem::take(&mut self.rest));
-        held.push(self.first);
+        let mut held = std::mem::take(&mut self.rest);
+        held.push_front(self.first);
+        let mut held = Vec::from(held);
         held.extend_from_slice(ids);
         held.sort();
-        if let Some(line) = Self::of(self.tenant, &held) {
+        if let Some(line) = Self::of(self.tenant, held) {
             *self = line;
         }
     }
@@ -252,7 +256,7 @@ impl Rings {
             match self.lines.entry((band, place)) {
                 btree_map::Entry::Occupied(line) => line.into_mut().file_all(&ids),
                 btree_map::Entry::Vacant(free) => {
-                    if let Some(line) = Line::of(tenant, &ids) {
+                    if let Some(line) = Line::of(tenant, ids) {
                         free.insert(line);
                     }
                 }

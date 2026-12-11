@@ -278,14 +278,45 @@ fn a_push_leaves_a_tenants_line_in_ticket_order() {
         rings.file(LOWER, id, A);
     }
     rings.moved([9, 1, 5, 4].map(|id| (BAND, id, LOWER)).to_vec());
-    assert_eq!(ring(&rings, LOWER), [(A, 1)]);
-    let mut turns = Vec::new();
-    while let Some(&(_, id)) = ring(&rings, LOWER).first() {
-        turns.push(id);
+    for id in [1, 3, 4, 5, 6, 8, 9] {
+        assert_eq!(ring(&rings, LOWER), [(A, id)]);
         turn(&mut rings, LOWER, id, A);
     }
-    assert_eq!(turns, [1, 3, 4, 5, 6, 8, 9]);
+    assert!(ring(&rings, LOWER).is_empty());
     assert_eq!(ring(&rings, BAND), [(B, 2)]);
+}
+
+/// A line that files a batch holds its tickets in number order, in the
+/// buffer it had; a line left with one ticket keeps no buffer.
+#[test]
+fn a_line_files_a_batch_in_number_order_in_its_own_buffer() {
+    let cases: [(&[u64], &[u64], &[u64]); 5] = [
+        (&[5], &[], &[5]),
+        (&[5], &[7], &[5, 7]),
+        (&[5], &[2], &[2, 5]),
+        (&[5, 8], &[1, 3], &[1, 3, 5, 8]),
+        (&[5, 8, 9], &[2, 6, 12], &[2, 5, 6, 8, 9, 12]),
+    ];
+    for (held, filed, expected) in cases {
+        let mut rest = VecDeque::with_capacity(64);
+        rest.extend(&held[1..]);
+        let mut line = Line {
+            tenant: A,
+            first: held[0],
+            rest,
+        };
+        line.file_all(filed);
+        let tickets: Vec<u64> = std::iter::once(line.first)
+            .chain(line.rest.iter().copied())
+            .collect();
+        assert_eq!(tickets, expected, "{held:?} filing {filed:?}");
+        let kept = if expected.len() == 1 { 0 } else { 64 };
+        assert_eq!(
+            line.rest.capacity().min(64),
+            kept,
+            "{held:?} filing {filed:?}"
+        );
+    }
 }
 
 /// Drawn queue priorities over 0 to 7, the lowest first; 7 is one where `all`.
