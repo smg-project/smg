@@ -6,10 +6,11 @@
 //! engine drops its tickets ([`Gateways::sweep`]).
 //!
 //! Terms: a gateway's *row* is its entry in the table; a session's *seat* is its place in
-//! the row ([`SessionPlace`]). A gateway's *current* session is its newest that has not
-//! ended (`standing` in the code). To *release* a gateway is to end its presence and drop
-//! its leases, vetoes and tickets ([`Gateways::end`]). A veto's *hold* is the part of it no
-//! rule lifts ([`hold_of`]).
+//! the row ([`SessionPlace`]). A gateway's *current* session is its newest one, for as long
+//! as that one has not ended (`standing` in the code); a replaced session is never current
+//! again. To *release* a gateway is to end its presence and drop its leases, vetoes and
+//! tickets ([`Gateways::end`]). A veto's *hold* is the part of it no rule lifts
+//! ([`hold_of`]).
 //!
 //! Invariants:
 //! - Presence is computed from the clock at each query; no task notifies readers. The
@@ -27,15 +28,15 @@
 //!   gateway is welcomed and released again.
 //! - Vetoes are recorded per kind. The store shows one veto per gateway and worker, with
 //!   two expiry times: the latest across the unexpired kinds (so one kind clearing never
-//!   lifts another), and the hold, the latest across the kinds no rule lifts. Vetoes are written through the seat under the table lock, so a
-//!   replaced session writes none. A veto leaves with its worker's row and with the
-//!   gateway's presence.
+//!   lifts another), and the hold, the latest across the kinds no rule lifts. Vetoes are
+//!   written through the seat under the table lock, so a replaced session writes none. A
+//!   veto leaves with its worker's row and with the gateway's presence.
 //! - Bounds: a ceiling of rows ([`Refused::Full`]; a present gateway's `Hello` always
 //!   fits) and one subject per key ([`Refused::AnotherSubject`]).
 //! - The count of present gateways ([`Gateways::stated`]) goes in every session frame; a
-//!   gateway divides each `share: auto` limit by it. It changes at a `Welcome` and at sweep passes, and sessions are
-//!   notified once per pass ([`Gateways::counts`]). No count is stated while not leading,
-//!   or for one grace period after taking the lead.
+//!   gateway divides each `share: auto` limit by it. It changes at a `Welcome` and at
+//!   sweep passes, and sessions are notified once per pass ([`Gateways::counts`]). No
+//!   count is stated while not leading, or for one grace period after taking the lead.
 
 use std::{
     collections::BTreeSet,
