@@ -31,9 +31,8 @@
 //! reach) is counted once while it stands under a lead, and the running
 //! generation stays. A read that fails on a file that stands is no state:
 //! it is counted once while the same error repeats on that state under one
-//! take of the lead, and the file is read again at each look until a read
-//! works. A file that keeps moving is never read and is told as a rejected
-//! state.
+//! lead, and the file is read again at each look until a read works. A
+//! file that keeps moving is never read and is told as a rejected state.
 //!
 //! Under a shared lease the watch looks whether its replica leads or
 //! follows. A leader's look hands the document to the door, which applies
@@ -383,9 +382,9 @@ enum Look {
     /// outcome.
     Read(Result<ApplyOutcome, SpecRejected>),
     /// The file stands and a leader's read of it failed: an error of the
-    /// read, and no state of the file. No state stands read behind it, and
-    /// the look after reads the file again. The error is told once under
-    /// a lead.
+    /// read, and no state of the file. A failed read of the state read last
+    /// keeps it read; one of another state leaves none read. The look after
+    /// reads the file again. The error is told once under a lead.
     Unread(SpecRejected),
 }
 
@@ -400,7 +399,8 @@ pub(crate) struct SpecFile {
     /// took it ([`Door::source_stood`]). A leader runs what its
     /// file says, and a mount that lags brings nothing older back. A
     /// host's watch starts with no state read ([`Self::watching`]), and a
-    /// leader's read that failed leaves none ([`Seen::none_read`]).
+    /// leader's read that failed on another state leaves none
+    /// ([`Seen::none_read`]).
     read: Seen,
     /// The door's count of takes at the last read by a leader's look, or
     /// by the start. A state that such a read handed to the door is read
@@ -418,9 +418,9 @@ pub(crate) struct SpecFile {
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
     /// The error of a leader's read that failed on the state in `moved`,
-    /// with the door's count of takes it was told under: the same error at
-    /// a later look is told no second time under that take.
-    unread: Option<(u64, String)>,
+    /// with the lead it was told under: the same error at a later look is
+    /// told no second time under that lead.
+    unread: Option<(Leading, String)>,
 }
 
 impl SpecFile {
@@ -583,24 +583,27 @@ impl SpecFile {
         // A leader's read that failed on a file that stands, as where the
         // process has no descriptor left to open it: an error of the read,
         // and no state of the file. The state stays in `moved`, so the look
-        // after reads it again, and no state stands read: a file that turns
-        // back to the one read before it is read as any move is. The error
-        // is told once under a take, and the door is told that the file
-        // holds no document that stood, as behind any look that read none.
-        // A file over the bound is a state: its size says so.
-        if lead.is_some() {
-            if let (Seen::File(_), Err(SpecRejected::Unreadable(error))) = (&now, &document) {
-                self.unsettled = 0;
-                self.read = Seen::none_read();
-                let failed = SpecRejected::Unreadable(error.clone());
-                let told = (takes, error.clone());
-                if self.unread.as_ref() == Some(&told) {
-                    return Look::Unread(failed);
-                }
-                self.unread = Some(told);
-                self.door.shown(None, self.format);
-                return Look::Unread(self.door.reject(failed));
+        // after reads it again. The error is told once under a lead. A file
+        // over the bound is a state: its size says so.
+        if let (Some(leading), Seen::File(_), Err(SpecRejected::Unreadable(error))) =
+            (lead, &now, &document)
+        {
+            self.unsettled = 0;
+            let failed = SpecRejected::Unreadable(error.clone());
+            let told = (leading, error.clone());
+            if self.unread.as_ref() == Some(&told) {
+                return Look::Unread(failed);
             }
+            self.unread = Some(told);
+            // The state read last, read again, stays read, and so does the
+            // door's word on its document. A file that left it holds no
+            // document that stood, and no state stands read: one that
+            // turns back is read as any move is.
+            if now != self.read {
+                self.read = Seen::none_read();
+                self.door.shown(None, self.format);
+            }
+            return Look::Unread(self.door.reject(failed));
         }
         self.moved = None;
         self.unsettled = 0;

@@ -808,6 +808,66 @@ fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() 
     assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
 }
 
+/// A failed read of the file last read keeps it read: no older document comes back.
+#[test]
+fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[RANDOM]);
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        Look::Settling
+    );
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+
+    assert!(elector.release().expect("a release"), "it held the lease");
+    follow(&bed, &[RANDOM, LEAST_LOAD]);
+    follow(&bed, &[RANDOM, LEAST_LOAD, RANDOM]);
+    assert_eq!(file.poll(), Look::Same, "the file as it was read");
+    elector.tick(Instant::now()).expect("a take again");
+    for _ in 0..2 {
+        assert_eq!(file.poll(), Look::Same);
+    }
+    assert_eq!(bed.generation(), 3);
+    assert_eq!(bed.answered().2, RANDOM.as_bytes());
+}
+
+/// A failed read seen between a take's new term and its count is told once.
+#[test]
+fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
+    let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    let file = Arc::new(parking_lot::Mutex::new(file));
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.lock().poll(), Look::Settling);
+    assert!(elector.release().expect("a release"), "it held the lease");
+
+    let looked = Arc::new(parking_lot::Mutex::new(None));
+    let door = Arc::clone(&bed.generations);
+    let (watched, seen) = (Arc::clone(&file), Arc::clone(&looked));
+    elector.at_take(move || {
+        let found = watched.lock().poll_reading(look, failing(NO_DESCRIPTOR));
+        *seen.lock() = Some(found);
+        door.at_take();
+    });
+    elector.tick(Instant::now()).expect("a take again");
+    assert_eq!(*looked.lock(), Some(unread(NO_DESCRIPTOR)));
+    assert_eq!(bed.rejected(), 1);
+
+    assert_eq!(
+        file.lock().poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 1, "once under one term");
+    assert_eq!(
+        file.lock().poll(),
+        Look::Read(Ok(ApplyOutcome::Generation(2)))
+    );
+}
+
 /// A take that never led publishes nothing, so its replica follows the
 /// next leader under any number, the first included: no number of its
 /// own stands in the way.
