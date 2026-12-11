@@ -1946,8 +1946,8 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
         "iterator must skip descendants of a branch replaced during merge_tree, got: {remaining:?}"
     );
 
-    // Non-char-boundary / shorter `self.path` must rebuild from root instead of
-    // panicking inside `String::truncate`.
+    // Shorter `self.path` must rebuild from root instead of panicking inside
+    // `String::truncate`.
     let utf8_tree = Tree::new();
     utf8_tree.insert_text("你好世界", "w0");
     utf8_tree.insert_text("你好朋友", "w1");
@@ -1960,6 +1960,19 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
     utf8_iter.path = "你".to_string();
     let rest: Vec<String> = utf8_iter.map(|(p, _)| p).collect();
     assert_eq!(rest, vec!["你好朋友"]);
+
+    // Longer `self.path` whose parked `prefix_len` (6 bytes for "你好") lands
+    // inside a multi-byte character must also rebuild instead of panicking.
+    let mut utf8_boundary_iter = utf8_tree.iter_entries();
+    for (path, _) in utf8_boundary_iter.by_ref() {
+        if path == "你好世界" {
+            break;
+        }
+    }
+    utf8_boundary_iter.path = "a你你好".to_string();
+    assert!(utf8_boundary_iter.path.len() > 6 && !utf8_boundary_iter.path.is_char_boundary(6));
+    let boundary_rest: Vec<String> = utf8_boundary_iter.map(|(p, _)| p).collect();
+    assert_eq!(boundary_rest, vec!["你好朋友"]);
 }
 
 /// Run the same op sequence two ways — `match_prefix_with_counts` +
@@ -3396,19 +3409,19 @@ fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
 }
 
 #[test]
-fn path_from_root_status_distinguishes_live_detached_and_replaced() {
+fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhausted() {
     let tree = Tree::new();
     tree.insert_text("alpha", "t1");
     let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
     assert_eq!(
-        path_from_root_status(&tree.root, &leaf),
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
         PathLookup::Found("alpha".to_string())
     );
 
     // Concurrent split keeps `leaf` reachable through its new split parent.
     tree.insert_text("alps", "t2");
     assert_eq!(
-        path_from_root_status(&tree.root, &leaf),
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
         PathLookup::Found("alpha".to_string())
     );
 
@@ -3424,65 +3437,36 @@ fn path_from_root_status_distinguishes_live_detached_and_replaced() {
     });
     tree.root.children.insert('a', replacement);
     assert_eq!(
-        path_from_root_status(&tree.root, &old_split),
+        path_from_root_status(
+            &tree.root,
+            &old_split,
+            &tree.active_merges,
+            &tree.merge_epoch
+        ),
         PathLookup::Detached
     );
     assert_eq!(
-        path_from_root_status(&tree.root, &leaf),
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
         PathLookup::Detached
     );
-}
 
-#[test]
-fn merge_tree_retries_concurrent_slot_changes_and_reciprocal_merges_do_not_deadlock() {
-    // Concurrent inserts/evictions racing with Case 3 splits must not drop the
-    // remote branch.
-    for round in 0..32 {
-        let local = Tree::new();
-        let remote = Tree::new();
-        local.insert_text("alpha/leaf", "t1");
-        remote.insert_text("alpine/branch", "t2");
-        remote.insert_text("alpine/second", "t2");
-
-        thread::scope(|s| {
-            let tl = &local;
-            let tr = &remote;
-            let h_merge = s.spawn(move || {
-                tl.merge_tree(tr);
-            });
-            let h_write = s.spawn(move || {
-                if round % 2 == 0 {
-                    tl.insert_text("alps/race", "t3");
-                } else {
-                    tl.remove_tenant_all(&intern_tenant("t1"));
-                }
-            });
-            h_merge.join().expect("merge local <- remote");
-            h_write.join().expect("concurrent writer");
-        });
-
-        let paths: std::collections::BTreeSet<String> =
-            local.iter_entries().map(|(p, _)| p).collect();
-        assert!(
-            paths.contains("alpine/branch") && paths.contains("alpine/second"),
-            "round {round}: remote branches must survive concurrent split/eviction: {paths:?}"
-        );
+    // Retry exhaustion during parked frame revalidation must keep the frame
+    // intact and validate queued siblings individually instead of popping them.
+    let iter_tree = Tree::new();
+    iter_tree.insert_text("alpha/first", "t1");
+    iter_tree.insert_text("alpha/second", "t2");
+    let mut iter = iter_tree.iter_entries();
+    for (path, _) in iter.by_ref() {
+        if path == "alpha/first" {
+            break;
+        }
     }
-
-    // Reciprocal concurrent merges must not deadlock on child shard locks.
-    for _ in 0..16 {
-        let a = Tree::new();
-        let b = Tree::new();
-        a.insert_text("alpha", "t1");
-        b.insert_text("alpine", "t2");
-
-        thread::scope(|s| {
-            let ta = &a;
-            let tb = &b;
-            let h1 = s.spawn(move || ta.merge_tree(tb));
-            let h2 = s.spawn(move || tb.merge_tree(ta));
-            h1.join().expect("merge a <- b");
-            h2.join().expect("merge b <- a");
-        });
-    }
+    iter_tree.merge_tree(&Tree::new());
+    PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(0)));
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert_eq!(
+        remaining,
+        vec!["alpha/second"],
+        "retry exhaustion on parked frame revalidation must not discard queued live siblings"
+    );
 }

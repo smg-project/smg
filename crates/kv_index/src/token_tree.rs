@@ -601,7 +601,9 @@ impl TokenTree {
     /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
     /// for `path_hash` without walking the tree from the root. Returns `None`
     /// if no live node currently owns `path_hash`, its ancestor chain was
-    /// detached or cleared, or it holds no active tenants.
+    /// detached or cleared, it holds no active tenants, or bounded
+    /// concurrent-split retries were exhausted (callers treat contention like
+    /// any concurrent miss).
     #[expect(
         clippy::type_complexity,
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
