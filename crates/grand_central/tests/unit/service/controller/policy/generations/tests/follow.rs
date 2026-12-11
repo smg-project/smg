@@ -413,11 +413,12 @@ fn differs(door: &Generations) -> bool {
     door.file_differs(door.lead().is_none())
 }
 
-/// A door under `elector`'s fence that shows `file`, then follows `leader`.
+/// A door under `elector`'s fence that shows `file`, then follows `leader` on term 9's stream.
 fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Generations {
     let (_, door) = generations_under(elector.fence());
     door.shown(Some(file), Format::Yaml);
     followed(&door, &sent(leader)).expect("above no generation");
+    door.sync_starts(9);
     door
 }
 
@@ -457,6 +458,7 @@ fn a_file_under_its_leaders_number_with_another_document_differs() {
 
     let (_, door) = generations_under(election().fence());
     followed(&door, &sent(&leader)).expect("above no generation");
+    door.sync_starts(9);
     door.shown(Some(&file), Format::Yaml);
     assert!(differs(&door), "the generation, then the file");
     yaml(&leader, LEAST_LOAD).expect("a changed document");
@@ -522,19 +524,90 @@ fn a_comparison_reads_the_term_it_led_once() {
         said() - before
     };
     lag.applied(Instant::now());
-    let first = warned(&|| door.sync_starts());
+    let first = warned(&|| door.sync_starts(3));
     journal.takes.store(true, Ordering::Relaxed);
     let inside = warned(&|| door.compare_now());
     // Behind the take, before the loop forgets the sync it had of the last leader.
     let stale = warned(&|| door.compare_now());
     lag.forget();
     lag.applied(Instant::now());
-    let successor = warned(&|| door.sync_starts());
+    let successor = warned(&|| door.sync_starts(4));
     assert_eq!(
         [first, inside, stale, successor],
         [1, 0, 0, 1],
         "once, not inside the take, not on the last leader's sync, again at the successor's"
     );
+}
+
+/// The rule, every case: a synced replica reports a differing file where the sync's stream is
+/// above every term it led and no restore's loss stands above them.
+#[test]
+fn a_file_is_reported_by_the_rule_in_every_case() {
+    for (led, lost, synced, differs) in cases() {
+        let (journal, door, lag) = synced_door();
+        if !differs {
+            door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
+        }
+        door.restored_without_generation(lost);
+        journal.led.store(led, Ordering::Relaxed);
+        lag.applied(Instant::now());
+        door.sync_starts(synced);
+        let rule = differs && synced > led && (lost == 0 || lost < led);
+        let case = (led, lost, synced, differs);
+        assert_eq!(
+            door.file_differs(true),
+            rule,
+            "led, lost, synced, differs: {case:?}"
+        );
+    }
+}
+
+/// Every (led, lost, synced term, differs) over terms 0 to 3.
+fn cases() -> impl Iterator<Item = (u64, u64, u64, bool)> {
+    (0..4).flat_map(|led| {
+        (0..4).flat_map(move |lost| {
+            (0..4).flat_map(move |synced| [true, false].map(|differs| (led, lost, synced, differs)))
+        })
+    })
+}
+
+/// A frame of term 3's stream lands, then this replica takes term 4 before the comparison.
+#[test]
+fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
+    let (journal, door, lag) = synced_door();
+    let (said, _kept) = warnings();
+    let warned = |compare: &dyn Fn()| {
+        let before = said();
+        compare();
+        said() - before
+    };
+    lag.applied(Instant::now());
+    journal.led.store(4, Ordering::Relaxed);
+    let behind = warned(&|| door.sync_starts(3));
+    lag.forget();
+    lag.applied(Instant::now());
+    let successor = warned(&|| door.sync_starts(5));
+    assert_eq!(
+        [behind, successor],
+        [0, 1],
+        "silent behind the take, once at term 5's frame"
+    );
+}
+
+/// A door following `RANDOM` whose file holds `LEAST_LOAD`, over a journal the test moves.
+fn synced_door() -> (Arc<TakesAfterARead>, Generations, LagWriter) {
+    let (_, leader) = generations();
+    yaml(&leader, RANDOM).expect("a valid document");
+    let journal = Arc::new(TakesAfterARead::default());
+    let store = Arc::new(MemoryStore::journaled(Arc::clone(&journal) as _));
+    let (lag, read) = Lag::new(Duration::from_secs(3_600));
+    let door = Generations {
+        lag: read,
+        ..Generations::validating(store, stock(), one_switch, Some(election().fence()))
+    };
+    followed(&door, &sent(&leader)).expect("above no generation");
+    door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    (journal, door, lag)
 }
 
 /// A journal that keeps nothing and whose led term rises right after one read.
@@ -834,7 +907,14 @@ impl Standby {
                 self.successor();
                 self.restore(Some(&sent(&self.leader.2)));
             }
-            Event::SyncGained => self.follower.at_head(&self.lag.0, Instant::now()),
+            Event::SyncGained => {
+                // The lease's next leader is above every term this replica led.
+                if self.leader.1.term() <= self.store.led() {
+                    self.successor();
+                }
+                let term = self.leader.1.term();
+                self.follower.at_head(&self.lag.0, term, Instant::now());
+            }
             Event::DocumentLands => {
                 yaml(&self.leader.2, switched(Some(false), Some(false))).expect("a valid document");
                 self.stream(false).expect("above its own");

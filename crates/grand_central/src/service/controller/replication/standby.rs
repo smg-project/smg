@@ -187,12 +187,12 @@ impl Follower {
         Ok(true)
     }
 
-    /// A frame left this replica at its leader's head at `now`: a starting sync compares the file.
-    pub(crate) fn at_head(&self, lag: &LagWriter, now: Instant) {
+    /// A frame of a stream under the leader's `term` left this replica at its leader's head.
+    pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
         if lag.applied(now) {
             self.generations
                 .iter()
-                .for_each(|generations| generations.sync_starts());
+                .for_each(|generations| generations.sync_starts(term));
         }
     }
 
@@ -1134,7 +1134,7 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
-                self.follower.at_head(&self.lag, now);
+                self.follower.at_head(&self.lag, leader.term, now);
             }
         }
     }
