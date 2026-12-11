@@ -771,6 +771,67 @@ fn each_record_states_its_engines_place_among_the_lists_engines() {
     assert_eq!(pool.conversions(), 1);
 }
 
+/// A rank of the data-parallel engine at `engine`, registered at its own
+/// address `at`.
+fn rank_of(engine: &str, rank: usize, at: usize) -> Arc<dyn Worker> {
+    Arc::new(
+        <BasicWorkerBuilder>::from_spec(WorkerSpec {
+            dp_base_url: Some(format!("grpc://{engine}:9000")),
+            dp_rank: Some(rank),
+            dp_size: Some(4),
+            ..WorkerSpec::new(format!("grpc://{engine}:9000@{at}"))
+        })
+        .health_config(no_health_check())
+        .build(),
+    )
+}
+
+/// Each record's engine place, then the positions engine after engine and
+/// each engine's end, as a list of `workers` builds them.
+fn engines_listed(workers: &[Arc<dyn Worker>]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let pool = PoolRecords::new(workers, &applied("least_load"), &DecisionClock::new());
+    let places = pool.fixed().iter().map(|row| row.engine).collect();
+    (places, pool.engine_rows.to_vec(), pool.engine_ends.to_vec())
+}
+
+#[test]
+fn engines_stand_in_the_order_of_their_first_rows_and_ranks_in_rank_order() {
+    assert_eq!(engines_listed(&fleet(3)), (vec![0, 1, 2], vec![], vec![]));
+
+    let interleaved = [
+        rank_of("b", 1, 0),
+        rank_of("a", 2, 1),
+        rank_of("b", 0, 2),
+        rank_of("a", 0, 3),
+        rank_of("a", 1, 4),
+    ];
+    let listed = (vec![0, 1, 0, 1, 1], vec![2, 0, 3, 4, 1], vec![2, 5]);
+    assert_eq!(engines_listed(&interleaved), listed);
+
+    // Ranks stated twice keep their listing order.
+    let repeated = [
+        rank_of("a", 1, 0),
+        rank_of("a", 0, 1),
+        rank_of("a", 1, 2),
+        rank_of("a", 0, 3),
+    ];
+    let listed = (vec![0; 4], vec![1, 3, 0, 2], vec![4]);
+    assert_eq!(engines_listed(&repeated), listed);
+
+    let mixed = [
+        ready_worker(&url(0), MODEL),
+        rank_of("a", 1, 1),
+        ready_worker(&url(2), MODEL),
+        rank_of("a", 0, 3),
+        rank_of("b", 0, 4),
+        ready_worker(&url(5), MODEL),
+        rank_of("b", 1, 6),
+    ];
+    let places = vec![0, 1, 2, 1, 3, 4, 3];
+    let listed = (places, vec![0, 3, 1, 2, 4, 6, 5], vec![1, 3, 4, 6, 7]);
+    assert_eq!(engines_listed(&mixed), listed);
+}
+
 #[test]
 fn least_load_decides_over_the_records_by_the_reports_they_carry() {
     let spec = applied("least_load");
