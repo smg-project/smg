@@ -423,17 +423,27 @@ fn scorer_of(
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
                 with_load_report_age_limit(
-                    PrefixAffinity::tempered(p, gates).with_sent(sent()),
+                    PrefixAffinity::tempered(p, gates)
+                        .with_sent(sent())
+                        .with_max_age_ms(max_age),
                     max_age,
                 )
             } else {
-                with_load_report_age_limit(PrefixAffinity::new(p, gates).with_sent(sent()), max_age)
+                with_load_report_age_limit(
+                    PrefixAffinity::new(p, gates)
+                        .with_sent(sent())
+                        .with_max_age_ms(max_age),
+                    max_age,
+                )
             }
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),
-        ScoreStage::WarmupSlice(p) => {
-            with_load_report_age_limit(WarmupSlice::new(p, gates).with_sent(sent()), max_age)
-        }
+        ScoreStage::WarmupSlice(p) => with_load_report_age_limit(
+            WarmupSlice::new(p, gates)
+                .with_sent(sent())
+                .with_max_age_ms(max_age),
+            max_age,
+        ),
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());

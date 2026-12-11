@@ -272,11 +272,10 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     assert_eq!(over(&mut scratch), fresh, "another list's draw");
 }
 
-/// `stated_report` filters stale DP ranks out of aggregated multi-rank reports
-/// (`partial_ranks: true`) so a fresh heartbeat on one rank cannot keep
-/// another rank's stale queue alive, preserves a fresh rank's real waiting
-/// queue even when another rank is stale, and dates staggered fresh ranks by
-/// the newest rank sample to avoid double-counting post-sample dispatches.
+/// `stated_report` preserves whole-worker sums across every DP rank (so
+/// admission load limits, `least-load`, KV pressure, and controller snapshots
+/// never undercount a busy rank under a shorter spill window) and dates the
+/// aggregated row by the oldest contributing rank's sample instant.
 #[test]
 fn stated_report_dates_multi_rank_row_by_oldest_rank_sample() {
     use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
@@ -285,93 +284,42 @@ fn stated_report_dates_multi_rank_row_by_oldest_rank_sample() {
 
     let clock = DecisionClock::new();
     let now = Instant::now();
-    let stale_at = now - Duration::from_secs(5);
-    let fresh_idle_stale_queue = WorkerLoadResponse {
+    let three_secs_ago = now - Duration::from_secs(3);
+    let mixed = WorkerLoadResponse {
         dp_rank_count: 2,
         sampled_at: Some(now),
         loads: vec![
             SchedulerLoadSnapshot {
                 dp_rank: 0,
+                num_running_reqs: 32,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 32_768,
+                sampled_at: Some(three_secs_ago),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
                 num_running_reqs: 0,
                 num_waiting_reqs: 0,
                 num_waiting_uncached_tokens: 0,
                 sampled_at: Some(now),
                 ..Default::default()
             },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 4,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 32_768,
-                sampled_at: Some(stale_at),
-                ..Default::default()
-            },
         ],
         ..Default::default()
     };
-    let (row, _) = stated_report(&fresh_idle_stale_queue, now, Role::Prefill, &clock);
-    assert!(row.partial_ranks, "stale rank dropped into partial row");
+    let (row, sampled_at_micros) = stated_report(&mixed, now, Role::Prefill, &clock);
     assert_eq!(
-        row.waiting_uncached_tokens, 0,
-        "stale rank's waiting queue must be excluded when another rank pushes freshly"
+        row.running, 32,
+        "LoadRow must preserve whole-worker running count across all DP ranks"
     );
-
-    let fresh_queue_stale_idle = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 2,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 32_768,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 0,
-                sampled_at: Some(stale_at),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let (row, sampled_at_micros) =
-        stated_report(&fresh_queue_stale_idle, now, Role::Prefill, &clock);
-    assert!(row.partial_ranks, "partial lower bound flagged");
     assert_eq!(
         row.waiting_uncached_tokens, 32_768,
-        "fresh rank's waiting queue must be preserved even when another rank is stale"
+        "LoadRow must preserve whole-worker queued tokens across all DP ranks"
     );
-    assert_eq!(sampled_at_micros, clock.micros(now));
-
-    let earlier_fresh = now - Duration::from_millis(200);
-    let staggered_fresh = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 0,
-                sampled_at: Some(earlier_fresh),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 10,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let (row, sampled_at_micros) = stated_report(&staggered_fresh, now, Role::Prefill, &clock);
-    assert!(!row.partial_ranks, "both ranks fresh");
-    assert_eq!(row.running, 10);
     assert_eq!(
         sampled_at_micros,
-        clock.micros(now),
-        "staggered fresh ranks must date the row at the newest rank sample"
+        clock.micros(three_secs_ago),
+        "aggregated multi-rank LoadRow must be dated by the oldest contributing rank sample"
     );
 }

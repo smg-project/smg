@@ -179,11 +179,14 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
+        records::{
+            merge_multi_rank_spill, vetoes, with_shadow::Lends, HeldCells, KeptRows, Live,
+            PoolRecords,
+        },
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
-            AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
-            Session, SessionCountedUnder, WireModes, WorkerId,
+            with_multi_rank_spill, AffinityFacts, Candidate, Constraints, Identity, Phase,
+            PoolFacts, RequestFacts, Role, Session, SessionCountedUnder, WireModes, WorkerId,
         },
         TokenKey,
     },
@@ -1630,6 +1633,10 @@ impl<'a> PairLists<'a> {
             // is written into the decision's own room by the engine's
             // entry. A decode asked again answers a value, which is
             // written there here.
+            let multi_ranks = merge_multi_rank_spill(
+                prefill_records.multi_rank_spill(workers, &live),
+                decode_records.multi_rank_spill(decode_workers, &decode_live),
+            );
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &[AffinityFacts],
                                 decode_column: &[AffinityFacts],
@@ -1653,7 +1660,9 @@ impl<'a> PairLists<'a> {
                             return;
                         }
                         let (sides, pool) = ((cx, sides), &prefill_facts);
-                        decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
+                        with_multi_rank_spill(multi_ranks.clone(), || {
+                            decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
+                        });
                         // The trace keeps the request's seed, from which
                         // the whole decision replays: the pass behind a
                         // refused draw decided under that seed masked.
@@ -1668,8 +1677,9 @@ impl<'a> PairLists<'a> {
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
                         let pool = &decode_facts;
-                        *room =
-                            decide_decode_records(engine, facts, side, pool, pools, held, scratch);
+                        *room = with_multi_rank_spill(multi_ranks.clone(), || {
+                            decide_decode_records(engine, facts, side, pool, pools, held, scratch)
+                        });
                     }
                 }
             };

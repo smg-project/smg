@@ -2115,8 +2115,9 @@ pub struct FreshRankLoad {
     /// False when at least one rank is stale so totals are a fresh-ranks lower
     /// bound and must not lower pool-wide baselines.
     pub all_fresh: bool,
-    /// Newest sample instant among fresh ranks, used for post-sample dispatch
-    /// reconciliation so staggered fresh samples do not double-count dispatches.
+    /// Oldest sample instant among fresh ranks.
+    pub oldest_fresh_sampled_at: std::time::Instant,
+    /// Newest sample instant among fresh ranks.
     pub newest_fresh_sampled_at: std::time::Instant,
 }
 
@@ -2279,6 +2280,7 @@ impl WorkerLoadResponse {
                 waiting_reqs: 0,
                 waiting_uncached_tokens: 0,
                 all_fresh: true,
+                oldest_fresh_sampled_at: fallback,
                 newest_fresh_sampled_at: fallback,
             });
         }
@@ -2286,6 +2288,7 @@ impl WorkerLoadResponse {
         let mut running_reqs = 0u64;
         let mut waiting_reqs = 0u64;
         let mut waiting_uncached_tokens = 0u64;
+        let mut oldest: Option<std::time::Instant> = None;
         let mut newest: Option<std::time::Instant> = None;
         for rank in &self.loads {
             let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
@@ -2298,17 +2301,99 @@ impl WorkerLoadResponse {
                 waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
                     u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
                 );
+                oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
                 newest = Some(newest.map_or(at, |prev| prev.max(at)));
             }
         }
+        let oldest_fresh_sampled_at = oldest?;
         let newest_fresh_sampled_at = newest?;
         Some(FreshRankLoad {
             running_reqs,
             waiting_reqs,
             waiting_uncached_tokens,
             all_fresh: fresh_count == self.loads.len(),
+            oldest_fresh_sampled_at,
             newest_fresh_sampled_at,
         })
+    }
+
+    /// Compute the unreflected portion of active post-sample dispatches
+    /// `(tokens, reqs)` across staggered fresh DP-rank samples.
+    ///
+    /// Fast path (empty, single rank, or uniform fresh rank timestamps): queries
+    /// `after(newest)` once with zero allocations.
+    ///
+    /// Staggered multi-rank path (`oldest_fresh < newest_fresh`): walks fresh
+    /// rank timestamps from newest down to oldest. Active dispatches in
+    /// `(t_lo, t_hi]` can only already be reflected in fresh ranks sampled at or
+    /// after `t_hi`, up to those ranks' reported `running + waiting` count. An
+    /// idle rank's newer heartbeat therefore cannot erase active sends to an
+    /// older-sampled rank, while sends already reflected in a busy newer rank
+    /// are not double-counted.
+    pub fn unreflected_fresh_credit(
+        &self,
+        now: std::time::Instant,
+        fallback: std::time::Instant,
+        max_age: Duration,
+        fresh: FreshRankLoad,
+        mut after: impl FnMut(std::time::Instant) -> (u64, usize),
+    ) -> (u64, usize) {
+        let (mut tokens, mut reqs) = after(fresh.newest_fresh_sampled_at);
+        if self.loads.len() <= 1 || fresh.oldest_fresh_sampled_at == fresh.newest_fresh_sampled_at {
+            return (tokens, reqs);
+        }
+        let mut ranks: Vec<(std::time::Instant, usize)> = self
+            .loads
+            .iter()
+            .filter_map(|rank| {
+                let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+                if now.saturating_duration_since(at) > max_age {
+                    return None;
+                }
+                let load = usize::try_from(
+                    i64::from(rank.num_running_reqs.max(0))
+                        .saturating_add(i64::from(rank.num_waiting_reqs.max(0))),
+                )
+                .unwrap_or(usize::MAX);
+                Some((at, load))
+            })
+            .collect();
+        ranks.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut avail_reported = 0usize;
+        let mut prev_tokens = tokens;
+        let mut prev_reqs = reqs;
+        let mut i = 0;
+        while i < ranks.len() {
+            let t_hi = ranks[i].0;
+            while i < ranks.len() && ranks[i].0 == t_hi {
+                avail_reported = avail_reported.saturating_add(ranks[i].1);
+                i += 1;
+            }
+            let Some(&(t_lo, _)) = ranks.get(i) else {
+                break;
+            };
+            let (cum_tokens, cum_reqs) = after(t_lo);
+            let interval_reqs = cum_reqs.saturating_sub(prev_reqs);
+            let interval_tokens = cum_tokens.saturating_sub(prev_tokens);
+            prev_reqs = cum_reqs;
+            prev_tokens = cum_tokens;
+            if interval_reqs == 0 {
+                continue;
+            }
+            let reflected = interval_reqs.min(avail_reported);
+            avail_reported -= reflected;
+            let unreflected = interval_reqs - reflected;
+            if unreflected > 0 {
+                reqs = reqs.saturating_add(unreflected);
+                let unreflected_tokens = if reflected == 0 {
+                    interval_tokens
+                } else {
+                    interval_tokens.saturating_mul(unreflected as u64) / interval_reqs as u64
+                };
+                tokens = tokens.saturating_add(unreflected_tokens);
+            }
+        }
+        (tokens, reqs)
     }
 
     /// Total generation throughput (tokens/s) summed across all DP ranks.

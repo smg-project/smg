@@ -18,7 +18,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly}
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
-    view::{Candidate, Constraints, PoolFacts, RequestFacts},
+    view::{with_multi_rank_spill, Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
 /// The first target of [`decide`]'s plain draw under `profile`, for a plain
@@ -568,130 +568,133 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
 ) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
-    // The closure takes its captures by value, and each is a reference. A
-    // borrow of `cx` would be the address of this body's own copy of it:
-    // one more write a decision in each entry.
-    let decide = move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-            // A caller that reads the first target alone reads no best row
-            // of the trace either: the word is asked under that one.
-            if live.first_alone {
-                buffers.scratch.first_alone(true);
+    let multi_ranks = pool.multi_rank_spill(workers, live);
+    with_multi_rank_spill(multi_ranks, || {
+        // The closure takes its captures by value, and each is a reference. A
+        // borrow of `cx` would be the address of this body's own copy of it:
+        // one more write a decision in each entry.
+        let decide = move |buffers: &mut Buffers| {
+            if live.unread {
+                buffers.scratch.unread(true);
+                // A caller that reads the first target alone reads no best row
+                // of the trace either: the word is asked under that one.
+                if live.first_alone {
+                    buffers.scratch.first_alone(true);
+                }
             }
-        }
-        let Buffers {
-            rows,
-            whole,
-            stands,
-            scratch,
-        } = buffers;
-        // No record says yet whether it carries a report: a draw reads that
-        // fact of no pool.
-        let unsaid = pool.facts(live, false);
-        // A retry's draw is found by one question of its own, out of line
-        // ([`PoolRecords::retried`]). It answers at once where the retry's
-        // set takes its turn over a list at rest. A retry the crate's own
-        // rotation's draw leaves is else handed no draw, and its records
-        // are written whole below at every size of its list. Every other
-        // retry is handed the draw the tests below would find it. The form
-        // is [`decide_retried`]'s: no other form holds any of it, and a
-        // retry's form holds none of the tests below.
-        //
-        // Under the draw's floor of every profile ([`DRAW_FROM`]) a draw is
-        // asked only where no filter refuses it a row: of a request that
-        // names no worker tried or excluded, is held to no places and
-        // stands under no veto of its host, over a list whose every worker
-        // publishes its routing state available ([`PoolRecords::stands`]):
-        // one load where no published state moved. The whole pass draws
-        // among the rows it keeps and a draw among all of them, so the two
-        // hand out one pick of a seed only where every row is kept. Every
-        // other decision under that floor is written whole and read by the
-        // pass: no refused row costs it a draw, and its pick is the pass's
-        // own. The request and the list are asked before the draw is: a
-        // decision the pass makes resolves its request's binding once.
-        // A request with a session key is written whole under that floor:
-        // under a sessions rule a profile that draws two is asked no draw
-        // of a key ([`Engine::drawn_for`]'s last test), and the question
-        // would resolve the request's binding a second time. So is a list
-        // that holds an engine's ranks ([`PoolRecords::has_ranks`]): a
-        // profile that decides over the engines is asked no draw of it.
-        let drawn = if RETRY {
-            match pool.retried(engine, workers, live, facts, &unsaid, cx) {
-                ControlFlow::Break(decision) => return decision,
-                ControlFlow::Continue(drawn) => drawn,
+            let Buffers {
+                rows,
+                whole,
+                stands,
+                scratch,
+            } = buffers;
+            // No record says yet whether it carries a report: a draw reads that
+            // fact of no pool.
+            let unsaid = pool.facts(live, false);
+            // A retry's draw is found by one question of its own, out of line
+            // ([`PoolRecords::retried`]). It answers at once where the retry's
+            // set takes its turn over a list at rest. A retry the crate's own
+            // rotation's draw leaves is else handed no draw, and its records
+            // are written whole below at every size of its list. Every other
+            // retry is handed the draw the tests below would find it. The form
+            // is [`decide_retried`]'s: no other form holds any of it, and a
+            // retry's form holds none of the tests below.
+            //
+            // Under the draw's floor of every profile ([`DRAW_FROM`]) a draw is
+            // asked only where no filter refuses it a row: of a request that
+            // names no worker tried or excluded, is held to no places and
+            // stands under no veto of its host, over a list whose every worker
+            // publishes its routing state available ([`PoolRecords::stands`]):
+            // one load where no published state moved. The whole pass draws
+            // among the rows it keeps and a draw among all of them, so the two
+            // hand out one pick of a seed only where every row is kept. Every
+            // other decision under that floor is written whole and read by the
+            // pass: no refused row costs it a draw, and its pick is the pass's
+            // own. The request and the list are asked before the draw is: a
+            // decision the pass makes resolves its request's binding once.
+            // A request with a session key is written whole under that floor:
+            // under a sessions rule a profile that draws two is asked no draw
+            // of a key ([`Engine::drawn_for`]'s last test), and the question
+            // would resolve the request's binding a second time. So is a list
+            // that holds an engine's ranks ([`PoolRecords::has_ranks`]): a
+            // profile that decides over the engines is asked no draw of it.
+            let drawn = if RETRY {
+                match pool.retried(engine, workers, live, facts, &unsaid, cx) {
+                    ControlFlow::Break(decision) => return decision,
+                    ControlFlow::Continue(drawn) => drawn,
+                }
+            } else if engine.asks_standing(pool.len())
+                && !(facts.tried.is_empty()
+                    && cx.excluded.is_empty()
+                    && cx.places.is_none()
+                    && cx.stalled.is_empty()
+                    && facts.session_key.is_none()
+                    && !pool.has_ranks()
+                    && pool.stands(workers, published_word()))
+            {
+                None
+            } else if ASKED {
+                engine.drawn_by_request(facts, &unsaid, pool.len())
+            } else if AGAIN {
+                // The same question by an entry of this form's own: the plain
+                // form's stays the one caller of its entry.
+                engine.drawn_or_again(facts, &unsaid, pool.len())
+            } else {
+                engine.drawn_for(facts, &unsaid, pool.len())
+            };
+            // A host that asks to be asked again is answered here on every
+            // road but the draw that claims nothing, over a request held to no
+            // places: that draw holds the holders named to its filters where
+            // they join it, and answers for itself. No draw stands behind the
+            // answer made here, and the scratch is told so: the ask that
+            // follows takes up none. The form is [`decide_or_again`]'s: no
+            // other form holds this test.
+            if AGAIN
+                && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
+                && facts.named.is_some_and(|named| named.asks_again())
+            {
+                scratch.forget_draw();
+                return Decision::again();
             }
-        } else if engine.asks_standing(pool.len())
-            && !(facts.tried.is_empty()
-                && cx.excluded.is_empty()
-                && cx.places.is_none()
-                && cx.stalled.is_empty()
-                && facts.session_key.is_none()
-                && !pool.has_ranks()
-                && pool.stands(workers, published_word()))
-        {
-            None
-        } else if ASKED {
-            engine.drawn_by_request(facts, &unsaid, pool.len())
-        } else if AGAIN {
-            // The same question by an entry of this form's own: the plain
-            // form's stays the one caller of its entry.
-            engine.drawn_or_again(facts, &unsaid, pool.len())
-        } else {
-            engine.drawn_for(facts, &unsaid, pool.len())
-        };
-        // A host that asks to be asked again is answered here on every
-        // road but the draw that claims nothing, over a request held to no
-        // places: that draw holds the holders named to its filters where
-        // they join it, and answers for itself. No draw stands behind the
-        // answer made here, and the scratch is told so: the ask that
-        // follows takes up none. The form is [`decide_or_again`]'s: no
-        // other form holds this test.
-        if AGAIN
-            && !(cx.places.is_none() && drawn.is_some_and(|drawn| !drawn.claims()))
-            && facts.named.is_some_and(|named| named.asks_again())
-        {
-            scratch.forget_draw();
-            return Decision::again();
-        }
-        if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw at any size of its
-            // list: the whole pass opens its set with the places, so no
-            // draw answers it, and the draw would write every record one
-            // by one on its way there. The test stands here for the draw's
-            // own, which asks none ([`Engine::decide_drawn`]).
-            if cx.places.is_none() {
-                return pool.draw::<AGAIN>(
+            if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
+                // A request held to places is asked no draw at any size of its
+                // list: the whole pass opens its set with the places, so no
+                // draw answers it, and the draw would write every record one
+                // by one on its way there. The test stands here for the draw's
+                // own, which asks none ([`Engine::decide_drawn`]).
+                if cx.places.is_none() {
+                    return pool.draw::<AGAIN>(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    );
+                }
+                // Its profile is one that draws. Every stage of such a profile
+                // reads a row alone, by its own word, and is handed rows
+                // written when they are asked about. The pass opens its set
+                // with the places, so their records alone are written where
+                // the engine folds the profile's filters, out of line
+                // ([`PoolRecords::held`]): the pass's looks at the list read
+                // the rows at the places alone. The call takes the buffers
+                // whole and reads the places itself: the draw above computes
+                // nothing for it. Under any other profile the request is
+                // written whole below, as one held to no places is.
+                if engine.folds(drawn) {
+                    return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
+                }
+            } else if let Some(decision) = drawn.and_then(|drawn| {
+                // A key with no pin takes the list's turn, and the turn's
+                // worker is claimed for it. Where the whole decision answers
+                // by another way it is asked below, over every record.
+                pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                );
+                )
+            }) {
+                return decision;
             }
-            // Its profile is one that draws. Every stage of such a profile
-            // reads a row alone, by its own word, and is handed rows
-            // written when they are asked about. The pass opens its set
-            // with the places, so their records alone are written where
-            // the engine folds the profile's filters, out of line
-            // ([`PoolRecords::held`]): the pass's looks at the list read
-            // the rows at the places alone. The call takes the buffers
-            // whole and reads the places itself: the draw above computes
-            // nothing for it. Under any other profile the request is
-            // written whole below, as one held to no places is.
-            if engine.folds(drawn) {
-                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
-            }
-        } else if let Some(decision) = drawn.and_then(|drawn| {
-            // A key with no pin takes the list's turn, and the turn's
-            // worker is claimed for it. Where the whole decision answers
-            // by another way it is asked below, over every record.
-            pool.claim(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            )
-        }) {
-            return decision;
-        }
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
-    };
-    with_buffers(decide)
+            let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+            pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+        };
+        with_buffers(decide)
+    })
 }
 
 /// [`decide`] for a request its binding's canary decides
@@ -759,22 +762,25 @@ fn by_canary_as<const VETOED: bool>(
 ) -> Decision {
     // The closure takes its captures by value, as [`decide`]'s does: a
     // borrow of `cx` would be the address of this body's own copy of it.
-    with_buffers(move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-        }
-        let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        if engine.turns_a_set() {
-            pool.say_whole(rows, &mut buffers.scratch);
-        }
-        let written;
-        let cx = if VETOED {
-            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
-        } else {
-            cx
-        };
-        engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
+    let multi_ranks = pool.multi_rank_spill(workers, live);
+    with_multi_rank_spill(multi_ranks, || {
+        with_buffers(move |buffers: &mut Buffers| {
+            if live.unread {
+                buffers.scratch.unread(true);
+            }
+            let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
+            let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+            if engine.turns_a_set() {
+                pool.say_whole(rows, &mut buffers.scratch);
+            }
+            let written;
+            let cx = if VETOED {
+                written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+                &written
+            } else {
+                cx
+            };
+            engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
+        })
     })
 }

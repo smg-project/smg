@@ -7,7 +7,12 @@
 //! into the spec's declared lists (zones, engine kinds, labels, headers) are
 //! the same positions here.
 
-use std::sync::atomic::AtomicU64;
+use std::{
+    cell::{Cell, RefCell},
+    sync::{atomic::AtomicU64, Arc},
+};
+
+use rustc_hash::FxHashMap;
 
 use super::demands::DemandFacts;
 use crate::{
@@ -367,11 +372,6 @@ pub struct LoadRow {
     /// count them sends none, which is not a count of zero. The host's own
     /// reading of the report, in no plugin's view.
     pub resident_counted: bool,
-    /// True when an aggregated multi-rank report dropped at least one stale DP
-    /// rank so `running`, `queued`, and `waiting_uncached_tokens` represent a
-    /// fresh-ranks lower bound rather than the whole worker. The host's own
-    /// reading of the report, in no plugin's view.
-    pub partial_ranks: bool,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's
@@ -1210,6 +1210,7 @@ pub(crate) fn spill_cutoff(now_micros: u64, max_age_ms: Option<u64>) -> LoadRepo
 pub(crate) trait SpillSends: Copy {
     const EMPTY: bool;
     fn sends(self, row: &Candidate) -> (u64, u32);
+    fn sends_after(self, row: &Candidate, after_micros: u64) -> (u64, u32);
     #[inline(always)]
     fn reqs(self, row: &Candidate) -> u32 {
         self.sends(row).1
@@ -1226,6 +1227,11 @@ impl SpillSends for NoSpillSends {
 
     #[inline(always)]
     fn sends(self, _row: &Candidate) -> (u64, u32) {
+        (0, 0)
+    }
+
+    #[inline(always)]
+    fn sends_after(self, _row: &Candidate, _after_micros: u64) -> (u64, u32) {
         (0, 0)
     }
 }
@@ -1250,6 +1256,244 @@ impl<R: ReportedSends> SpillSends for ActiveSpillSends<'_, R> {
     fn sends(self, row: &Candidate) -> (u64, u32) {
         self.0.outstanding(row, DEFAULT_MEAN_PREFILL_TOKENS)
     }
+
+    #[inline(always)]
+    fn sends_after(self, row: &Candidate, after_micros: u64) -> (u64, u32) {
+        self.0
+            .outstanding_after(row, after_micros, DEFAULT_MEAN_PREFILL_TOKENS)
+    }
+}
+
+/// One DP rank's load counters and host-clock sample instant for decision-time
+/// spill freshness and staggered-rank dispatch reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RankSpillSample {
+    pub(crate) running: u32,
+    pub(crate) queued: u32,
+    pub(crate) waiting_uncached_tokens: u32,
+    pub(crate) sampled_at_micros: u64,
+}
+
+/// Per-worker multi-rank load entries active during a decision whose snapshot
+/// includes at least one aggregated multi-rank worker (`loads.len() > 1`).
+pub(crate) type MultiRankSpill = FxHashMap<WorkerId, Box<[RankSpillSample]>>;
+
+thread_local! {
+    static HAS_MULTI_RANK_SPILL: Cell<bool> = const { Cell::new(false) };
+    static MULTI_RANK_SPILL: RefCell<Option<Arc<MultiRankSpill>>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "in-process"))]
+struct MultiRankSpillReset {
+    prev_has: bool,
+    prev_map: Option<Arc<MultiRankSpill>>,
+}
+
+#[cfg(any(test, feature = "in-process"))]
+impl Drop for MultiRankSpillReset {
+    fn drop(&mut self) {
+        HAS_MULTI_RANK_SPILL.with(|flag| flag.set(self.prev_has));
+        MULTI_RANK_SPILL.with(|slot| *slot.borrow_mut() = self.prev_map.take());
+    }
+}
+
+/// Runs `f` with `ranks` bound as the thread's decision-time multi-rank spill
+/// table. When `ranks` is `None`, calls `f` directly with zero thread-local
+/// writes.
+#[cfg(any(test, feature = "in-process"))]
+#[inline(always)]
+pub(crate) fn with_multi_rank_spill<R>(
+    ranks: Option<Arc<MultiRankSpill>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(ranks) = ranks else {
+        return f();
+    };
+    let prev_has = HAS_MULTI_RANK_SPILL.with(|flag| flag.replace(true));
+    let prev_map = MULTI_RANK_SPILL.with(|slot| slot.borrow_mut().replace(ranks));
+    let _reset = MultiRankSpillReset { prev_has, prev_map };
+    f()
+}
+
+/// Single-instruction check for whether the current decision carries any
+/// aggregated multi-rank worker reports.
+#[inline(always)]
+pub(crate) fn has_multi_rank_spill() -> bool {
+    HAS_MULTI_RANK_SPILL.with(Cell::get)
+}
+
+/// Decision-time fresh reading of one multi-rank worker's backend load for the
+/// spill gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpillRowReading {
+    pub(crate) running: u32,
+    pub(crate) queued: u32,
+    pub(crate) waiting_uncached_tokens: u32,
+    pub(crate) all_fresh: bool,
+    pub(crate) since_tokens: u64,
+    pub(crate) since_reqs: u32,
+}
+
+/// Result of evaluating a candidate against the decision's multi-rank spill table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiRankEval {
+    /// Candidate is not an aggregated multi-rank worker; use `row.load`.
+    SingleRank,
+    /// Multi-rank worker whose every contributing rank is stale at `cutoff`.
+    AllStale,
+    /// Multi-rank worker with at least one fresh rank at `cutoff`.
+    Fresh(SpillRowReading),
+}
+
+/// Queued token-work from a multi-rank [`SpillRowReading`].
+#[inline(always)]
+pub(crate) fn spill_reading_queued(reading: SpillRowReading) -> u64 {
+    if reading.waiting_uncached_tokens > 0 {
+        u64::from(reading.waiting_uncached_tokens)
+    } else {
+        u64::from(reading.queued) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS)
+    }
+}
+
+/// Effective request load from a multi-rank [`SpillRowReading`].
+#[inline(always)]
+pub(crate) fn spill_reading_eff(local: u32, reading: SpillRowReading) -> u32 {
+    local.max(
+        reading
+            .running
+            .saturating_add(reading.queued)
+            .saturating_add(reading.since_reqs.min(local)),
+    )
+}
+
+/// Estimated waiting backlog in tokens from a multi-rank [`SpillRowReading`].
+#[inline(always)]
+pub(crate) fn spill_reading_backlog(local: u32, reading: SpillRowReading) -> u64 {
+    let active_since_reqs = reading.since_reqs.min(local);
+    let active_since_tokens = if active_since_reqs == 0 || reading.since_reqs == 0 {
+        0
+    } else if active_since_reqs == reading.since_reqs {
+        reading.since_tokens
+    } else {
+        reading
+            .since_tokens
+            .saturating_mul(u64::from(active_since_reqs))
+            / u64::from(reading.since_reqs)
+    };
+    let accounted = u64::from(reading.running)
+        .saturating_add(u64::from(reading.queued))
+        .saturating_add(u64::from(active_since_reqs));
+    let unaccounted = u64::from(local).saturating_sub(accounted);
+    spill_reading_queued(reading)
+        .saturating_add(active_since_tokens)
+        .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
+}
+
+/// Evaluate per-rank freshness at `cutoff` and staggered-rank post-sample
+/// dispatch reconciliation for an aggregated multi-rank worker. Cold path:
+/// invoked only when [`has_multi_rank_spill`] is true.
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_multi_rank_spill<S: SpillSends>(
+    row: &Candidate,
+    cutoff: LoadReportCutoff,
+    sends: S,
+) -> MultiRankEval {
+    MULTI_RANK_SPILL.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(ranks) = borrow.as_deref().and_then(|map| map.get(&row.id)) else {
+            return MultiRankEval::SingleRank;
+        };
+        let mut fresh_count = 0usize;
+        let mut running = 0u32;
+        let mut queued = 0u32;
+        let mut waiting_uncached_tokens = 0u32;
+        let mut oldest_fresh = u64::MAX;
+        let mut newest_fresh = 0u64;
+        for r in ranks {
+            if cutoff.0 == 0 || r.sampled_at_micros >= cutoff.0 {
+                fresh_count += 1;
+                running = running.saturating_add(r.running);
+                queued = queued.saturating_add(r.queued);
+                waiting_uncached_tokens =
+                    waiting_uncached_tokens.saturating_add(r.waiting_uncached_tokens);
+                oldest_fresh = oldest_fresh.min(r.sampled_at_micros);
+                newest_fresh = newest_fresh.max(r.sampled_at_micros);
+            }
+        }
+        if fresh_count == 0 {
+            return MultiRankEval::AllStale;
+        }
+        let all_fresh = fresh_count == ranks.len();
+        let (since_tokens, since_reqs) = if S::EMPTY {
+            (0, 0)
+        } else if fresh_count == 1 || oldest_fresh == newest_fresh {
+            if all_fresh && row.load.is_some() && newest_fresh == row.load_sampled_at_micros {
+                sends.sends(row)
+            } else {
+                sends.sends_after(row, newest_fresh)
+            }
+        } else {
+            // Release expired entries through `oldest_rank_sampled_at` when all
+            // ranks are fresh, then walk fresh ranks newest-to-oldest so an idle
+            // rank's heartbeat cannot erase active sends to an older rank while
+            // sends reflected in a busy newer rank are not double-counted.
+            if all_fresh && row.load.is_some() {
+                let _ = sends.sends(row);
+            }
+            let (mut tokens, mut reqs) = sends.sends_after(row, newest_fresh);
+            let mut fresh_ranks: Vec<(u64, u32)> = ranks
+                .iter()
+                .filter(|r| cutoff.0 == 0 || r.sampled_at_micros >= cutoff.0)
+                .map(|r| (r.sampled_at_micros, r.running.saturating_add(r.queued)))
+                .collect();
+            fresh_ranks.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            let mut avail_reported = 0u32;
+            let mut prev_tokens = tokens;
+            let mut prev_reqs = reqs;
+            let mut i = 0;
+            while i < fresh_ranks.len() {
+                let t_hi = fresh_ranks[i].0;
+                while i < fresh_ranks.len() && fresh_ranks[i].0 == t_hi {
+                    avail_reported = avail_reported.saturating_add(fresh_ranks[i].1);
+                    i += 1;
+                }
+                let Some(&(t_lo, _)) = fresh_ranks.get(i) else {
+                    break;
+                };
+                let (cum_tokens, cum_reqs) = sends.sends_after(row, t_lo);
+                let interval_reqs = cum_reqs.saturating_sub(prev_reqs);
+                let interval_tokens = cum_tokens.saturating_sub(prev_tokens);
+                prev_reqs = cum_reqs;
+                prev_tokens = cum_tokens;
+                if interval_reqs == 0 {
+                    continue;
+                }
+                let reflected = interval_reqs.min(avail_reported);
+                avail_reported -= reflected;
+                let unreflected = interval_reqs - reflected;
+                if unreflected > 0 {
+                    reqs = reqs.saturating_add(unreflected);
+                    let unreflected_tokens = if reflected == 0 {
+                        interval_tokens
+                    } else {
+                        interval_tokens.saturating_mul(u64::from(unreflected))
+                            / u64::from(interval_reqs)
+                    };
+                    tokens = tokens.saturating_add(unreflected_tokens);
+                }
+            }
+            (tokens, reqs)
+        };
+        MultiRankEval::Fresh(SpillRowReading {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            all_fresh,
+            since_tokens,
+            since_reqs,
+        })
+    })
 }
 
 /// Runs `body` with a monomorphized [`SpillSends`] binding: [`NoSpillSends`]
@@ -1378,11 +1622,13 @@ pub(crate) fn spill_stats_with<S: SpillSends>(
     candidates: &[Candidate],
     rows: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    cutoff: LoadReportCutoff,
     sends: S,
 ) -> SpillStats {
     if rows.is_empty() {
         return SpillStats::default();
     }
+    let multi_rank = has_multi_rank_spill();
     let mut local_sum = 0u64;
     let mut reported_sum = 0u64;
     let mut reported_count = 0usize;
@@ -1391,7 +1637,21 @@ pub(crate) fn spill_stats_with<S: SpillSends>(
         let candidate = &candidates[i as usize];
         let local = facts.in_flight(candidate);
         local_sum += u64::from(local);
-        if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
+        if multi_rank {
+            match eval_multi_rank_spill(candidate, cutoff, sends) {
+                MultiRankEval::SingleRank => {}
+                MultiRankEval::AllStale => continue,
+                MultiRankEval::Fresh(reading) => {
+                    if reading.all_fresh {
+                        reported_sum += u64::from(spill_reading_eff(local, reading));
+                        min_backlog = min_backlog.min(spill_reading_backlog(local, reading));
+                        reported_count += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(report) = load(candidate) {
             if S::EMPTY {
                 let rep = report.running.saturating_add(report.queued);
                 let queued = reported_queued_tokens_of(report);
@@ -1433,7 +1693,7 @@ pub(crate) fn mean_in_flight(
     rows: &[u32],
 ) -> f32 {
     let cut = spill_cutoff(facts.now_micros, None);
-    let stats = spill_stats_with(facts, candidates, rows, |c| cut.load(c), NoSpillSends);
+    let stats = spill_stats_with(facts, candidates, rows, |c| cut.load(c), cut, NoSpillSends);
     if stats.all_reported {
         stats.avg_reported.unwrap_or(stats.avg_local)
     } else {

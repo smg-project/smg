@@ -308,3 +308,68 @@ fn in_process_completion_debits_send_once_for_load_limits_and_spill_credit() {
     );
     drop(second);
 }
+
+/// An admission load limit with a 5 s report freshness window must still count
+/// a DP rank that reported 32 running requests 3 s ago alongside a fresh idle
+/// rank — the spill gate's 2 s per-rank freshness cutoff must never drop ranks
+/// from the shared [`LoadRow`].
+#[test]
+fn admission_load_limit_counts_older_dp_rank_within_its_own_window() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::{
+        load::state::LoadSnapshot,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    let mut document = admitting(
+        stock("cache_aware"),
+        1,
+        json!([{ "used": { "running": 1 }, "capacity_per_worker": 64 }]),
+    );
+    document.view.max_report_age_ms = Some(5_000);
+    for admission in document.admissions.values_mut() {
+        admission.share = 1.0;
+        admission.scheduler.as_mut().expect("a scheduler").mode = AdmissionMode::Enforce;
+    }
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let now = Instant::now();
+    let three_secs_ago = now - Duration::from_secs(3);
+    let report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 32,
+                sampled_at: Some(three_secs_ago),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![(list[0].url().to_string(), report)]);
+    let (_tx, rx) = watch::channel(snapshot);
+    engine.set_loads(rx);
+    asked(engine, &members);
+    swept(engine);
+
+    assert_eq!(
+        load_limits_of(engine),
+        [(32.0, 64.0, 1)],
+        "admission with a 5s window must count all 32 running requests from a 3s-old DP rank"
+    );
+}

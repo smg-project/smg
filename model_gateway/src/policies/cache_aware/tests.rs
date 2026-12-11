@@ -7461,9 +7461,12 @@ fn completing_an_older_or_smaller_request_preserves_active_post_sample_credit() 
 fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_rank() {
     use crate::policies::DispatchCreditSlot;
 
-    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
-        .into_iter()
-        .map(|u| worker_of(u, WorkerType::Prefill))
+    // Use 5 workers (holder + 4 balanced peers at load 10) so double-counting
+    // 10 requests on worker 0 ([20, 10, 10, 10, 10] -> mean 12, limit 19)
+    // genuinely spills, while exact accounting ([10, 10, 10, 10, 10]) keeps
+    // the holder.
+    let workers: Vec<Arc<dyn Worker>> = (0..5)
+        .map(|i| worker_of(&format!("http://p{i}:8000"), WorkerType::Prefill))
         .collect();
     let policy = CacheAwarePolicy::with_config(launcher_defaults());
     policy.init_workers(&workers);
@@ -7477,24 +7480,28 @@ fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_r
         dispatch_end: Some(&slot),
         ..Default::default()
     };
-    workers[1].increment_load();
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.increment_load();
+        }
+    }
     assert_eq!(policy.select_worker(&workers, &info), Some(0));
     drop(slot.take());
-    workers[1].decrement_load();
 
-    // Part A: Rank 0 sampled idle 200ms earlier, then 10 requests start on
-    // rank 1, and rank 1 reports all 10 freshly. Post-sample reconciliation
-    // must use the newest fresh rank sample so those 10 are not counted twice.
+    // Part A: Rank 0 sampled idle earlier, then 10 local requests start on
+    // rank 1, and rank 1 reports all 10 freshly. Those 10 fit within rank 1's
+    // reported concurrency and must not be counted twice.
     let rank0_at = Instant::now();
     std::thread::sleep(Duration::from_millis(2));
     let mut guards = Vec::new();
     for _ in 0..10 {
-        let picked = policy.select_worker(&workers, &info).unwrap();
-        if picked == 0 {
-            guards.push(slot.take());
-            workers[0].increment_load();
-        } else {
-            drop(slot.take());
+        assert_eq!(policy.select_worker(&workers, &info), Some(0));
+        guards.push(slot.take());
+        workers[0].increment_load();
+    }
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.decrement_load();
         }
     }
     std::thread::sleep(Duration::from_millis(2));
@@ -7518,16 +7525,50 @@ fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_r
         ],
         ..Default::default()
     };
-    let mut balanced_peer = backend_queue_load(10, 0, 0);
-    balanced_peer.sampled_at = Some(rank1_at);
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), staggered_holder),
-        (workers[1].url().to_string(), balanced_peer),
-    ]));
+    let mut loads = HashMap::from([(workers[0].url().to_string(), staggered_holder)]);
+    for w in &workers[1..] {
+        let mut peer = backend_queue_load(10, 0, 0);
+        peer.sampled_at = Some(rank1_at);
+        loads.insert(w.url().to_string(), peer);
+    }
+    feed.publish(&loads);
     assert_eq!(
         policy.select_worker(&workers, &info),
         Some(0),
         "staggered fresh DP-rank samples must not double-count dispatches already reported by rank 1"
+    );
+    drop(slot.take());
+
+    // Part B: Rank 0 reported 10 external requests at rank0_at, then 10 local
+    // requests were sent to w0 (still active in `guards`), and then rank 1
+    // sent an idle heartbeat at rank1_at. Rank 1 reported 0 load so it cannot
+    // reflect those 10 active local sends; w0's effective load is 20 > 19 and
+    // must spill onto one of the peers at load 10.
+    let idle_heartbeat_holder = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(rank1_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 10,
+                sampled_at: Some(rank0_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                sampled_at: Some(rank1_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    loads.insert(workers[0].url().to_string(), idle_heartbeat_holder);
+    feed.publish(&loads);
+    let spilled = policy.select_worker(&workers, &info).unwrap();
+    assert_ne!(
+        spilled, 0,
+        "an idle heartbeat on rank 1 must not erase 10 active local sends to rank 0"
     );
     drop(slot.take());
     drop(guards);
@@ -7535,9 +7576,9 @@ fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_r
         workers[0].decrement_load();
     }
 
-    // Part B: Rank 0 has a fresh 32,768-token waiting queue while rank 1 went
+    // Part C: Rank 0 has a fresh 32,768-token waiting queue while rank 1 went
     // stale 5s ago. The fresh rank's queued work must survive as a lower bound
-    // and spill the short-prefix hit onto the fully reported idle peer.
+    // and spill the short-prefix hit onto a fully reported idle peer.
     let now = Instant::now();
     let stale_at = now - Duration::from_secs(5);
     let fresh_queue_with_stale_rank = WorkerLoadResponse {
@@ -7561,15 +7602,17 @@ fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_r
         ],
         ..Default::default()
     };
-    let mut idle_peer = backend_queue_load(0, 0, 0);
-    idle_peer.sampled_at = Some(now);
-    feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), fresh_queue_with_stale_rank),
-        (workers[1].url().to_string(), idle_peer),
-    ]));
-    assert_eq!(
-        policy.select_worker(&workers, &info),
-        Some(1),
+    let mut idle_loads =
+        HashMap::from([(workers[0].url().to_string(), fresh_queue_with_stale_rank)]);
+    for w in &workers[1..] {
+        let mut peer = backend_queue_load(0, 0, 0);
+        peer.sampled_at = Some(now);
+        idle_loads.insert(w.url().to_string(), peer);
+    }
+    feed.publish(&idle_loads);
+    let picked = policy.select_worker(&workers, &info).unwrap();
+    assert_ne!(
+        picked, 0,
         "one stale DP rank must not hide a fresh rank's 32,768-token waiting queue"
     );
     drop(slot.take());

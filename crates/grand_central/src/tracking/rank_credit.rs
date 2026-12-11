@@ -697,10 +697,8 @@ impl RankCredit {
                     row.ended_zero().fetch_add(1, Ordering::SeqCst);
                 }
                 let mut log = row.ended_log.lock();
-                let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
-                if entries.len() < RANK_CREDIT_KEPT as usize {
-                    entries.push((at_micros, tok));
-                }
+                log.get_or_insert_with(|| Box::new(EndedLog::default()))
+                    .record(at_micros, tok);
             }
             if marked.load(Ordering::Relaxed) != 0 {
                 copied = row.copied().load(Ordering::Relaxed);
@@ -1146,6 +1144,55 @@ impl RankCredit {
         (tokens, requests)
     }
 
+    /// Read-only outstanding `(tokens, requests)` for dispatches made strictly
+    /// after `after_micros`, without mutating or releasing any held dispatches.
+    /// Used on the cold staggered multi-rank path so dispatches between older
+    /// and newer DP-rank samples stay intact until the oldest rank catches up.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn outstanding_after_read_only(
+        &self,
+        after_micros: u64,
+        mean_prefill_tokens: u32,
+    ) -> (u64, u32) {
+        let held_lanes = self.lock_lanes();
+        let folds = self.folds.lock();
+        let ended_log = self.ended_log.lock();
+
+        let (mut reqs, mut raw_tokens, mut zero) = (0i128, 0i128, 0i128);
+        for lane in &held_lanes {
+            let start = lane.0.partition_point(|&(at, _)| at <= after_micros);
+            for &(_, size) in lane.0.iter().skip(start) {
+                reqs += 1;
+                raw_tokens += i128::from(size.read());
+                zero += i128::from(size.needs_fallback());
+            }
+        }
+        for fold in [&folds.first, &folds.second] {
+            if fold.stands() && fold.newest_micros > after_micros {
+                reqs += i128::from(fold.sends);
+                raw_tokens += i128::from(fold.tokens) + i128::from(fold.estimates);
+                zero += i128::from(fold.zero_sends);
+            }
+        }
+        if let Some(log) = ended_log.as_deref() {
+            let (e_reqs, e_tokens, e_zero) = log.count_after(after_micros);
+            reqs -= i128::from(e_reqs);
+            raw_tokens -= i128::from(e_tokens);
+            zero -= i128::from(e_zero);
+        }
+        let requests = u32::try_from(reqs.max(0)).unwrap_or(u32::MAX);
+        if requests == 0 {
+            return (0, 0);
+        }
+        let raw_tokens = u64::try_from(raw_tokens.max(0)).unwrap_or(u64::MAX);
+        let outstanding_zero = u32::try_from(zero.max(0)).unwrap_or(u32::MAX).min(requests);
+        let tokens = raw_tokens.saturating_add(
+            u64::from(outstanding_zero).saturating_mul(u64::from(mean_prefill_tokens)),
+        );
+        (tokens, requests)
+    }
+
     /// The first step of a read: the held word, loaded with `SeqCst`
     /// against the `Release` of a release's and a settle's
     /// subtraction. A read hands the value to the loads of the row's other
@@ -1387,7 +1434,7 @@ impl RankCredit {
     /// ([`Credits::copy_fullest`]), so the copy's sends less its ended
     /// ones are the sends in flight that the row read held. What that
     /// row's far bound let go comes second ([`Self::gone`]).
-    fn hold_ended(&self, held: [EndedSends; 2], zero_words: [i64; 2], ended_log: &[(u64, u32)]) {
+    fn hold_ended(&self, held: [EndedSends; 2], zero_words: [i64; 2], ended_log: &EndedLog) {
         for (room, (sends, since)) in [self.ended(), self.gone()].into_iter().zip(held) {
             for (word, sends) in room.sends.iter().zip(sends) {
                 word.store(sends, Ordering::SeqCst);
@@ -1402,9 +1449,7 @@ impl RankCredit {
                 entries.clear();
             }
         } else {
-            let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
-            entries.clear();
-            entries.extend_from_slice(ended_log);
+            *log = Some(Box::new(ended_log.clone()));
         }
     }
 
@@ -1511,10 +1556,8 @@ impl RankCredit {
                 self.ended_zero().fetch_add(1, Ordering::SeqCst);
             }
             let mut log = self.ended_log.lock();
-            let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
-            if entries.len() < RANK_CREDIT_KEPT as usize {
-                entries.push((sent_micros, tokens));
-            }
+            log.get_or_insert_with(|| Box::new(EndedLog::default()))
+                .record(sent_micros, tokens);
         }
         #[cfg(feature = "in-process")]
         {
@@ -1593,19 +1636,11 @@ impl RankCredit {
         let ended = self.ended();
         ended.since.store(through_micros, Ordering::SeqCst);
         let (gone_reqs, gone_tokens, gone_zero) = self.gone_behind(through_micros);
-        let (mut kept_reqs, mut kept_tokens, mut kept_zero) = (0i64, 0i64, 0i64);
-        if let Some(entries) = self.ended_log.lock().as_deref_mut() {
-            entries.retain(|&(sent_micros, tokens)| {
-                if sent_micros > through_micros {
-                    kept_reqs += 1;
-                    kept_tokens += i64::from(tokens);
-                    kept_zero += i64::from(tokens == 0);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+        let (kept_reqs, kept_tokens, kept_zero) = self
+            .ended_log
+            .lock()
+            .as_deref_mut()
+            .map_or((0, 0, 0), |log| log.retain_after(through_micros));
         ended.sends[0].store(kept_reqs - gone_reqs, Ordering::SeqCst);
         ended.sends[1].store(kept_tokens - gone_tokens, Ordering::SeqCst);
         self.ended_zero()
@@ -1862,11 +1897,128 @@ impl RankCredit {
     }
 }
 
+/// Folded oldest completions past [`RANK_CREDIT_KEPT`], mirroring [`Fold`] so
+/// high-volume pre-sample completion bursts never discard newer post-sample
+/// completions before reconciliation.
+#[derive(Clone, Copy, Debug, Default)]
+struct EndedFold {
+    newest_micros: u64,
+    reqs: i64,
+    tokens: i64,
+    zero: i64,
+}
+
+impl EndedFold {
+    const fn stands(&self) -> bool {
+        self.reqs != 0
+    }
+
+    fn take(&mut self, sent_micros: u64, tokens: u32) {
+        self.newest_micros = self.newest_micros.max(sent_micros);
+        self.reqs += 1;
+        self.tokens += i64::from(tokens);
+        self.zero += i64::from(tokens == 0);
+    }
+}
+
+/// Bounded completion log sorted ascending by `sent_micros` with two oldest
+/// folds (mirroring [`Folds`]) so retaining post-sample completions across
+/// [`RankCredit::start_ended`] remains exact even after > [`RANK_CREDIT_KEPT`]
+/// completions accumulate between samples.
+#[derive(Clone, Debug, Default)]
+struct EndedLog {
+    first: EndedFold,
+    second: EndedFold,
+    sealed: bool,
+    entries: VecDeque<(u64, u32)>,
+    total_reqs: i64,
+    total_tokens: i64,
+    total_zero: i64,
+}
+
+impl EndedLog {
+    fn is_empty(&self) -> bool {
+        !self.first.stands() && !self.second.stands() && self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record(&mut self, sent_micros: u64, tokens: u32) {
+        self.total_reqs += 1;
+        self.total_tokens += i64::from(tokens);
+        self.total_zero += i64::from(tokens == 0);
+        if self.first.stands() && sent_micros <= self.first.newest_micros {
+            self.first.take(sent_micros, tokens);
+            return;
+        }
+        let newest = self.entries.back().map(|&(at, _)| at);
+        if newest.is_some_and(|newest| newest > sent_micros) {
+            let at = self.entries.partition_point(|&(t, _)| t <= sent_micros);
+            self.entries.insert(at, (sent_micros, tokens));
+        } else {
+            self.entries.push_back((sent_micros, tokens));
+        }
+        while self.entries.len() > RANK_CREDIT_KEPT as usize {
+            let Some((at, tok)) = self.entries.pop_front() else {
+                break;
+            };
+            if self.sealed && at > self.first.newest_micros {
+                self.second.take(at, tok);
+            } else {
+                self.first.take(at, tok);
+            }
+        }
+    }
+
+    fn retain_after(&mut self, through_micros: u64) -> (i64, i64, i64) {
+        while self.first.stands() && self.first.newest_micros <= through_micros {
+            self.total_reqs -= self.first.reqs;
+            self.total_tokens -= self.first.tokens;
+            self.total_zero -= self.first.zero;
+            self.first = std::mem::take(&mut self.second);
+            self.sealed = false;
+        }
+        if self.first.stands() && through_micros != 0 {
+            self.sealed = true;
+        }
+        while self
+            .entries
+            .front()
+            .is_some_and(|&(sent_micros, _)| sent_micros <= through_micros)
+        {
+            if let Some((_, tok)) = self.entries.pop_front() {
+                self.total_reqs -= 1;
+                self.total_tokens -= i64::from(tok);
+                self.total_zero -= i64::from(tok == 0);
+            }
+        }
+        (self.total_reqs, self.total_tokens, self.total_zero)
+    }
+
+    fn count_after(&self, after_micros: u64) -> (i64, i64, i64) {
+        let (mut reqs, mut tokens, mut zero) = (0i64, 0i64, 0i64);
+        for fold in [&self.first, &self.second] {
+            if fold.stands() && fold.newest_micros > after_micros {
+                reqs += fold.reqs;
+                tokens += fold.tokens;
+                zero += fold.zero;
+            }
+        }
+        let start = self.entries.partition_point(|&(at, _)| at <= after_micros);
+        for &(_, tok) in self.entries.iter().skip(start) {
+            reqs += 1;
+            tokens += i64::from(tok);
+            zero += i64::from(tok == 0);
+        }
+        (reqs, tokens, zero)
+    }
+}
+
 /// One read of what a row holds ([`RankCredit::held_sends`]): its folds,
 /// the dispatches of each of its lanes, oldest first, and its ended sends
 /// beside what its far bound let go.
-type EndedLog = Vec<(u64, u32)>;
-
 type HeldSends = (
     Folds,
     [Vec<(u64, SendSize)>; DISPATCH_LANES],

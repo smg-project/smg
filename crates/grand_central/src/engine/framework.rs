@@ -5594,7 +5594,7 @@ fn join_named_with_cutoff(
     sent: Option<&DispatchCredit>,
 ) -> SpillStats {
     let stats = with_spill_sends!(sent, facts, |sends| {
-        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
+        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), cutoff, sends)
     });
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
@@ -5625,7 +5625,7 @@ fn join_or_none(
     sent: Option<&DispatchCredit>,
 ) -> Option<SpillStats> {
     let stats = with_spill_sends!(sent, facts, |sends| {
-        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
+        spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), cutoff, sends)
     });
     let drawn = kept.len();
     for holder in named.holders {

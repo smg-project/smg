@@ -44,9 +44,10 @@ use crate::{
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
-            blocks_within, reported_queued_tokens, reported_queued_tokens_of, spill_backlog,
-            spill_cutoff, spill_load, spill_stats_with, units_within, with_spill_sends,
-            AffinityFacts, AffinityRows, Candidate, HashKind, LoadReportCutoff, LoadRow,
+            blocks_within, eval_multi_rank_spill, has_multi_rank_spill, reported_queued_tokens_of,
+            spill_backlog, spill_cutoff, spill_load, spill_reading_backlog, spill_reading_eff,
+            spill_reading_queued, spill_stats_with, units_within, with_spill_sends, AffinityFacts,
+            AffinityRows, Candidate, HashKind, LoadReportCutoff, LoadRow, MultiRankEval,
             NoSpillSends, Phase, RequestFacts, SpillSends, SpillStats, TreeMatch, WorkerId,
             TEXT_BYTES_PER_TOKEN,
         },
@@ -456,6 +457,10 @@ fn fresh_spill_load(
 /// rows in one pass.
 // Forced into the stage's passes with the walk it reads
 // ([`spill_stats_with`]): out of line the walk costs a pass a call.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal spill-baseline helper threading drawn overrides, load closure, cutoff and dispatch credit"
+)]
 #[inline(always)]
 fn spill_stats<S: SpillSends>(
     drawn_mean: Option<f32>,
@@ -464,13 +469,14 @@ fn spill_stats<S: SpillSends>(
     candidates: &[Candidate],
     kept: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    cutoff: LoadReportCutoff,
     sends: S,
 ) -> SpillStats {
     if let Some(stats) = drawn_spill {
         return stats;
     }
     if let Some(avg) = drawn_mean {
-        let computed = spill_stats_with(facts, candidates, kept, load, sends);
+        let computed = spill_stats_with(facts, candidates, kept, load, cutoff, sends);
         return SpillStats {
             avg_local: avg,
             avg_reported: computed.avg_reported.map(|_| avg),
@@ -478,7 +484,51 @@ fn spill_stats<S: SpillSends>(
             min_backlog: computed.min_backlog,
         };
     }
-    spill_stats_with(facts, candidates, kept, load, sends)
+    spill_stats_with(facts, candidates, kept, load, cutoff, sends)
+}
+
+/// Resolve `(has_report, eff, queued)` for one candidate under `load`,
+/// `spill_cut`, and `sends`, honoring decision-time multi-rank evaluation when
+/// `multi_rank` is true.
+#[inline(always)]
+fn candidate_spill_metrics<S: SpillSends>(
+    c: &Candidate,
+    local: u32,
+    load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    spill_cut: LoadReportCutoff,
+    sends: S,
+    multi_rank: bool,
+) -> (bool, u32, u64) {
+    if multi_rank {
+        match eval_multi_rank_spill(c, spill_cut, sends) {
+            MultiRankEval::SingleRank => {}
+            MultiRankEval::AllStale => return (false, local, 0),
+            MultiRankEval::Fresh(reading) => {
+                return (
+                    true,
+                    spill_reading_eff(local, reading),
+                    spill_reading_queued(reading),
+                );
+            }
+        }
+    }
+    match load(c) {
+        Some(report) => {
+            let eff = if S::EMPTY {
+                local.max(report.running.saturating_add(report.queued))
+            } else {
+                let since = sends.reqs(c).min(local);
+                local.max(
+                    report
+                        .running
+                        .saturating_add(report.queued)
+                        .saturating_add(since),
+                )
+            };
+            (true, eff, reported_queued_tokens_of(report))
+        }
+        None => (false, local, 0),
+    }
 }
 
 /// Largest `queued_tokens` that stays at or under the queue-spill gate
@@ -644,6 +694,10 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     /// lets the spill gate include local dispatches made after a worker's
     /// latest load sample without double counting.
     sent: Option<Arc<DispatchCredit>>,
+    /// Profile-configured load-report maximum age (ms), capped at
+    /// [`SPILL_REPORT_MAX_AGE_MS`](crate::engine::view::SPILL_REPORT_MAX_AGE_MS)
+    /// when evaluating decision-time multi-rank spill freshness.
+    max_age_ms: Option<u64>,
 }
 
 impl PrefixAffinity {
@@ -690,12 +744,20 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
             accounts: params.accounting_time() != 0,
             sent: None,
+            max_age_ms: None,
         }
     }
 
     /// Share the profile's post-sample dispatch credit with the spill gate.
     pub(crate) fn with_sent(mut self, sent: Arc<DispatchCredit>) -> Self {
         self.sent = Some(sent);
+        self
+    }
+
+    /// Record the profile's configured load-report maximum age (ms) for
+    /// decision-time spill freshness.
+    pub(crate) fn with_max_age_ms(mut self, max_age_ms: Option<u64>) -> Self {
+        self.max_age_ms = max_age_ms;
         self
     }
 
@@ -826,11 +888,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         feed: Feed<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
         reads: impl FnOnce() -> R,
     ) -> (TieBand, u32) {
         if feed.is_empty() {
-            return self.rank_empty(facts, candidates, kept, out, feed, load, sends);
+            return self.rank_empty(facts, candidates, kept, out, feed, load, spill_cut, sends);
         }
         if kept.len() <= 64 {
             let mut cache = [0u32; 64];
@@ -841,12 +904,15 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 out,
                 feed,
                 load,
+                spill_cut,
                 sends,
                 reads,
                 &mut cache[..kept.len()],
             )
         } else {
-            self.rank_hits_large(facts, candidates, kept, out, feed, load, sends, reads)
+            self.rank_hits_large(
+                facts, candidates, kept, out, feed, load, spill_cut, sends, reads,
+            )
         }
     }
 
@@ -866,6 +932,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         feed: Feed<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         const PACK_EFF_MAX: u32 = 0xFFF;
@@ -873,6 +940,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         const PACK_QUEUED_MAX: u64 = PACK_QUEUED_MASK as u64;
 
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
+        let multi_rank = has_multi_rank_spill();
         let (mut local_sum, mut unreported_count, mut most_unreported) = (0u64, 0usize, 0u32);
         let (mut reported_sum, mut most_reported) = (0u64, 0u32);
         let mut most_queued = 0u64;
@@ -881,7 +949,37 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             local_sum += u64::from(local);
-            let packed = if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
+            if multi_rank {
+                match eval_multi_rank_spill(candidate, spill_cut, sends) {
+                    MultiRankEval::SingleRank => {}
+                    MultiRankEval::AllStale => {
+                        unreported_count += 1;
+                        most_unreported = most_unreported.max(local);
+                        *o = f32::from_bits(local << 20);
+                        continue;
+                    }
+                    MultiRankEval::Fresh(reading) => {
+                        if reading.all_fresh {
+                            let queued = spill_reading_queued(reading);
+                            most_queued = most_queued.max(queued);
+                            if min_backlog > 0 {
+                                min_backlog =
+                                    min_backlog.min(spill_reading_backlog(local, reading));
+                            }
+                            let eff = spill_reading_eff(local, reading);
+                            reported_sum += u64::from(eff);
+                            most_reported = most_reported.max(eff);
+                            *o = f32::from_bits((eff << 20) | (queued as u32));
+                        } else {
+                            unreported_count += 1;
+                            most_unreported = most_unreported.max(local);
+                            *o = f32::from_bits(local << 20);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let packed = if let Some(report) = load(candidate) {
                 let queued = reported_queued_tokens_of(report);
                 most_queued = most_queued.max(queued);
                 let eff = if S::EMPTY {
@@ -984,23 +1082,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
             let local = facts.in_flight(c);
-            let (has_report, eff, queued) = match load(c) {
-                Some(report) => {
-                    let eff = if S::EMPTY {
-                        local.max(report.running.saturating_add(report.queued))
-                    } else {
-                        let since = sends.reqs(c).min(local);
-                        local.max(
-                            report
-                                .running
-                                .saturating_add(report.queued)
-                                .saturating_add(since),
-                        )
-                    };
-                    (true, eff, reported_queued_tokens_of(report))
-                }
-                None => (false, local, 0),
-            };
+            let (has_report, eff, queued) =
+                candidate_spill_metrics(c, local, load, spill_cut, sends, multi_rank);
             *o = if anyone.allows(local, has_report, eff, queued) {
                 0.5
             } else {
@@ -1023,6 +1106,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         feed: Feed<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
         reads: impl FnOnce() -> R,
     ) -> (TieBand, u32) {
@@ -1035,6 +1119,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 out,
                 feed,
                 load,
+                spill_cut,
                 sends,
                 reads,
                 &mut cache[..kept.len()],
@@ -1047,6 +1132,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 out,
                 feed,
                 load,
+                spill_cut,
                 sends,
                 reads,
                 &mut [],
@@ -1073,6 +1159,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         feed: Feed<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
         reads: impl FnOnce() -> R,
         cache: &mut [u32],
@@ -1085,6 +1172,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         if CACHED {
             debug_assert_eq!(cache.len(), kept.len(), "one cache slot a kept row");
         }
+        let multi_rank = has_multi_rank_spill();
         let whole = self.gates.whole(facts);
         // Single first pass collects local load sum, unreported count/max,
         // reported effective load sum/max, max queue, and the reporting-only
@@ -1097,7 +1185,34 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             local_sum += u64::from(local);
-            if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
+            if multi_rank {
+                match eval_multi_rank_spill(candidate, spill_cut, sends) {
+                    MultiRankEval::SingleRank => {}
+                    MultiRankEval::AllStale => {
+                        unreported_count += 1;
+                        most_unreported = most_unreported.max(local);
+                        return local << 20;
+                    }
+                    MultiRankEval::Fresh(reading) => {
+                        if reading.all_fresh {
+                            let queued = spill_reading_queued(reading);
+                            most_queued = most_queued.max(queued);
+                            if min_backlog > 0 {
+                                min_backlog =
+                                    min_backlog.min(spill_reading_backlog(local, reading));
+                            }
+                            let eff = spill_reading_eff(local, reading);
+                            reported_sum += u64::from(eff);
+                            most_reported = most_reported.max(eff);
+                            return (eff << 20) | (queued as u32);
+                        }
+                        unreported_count += 1;
+                        most_unreported = most_unreported.max(local);
+                        return local << 20;
+                    }
+                }
+            }
+            if let Some(report) = load(candidate) {
                 let queued = reported_queued_tokens_of(report);
                 most_queued = most_queued.max(queued);
                 let eff = if S::EMPTY {
@@ -1296,23 +1411,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             for (o, &i) in out.iter_mut().zip(kept) {
                 let c = &candidates[i as usize];
                 let local = facts.in_flight(c);
-                let (has_report, eff, queued) = match load(c) {
-                    Some(report) => {
-                        let eff = if S::EMPTY {
-                            local.max(report.running.saturating_add(report.queued))
-                        } else {
-                            let since = sends.reqs(c).min(local);
-                            local.max(
-                                report
-                                    .running
-                                    .saturating_add(report.queued)
-                                    .saturating_add(since),
-                            )
-                        };
-                        (true, eff, reported_queued_tokens_of(report))
-                    }
-                    None => (false, local, 0),
-                };
+                let (has_report, eff, queued) =
+                    candidate_spill_metrics(c, local, load, spill_cut, sends, multi_rank);
                 *o = if anyone.allows(local, has_report, eff, queued) {
                     0.5
                 } else {
@@ -1326,23 +1426,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
             let local = facts.in_flight(c);
-            let (has_report, eff, queued) = match load(c) {
-                Some(report) => {
-                    let eff = if S::EMPTY {
-                        local.max(report.running.saturating_add(report.queued))
-                    } else {
-                        let since = sends.reqs(c).min(local);
-                        local.max(
-                            report
-                                .running
-                                .saturating_add(report.queued)
-                                .saturating_add(since),
-                        )
-                    };
-                    (true, eff, reported_queued_tokens_of(report))
-                }
-                None => (false, local, 0),
-            };
+            let (has_report, eff, queued) =
+                candidate_spill_metrics(c, local, load, spill_cut, sends, multi_rank);
             // Where the deepest match is above zero, the pass above wrote
             // this row's match into its slot.
             if o.to_bits() == best && holder.allows(local, has_report, eff, queued) {
@@ -1389,6 +1474,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         let whole = self.gates.whole(facts);
@@ -1420,6 +1506,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             candidates,
             kept,
             load,
+            spill_cut,
             sends,
         );
         let held_tokens = if facts.phase == Phase::Decode {
@@ -1435,27 +1522,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         let holder = DualLimits::of(&self.gates, stats, priced_held, held_tokens);
         let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
+        let multi_rank = has_multi_rank_spill();
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let local = facts.in_flight(candidate);
-            let (has_report, eff, queued) = match load(candidate) {
-                Some(report) => {
-                    let eff = if S::EMPTY {
-                        local.max(report.running.saturating_add(report.queued))
-                    } else {
-                        let since = sends.reqs(candidate).min(local);
-                        local.max(
-                            report
-                                .running
-                                .saturating_add(report.queued)
-                                .saturating_add(since),
-                        )
-                    };
-                    (true, eff, reported_queued_tokens_of(report))
-                }
-                None => (false, local, 0),
-            };
+            let (has_report, eff, queued) =
+                candidate_spill_metrics(candidate, local, load, spill_cut, sends, multi_rank);
             // A match above zero was read into this slot.
             let deepest = (best > 0) & (o.to_bits() == best);
             let own = deepest & holder.allows(local, has_report, eff, queued);
@@ -1519,6 +1592,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         named: AffinityRows<'_>,
         tree: TreeMatch,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
@@ -1529,6 +1603,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             candidates,
             kept,
             load,
+            spill_cut,
             sends,
         );
         // A decode worker prefills nothing again: its held prefix is neither
@@ -1547,27 +1622,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let holder = DualLimits::of(&self.gates, stats, priced_held, held_tokens);
         let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
         let (drawn, mut walk) = (named.drawn(), named.walk());
+        let multi_rank = has_multi_rank_spill();
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let local = facts.in_flight(candidate);
-            let (has_report, eff, queued) = match load(candidate) {
-                Some(report) => {
-                    let eff = if S::EMPTY {
-                        local.max(report.running.saturating_add(report.queued))
-                    } else {
-                        let since = sends.reqs(candidate).min(local);
-                        local.max(
-                            report
-                                .running
-                                .saturating_add(report.queued)
-                                .saturating_add(since),
-                        )
-                    };
-                    (true, eff, reported_queued_tokens_of(report))
-                }
-                None => (false, local, 0),
-            };
+            let (has_report, eff, queued) =
+                candidate_spill_metrics(candidate, local, load, spill_cut, sends, multi_rank);
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
             let own = holds & holder.allows(local, has_report, eff, queued);
             let under = anyone.allows(local, has_report, eff, queued);
@@ -1611,6 +1672,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
         spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
@@ -1710,6 +1772,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             candidates,
             kept,
             spill_report,
+            spill_cut,
             sends,
         );
         let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
@@ -1717,15 +1780,19 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         // priced in the count margin nor weighed against a waiting queue.
         let decode = facts.phase == Phase::Decode;
         let priced = self.priced(facts);
+        let multi_rank = has_multi_rank_spill();
         let (mut ceilings, mut deepest) = (0u32, 0u32);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let local = facts.in_flight(candidate);
-            let report = spill_report(candidate);
-            let has_report = report.is_some();
-            let since_reqs = if has_report { sends.reqs(candidate) } else { 0 };
-            let eff = spill_load(facts, candidate, report, since_reqs);
-            let queued = reported_queued_tokens(report);
+            let (has_report, eff, queued) = candidate_spill_metrics(
+                candidate,
+                local,
+                spill_report,
+                spill_cut,
+                sends,
+                multi_rank,
+            );
             let slot = o.to_bits();
             let matched = slot & !SPARED;
             let leads = slot > 0 && standing(slot, candidate) == lead;
@@ -1778,6 +1845,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         let (band, ceilings) = self.rank(
@@ -1787,6 +1855,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             out,
             Feed::Named(named),
             load,
+            spill_cut,
             sends,
             || {
                 let mut walk = named.walk();
@@ -1816,16 +1885,19 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         match named.tree {
-            Some(tree) => {
-                self.rank_tree::<FRONT, _>(facts, candidates, kept, out, named, tree, load, sends)
-            }
-            None if named.drawn() => {
-                self.rank_drawn::<FRONT, _>(facts, candidates, kept, out, named, load, sends)
-            }
-            None => self.rank_named::<FRONT, _>(facts, candidates, kept, out, named, load, sends),
+            Some(tree) => self.rank_tree::<FRONT, _>(
+                facts, candidates, kept, out, named, tree, load, spill_cut, sends,
+            ),
+            None if named.drawn() => self.rank_drawn::<FRONT, _>(
+                facts, candidates, kept, out, named, load, spill_cut, sends,
+            ),
+            None => self.rank_named::<FRONT, _>(
+                facts, candidates, kept, out, named, load, spill_cut, sends,
+            ),
         }
     }
 
@@ -1854,14 +1926,32 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             self.unjudge();
             return (neutral(out), ScoreFront::Unsaid);
         }
-        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_cut = spill_cutoff(facts.now_micros, self.max_age_ms);
         let spill_report = fresh_spill_load(load, spill_cut);
         let (band, ceilings) = with_spill_sends!(self.sent.as_deref(), facts, |sends| {
             if self.decays() {
                 // One pass of its own, whatever feeds the decision.
-                self.rank_decayed(facts, candidates, kept, out, load, spill_report, sends)
+                self.rank_decayed(
+                    facts,
+                    candidates,
+                    kept,
+                    out,
+                    load,
+                    spill_report,
+                    spill_cut,
+                    sends,
+                )
             } else {
-                self.rank_rows::<true, _>(facts, candidates, kept, out, named, spill_report, sends)
+                self.rank_rows::<true, _>(
+                    facts,
+                    candidates,
+                    kept,
+                    out,
+                    named,
+                    spill_report,
+                    spill_cut,
+                    sends,
+                )
             }
         });
         let said = if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
@@ -1887,11 +1977,21 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> (TieBand, u32) {
         let column = facts.affinity;
         if self.decays() {
-            self.rank_decayed(facts, candidates, asked, out, load, spill_report, sends)
+            self.rank_decayed(
+                facts,
+                candidates,
+                asked,
+                out,
+                load,
+                spill_report,
+                spill_cut,
+                sends,
+            )
         } else {
             self.rank(
                 facts,
@@ -1900,6 +2000,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 out,
                 Feed::Column(column),
                 spill_report,
+                spill_cut,
                 sends,
                 || |i: u32| column[i as usize],
             )
@@ -1918,7 +2019,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     ) -> (TieBand, u32) {
         let spill_report = fresh_spill_load(load, spill_cut);
         with_spill_sends!(self.sent.as_deref(), facts, |sends| {
-            self.score_front_column(facts, candidates, asked, out, load, spill_report, sends)
+            self.score_front_column(
+                facts,
+                candidates,
+                asked,
+                out,
+                load,
+                spill_report,
+                spill_cut,
+                sends,
+            )
         })
     }
 
@@ -1936,16 +2046,35 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: LoadReportCutoff,
         sends: S,
     ) -> TieBand {
         if self.decays() {
             return self
-                .rank_decayed(facts, candidates, kept, out, load, spill_report, sends)
+                .rank_decayed(
+                    facts,
+                    candidates,
+                    kept,
+                    out,
+                    load,
+                    spill_report,
+                    spill_cut,
+                    sends,
+                )
                 .0;
         }
         if let Some(named) = facts.named_alone() {
             return self
-                .rank_rows::<false, _>(facts, candidates, kept, out, named, spill_report, sends)
+                .rank_rows::<false, _>(
+                    facts,
+                    candidates,
+                    kept,
+                    out,
+                    named,
+                    spill_report,
+                    spill_cut,
+                    sends,
+                )
                 .0;
         }
         let column = facts.affinity;
@@ -1956,6 +2085,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             out,
             Feed::Column(column),
             spill_report,
+            spill_cut,
             sends,
             || |i: u32| column[i as usize],
         )
@@ -1974,7 +2104,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     ) -> TieBand {
         let spill_report = fresh_spill_load(load, spill_cut);
         with_spill_sends!(self.sent.as_deref(), facts, |sends| {
-            self.score_whole_pass(facts, candidates, kept, out, load, spill_report, sends)
+            self.score_whole_pass(
+                facts,
+                candidates,
+                kept,
+                out,
+                load,
+                spill_report,
+                spill_cut,
+                sends,
+            )
         })
     }
 }
@@ -2134,23 +2273,25 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         // The pass's word is taken whichever row is asked about: it is
         // the word of one decision.
         let judged = take_prefix_pass(self.id);
-        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_cut = spill_cutoff(facts.now_micros, self.max_age_ms);
+        let spill_report = fresh_spill_load(load, spill_cut);
+        let multi_rank = has_multi_rank_spill();
         let margin_held = depth > 0
             && judged.is_some_and(|(best, stats)| {
                 best == depth
                     && candidates.get(row as usize).is_some_and(|candidate| {
                         let local = facts.in_flight(candidate);
-                        let report = load(candidate).filter(|_| spill_cut.keeps(candidate));
-                        let has_report = report.is_some();
-                        let since_reqs = if has_report {
+                        let (has_report, eff, queued) =
                             with_spill_sends!(self.sent.as_deref(), facts, |sends| {
-                                sends.reqs(candidate)
-                            })
-                        } else {
-                            0
-                        };
-                        let eff = spill_load(facts, candidate, report, since_reqs);
-                        let queued = reported_queued_tokens(report);
+                                candidate_spill_metrics(
+                                    candidate,
+                                    local,
+                                    spill_report,
+                                    spill_cut,
+                                    sends,
+                                    multi_rank,
+                                )
+                            });
                         let held_tokens = if facts.phase == Phase::Decode {
                             0.0
                         } else {
@@ -2191,7 +2332,7 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
             self.unjudge();
             return (neutral(out), ScoreFront::Alike);
         }
-        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_cut = spill_cutoff(facts.now_micros, self.max_age_ms);
         let (band, ceilings) = if self
             .sent
             .as_deref()
@@ -2207,6 +2348,7 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
                 out,
                 load,
                 spill_report,
+                spill_cut,
                 NoSpillSends,
             )
         };
@@ -2236,7 +2378,7 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
             self.unjudge();
             return neutral(out);
         }
-        let spill_cut = spill_cutoff(facts.now_micros, None);
+        let spill_cut = spill_cutoff(facts.now_micros, self.max_age_ms);
         if self
             .sent
             .as_deref()
@@ -2252,6 +2394,7 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
             out,
             load,
             spill_report,
+            spill_cut,
             NoSpillSends,
         )
     }
@@ -2344,6 +2487,10 @@ pub struct WarmupSlice {
     sizes: Mutex<Vec<u32>>,
     /// Shared post-sample dispatch credit, when the profile carries one.
     sent: Option<Arc<DispatchCredit>>,
+    /// Profile-configured load-report maximum age (ms), capped at
+    /// [`SPILL_REPORT_MAX_AGE_MS`](crate::engine::view::SPILL_REPORT_MAX_AGE_MS)
+    /// when evaluating decision-time multi-rank spill freshness.
+    max_age_ms: Option<u64>,
 }
 
 impl WarmupSlice {
@@ -2367,12 +2514,20 @@ impl WarmupSlice {
             divert_until: Mutex::new(FxHashMap::default()),
             sizes: Mutex::new(Vec::new()),
             sent: None,
+            max_age_ms: None,
         }
     }
 
     /// Share the profile's post-sample dispatch credit with the spill gate.
     pub(crate) fn with_sent(mut self, sent: Arc<DispatchCredit>) -> Self {
         self.sent = Some(sent);
+        self
+    }
+
+    /// Record the profile's configured load-report maximum age (ms) for
+    /// decision-time spill freshness.
+    pub(crate) fn with_max_age_ms(mut self, max_age_ms: Option<u64>) -> Self {
+        self.max_age_ms = max_age_ms;
         self
     }
 
@@ -2586,8 +2741,9 @@ impl WarmupSlice {
         pass: &mut Pass<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> Option<usize> {
-        let spill_cut = spill_cutoff(pass.facts.now_micros, None);
+        let spill_cut = spill_cutoff(pass.facts.now_micros, self.max_age_ms);
         let spill_report = fresh_spill_load(load, spill_cut);
+        let multi_rank = has_multi_rank_spill();
         let slot = with_spill_sends!(self.sent.as_deref(), pass.facts, |sends| {
             let stats = spill_stats(
                 pass.feed.drawn_mean(),
@@ -2596,6 +2752,7 @@ impl WarmupSlice {
                 pass.candidates,
                 pass.kept,
                 spill_report,
+                spill_cut,
                 sends,
             );
             let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
@@ -2606,11 +2763,8 @@ impl WarmupSlice {
                     return false;
                 }
                 let local = facts.in_flight(c);
-                let report = spill_report(c);
-                let has_report = report.is_some();
-                let since_reqs = if has_report { sends.reqs(c) } else { 0 };
-                let eff = spill_load(facts, c, report, since_reqs);
-                let queued = reported_queued_tokens(report);
+                let (has_report, eff, queued) =
+                    candidate_spill_metrics(c, local, spill_report, spill_cut, sends, multi_rank);
                 anyone.allows(local, has_report, eff, queued)
             })
         })?;

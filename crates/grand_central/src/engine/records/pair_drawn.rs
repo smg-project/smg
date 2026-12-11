@@ -18,7 +18,7 @@ use super::{Live, PoolRecords, Singly};
 use crate::engine::{
     decision::Decision,
     framework::{pair_classes::PartnerClasses, Engine, Scratch},
-    view::{Candidate, Constraints, RequestFacts},
+    view::{with_multi_rank_spill, Candidate, Constraints, RequestFacts},
 };
 
 /// How long a prefill list's pairs are decided whole behind a draw its
@@ -208,24 +208,30 @@ impl PoolRecords {
             refused.set(refused.get() | !admitted);
             admitted
         };
-        let decided = engine.decide_pair_drawn(
-            drawn,
-            facts,
-            &unsaid,
-            (
-                &prefills.fixed,
-                &mut prefill_rows[..prefills.len()],
-                &mut write_prefill,
-            ),
-            (
-                &decodes.fixed,
-                &mut decode_rows[..decodes.len()],
-                &mut write_decode,
-            ),
-            cx,
-            scratch,
-            room,
+        let multi_ranks = super::merge_multi_rank_spill(
+            prefills.multi_rank_spill(prefill_workers, prefill_live),
+            decodes.multi_rank_spill(decode_workers, decode_live),
         );
+        let decided = with_multi_rank_spill(multi_ranks, || {
+            engine.decide_pair_drawn(
+                drawn,
+                facts,
+                &unsaid,
+                (
+                    &prefills.fixed,
+                    &mut prefill_rows[..prefills.len()],
+                    &mut write_prefill,
+                ),
+                (
+                    &decodes.fixed,
+                    &mut decode_rows[..decodes.len()],
+                    &mut write_decode,
+                ),
+                cx,
+                scratch,
+                room,
+            )
+        });
         prefills.paid(&prefill_singly);
         decodes.paid(&decode_singly);
         // The refusal is written on the prefill list, the one write of that

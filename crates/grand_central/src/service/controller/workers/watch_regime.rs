@@ -15,7 +15,7 @@
 //! deciding thread holds it and over every worker object, once, in the
 //! holder's turn. An object is read as a decision reads it
 //! ([`records::object_stated`]) and its report as a record states it
-//! ([`stated_load_row`]). No decision waits for a pass: it holds the objects as
+//! ([`load_row`]). No decision waits for a pass: it holds the objects as
 //! a decision's own read holds them, shared, and it writes nothing. It
 //! copies no card of a worker: a model's id is copied where a pair is
 //! made.
@@ -54,9 +54,9 @@ use super::{
 use crate::{
     engine::{
         records,
-        view::{LoadRow, SignalSource, SPILL_REPORT_MAX_AGE_MS},
+        view::{LoadRow, SignalSource},
     },
-    load::stated_load_row,
+    load::load_row,
     service::proto::{self, OverloadRegime},
     store::GatewayId,
     worker_host::{Members, Objects},
@@ -289,15 +289,9 @@ pub(crate) fn read(
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
-                let (row, at) = stated_load_row(
-                    report,
-                    role,
-                    sampled_at,
-                    sampled_at,
-                    SignalSource::Poll,
-                    Duration::from_millis(SPILL_REPORT_MAX_AGE_MS),
-                );
-                let age = now.saturating_duration_since(at).as_millis();
+                let oldest = report.oldest_rank_sampled_at(sampled_at);
+                let row = load_row(report, role, oldest, oldest, SignalSource::Poll);
+                let age = now.saturating_duration_since(oldest).as_millis();
                 (row, u32::try_from(age).unwrap_or(u32::MAX))
             })
         });

@@ -107,13 +107,13 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS, SPILL_REPORT_MAX_AGE_MS,
+        Candidate, Engines, FixedFacts, Health, LoadRow, MultiRankSpill, OverloadRegime, PoolFacts,
+        RankSpillSample, Role, SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{signal_values, stated_load_row, ReportSignals, SignalCells, SignalColumn},
+    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -767,7 +767,7 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 /// Writes `worker`'s report of `loads` into `row`, with the sample's
 /// instant on `clock`, and says whether the snapshot holds a report of the
 /// worker: one look-up of the worker's address, one conversion
-/// ([`stated_load_row`]). The report's age is left at rest: it is a decision's to
+/// ([`load_row`]). The report's age is left at rest: it is a decision's to
 /// state ([`Live::age`]). The report is the snapshot's own, or the last
 /// one it keeps of a worker whose load fetch fails
 /// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
@@ -812,9 +812,14 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`stated_load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// converted with whole-worker sums across every rank ([`load_row`]), and the
+/// oldest contributing rank's sample instant on `clock`.
+///
+/// Keeping whole-worker sums in [`LoadRow`] ensures admission load limits,
+/// `least-load`, KV pressure, decay, and controller snapshots never drop a
+/// busy DP rank under a shorter spill freshness window; per-rank spill
+/// freshness and staggered-rank credit reconciliation are evaluated at
+/// decision time from [`MultiRankSpill`].
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -822,19 +827,64 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // Date multi-rank reports by the newest fresh rank so staggered fresh rank
-    // samples do not double-count post-sample dispatches, while filtering stale
-    // ranks into a partial lower-bound row so a stale rank neither stays alive
-    // behind another rank's heartbeat nor hides a fresh rank's real queue.
-    let (row, at) = stated_load_row(
-        report,
-        role,
-        sampled_at,
-        sampled_at,
-        SignalSource::Poll,
-        Duration::from_millis(SPILL_REPORT_MAX_AGE_MS),
-    );
-    (row, clock.micros(at))
+    let oldest = report.oldest_rank_sampled_at(sampled_at);
+    let row = load_row(report, role, oldest, oldest, SignalSource::Poll);
+    (row, clock.micros(oldest))
+}
+
+/// Build the per-worker multi-rank spill map for a pool when `loads` contains
+/// at least one aggregated multi-rank worker (`loads.len() > 1`). Returns
+/// `None` immediately for single-rank and DP-aware pools.
+fn build_multi_rank_spill(
+    ids: &[WorkerId],
+    workers: &[Arc<dyn Worker>],
+    loads: &LoadSnapshot,
+    clock: &DecisionClock,
+) -> Option<Arc<MultiRankSpill>> {
+    if !loads.has_multi_rank() {
+        return None;
+    }
+    let mut map = MultiRankSpill::default();
+    for (&id, worker) in ids.iter().zip(workers) {
+        let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+            continue;
+        };
+        if report.loads.len() <= 1 {
+            continue;
+        }
+        let samples: Box<[RankSpillSample]> = report
+            .loads
+            .iter()
+            .map(|rank| {
+                let at = rank.sampled_at.unwrap_or(sampled_at).min(sampled_at);
+                RankSpillSample {
+                    running: u32::try_from(rank.num_running_reqs.max(0)).unwrap_or(u32::MAX),
+                    queued: u32::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(u32::MAX),
+                    waiting_uncached_tokens: u32::try_from(rank.num_waiting_uncached_tokens.max(0))
+                        .unwrap_or(u32::MAX),
+                    sampled_at_micros: clock.micros(at),
+                }
+            })
+            .collect();
+        map.insert(id, samples);
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
+
+/// Merge two optional multi-rank spill tables (e.g., prefill + decode pools).
+pub(crate) fn merge_multi_rank_spill(
+    a: Option<Arc<MultiRankSpill>>,
+    b: Option<Arc<MultiRankSpill>>,
+) -> Option<Arc<MultiRankSpill>> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(map), None) | (None, Some(map)) => Some(map),
+        (Some(a), Some(b)) => {
+            let mut merged = (*a).clone();
+            merged.extend(b.iter().map(|(&k, v)| (k, v.clone())));
+            Some(Arc::new(merged))
+        }
+    }
 }
 
 /// A report's named values as a record states them, written into the row
@@ -928,6 +978,9 @@ struct Reported {
     /// document declares, by position. Empty under a document none of
     /// whose stages reads a signal.
     cells: SignalCells,
+    /// Per-worker multi-rank load entries for decision-time spill evaluation;
+    /// `None` whenever no worker in the snapshot aggregates multiple DP ranks.
+    multi_ranks: Option<Arc<MultiRankSpill>>,
     /// The number these rows are known by ([`serial`]): what a thread's
     /// rows name them by where they were copied from them ([`Standing`]).
     serial: NonZeroU64,
@@ -2315,18 +2368,37 @@ impl PoolRecords {
         if !self.signals.is_empty() {
             self.write_cells(workers, loads, live.clock, &mut cells);
         }
+        let multi_ranks = build_multi_rank_spill(&self.ids, workers, loads, live.clock);
         let converted = Arc::new(Reported {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
             all,
             cells,
+            multi_ranks,
             serial: serial(),
         });
         self.reported.store(Some(Arc::clone(&converted)));
         self.conversions.fetch_add(1, Ordering::Relaxed);
         drop(claim);
         Some(converted)
+    }
+
+    /// Decision-time multi-rank spill map for this pool under `live.loads`,
+    /// returning `None` in one branch whenever `loads` carries no aggregated
+    /// multi-rank worker.
+    #[inline]
+    pub(crate) fn multi_rank_spill(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+    ) -> Option<Arc<MultiRankSpill>> {
+        let loads = live.loads.filter(|loads| loads.has_multi_rank())?;
+        let held = self.reported.load();
+        if let Some(reported) = held.as_ref().filter(|reported| reported.is_of(loads)) {
+            return reported.multi_ranks.clone();
+        }
+        build_multi_rank_spill(&self.ids, workers, loads, live.clock)
     }
 
     /// Pays the records that `singly`, one decision's writer over the

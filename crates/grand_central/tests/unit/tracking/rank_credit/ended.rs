@@ -717,3 +717,33 @@ fn a_row_laid_while_its_worker_leaves_stands_behind_that_leave() {
     });
     assert_eq!(took, None, "the round whose end took a part");
 }
+
+/// Filling the completion log with 8,192 pre-sample completions during a gap
+/// in reports must fold the oldest completions rather than dropping subsequent
+/// post-sample completions: on reconciliation through `sample`, the eight
+/// completed post-sample dispatches must still cancel out.
+#[test]
+fn completed_post_sample_dispatches_survive_full_ended_log() {
+    take_lane(0);
+    let row = RankCredit::default();
+    for at in 1..=RANK_CREDIT_KEPT {
+        row.record(at, SendSize::stated(64));
+        row.send_ended(64, at, || true, &UNMARKED);
+    }
+    let sample = RANK_CREDIT_KEPT + 100;
+    for offset in 1..=8 {
+        let at = sample + offset;
+        row.record(at, SendSize::stated(256));
+        row.send_ended(256, at, || true, &UNMARKED);
+    }
+    assert_eq!(
+        flying(&row, sample),
+        (0, 0),
+        "load-limit flying count must preserve the 8 post-sample completions past 8,192 pre-sample ends"
+    );
+    assert_eq!(
+        row.flying_sent_through(sample, 1024),
+        (0, 0),
+        "spill-gate flying count must preserve the 8 post-sample completions past 8,192 pre-sample ends"
+    );
+}

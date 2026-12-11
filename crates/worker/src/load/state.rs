@@ -92,6 +92,9 @@ pub struct LoadSnapshot {
     /// The last report of each worker whose load fetch fails, beside the
     /// entries: [`Self::report_or_kept`] alone reads it.
     kept: FxHashMap<Arc<str>, LoadEntry>,
+    /// True when at least one entry in `entries` or `kept` aggregates more than
+    /// one DP rank in a single `WorkerLoadResponse`.
+    has_multi_rank: bool,
 }
 
 impl std::fmt::Debug for LoadSnapshot {
@@ -145,12 +148,27 @@ impl LoadSnapshot {
         self.entries.is_empty()
     }
 
+    /// Whether any published or kept worker load entry aggregates multiple DP
+    /// ranks behind a single worker URL.
+    #[inline]
+    pub fn has_multi_rank(&self) -> bool {
+        self.has_multi_rank
+    }
+
+    fn any_multi_rank(
+        entries: &HashMap<Arc<str>, LoadEntry>,
+        kept: &FxHashMap<Arc<str>, LoadEntry>,
+    ) -> bool {
+        entries.values().any(|e| e.load.loads.len() > 1)
+            || kept.values().any(|e| e.load.loads.len() > 1)
+    }
+
     /// Test-only: a snapshot with the given loads and no live sources, each
     /// report sampled now unless it says otherwise.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_for_test(loads: Vec<(String, WorkerLoadResponse)>) -> Arc<Self> {
         let published_at = Instant::now();
-        let entries = loads
+        let entries: HashMap<Arc<str>, LoadEntry> = loads
             .into_iter()
             .map(|(url, load)| {
                 let dangling: Weak<BasicWorker> = Weak::new();
@@ -162,9 +180,12 @@ impl LoadSnapshot {
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
+        let kept = FxHashMap::default();
+        let has_multi_rank = Self::any_multi_rank(&entries, &kept);
         Arc::new(Self {
             entries,
-            kept: FxHashMap::default(),
+            kept,
+            has_multi_rank,
         })
     }
 }
@@ -548,13 +569,23 @@ impl<G: Generation> LoadState<G> {
     ) {
         self.tx.send_if_modified(|snapshot| {
             let changed = if let Some(alone) = Arc::get_mut(snapshot) {
-                mutate(&mut alone.entries, &mut alone.kept)
+                let changed = mutate(&mut alone.entries, &mut alone.kept);
+                if changed {
+                    alone.has_multi_rank =
+                        LoadSnapshot::any_multi_rank(&alone.entries, &alone.kept);
+                }
+                changed
             } else {
                 let mut entries = snapshot.entries.clone();
                 let mut kept = snapshot.kept.clone();
                 let changed = mutate(&mut entries, &mut kept);
                 if changed {
-                    *snapshot = Arc::new(LoadSnapshot { entries, kept });
+                    let has_multi_rank = LoadSnapshot::any_multi_rank(&entries, &kept);
+                    *snapshot = Arc::new(LoadSnapshot {
+                        entries,
+                        kept,
+                        has_multi_rank,
+                    });
                 }
                 changed
             };

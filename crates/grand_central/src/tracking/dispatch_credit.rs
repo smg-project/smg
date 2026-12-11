@@ -1054,6 +1054,16 @@ pub(crate) trait ReportedSends {
     /// `row`, subtracting ended sends recorded on this rank since its last
     /// release. Lock-free on the hot path.
     fn outstanding(&self, row: &Candidate, mean_prefill_tokens: u32) -> (u64, u32);
+
+    /// Read-only outstanding `(tokens, requests)` for dispatches made strictly
+    /// after `after_micros` (adjusted by any report delay / cutoff of the pass),
+    /// without releasing held entries. Used on staggered multi-rank spill paths.
+    fn outstanding_after(
+        &self,
+        row: &Candidate,
+        after_micros: u64,
+        mean_prefill_tokens: u32,
+    ) -> (u64, u32);
 }
 
 impl DispatchCreditPass<'_> {
@@ -1110,6 +1120,19 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
                     (self.through)(row.load_sampled_at_micros),
                     mean_prefill_tokens,
                 )
+            })
+    }
+
+    fn outstanding_after(
+        &self,
+        row: &Candidate,
+        after_micros: u64,
+        mean_prefill_tokens: u32,
+    ) -> (u64, u32) {
+        self.ranks
+            .get(&(row.id, row.dp_rank))
+            .map_or((0, 0), |since| {
+                since.outstanding_after_read_only((self.through)(after_micros), mean_prefill_tokens)
             })
     }
 }

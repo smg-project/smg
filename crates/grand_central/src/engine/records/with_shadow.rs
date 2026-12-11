@@ -25,7 +25,7 @@ use crate::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowRows},
-        view::{Constraints, RequestFacts},
+        view::{with_multi_rank_spill, Constraints, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -173,134 +173,137 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
     let (binding, reads, lends) = shadow;
-    // The closure takes its captures by value, as [`super::decide`]'s does:
-    // a borrow of one would be the address of this body's own copy of it.
-    with_buffers(move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-        }
-        let Buffers {
-            whole,
-            stands,
-            scratch,
-            ..
-        } = buffers;
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        if engine.turns_a_set() {
-            pool.say_whole(rows, scratch);
-        }
-        let written;
-        let cx = if !APART || cx.stalled.is_empty() {
-            cx
-        } else {
-            written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
-        };
-        let decided = if FOUND {
-            engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)
-        } else {
-            engine.decide_keeping(facts, &pool_facts, rows, cx, scratch)
-        };
-        // Behind a decision that found its binding, the shadow is the one
-        // of the binding at the place it kept.
-        let (binding, reads) = if FOUND {
-            match engine.shadow_found(scratch) {
-                Some(found) => found,
-                None => return (decided, Shadow::NotDue),
+    let multi_ranks = pool.multi_rank_spill(workers, live);
+    with_multi_rank_spill(multi_ranks, || {
+        // The closure takes its captures by value, as [`super::decide`]'s does:
+        // a borrow of one would be the address of this body's own copy of it.
+        with_buffers(move |buffers: &mut Buffers| {
+            if live.unread {
+                buffers.scratch.unread(true);
             }
-        } else {
-            (binding, reads)
-        };
-        let counted = move |kind, first| {
-            Shadow::Said(Shadowed {
-                binding,
-                kind,
-                first,
-            })
-        };
-        let left = budget_left(facts);
-        // A shadow profile that shows its rows to a plugin waits for an
-        // answer. It is stated what the request has left behind the live
-        // decision, and asked under the word of the rows it reads.
-        let behind;
-        let (reads, facts) = if APART && reads.shown() {
-            behind = left_behind(live.clock, live.now_micros, facts);
-            (reads.plain(), &behind)
-        } else {
-            (reads, facts)
-        };
-        let reads = match reads {
-            ShadowRows::Same | ShadowRows::Unnamed if left >= SHADOW_FLOOR => reads,
-            ShadowRows::Same
-            | ShadowRows::Unnamed
-            | ShadowRows::Own
-            | ShadowRows::Apart
-            | ShadowRows::SameShown
-            | ShadowRows::UnnamedShown => {
-                return (decided, counted(ShadowKind::Skipped, None));
+            let Buffers {
+                whole,
+                stands,
+                scratch,
+                ..
+            } = buffers;
+            let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+            if engine.turns_a_set() {
+                pool.say_whole(rows, scratch);
             }
-            // A pair's sides are no single's shadow.
-            ShadowRows::Sides => return (decided, Shadow::NotDue),
-        };
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            // The engine's word first: under a document none of whose
-            // single bindings names a shadow on a ring, the shadow looks
-            // up no binding to learn that it is stated no place.
-            let lent = if engine.names_a_shadow_on_a_ring() {
-                engine.shadow_ring_profile(binding, facts, rows)
+            let written;
+            let cx = if !APART || cx.stalled.is_empty() {
+                cx
             } else {
-                None
+                written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
+                &written
             };
-            let stated;
-            let facts = match lent.and_then(lends) {
-                Some((ring, places)) => {
-                    stated = RequestFacts {
-                        ring: Some(ring),
-                        ring_positions: places,
+            let decided = if FOUND {
+                engine.decide_keeping_by_request(facts, &pool_facts, rows, cx, scratch)
+            } else {
+                engine.decide_keeping(facts, &pool_facts, rows, cx, scratch)
+            };
+            // Behind a decision that found its binding, the shadow is the one
+            // of the binding at the place it kept.
+            let (binding, reads) = if FOUND {
+                match engine.shadow_found(scratch) {
+                    Some(found) => found,
+                    None => return (decided, Shadow::NotDue),
+                }
+            } else {
+                (binding, reads)
+            };
+            let counted = move |kind, first| {
+                Shadow::Said(Shadowed {
+                    binding,
+                    kind,
+                    first,
+                })
+            };
+            let left = budget_left(facts);
+            // A shadow profile that shows its rows to a plugin waits for an
+            // answer. It is stated what the request has left behind the live
+            // decision, and asked under the word of the rows it reads.
+            let behind;
+            let (reads, facts) = if APART && reads.shown() {
+                behind = left_behind(live.clock, live.now_micros, facts);
+                (reads.plain(), &behind)
+            } else {
+                (reads, facts)
+            };
+            let reads = match reads {
+                ShadowRows::Same | ShadowRows::Unnamed if left >= SHADOW_FLOOR => reads,
+                ShadowRows::Same
+                | ShadowRows::Unnamed
+                | ShadowRows::Own
+                | ShadowRows::Apart
+                | ShadowRows::SameShown
+                | ShadowRows::UnnamedShown => {
+                    return (decided, counted(ShadowKind::Skipped, None));
+                }
+                // A pair's sides are no single's shadow.
+                ShadowRows::Sides => return (decided, Shadow::NotDue),
+            };
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                // The engine's word first: under a document none of whose
+                // single bindings names a shadow on a ring, the shadow looks
+                // up no binding to learn that it is stated no place.
+                let lent = if engine.names_a_shadow_on_a_ring() {
+                    engine.shadow_ring_profile(binding, facts, rows)
+                } else {
+                    None
+                };
+                let stated;
+                let facts = match lent.and_then(lends) {
+                    Some((ring, places)) => {
+                        stated = RequestFacts {
+                            ring: Some(ring),
+                            ring_positions: places,
+                            ..*facts
+                        };
+                        &stated
+                    }
+                    None => facts,
+                };
+                // Behind a decision that kept its binding's place the shadow
+                // reads its binding there, and looks none up.
+                if reads == ShadowRows::Unnamed {
+                    // A profile that reads no affinity column is named no row,
+                    // live or as a shadow: the names would turn its pick to a
+                    // draw.
+                    let unnamed = RequestFacts {
+                        named: None,
                         ..*facts
                     };
-                    &stated
-                }
-                None => facts,
-            };
-            // Behind a decision that kept its binding's place the shadow
-            // reads its binding there, and looks none up.
-            if reads == ShadowRows::Unnamed {
-                // A profile that reads no affinity column is named no row,
-                // live or as a shadow: the names would turn its pick to a
-                // draw.
-                let unnamed = RequestFacts {
-                    named: None,
-                    ..*facts
-                };
-                if FOUND {
-                    engine.shadow_kept(&unnamed, &pool_facts, rows, cx, scratch)
+                    if FOUND {
+                        engine.shadow_kept(&unnamed, &pool_facts, rows, cx, scratch)
+                    } else {
+                        engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                    }
+                } else if FOUND {
+                    engine.shadow_kept(facts, &pool_facts, rows, cx, scratch)
                 } else {
-                    engine.shadow(&unnamed, &pool_facts, rows, cx, scratch)
+                    engine.shadow(facts, &pool_facts, rows, cx, scratch)
                 }
-            } else if FOUND {
-                engine.shadow_kept(facts, &pool_facts, rows, cx, scratch)
-            } else {
-                engine.shadow(facts, &pool_facts, rows, cx, scratch)
-            }
-        }));
-        let outcome = match ran {
-            Ok(Some(decision)) => {
-                let first = decision.pick().and_then(|pick| pick.targets.first());
-                counted(
-                    ShadowKind::of(&decided, &decision),
-                    first.map(|target| target.id),
-                )
-            }
-            Ok(None) => Shadow::NotDue,
-            Err(payload) => {
-                // A payload's own drop can panic: the engine's helper
-                // frees it under a catch of its own.
-                release(payload);
-                Shadow::Faulted
-            }
-        };
-        (decided, outcome)
+            }));
+            let outcome = match ran {
+                Ok(Some(decision)) => {
+                    let first = decision.pick().and_then(|pick| pick.targets.first());
+                    counted(
+                        ShadowKind::of(&decided, &decision),
+                        first.map(|target| target.id),
+                    )
+                }
+                Ok(None) => Shadow::NotDue,
+                Err(payload) => {
+                    // A payload's own drop can panic: the engine's helper
+                    // frees it under a catch of its own.
+                    release(payload);
+                    Shadow::Faulted
+                }
+            };
+            (decided, outcome)
+        })
     })
 }
 

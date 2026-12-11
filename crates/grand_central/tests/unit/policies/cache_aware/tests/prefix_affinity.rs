@@ -34,6 +34,7 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
         &mut out,
         feed,
         |c| c.load.as_ref(),
+        LoadReportCutoff::ANY_AGE,
         NoSpillSends,
         || {
             |i: u32| {
@@ -1378,59 +1379,222 @@ fn sized_dispatch_does_not_suppress_unsized_fallback_tokens() {
     );
 }
 
-/// A holder whose aggregated multi-rank report dropped a stale rank
-/// (`partial_ranks: true`) still spills when its fresh rank reports a deep
-/// queue against a fully reported idle peer, while a partially reported idle
-/// peer never lowers `min_backlog` for a fully reported holder.
+/// Decision-time multi-rank spill evaluation:
+/// 1. A partial-fresh holder (one stale rank, one fresh rank with a 32,768-token
+///    queue) spills to a fully reported idle peer, while a partial-fresh idle
+///    peer does not lower `min_backlog` for a fully reported queued holder.
+/// 2. An expired rank's 32,768-token queue is dropped at decision time even when
+///    another rank sent a fresh idle heartbeat 1.5 s later.
+/// 3. Staggered fresh ranks neither double-count sends reflected in a busy newer
+///    rank nor allow an idle newer rank's heartbeat to erase active local sends
+///    to an older-sampled rank.
 #[test]
-fn partial_ranks_holder_with_fresh_queue_spills_without_lowering_peer_baseline() {
+fn multi_rank_spill_evaluates_per_rank_freshness_and_staggered_credit_at_decision_time() {
+    use std::sync::Arc;
+
+    use crate::{
+        engine::{
+            view::{with_multi_rank_spill, MultiRankSpill, RankSpillSample},
+            Target,
+        },
+        tracking::{
+            dispatch_credit::{DispatchCredit, SentSettings},
+            lease::{Lease, Side},
+        },
+    };
+
     let stage = affinity(None);
     let mut pool = [candidate(0, 0, 16), candidate(1, 0, 0)];
-    pool[0].0.load_sampled_at_micros = 9_950_000;
+    pool[0].0.load_sampled_at_micros = 5_000_000;
     pool[0].0.load = Some(LoadRow {
         running: 2,
         queued: 2,
         waiting_uncached_tokens: 32_768,
-        partial_ranks: true,
         ..LoadRow::default()
     });
     pool[1].0.load_sampled_at_micros = 9_950_000;
-    pool[1].0.load = Some(LoadRow {
-        running: 0,
-        queued: 0,
-        waiting_uncached_tokens: 0,
-        partial_ranks: false,
-        ..LoadRow::default()
-    });
+    pool[1].0.load = Some(LoadRow::default());
+
     let req = RequestFacts {
         now_micros: 10_000_000,
         ..facts(16)
     };
+
+    // Case 1a: holder has one fresh queued rank (9.95s) and one stale rank (5s).
+    let mut ranks = MultiRankSpill::default();
+    ranks.insert(
+        pool[0].0.id,
+        Box::new([
+            RankSpillSample {
+                running: 2,
+                queued: 2,
+                waiting_uncached_tokens: 32_768,
+                sampled_at_micros: 9_950_000,
+            },
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 5_000_000,
+            },
+        ]),
+    );
+    let s = with_multi_rank_spill(Some(Arc::new(ranks)), || scores(&stage, &req, &pool));
     assert_eq!(
-        scores(&stage, &req, &pool),
+        s,
         [0.0, 0.5],
-        "a partial-ranks holder with a fresh 32,768-token queue must spill to a fully reported idle peer"
+        "a fresh rank's 32,768-token queue must spill even when another rank on the holder is stale"
     );
 
-    // Conversely, a partially reported idle peer must not drag min_backlog to 0
-    // for a fully reported holder carrying a 32,768-token queue.
-    pool[0].0.load = Some(LoadRow {
-        running: 2,
-        queued: 2,
-        waiting_uncached_tokens: 32_768,
-        partial_ranks: false,
-        ..LoadRow::default()
-    });
-    pool[1].0.load = Some(LoadRow {
-        running: 0,
-        queued: 0,
-        waiting_uncached_tokens: 0,
-        partial_ranks: true,
-        ..LoadRow::default()
+    // Case 1b: conversely, a partially fresh idle peer must not lower
+    // min_backlog for a fully fresh queued holder.
+    pool[0].0.load_sampled_at_micros = 9_950_000;
+    let mut peer_partial = MultiRankSpill::default();
+    peer_partial.insert(
+        pool[1].0.id,
+        Box::new([
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 9_950_000,
+            },
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 5_000_000,
+            },
+        ]),
+    );
+    let s = with_multi_rank_spill(Some(Arc::new(peer_partial)), || scores(&stage, &req, &pool));
+    assert_eq!(
+        s,
+        [1.0, 0.5],
+        "a partially fresh idle peer must not drag the reporting pool's min_backlog to 0"
+    );
+
+    // Case 2: rank 0 reported 32,768 queued tokens at t=1.0s, rank 1 sent an
+    // idle heartbeat at t=2.5s, and the decision runs at t=3.5s (cutoff=1.5s).
+    // Rank 0's expired queue must be dropped so the hit is NOT falsely spilled.
+    let mut expired_queue = MultiRankSpill::default();
+    expired_queue.insert(
+        pool[0].0.id,
+        Box::new([
+            RankSpillSample {
+                running: 2,
+                queued: 2,
+                waiting_uncached_tokens: 32_768,
+                sampled_at_micros: 1_000_000,
+            },
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 2_500_000,
+            },
+        ]),
+    );
+    pool[1].0.load_sampled_at_micros = 3_400_000;
+    let req_later = RequestFacts {
+        now_micros: 3_500_000,
+        ..facts(16)
+    };
+    let s = with_multi_rank_spill(Some(Arc::new(expired_queue)), || {
+        scores(&stage, &req_later, &pool)
     });
     assert_eq!(
-        scores(&stage, &req, &pool),
+        s,
         [1.0, 0.5],
-        "a partially reported idle peer must not lower the reporting pool's min_backlog"
+        "a newer idle heartbeat on rank 1 must not keep rank 0's expired queue alive past 2s"
+    );
+
+    // Case 3: 5 workers (holder + 4 peers at load 10) with 10 active local
+    // dispatches sent to holder at t=9.85s (between rank 0 at 9.80s and rank 1
+    // at 9.90s).
+    let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let credited = PrefixAffinity::new(&PrefixAffinityParams::default(), Gates::default())
+        .with_sent(Arc::clone(&credit));
+    let mut five: Vec<(Candidate, AffinityFacts)> = (0..5)
+        .map(|i| {
+            let mut row = candidate(i, if i == 0 { 10 } else { 0 }, if i == 0 { 16 } else { 0 });
+            row.0.load_sampled_at_micros = if i == 0 { 9_800_000 } else { 9_900_000 };
+            row.0.load = Some(LoadRow {
+                running: 10,
+                ..LoadRow::default()
+            });
+            row
+        })
+        .collect();
+    let target = Target {
+        id: five[0].0.id,
+        dp_rank: five[0].0.dp_rank,
+        ..Target::default()
+    };
+    for k in 0..10u64 {
+        let lease = Lease {
+            issued_micros: 9_850_000 + k * 1_000,
+            tokens: 256,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target, Side::Single, 0, || true);
+    }
+
+    // Case 3a: rank 1 reported running=10 at 9.90s -> absorbs the 10 local sends
+    // -> no double-counting -> holder stays at effective load 10 (s[0] == 1.0).
+    let mut busy_newer = MultiRankSpill::default();
+    busy_newer.insert(
+        five[0].0.id,
+        Box::new([
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 9_800_000,
+            },
+            RankSpillSample {
+                running: 10,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 9_900_000,
+            },
+        ]),
+    );
+    let s = with_multi_rank_spill(Some(Arc::new(busy_newer)), || {
+        scores(&credited, &req, &five)
+    });
+    assert_eq!(
+        s[0], 1.0,
+        "staggered fresh rank 1 reporting 10 running must not double-count the 10 local sends"
+    );
+
+    // Case 3b: rank 0 reported 10 external at 9.80s and rank 1 sent an idle
+    // heartbeat (running=0) at 9.90s -> rank 1 cannot reflect the 10 local sends
+    // -> holder effective load is 20 > 19 -> holder spills (s[0] == 0.0).
+    let mut idle_newer = MultiRankSpill::default();
+    idle_newer.insert(
+        five[0].0.id,
+        Box::new([
+            RankSpillSample {
+                running: 10,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 9_800_000,
+            },
+            RankSpillSample {
+                running: 0,
+                queued: 0,
+                waiting_uncached_tokens: 0,
+                sampled_at_micros: 9_900_000,
+            },
+        ]),
+    );
+    five[0].0.load_sampled_at_micros = 9_800_000;
+    let s = with_multi_rank_spill(Some(Arc::new(idle_newer)), || {
+        scores(&credited, &req, &five)
+    });
+    assert_eq!(
+        s[0], 0.0,
+        "an idle heartbeat on rank 1 must not erase 10 active local sends to rank 0"
     );
 }

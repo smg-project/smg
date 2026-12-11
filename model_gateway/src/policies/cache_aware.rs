@@ -233,16 +233,25 @@ impl SpillPoolContext<'_> {
     }
 }
 
-/// Fresh DP-rank load summary for `url` within [`SPILL_REPORT_MAX_AGE`] of
-/// `now`; `None` when absent or when every contributing rank is stale.
+/// Fresh DP-rank load summary and unreflected post-sample credit `(tokens, reqs)`
+/// for `url` within [`SPILL_REPORT_MAX_AGE`] of `now`; `None` when absent or
+/// when every contributing rank is stale.
 #[inline]
-fn fresh_rank_load_for(
+fn fresh_rank_credit_for(
     loads: Option<&LoadSnapshot>,
     url: &str,
     now: Option<Instant>,
-) -> Option<FreshRankLoad> {
+    tally: Option<&TallyReadGuard<'_>>,
+) -> Option<(FreshRankLoad, u64, usize)> {
+    let now = now?;
     let (report, sampled_at) = loads?.report(url)?;
-    report.fresh_rank_load(now?, sampled_at, SPILL_REPORT_MAX_AGE)
+    let fresh = report.fresh_rank_load(now, sampled_at, SPILL_REPORT_MAX_AGE)?;
+    let (since_tokens, since_reqs) = tally.map_or((0, 0), |t| {
+        report.unreflected_fresh_credit(now, sampled_at, SPILL_REPORT_MAX_AGE, fresh, |at| {
+            t.outstanding_credit_after(url, at)
+        })
+    });
+    Some((fresh, since_tokens, since_reqs))
 }
 
 /// Backend-reported concurrency (`running + waiting`) from a fresh rank summary.
@@ -1570,6 +1579,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // it for the spill gate, KV pressure and the waiting-prefill decay.
         let has_rx = rx.is_some();
         self.load_scorer.set_load_receiver(rx.clone());
+        self.load_scorer.set_completion_tracking(has_rx);
         let mut guard = self.load_rx.write();
         *guard = rx;
         self.has_load_rx.store(has_rx, Ordering::Release);
@@ -1693,12 +1703,10 @@ impl CacheAwarePolicy {
                 if eligible {
                     healthy_indices.push(idx);
                     local_sum += state.load;
-                    if let Some(fresh) = fresh_rank_load_for(loads_ref, worker.url(), now)
-                        .filter(|fresh| fresh.all_fresh)
+                    if let Some((fresh, since_tokens, since_reqs)) =
+                        fresh_rank_credit_for(loads_ref, worker.url(), now, tally.as_ref())
+                            .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
-                        let (since_tokens, since_reqs) = tally.as_ref().map_or((0, 0), |t| {
-                            t.outstanding_credit_after(worker.url(), fresh.newest_fresh_sampled_at)
-                        });
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
                         min_backlog = min_backlog.min(worker_backlog(
                             state.load,
@@ -1833,15 +1841,10 @@ impl CacheAwarePolicy {
                     sample[sampled] = idx;
                     sampled += 1;
                     local_sum += state.load;
-                    if let Some(fresh) = fresh_rank_load_for(loads_ref, workers[idx].url(), now)
-                        .filter(|fresh| fresh.all_fresh)
+                    if let Some((fresh, since_tokens, since_reqs)) =
+                        fresh_rank_credit_for(loads_ref, workers[idx].url(), now, tally.as_ref())
+                            .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
-                        let (since_tokens, since_reqs) = tally.as_ref().map_or((0, 0), |t| {
-                            t.outstanding_credit_after(
-                                workers[idx].url(),
-                                fresh.newest_fresh_sampled_at,
-                            )
-                        });
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
                         min_backlog = min_backlog.min(worker_backlog(
                             state.load,
@@ -2262,14 +2265,10 @@ impl CacheAwarePolicy {
         spill: SpillPoolContext<'_>,
         tally: Option<&TallyReadGuard<'_>>,
     ) -> (Option<FreshRankLoad>, usize) {
-        let Some(fresh) = fresh_rank_load_for(spill.loads, worker.url(), spill.now) else {
-            return (None, 0);
-        };
-        let since_reqs = tally.map_or(0, |t| {
-            t.outstanding_credit_after(worker.url(), fresh.newest_fresh_sampled_at)
-                .1
-        });
-        (Some(fresh), since_reqs)
+        match fresh_rank_credit_for(spill.loads, worker.url(), spill.now, tally) {
+            Some((fresh, _, since_reqs)) => (Some(fresh), since_reqs),
+            None => (None, 0),
+        }
     }
 
     /// Count-pressure comparison using separated fresh-reporter and local-pool
