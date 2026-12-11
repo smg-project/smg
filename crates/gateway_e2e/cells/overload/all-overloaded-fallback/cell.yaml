@@ -1,7 +1,7 @@
 shows: Without shed_when_all_vetoed, a request that finds every worker overloaded is still served, by the worker with the fewest requests in flight.
 
 workers:
-  # A slow engine: the request it is sent stays open for the cell's whole length.
+  # A slow engine: its open request of 64 tokens, at 3 s a step, outlasts the cell's 120 s limit.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
   - name: b
@@ -13,7 +13,10 @@ script:
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 8 }
-  - send: { as: held-on-a, open: true }
+  - send:
+      as: held-on-a
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 8 }
