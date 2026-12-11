@@ -8629,10 +8629,10 @@ mod tests {
     /// Every value of the passes, the dispatching entry and the generic body,
     /// is its own taps in the reference's order over its bytes read through
     /// `sample` with their own channel: a source byte in the wrong slot of
-    /// the band, read as another channel, or a pixel's neighbour where the
-    /// row ends, moves a value. Heights of whole bands of eight rows and of
-    /// a short last band, widths about the 64 pixels a short band is filled
-    /// at a time, up- and downscales of both filters.
+    /// the band, or read as another channel, moves a value. Heights of whole
+    /// bands of eight rows and of a short last band, a whole band one pixel
+    /// wide, widths about the 64 pixels a short band is filled at a time,
+    /// up- and downscales of both filters.
     #[test]
     fn the_torch_passes_read_every_byte_through_its_own_channel() {
         fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
@@ -8656,6 +8656,7 @@ mod tests {
         for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
             for (width, height, out_w, out_h) in [
                 (1_usize, 1_usize, 3_usize, 2_usize),
+                (1, 9, 3, 4),
                 (2, 9, 1, 4),
                 (6, 11, 13, 4),
                 (63, 8, 21, 3),
