@@ -19,7 +19,10 @@ use openai_protocol::{
 };
 
 use crate::routers::grpc::{
-    regular::{stages::decisions::scoring::DecisionScoring, symphony::Assignment},
+    regular::{
+        stages::{decisions::scoring::DecisionScoring, reading::StopRest},
+        symphony::Assignment,
+    },
     wire::Wire,
 };
 
@@ -118,6 +121,9 @@ pub(crate) struct ChatResponseSpec {
     /// Set by request building for the response (`regular::symphony`):
     /// the table, and the part of the rendered prompt the engine replays.
     pub symphony: Assignment,
+    /// Where the string stops rest around a thought (`reading::stop_rest`), as
+    /// preparation set it: every decoder of the response lets them rest there.
+    pub stop_rest: Option<StopRest>,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
@@ -197,6 +203,7 @@ impl ChatResponseSpec {
             unbilled_prompt_tokens: 0,
             image_tokens: None,
             symphony: assignment,
+            stop_rest: None,
         }
     }
 }
@@ -251,6 +258,9 @@ pub(crate) struct MessagesResponseSpec {
     pub stop_sequences: Option<StringOrArray>,
     /// Symphony's assignment for this message (see `regular::symphony`).
     pub symphony: Assignment,
+    /// Where the string stops rest around a thought (`reading::stop_rest`), as
+    /// preparation set it: every decoder of the response lets them rest there.
+    pub stop_rest: Option<StopRest>,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.
     pub first_tool_call_only: bool,
@@ -316,6 +326,7 @@ impl MessagesResponseSpec {
             chat_tools: tools.chat_tools,
             stop_sequences: request.stop_sequences.clone().map(StringOrArray::Array),
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: request.disables_parallel_tool_use(),
         }
     }

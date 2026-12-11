@@ -2483,6 +2483,7 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
             chat_tools: Vec::new().into(),
             stop_sequences: Some(StringOrArray::Array(vec!["###".to_string()])),
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: false,
         };
         let result = processor()

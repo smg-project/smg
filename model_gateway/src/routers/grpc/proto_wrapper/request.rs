@@ -107,6 +107,21 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Takes the string `stop`s off the request, on every engine's message
+    /// (MLX's carries none), and hands them back: the router alone matches
+    /// them where they rest between two tokens of the output
+    /// (`StopSequenceDecoder::rest_string_stops_between`). Stop token ids stay.
+    pub(crate) fn take_stop_strings(&mut self) -> Vec<String> {
+        let stops = match self {
+            Self::Sglang(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::Vllm(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::TokenSpeed(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::Trtllm(req) => Some(&mut req.stop),
+            Self::Mlx(_) => None,
+        };
+        stops.map(std::mem::take).unwrap_or_default()
+    }
+
     /// Get SGLang variant (panics if not SGLang)
     #[expect(
         clippy::panic,

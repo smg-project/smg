@@ -47,6 +47,7 @@ pub(crate) use parsers::ParserResolver;
 pub use parsers::{chat_reasoning_starts_in_prefill, chat_reasoning_starts_in_rendered_prefill};
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
+    resolve_user_thinking,
     ModelNames, Names, TagVocabulary, WorkerDecoding,
 };
 pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};

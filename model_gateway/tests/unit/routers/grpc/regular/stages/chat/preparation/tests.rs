@@ -113,6 +113,32 @@ fn the_constraint_and_the_reasoning_markers_decide_before_the_tools() {
     assert!(!skips(&none, true, true));
 }
 
+/// A `text` response format holds the output to nothing, as no format does;
+/// every other format, a `regex` and an `ebnf` hold it to a grammar, whose
+/// request keeps its string stops on the engine (`reading::stop_rest`).
+#[test]
+fn a_text_response_format_constrains_the_output_no_more_than_none() {
+    let constrains = |mut body: Value| {
+        body["model"] = json!("m");
+        body["messages"] = json!([user()]);
+        own_format_constrains(&request(body))
+    };
+    assert!(!constrains(json!({})));
+    assert!(!constrains(json!({"response_format": {"type": "text"}})));
+    for body in [
+        json!({"response_format": {"type": "json_object"}}),
+        json!({"response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "object"}}
+        }}),
+        json!({"response_format": {"type": "structural_tag", "structures": [], "triggers": []}}),
+        json!({"regex": "[a-z]+"}),
+        json!({"ebnf": "root ::= \"a\""}),
+    ] {
+        assert!(constrains(body.clone()), "{body}");
+    }
+}
+
 /// Media of a model without a media spec is judged by the template the
 /// request renders through, the one for requests with tools when the
 /// request declares tools and the default one otherwise: refused where

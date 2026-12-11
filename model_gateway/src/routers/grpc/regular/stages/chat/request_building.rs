@@ -256,6 +256,7 @@ impl ChatRequestBuildingStage {
         let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, assignment);
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
+        spec.stop_rest = ctx.state.response.stop_rest;
 
         Ok(BuildOutput {
             plan,
