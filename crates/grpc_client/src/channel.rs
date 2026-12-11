@@ -674,12 +674,17 @@ impl Shared {
     /// failed for another reason says nothing of the peer's certificate,
     /// and leaves what the dial before it found.
     async fn dial(&self) -> Result<Connection, BoxError> {
-        let dialled = connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref())
-            .await
-            .and_then(|connection| match self.other_model(&connection) {
-                None => Ok(connection),
-                Some(model) => Err(DialFailure::other_model(&peer_of(&self.origin), model).into()),
-            });
+        let connected =
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await;
+        // The check of the peer's model and the publication are one step
+        // under the lock of the live connection. Models that are bound
+        // meanwhile ([`Channel::bind_models`]) are then seen by the check,
+        // or find the connection published and judge it there.
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let dialled = connected.and_then(|connection| match self.other_model(&connection) {
+            None => Ok(connection),
+            Some(model) => Err(DialFailure::other_model(&peer_of(&self.origin), model).into()),
+        });
         // Only a TLS dial refuses a peer, so a plain one leaves `None` here.
         match &dialled {
             Ok(_) => *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None,
@@ -692,11 +697,8 @@ impl Shared {
             }
         }
         let connection = dialled?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let previous = live.replace(connection.clone());
+        drop(live);
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
