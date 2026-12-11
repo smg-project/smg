@@ -438,8 +438,8 @@ pub trait CacheIndexes: Send + Sync {
     /// caller sends to, and no record is read or written. A side lent no tree
     /// reads the record, as both do under a host that lends none.
     ///
-    /// The entry is asked for once per decision, at the page size of the
-    /// first side that holds a tree, prefills first ([`RequestMaker::token_key`]),
+    /// The entry is asked for once per decision, at the page size of the first
+    /// side that holds a tree, prefills first ([`RequestMaker::token_key`]),
     /// so a host makes both trees with one page size: otherwise the side asked
     /// second reads the record. A host lends a side's tree from its start:
     /// where a list's earlier table was lent none, the decision that reads the
