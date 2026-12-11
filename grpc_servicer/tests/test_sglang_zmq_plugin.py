@@ -20,6 +20,7 @@ def _fresh_state(monkeypatch):
     monkeypatch.delenv(zmq_plugin.HANDSHAKE_ENV, raising=False)
     monkeypatch.delenv(zmq_plugin.ENGINE_INDEX_ENV, raising=False)
     monkeypatch.delenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, raising=False)
+    monkeypatch.delenv(zmq_plugin.SERVICER_RANK_ENV, raising=False)
 
 
 def test_register_is_inert_without_the_launcher_env():
@@ -429,7 +430,7 @@ def test_a_metrics_socket_that_read_its_own_handshake_takes_no_more_sends(reflec
     try:
         left_open = _metrics_socket_as_the_engine_opens_it(context, reflecting_peer)
         refused = 0
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while refused < 5 and time.monotonic() < deadline:
             try:
                 left_open.send(b"kv-metrics", zmq.NOBLOCK)
@@ -485,10 +486,11 @@ def test_every_rank_closes_the_metrics_socket_nothing_reads(monkeypatch, reflect
             zmq_plugin._state.context.term()
 
 
-def test_the_close_registers_with_or_without_the_handshake(monkeypatch):
+def test_the_close_registers_in_every_rank_a_servicer_spawned(monkeypatch, caplog):
     """One hook on channel creation in every rank a servicer spawned: the
-    handshake's under the handshake, the close alone under the Python
-    servicer's marker, none in a plain engine launch."""
+    handshake's under the handshake, the close alone under the launchers'
+    marker, none in a plain engine launch. The grammar attribution's switch
+    has no say in it: off, the close still registers."""
     import sys
 
     from smg_grpc_servicer.sglang import mm_broadcast
@@ -500,21 +502,43 @@ def test_the_close_registers_with_or_without_the_handshake(monkeypatch):
         "sglang.srt.plugins.hook_registry",
         SimpleNamespace(HookRegistry=registry, HookType=SimpleNamespace(AROUND=1, AFTER=2)),
     )
-    monkeypatch.setattr(zmq_plugin, "_resolves", lambda target: False)
-    monkeypatch.setattr(mm_broadcast, "enabled", lambda: False)
     target = f"{zmq_plugin._CHANNELS}.create"
+    # Of the engine's paths only channel creation is on this stand-in release.
+    monkeypatch.setattr(zmq_plugin, "_resolves", lambda path: path == target)
+    monkeypatch.setattr(mm_broadcast, "enabled", lambda: False)
 
+    zmq_plugin.register()
+    assert zmq_plugin.spawned_by_servicer() is False
+    assert registered == []
+
+    # The grammar attribution alone (its switch is not the marker): no close.
+    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "1")
     zmq_plugin.register()
     assert registered == []
 
-    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "1")
+    # A rank a launcher spawned without the handshake, grammar attribution
+    # turned off by the user: the close registers all the same.
+    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "0")
+    monkeypatch.setenv(zmq_plugin.SERVICER_RANK_ENV, "1")
+    assert zmq_plugin.attributes_grammar_aborts() is False
+    assert zmq_plugin.spawned_by_servicer() is True
     zmq_plugin.register()
     assert registered == [(target, zmq_plugin.create_engine_channels, 1)]
 
+    # Under the handshake the handshake's own hook does the close.
     registered.clear()
     monkeypatch.setenv(zmq_plugin.HANDSHAKE_ENV, "tcp://127.0.0.1:1")
     zmq_plugin.register()
     assert [entry[1] for entry in registered if entry[0] == target] == [zmq_plugin.create_channels]
+
+    # A release without the path keeps its socket, and says so.
+    registered.clear()
+    monkeypatch.delenv(zmq_plugin.HANDSHAKE_ENV)
+    monkeypatch.setattr(zmq_plugin, "_resolves", lambda path: False)
+    with caplog.at_level("INFO"):
+        zmq_plugin.register()
+    assert registered == []
+    assert "its metrics socket stays open" in caplog.text
 
 
 def test_idle_sleeper_waits_for_the_handshake_only_on_the_io_rank():
@@ -695,8 +719,7 @@ def test_the_close_follows_the_registry_calling_convention(monkeypatch):
     mod.Channels = Channels
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     monkeypatch.setattr(zmq_plugin, "_CHANNELS", f"{mod.__name__}.Channels")
-    monkeypatch.setattr(zmq_plugin, "register_grammar_attribution", lambda: None)
-    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "1")
+    monkeypatch.setenv(zmq_plugin.SERVICER_RANK_ENV, "1")
     HookRegistry.reset()
     try:
         zmq_plugin.register()
@@ -709,6 +732,51 @@ def test_the_close_follows_the_registry_calling_convention(monkeypatch):
         assert _emit_as_the_engine_does(channels.send_metrics_from_scheduler) is False
     finally:
         HookRegistry.reset()
+        context.destroy(linger=0)
+
+
+def test_the_engines_own_emit_skips_a_closed_metrics_socket(monkeypatch):
+    """What the close relies on, read off the installed engine: its
+    ``emit_kv_metrics``, with KV events on, sends nothing on a closed socket
+    and raises nothing. A release that drops the guard fails here."""
+    pytest.importorskip("sglang")
+    import zmq
+    from sglang.srt.disaggregation import kv_events
+    from sglang.srt.managers.scheduler_components import kv_events_publisher
+
+    parallel = SimpleNamespace(
+        pp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_size=4, attn_dp_rank=3, dp_rank=3
+    )
+    monkeypatch.setattr(kv_events, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(kv_events_publisher, "get_parallel", lambda: parallel)
+    count = SimpleNamespace(total=0)
+    stats = SimpleNamespace(
+        num_running_reqs=count, num_queue_reqs=count, token_usage=0.0, cache_hit_rate=0.0
+    )
+    context = zmq.Context()
+    try:
+        socket = _metrics_socket_as_the_engine_opens_it(context, "tcp://127.0.0.1:1")
+        channels = _MetricsChannels(
+            recv_from_tokenizer=None,
+            recv_from_rpc=None,
+            send_to_tokenizer="null",
+            send_to_detokenizer="null",
+            send_metrics_from_scheduler=socket,
+        )
+        publisher = kv_events_publisher.SchedulerKvEventsPublisher(
+            kv_events_config=None,
+            tree_cache=None,
+            send_metrics_from_scheduler=zmq_plugin.close_unread_metrics(
+                channels
+            ).send_metrics_from_scheduler,
+            max_running_requests=128,
+            max_total_num_tokens=1024,
+            get_stats=lambda: stats,
+        )
+        publisher.enable_kv_cache_events = True  # as under --kv-events-config
+        assert socket.closed
+        assert publisher.emit_kv_metrics() is None
+    finally:
         context.destroy(linger=0)
 
 

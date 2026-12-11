@@ -20,7 +20,7 @@ from sglang.srt.utils import configure_logger, numa_utils
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 from smg_grpc_servicer.rust_lifecycle import READY_POLL_SECS
-from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV
+from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, SERVICER_RANK_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,11 @@ def launch_scheduler_process_only(
     # the constraint failing (`utils.grammar_abort`). Inherited by every rank,
     # the data-parallel controller's included.
     os.environ.setdefault(GRAMMAR_ATTRIBUTION_ENV, "1")
+    # The marker of a servicer's rank: under it the plugin closes the
+    # scheduler's metrics socket, which nothing here reads
+    # (`zmq_plugin.close_unread_metrics`). Written whatever the environment
+    # held, so it cannot be turned off from outside.
+    os.environ[SERVICER_RANK_ENV] = "1"
 
     # Allocate ports for inter-process communications
     if port_args is None:

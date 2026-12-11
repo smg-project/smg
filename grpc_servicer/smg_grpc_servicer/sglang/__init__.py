@@ -19,6 +19,7 @@ __all__ = [
     "METRICS_HOST_ENV",
     "METRICS_PORT_ENV",
     "SERVICER_IMPL_ENV",
+    "SERVICER_RANK_ENV",
     "SGLangSchedulerServicer",
     "resolve_servicer_impl",
     "serve_rust",
@@ -37,9 +38,14 @@ HANDSHAKE_ENV = "SMG_SGLANG_ZMQ_HANDSHAKE"
 ENGINE_INDEX_ENV = "SMG_SGLANG_ZMQ_ENGINE_INDEX"
 # The Python servicer sets this for the scheduler ranks it spawns, so the
 # plugin's grammar-attribution hooks register without the ZMQ handshake (the
-# headless launcher's HANDSHAKE_ENV implies them). Under it the plugin also
-# closes the scheduler's unread metrics socket in those ranks.
+# headless launcher's HANDSHAKE_ENV implies them).
 GRAMMAR_ATTRIBUTION_ENV = "SMG_SGLANG_ATTRIBUTE_GRAMMAR_ABORTS"
+# Every launcher of this package writes this for the scheduler ranks it spawns
+# without the ZMQ handshake (the Python servicer's ranks, a follower's ranks
+# that own no request I/O), whatever else the environment says. The plugin
+# reads it as "a servicer spawned this rank": the hooks that are not optional
+# register under it, as they do under HANDSHAKE_ENV.
+SERVICER_RANK_ENV = "SMG_SGLANG_SERVICER_RANK"
 # The `err_type` the plugin stamps on the scheduler's abort of a request whose
 # grammar rejected a sampled token (the scheduler leaves that finish a bare
 # `FINISH_ABORT()`, which nothing tells from an abort-all's), and the message

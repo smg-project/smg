@@ -31,9 +31,11 @@ register under the handshake too, and under
 :data:`~smg_grpc_servicer.sglang.GRAMMAR_ATTRIBUTION_ENV` for the Python
 servicer's scheduler ranks.
 
-Under the same two conditions every rank closes the scheduler's metrics
-socket, which has no reader behind either servicer and can stall the rank
-that sends on it (:func:`close_unread_metrics`).
+Every rank a servicer spawned closes the scheduler's metrics socket, which
+has no reader behind either servicer and can stall the rank that sends on it
+(:func:`close_unread_metrics`): under the handshake, and under
+:data:`~smg_grpc_servicer.sglang.SERVICER_RANK_ENV`, which the launchers
+write for the ranks they spawn without it.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ from smg_grpc_servicer.sglang import (
     GRAMMAR_REJECTED_ERR_TYPE,
     GRAMMAR_REJECTED_MESSAGE,
     HANDSHAKE_ENV,
+    SERVICER_RANK_ENV,
 )
 from smg_grpc_servicer.sglang.zmq_msgpack import (
     MAX_ENGINE_INDEX,
@@ -113,12 +116,20 @@ def attributes_grammar_aborts() -> bool:
     return active() or os.environ.get(GRAMMAR_ATTRIBUTION_ENV, "").strip() not in ("", "0")
 
 
+def spawned_by_servicer() -> bool:
+    """Whether a launcher of this package spawned this rank: under the
+    handshake, or with the marker the launchers write for the ranks they spawn
+    without it (:data:`SERVICER_RANK_ENV`). Unlike the grammar attribution's
+    switch, nothing a user exports turns it off."""
+    return active() or os.environ.get(SERVICER_RANK_ENV, "").strip() != ""
+
+
 def register() -> None:
     """The ``sglang.srt.plugins`` entry point."""
     if attributes_grammar_aborts():
         register_grammar_attribution()
     if not active():
-        if attributes_grammar_aborts():
+        if spawned_by_servicer():
             register_unread_metrics_close()
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -196,10 +207,16 @@ def close_unread_metrics(channels):
 def register_unread_metrics_close() -> None:
     """Hook channel creation in a rank that runs without the handshake (the
     Python servicer's ranks, a follower's ranks that own no request I/O): the
-    engine's own channels, minus the metrics socket nothing reads."""
+    engine's own channels, minus the metrics socket nothing reads. These ranks
+    need nothing else of the channels, so a release without the path keeps its
+    socket; it is logged, not an error."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    HookRegistry.register(f"{_CHANNELS}.create", create_engine_channels, HookType.AROUND)
+    target = f"{_CHANNELS}.create"
+    if not _resolves(target):
+        logger.info("SMG plugin: %s is not on this release; its metrics socket stays open", target)
+        return
+    HookRegistry.register(target, create_engine_channels, HookType.AROUND)
 
 
 def create_engine_channels(original, cls, *args, **kwargs):

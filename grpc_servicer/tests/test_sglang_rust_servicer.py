@@ -774,6 +774,28 @@ def test_launch_scheduler_ranks_starts_them_from_this_process_as_the_headless_la
     assert callable(signal.getsignal(signal.SIGQUIT))
 
 
+def test_ranks_launched_without_the_handshake_carry_the_servicers_marker(
+    monkeypatch, restore_fault_signals
+):
+    """A follower's ranks own no request I/O and get no handshake. They carry
+    the marker of a servicer's rank instead, under which the plugin closes
+    their unread metrics socket. The launcher writes it whatever the user
+    exported: grammar attribution turned off does not take it away."""
+    from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, SERVICER_RANK_ENV
+    from smg_grpc_servicer.sglang.zmq_plugin import HANDSHAKE_ENV
+
+    recorded = _stub_rank_launch(monkeypatch)
+    monkeypatch.setenv(GRAMMAR_ATTRIBUTION_ENV, "0")
+    monkeypatch.setenv(HANDSHAKE_ENV, "tcp://127.0.0.1:1")  # left by an earlier launch
+    assert SERVICER_RANK_ENV not in os.environ
+
+    rust.launch_scheduler_ranks(_preparable_args(recorded), handshake_address=None)
+
+    assert HANDSHAKE_ENV not in os.environ
+    assert os.environ[GRAMMAR_ATTRIBUTION_ENV] == "0"
+    assert os.environ[SERVICER_RANK_ENV] == "1"
+
+
 def test_a_failing_rank_ends_the_group_through_its_signal_not_the_servicer(
     monkeypatch, caplog, restore_fault_signals
 ):

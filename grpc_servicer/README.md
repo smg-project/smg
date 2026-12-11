@@ -1356,7 +1356,7 @@ workers that share a host do not collide; an explicit configuration is kept as
 given, its endpoint and off included, and `SMG_SGLANG_SERVICER_KV_EVENTS=0`
 leaves the publisher off.
 
-With `--enable-metrics` and KV events on, a SGLang scheduler rank also sends a
+With `--enable-metrics` and KV events on, an SGLang scheduler rank also sends a
 `KvMetrics` object to an internal address (`PortArgs.metrics_ipc_name`) after
 each stats report. SGLang binds no reader there, and neither servicer needs
 one: the load reports and the KV-event relay carry the same facts. Under
