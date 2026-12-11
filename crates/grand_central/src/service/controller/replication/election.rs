@@ -833,12 +833,12 @@ fn run_loop(
                     match left {
                         Some(left) => again = left.alone,
                         // A term that leaves none to take: the replica
-                        // leads on as it stands.
+                        // keeps the lease, and its fence stays closed.
                         None => warn!(
                             identity = elector.identity(),
                             term,
                             followed,
-                            "the election refused the term the log followed: this replica keeps the lease, its writes stand under no term and no standby follows them until a later take"
+                            "the election refused the term the log followed: this replica keeps the lease and leads nothing until a later take"
                         ),
                     }
                 }
@@ -984,13 +984,15 @@ enum Streak {
 }
 
 /// A take's term to the store, ahead of the fence's stamp
-/// ([`Elector::tick_taking`]): from here the store refuses the old leader's
-/// snapshots and events. The list the take leads with is read first
+/// ([`Elector::tick_taking`]): from here the store's log refuses the old
+/// leader's snapshots and events. The list the take leads with is read first
 /// ([`MemoryStore::lead_taken`]): no row is written under the term ahead of
-/// its rise, so a row the read finds is an earlier leader's.
-fn taken(store: &MemoryStore, term: u64) {
+/// its rise, so a row the read finds is an earlier leader's. Says whether
+/// the log started the term: one it followed already starts none.
+fn taken(store: &MemoryStore, term: u64) -> bool {
     store.lead_taken();
     store.set_term(term);
+    store.followed().is_none()
 }
 
 /// One line a change of role, a gone streak or a waiting one, and the step
@@ -1078,9 +1080,8 @@ fn report(
     // with no wait to name. Such a take holds the lease and leads nothing
     // until a renewal lands under the deadline: it says so in one line.
     match tick {
-        // A take that started no term says no line of a lead: the loop
-        // leaves it in this step. Where the loop keeps the lease, the next
-        // renewal says it.
+        // A take that started no term says no line of a lead: its fence
+        // stays closed, and the loop leaves it in this step or keeps it.
         TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {

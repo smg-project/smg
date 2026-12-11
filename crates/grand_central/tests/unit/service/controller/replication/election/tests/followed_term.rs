@@ -176,7 +176,8 @@ fn a_replica_alone_takes_again_at_once_at_the_term_its_log_followed() {
 /// would stand above that term, and none is left. The election refuses the
 /// followed term by the elector's rule, as a word of that term is refused.
 /// The replica keeps the lease as it stands: the standing names it, its
-/// log leads no term, and a second warning says so. No release is written
+/// log leads no term, and a second warning says so. Its fence stays closed
+/// past the renew deadline: it leads nothing. No release is written
 /// before the stop's. `released` is the term the lease was released under
 /// before the take: the take is the term above it, and term 1 over no
 /// record.
@@ -207,7 +208,9 @@ fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
         Elector::new(Box::new(lease), name, brisk()).expect("the settings are in order");
     let looping = looping_over(candidate, Arc::clone(&store), standing);
     until("the take", || stood.borrow().holder == name);
-    looks(&mut stood, 3);
+    // Thirty looks a renew period apart: past the 400 ms deadline of a
+    // take that waits to lead.
+    looks(&mut stood, 30);
     assert_eq!(
         *stood.borrow(),
         ElectionObservation {
@@ -219,12 +222,11 @@ fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
     assert_eq!(store.term(), taken);
     assert_eq!(store.followed(), Some(last));
     assert!(releases.lock().is_empty());
-    until("the line of the lead", || looping.said(": leading"));
     let (said, text) = looping.stopped_with("the election refused the term the log followed");
     assert_eq!(said, 1, "{text}");
     assert_eq!(text.matches("started no term").count(), 1, "{text}");
     assert_eq!(text.matches("stepped down").count(), 0, "{text}");
-    assert_eq!(text.matches(": leading").count(), 1, "{text}");
+    assert_eq!(text.matches(": leading").count(), 0, "{text}");
 }
 
 /// A followed term above the take's that leaves the election none to take
