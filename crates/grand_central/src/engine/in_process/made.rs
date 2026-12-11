@@ -80,7 +80,7 @@ pub(super) struct Made<'r, 'a> {
     /// The document generation [`RequestMaker::states_session_key`] was asked under: the next
     /// making under it reuses [`Self::said`]. None if not asked, and after a making took it.
     pub(super) said_under: Cell<Option<u64>>,
-    /// The routing value that ask derived, with its source's text; none where no source of the
+    /// The routing value [`RequestMaker::states_session_key`] derived, with its source's text; none
     /// binding holds one. Read only where [`Self::said_under`] names the making's document.
     pub(super) said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
     /// The client's value [`RequestMaker::states_client_key`] found after `said` found none, same
@@ -128,7 +128,7 @@ pub(super) struct Made<'r, 'a> {
     /// lists said at the ask (`pair::ask`), under a document whose making may leave the list out.
     pub(super) side_trees: bool,
     /// The source kind of the routing value the last making derived, in the clear or not; none if
-    /// it derived none or no sessions rule can override a picker (`Engine::a_rule_overrides`).
+    /// it derived none or [`a_rule_overrides`](crate::engine::Engine::a_rule_overrides) is false.
     pub(super) key_from: Cell<KeyRead>,
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
@@ -1295,8 +1295,8 @@ pub(super) const fn ready_by(state: RoutingState) -> bool {
 ///   inside a decision is judged at its own call's first ask, even inside another call's later ask.
 /// - An ask stated as made again ([`PlaceRequest::asked_again`]) with no ticket is no first ask:
 ///   it was judged at the ask before. A request with a ticket is asked as every ticket's is.
-/// - Nor is one behind a charged pick that kept nobody or went unnoted (`behind_pick`,
-///   `place::unnoted`; its road set the bit): charged ahead, where its admission has no load limit.
+/// - Nor is one behind a charged pick that kept nobody or went unnoted (its road, `behind_pick`
+///   or [`super::place::unnoted`], set the bit): charged ahead, where admission has no load limit.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();
