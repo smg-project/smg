@@ -133,11 +133,12 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a full bucket holds, from 1 to 60: [How a budget is counted](#how-a-budget-is-counted). | `60` |
 | `mode` | `count-only` checks and counts; `enforce` also refuses. | `count-only` |
 
-A limit sets one amount at least, of the five, and a request needs room in each.
-[A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
+A limit sets one amount at least, of the six, and a request needs room in each.
+[A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last four.
 
 The admission's `scheduler` holds the settings of its hold, and switches no limit.
 Its `share` counts for a limit too: it is the part of each budget that one gateway may hand out, and [Several gateways](#several-gateways) covers it.
@@ -177,20 +178,25 @@ A request that the gateway retried is one, and a request that waited in the hold
 ## A budget for one kind of token
 
 A limit can also keep a budget for one kind of token, beside its requests and its tokens of every kind.
-The three kinds cost a fleet differently, so each can have a number of its own:
+The kinds cost a fleet differently, so each can have a number of its own:
 
 | Kind | What it is | Field |
 |---|---|---|
 | Uncached input | The part of a prompt that the worker computes. | `uncached_tokens_per_minute` |
 | Cached input | The part of a prompt that the worker takes from its cache. | `cached_tokens_per_minute` |
 | Output | The tokens of the answer. | `output_tokens_per_minute` |
+| Input | The whole prompt: the cached and the uncached parts together. | `input_tokens_per_minute` |
+
+The input's budget is one of its own, beside the budgets of its two parts.
+A request needs room in each budget that the limit sets, so a prompt that both parts pass can still be refused by the input's.
 
 - The first time a worker is sought for a request, the gateway estimates how much of its prompt a worker already holds.
 - That part is charged to the cached budget, and the rest of the prompt to the uncached budget.
 - The estimate is taken where the request's profile reads which workers hold a prompt, as the `cache_aware` preset does.
 - With no estimate the whole prompt is charged to the uncached budget: under any other profile, and for a request sent to a prefill worker and a decode worker.
+- The input budget is charged the whole prompt every time, with an estimate or none: it reads no part.
 - A budget that is charged nothing then refuses the request only while it is below zero: the output budget always, and the cached budget with no estimate.
-- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
+- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest, the answer and the whole prompt.
 - When the request fails, or is given up after a worker was picked, the part charged as cached moves to the uncached budget: no count confirmed it.
 - A request that is shed or given up while it waits for a worker keeps its charge as it was.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
@@ -232,9 +238,14 @@ retry-after: 1
 {"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request: no room in its requests","param":null}}
 ```
 
-The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
 Where a controller refused the request, the message names the amount too.
 A controller built before its answer could carry the amount sends none, and the message then names no amount.
+So does a gateway built before an amount, for that amount: its 429 and `Retry-After` stand.
+
+Under `count-only` such a gateway drops a would-refuse of that amount silently: it reads the amount as none.
+A gateway that reads the spec itself and is built before a key refuses the spec at that key.
+So upgrade every gateway before a spec writes `input_tokens_per_minute`.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
 Where no retry can help, because the request asks more than the limit's amount, the gateway sends no `Retry-After`.
@@ -263,6 +274,7 @@ A request meets the two in this order:
 | Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
 
 The gateway's limiter keeps no budget for one kind of token: [that budget](#a-budget-for-one-kind-of-token) is the spec's alone.
+Its input count means what `input_tokens_per_minute` means: the whole prompt, the cached part included.
 
 A request that passes both is charged in both, against two budgets.
 A request that the spec refuses keeps its charge in the gateway's limiter.
@@ -319,7 +331,7 @@ Leave a limit's `mode` out, and that limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`. |
 | `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The counters a limit holds now: one for a limit `by: admission`, and one for each tenant whose budget has not refilled yet. |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 

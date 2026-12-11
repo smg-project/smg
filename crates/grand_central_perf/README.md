@@ -62,6 +62,7 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 |---|---|
 | `plain` | A plain decision under a preset: no admission and no limit. |
 | `rate-limit` | A rate limit by tenant in `enforce`: looked at, charged and placed. |
+| `rate-limit-kinds` | The same limit with a budget for every kind of token: a counter of six numbers, each kind corrected at the end. |
 | `rate-limit-refused` | A request that a rate limit sheds. |
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |

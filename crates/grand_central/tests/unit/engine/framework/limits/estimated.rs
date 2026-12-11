@@ -11,11 +11,15 @@ use super::*;
 
 /// A limit by admission in `enforce` that states `requests` and `tokens`
 /// for a minute, and for the kinds what `kinds` states: the output's
-/// tokens, the uncached input's and the cached input's.
+/// tokens, the uncached input's and the cached input's, and no budget of
+/// the whole input.
 fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
+    let [output, uncached, cached] = kinds;
     let limit = Limit::new(RateLimitBy::Admission, requests, tokens, 1.0);
-    limit.with_kinds(kinds, 1.0).enforcing(true)
+    limit
+        .with_kinds([output, uncached, cached, None], 1.0)
+        .enforcing(true)
 }
 
 /// Whether a limit of `limits` that enforces keeps the request out ahead
@@ -50,14 +54,14 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
 
 /// What the one counter of a limit by admission has spent of each amount,
 /// in the refusal's order.
-fn spent(limit: &Limit) -> [f64; 5] {
+fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
 
-/// What that counter has spent of its two input kinds: the uncached
+/// What that counter has spent of its two parts of the input: the uncached
 /// input's tokens, then the cached input's.
 fn inputs(limit: &Limit) -> [f64; 2] {
-    let [.., uncached, cached] = spent(limit);
+    let [.., uncached, cached, _] = spent(limit);
     [uncached, cached]
 }
 
@@ -84,7 +88,7 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
         let word = estimated(&limits, 60, 50, MINUTE);
         assert_eq!(word.cached(), 50, "the word keeps the part");
     }
-    assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 30.0, 150.0]);
+    assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 30.0, 150.0, 180.0]);
     // A body of eighty with no estimate lacks ten uncached tokens, which a
     // tenth of a minute fills.
     assert_eq!(
@@ -99,12 +103,12 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
     );
     assert_eq!(
         spent(&limits[0]),
-        [3.0, 180.0, 0.0, 30.0, 150.0],
+        [3.0, 180.0, 0.0, 30.0, 150.0, 180.0],
         "nothing taken"
     );
     let counts = limits[0].read();
     assert_eq!(counts.results, [3, 2, 0, 0, 0]);
-    assert_eq!(counts.refused, [0, 0, 0, 1, 1]);
+    assert_eq!(counts.refused, [0, 0, 0, 1, 1, 0]);
 }
 
 /// A good end corrects each input budget by what its decision charged it:
@@ -120,22 +124,22 @@ fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
         [Some(300), Some(1_000), Some(500)],
     )];
     let word = estimated(&limits, 60, 40, MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 20.0, 40.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
     // A prompt of eighty tokens, fifty of them cached, and an answer of
     // twenty.
     ended(&limits, word, (80, 50, 20), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
     assert_eq!(limits[0].read().told, Some([30, 50, 20]));
 
     // The whole body estimated as cached, and ten tokens read from a cache.
     let word = estimated(&limits, 60, 60, MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 30.0, 110.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 30.0, 110.0, 140.0]);
     ended(&limits, word, (60, 10, 0), MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 80.0, 60.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 80.0, 60.0, 140.0]);
 
     let word = estimated(&limits, 60, 40, MINUTE);
     ended(&limits, word, (0, 7, 20), MINUTE);
-    assert_eq!(spent(&limits[0]), [3.0, 240.0, 40.0, 100.0, 100.0]);
+    assert_eq!(spent(&limits[0]), [3.0, 240.0, 40.0, 100.0, 100.0, 200.0]);
 }
 
 /// The look ahead of an estimate asks each limit that enforces for the
@@ -170,7 +174,7 @@ fn the_look_asks_what_needs_no_estimate_and_takes_nothing() {
     );
     assert_eq!(
         spent(&limits[0]),
-        [2.0, 100.0, 0.0, 50.0, 50.0],
+        [2.0, 100.0, 0.0, 50.0, 50.0, 100.0],
         "nothing taken"
     );
     assert_eq!(limits[0].tally(), ([2, 0, 0, 0, 0], 1));
@@ -197,6 +201,27 @@ fn the_look_asks_what_needs_no_estimate_and_takes_nothing() {
     assert_eq!(by_tenant[0].held(), 0, "a look takes no place");
 }
 
+/// The whole input is asked the whole body behind an estimate, and ahead
+/// of one as an amount that needs none: it takes no estimate itself.
+#[test]
+fn an_input_budget_is_asked_the_whole_body_ahead_of_and_behind_an_estimate() {
+    // A hundred input tokens a minute, and no budget of either part.
+    let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+    let limits = [limit
+        .with_kinds([None, None, None, Some(100)], 1.0)
+        .enforcing(true)];
+    assert!(!limits[0].takes_estimate(), "the whole input reads no part");
+    let _first = estimated(&limits, 60, 50, MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 10.0, 50.0, 60.0]);
+    assert!(lacks_ahead(&limits, NOBODY, 60, MINUTE), "sixty and sixty");
+    assert!(!lacks_ahead(&limits, NOBODY, 40, MINUTE));
+    // Twenty are missing, which a fifth of a minute fills.
+    assert_eq!(
+        judge_estimated(&limits, NOBODY, Held::of(60, 60), MINUTE, |_| ()),
+        Err(out_of(LimitAmount::InputTokens, 12))
+    );
+}
+
 /// A request that passes the look is charged by its one judge, and that
 /// judge is its real test: where another request took the room between
 /// the two, the charge refuses it under the amount that lacks, and takes
@@ -217,10 +242,10 @@ fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     );
     assert_eq!(
         spent(&limits[0]),
-        [1.0, 40.0, 0.0, 40.0, 0.0],
+        [1.0, 40.0, 0.0, 40.0, 0.0, 40.0],
         "nothing taken"
     );
-    assert_eq!(limits[0].read().refused, [0, 0, 0, 1, 0]);
+    assert_eq!(limits[0].read().refused, [0, 0, 0, 1, 0, 0]);
 }
 
 /// The word of a charge keeps the cached part in sixteen bits, and stays
@@ -303,17 +328,17 @@ fn a_word_made_again_states_the_part_it_is_handed() {
     let turn = Charged::again(&limits, 0, NOBODY, 60, true).holding(40);
     assert_eq!(turn.cached(), 40);
     ended(&limits, turn, (80, 50, 20), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
 
     let _first = estimated(&limits, 60, 40, MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 90.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 90.0, 140.0]);
     let taking = Charged::again(&limits, 0, NOBODY, 60, false).holding(40);
     ended(&limits, taking, (60, 50, 0), MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 100.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 100.0, 140.0]);
 
     let retry = Charged::again(&limits, 0, NOBODY, 60, false);
     ended(&limits, retry, (60, 50, 0), MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0, 140.0]);
 }
 
 /// A word that ends untrued keeps its charge, and the part that its
@@ -332,27 +357,27 @@ fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     )];
     // The whole body estimated as cached: nothing as uncached.
     let first = estimated(&limits, 60, 60, MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 0.0, 60.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 0.0, 60.0, 60.0]);
     untrued(&limits, first, || MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
     assert_eq!(limits[0].read().told, Some([0, 0, 0]), "no token is told");
     let retry = Charged::again(&limits, 0, NOBODY, 60, false);
     ended(&limits, retry, (60, 0, 0), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
 
     let _first = estimated(&limits, 60, 40, MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 80.0, 40.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 80.0, 40.0, 120.0]);
     let taking = Charged::again(&limits, 0, NOBODY, 60, false).holding(40);
     untrued(&limits, taking, || MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 120.0, 40.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 120.0, 40.0, 120.0]);
 
     let passed = judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()).expect("room");
     let whole = Charged::first(&limits, 0, passed, NOBODY, 60);
     untrued(&limits, whole, || panic!("no clock is read for no part"));
-    assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0]);
+    assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0, 180.0]);
 }
 
-/// A limit takes an estimate where it states the budget of an input kind,
+/// A limit takes an estimate where it states the budget of a part of the input,
 /// and no other does. In one list with such a limit, a limit that states
 /// no kind is charged its two amounts as ever, whatever the estimate, and
 /// its end takes the one number it took.
@@ -368,14 +393,14 @@ fn a_limit_with_no_input_kind_is_charged_as_it_was() {
     let limits = [plain, uncached];
     let word = estimated(&limits, 60, 40, MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(60.0), "the body, whole");
-    assert_eq!(spent(&limits[1]), [1.0, 60.0, 0.0, 20.0, 40.0]);
+    assert_eq!(spent(&limits[1]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
     ended(&limits, word, (80, 50, 20), MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(100.0));
-    assert_eq!(spent(&limits[1]), [1.0, 100.0, 20.0, 30.0, 50.0]);
+    assert_eq!(spent(&limits[1]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
 }
 
 /// A request that the look keeps out is judged as with no estimate, and a
-/// count-only limit of its list then judges its input kinds by the whole
+/// count-only limit of its list then judges its parts of the input by the whole
 /// body: it counts the request as one it would refuse under the uncached
 /// budget, where the estimate's part would have fitted.
 #[test]
@@ -386,7 +411,7 @@ fn a_count_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
     let logged = by_kind((None, None), [None, Some(50), None]).enforcing(false);
     let limits = [enforced, logged];
     let _first = estimated(&limits, 60, 40, MINUTE);
-    assert_eq!(spent(&limits[1]), [1.0, 60.0, 0.0, 20.0, 40.0]);
+    assert_eq!(spent(&limits[1]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
     assert!(
         lacks_ahead(&limits, NOBODY, 60, MINUTE),
         "the second request"
@@ -395,10 +420,10 @@ fn a_count_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
         judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()),
         Err(out_of(LimitAmount::Requests, 60))
     );
-    assert_eq!(limits[1].read().would_refuse, [0, 0, 0, 1, 0]);
+    assert_eq!(limits[1].read().would_refuse, [0, 0, 0, 1, 0, 0]);
     assert_eq!(
         spent(&limits[1]),
-        [1.0, 60.0, 0.0, 20.0, 40.0],
+        [1.0, 60.0, 0.0, 20.0, 40.0, 60.0],
         "nothing taken"
     );
 }

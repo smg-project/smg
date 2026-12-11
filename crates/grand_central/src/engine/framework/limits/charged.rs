@@ -374,7 +374,8 @@ pub(crate) fn true_up(
 /// no estimate: it takes the cached tokens less that part. They are the
 /// count the end states, held to the prompt's own count. The uncached
 /// input was charged the rest of the body, so it takes the prompt's part
-/// less the cached tokens, and the charged part back.
+/// less the cached tokens, and the charged part back. The input was
+/// charged the whole body: it takes the prompt's part alone.
 ///
 /// An end whose sum moves nothing is still read where it states a prompt:
 /// its cached part moves two budgets, and its tokens are counted. One
@@ -405,7 +406,13 @@ fn true_up_by_kind(
     // What the decision charged as cached moves between the two input
     // budgets where the end states its prompt, and nowhere else.
     let charged = if input == 0 { 0.0 } else { f64::from(charged) };
-    let mut deltas = [delta, output, prompt - held + charged, held - charged];
+    let mut deltas = [
+        delta,
+        output,
+        prompt - held + charged,
+        held - charged,
+        prompt,
+    ];
     if marks & Again::Taking as u8 != 0 {
         deltas = deltas.map(|part| part.max(0.0));
     }
@@ -445,7 +452,7 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
         return;
     }
     let part = f64::from(cached);
-    let mut deltas = [0.0, 0.0, part, -part];
+    let mut deltas = [0.0, 0.0, part, -part, 0.0];
     if charged.is(Again::Taking) {
         deltas = deltas.map(|part| part.max(0.0));
     }

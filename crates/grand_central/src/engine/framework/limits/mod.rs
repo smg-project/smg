@@ -59,18 +59,18 @@
 //! one word ([`Charged`]), kept from its decision to its lease's end.
 //!
 //! **By kind.** A limit may state a budget for a kind of token too: the
-//! answer's tokens, the prompt's uncached tokens and its cached ones. Such
-//! a limit keeps five numbers a counter, the order of [`AMOUNTS`], and a
-//! limit that states no kind keeps the two it kept ([`Slot`]). Each runs
-//! bodies of its own, so a limit with no kind pays one test for the
-//! other's slot. Where the engine estimates a cached part of the body, a
-//! decision charges that part to the cached budget and the rest to the
-//! uncached one ([`Parted`]). With no estimate the whole body is uncached.
-//! It charges nothing to the output, and a budget that is asked nothing
-//! has room where it is not in debt ([`Size::asks`]). A good end corrects
-//! each kind's budget by the counts it states, less what the decision
-//! charged that budget ([`Ended`]), and the limit counts those tokens by
-//! kind ([`KINDS`]).
+//! answer's tokens, the prompt's uncached tokens, its cached ones and the
+//! whole prompt. Such a limit keeps six numbers a counter, the order of
+//! [`AMOUNTS`], and a limit that states no kind keeps the two it kept
+//! ([`Slot`]). Each runs bodies of its own, so a limit with no kind pays
+//! one test for the other's slot. Where the engine estimates a cached part
+//! of the body, a decision charges that part to the cached budget and the
+//! rest to the uncached one ([`Parted`]). With no estimate the whole body
+//! is uncached. The input takes the whole body, and the output nothing: a
+//! budget that is asked nothing has room where it is not in debt
+//! ([`Size::asks`]). A good end corrects each kind's budget by the counts
+//! it states, less what the decision charged that budget ([`Ended`]), and
+//! the limit counts those tokens by kind ([`KINDS`]).
 //!
 //! **Ahead of an estimate.** An estimate costs a naming of the request's
 //! prompt. So the engine first asks the limits that enforce whether an
@@ -162,12 +162,13 @@ pub(crate) const RESULTS: [&str; 5] = [
 /// ([`LimitAmount`]): a counter keeps what was spent of each in this
 /// order. A limit counts the requests it refused, and those it would
 /// refuse, by the first of them with no room ([`Counts`]).
-pub(crate) const AMOUNTS: [LimitAmount; 5] = [
+pub(crate) const AMOUNTS: [LimitAmount; 6] = [
     LimitAmount::Requests,
     LimitAmount::Tokens,
     LimitAmount::OutputTokens,
     LimitAmount::UncachedTokens,
     LimitAmount::CachedTokens,
+    LimitAmount::InputTokens,
 ];
 
 /// The amounts a limit that states no kind counts: the requests and the
@@ -200,19 +201,19 @@ trait Size: Copy {
     fn asks<const N: usize>(self) -> [f64; N];
 }
 
-/// A body of so many tokens with no estimate of a cached part: the whole
-/// of it is asked of the uncached input, and nothing of the cached input.
+/// A body with no estimate of a cached part: the whole of it is asked of
+/// the uncached input and of the input, and nothing of the cached input.
 impl Size for f64 {
     #[inline(always)]
     fn asks<const N: usize>(self) -> [f64; N] {
-        let every = [1.0, self, 0.0, self, 0.0];
+        let every = [1.0, self, 0.0, self, 0.0, self];
         array::from_fn(|at| every[at])
     }
 }
 
 /// A body of `tokens` tokens of which the engine estimates `cached` as
-/// held in a cache ([`Held`]): that part is asked of the cached input, and
-/// the rest of the body of the uncached input.
+/// held in a cache ([`Held`]): that part is asked of the cached input, the
+/// rest of the uncached input, and the whole body of the input.
 #[derive(Clone, Copy, Debug)]
 struct Parted {
     tokens: f64,
@@ -223,22 +224,21 @@ impl Size for Parted {
     #[inline(always)]
     fn asks<const N: usize>(self) -> [f64; N] {
         let uncached = self.tokens - self.cached;
-        let every = [1.0, self.tokens, 0.0, uncached, self.cached];
+        let every = [1.0, self.tokens, 0.0, uncached, self.cached, self.tokens];
         array::from_fn(|at| every[at])
     }
 }
 
-/// A body of so many tokens ahead of its estimate ([`look_ahead`]): the
-/// amounts that need none are asked as ever, and each input kind is asked
-/// nothing, so it keeps the request out where it is in debt and nowhere
-/// else.
+/// A body ahead of its estimate ([`look_ahead`]): the amounts that need
+/// none, the input's among them, are asked as ever, and each part of the
+/// input nothing, so it keeps the request out only where it is in debt.
 #[derive(Clone, Copy, Debug)]
 struct Ahead(f64);
 
 impl Size for Ahead {
     #[inline(always)]
     fn asks<const N: usize>(self) -> [f64; N] {
-        let every = [1.0, self.0, 0.0, 0.0, 0.0];
+        let every = [1.0, self.0, 0.0, 0.0, 0.0, self.0];
         array::from_fn(|at| every[at])
     }
 }
@@ -469,8 +469,8 @@ impl Budget {
 /// of [`AMOUNTS`], and the engine's clock at its last refill, in
 /// microseconds. A limit that states no kind keeps two numbers:
 /// twenty-four bytes, and with its key a table's slot of thirty-two. A
-/// limit that states a kind keeps the five: forty-eight bytes, and a slot
-/// of fifty-six.
+/// limit that states a kind keeps the six: fifty-six bytes, and a slot of
+/// sixty-four.
 ///
 /// It holds what was spent and not what is left. So a counter that was
 /// never charged and one that has filled again are one value, the default,
@@ -626,7 +626,7 @@ trait End: Copy {
 impl End for f64 {
     #[inline(always)]
     fn deltas(self) -> [f64; EVERY - 1] {
-        [self, 0.0, 0.0, 0.0]
+        [self, 0.0, 0.0, 0.0, 0.0]
     }
 
     #[inline(always)]
@@ -1145,7 +1145,7 @@ enum Slot {
     /// Of a limit that states no kind: the requests and the tokens, a slot
     /// of thirty-two bytes.
     Plain(Counters<PLAIN>),
-    /// Of a limit that states a kind: each amount, a slot of fifty-six
+    /// Of a limit that states a kind: each amount, a slot of sixty-four
     /// bytes.
     ByKind(Counters<EVERY>),
 }
@@ -1231,7 +1231,7 @@ impl Limit {
     ) -> Self {
         Self {
             by,
-            budget: Budget::of([requests, tokens, None, None, None], share),
+            budget: Budget::of([requests, tokens, None, None, None, None], share),
             counts_tokens: tokens.is_some(),
             by_kind: false,
             enforces: false,
@@ -1244,9 +1244,9 @@ impl Limit {
     }
 
     /// The limit with the budgets of `kinds` for a minute, where it states
-    /// one: the output's tokens, the uncached input's and the cached
-    /// input's, the order of [`AMOUNTS`] behind the first two, in a host
-    /// that holds `share` of them. A limit that states a kind counts
+    /// one: the output's tokens, the uncached input's, the cached input's
+    /// and the input's, the order of [`AMOUNTS`] behind the first two, in a
+    /// host that holds `share` of them. A limit that states a kind counts
     /// tokens, and its counters keep each amount ([`Slot::ByKind`]). With
     /// no kind stated the limit is as it was.
     ///
@@ -1254,8 +1254,8 @@ impl Limit {
     /// limit that was charged keeps the counters it made.
     #[must_use]
     pub(crate) fn with_kinds(mut self, kinds: [Option<u32>; EVERY - PLAIN], share: f64) -> Self {
-        let [output, uncached, cached] = kinds;
-        let stated = Budget::of([None, None, output, uncached, cached], share);
+        let [output, uncached, cached, input] = kinds;
+        let stated = Budget::of([None, None, output, uncached, cached, input], share);
         for (amount, kind) in self.budget.0.iter_mut().zip(stated.0).skip(PLAIN) {
             *amount = kind;
         }
@@ -1385,13 +1385,13 @@ impl Limit {
         self.by_kind
     }
 
-    /// Whether the limit states the budget of an input kind, the uncached
-    /// input's or the cached input's: a decision that estimates the cached
-    /// part of its request's body charges such a limit by the estimate
-    /// ([`judge_estimated`]). A limit that states the output's budget alone
+    /// Whether the limit states the budget of a part of the input, the
+    /// uncached or the cached: a decision that estimates the cached part of
+    /// its request's body charges such a limit by the estimate
+    /// ([`judge_estimated`]). One of the output or the whole input alone
     /// reads no part of a body, and takes none.
     pub(crate) fn takes_estimate(&self) -> bool {
-        let [.., uncached, cached] = self.budget.states();
+        let [.., uncached, cached, _] = self.budget.states();
         uncached || cached
     }
 
@@ -2036,7 +2036,7 @@ pub(crate) fn judge(
 ///
 /// Always in line: with the estimate's step as a second caller a build
 /// left it out of line, and each charge under a limit that states no
-/// input kind paid 11 to 29 instructions for the call, counted with
+/// part of the input paid 11 to 29 instructions for the call, counted with
 /// Callgrind.
 ///
 /// # Errors
@@ -2130,8 +2130,8 @@ pub(crate) enum Look {
 /// What the limits of `limits` that enforce say at `now` of one request
 /// of `tenant` with `tokens` tokens, ahead of an estimate of its cached
 /// part: [`Look::Room`] where each has room for it. A limit has no room
-/// where an amount that needs no estimate lacks, the requests or the
-/// tokens of every kind together, or a kind's budget is in debt
+/// where an amount that needs no estimate lacks, the requests, the tokens
+/// of every kind together or the input's, or a kind's budget is in debt
 /// ([`Ahead`]). Such a request is refused whatever its estimate says
 /// ([`Look::KeptOut`]). So its caller takes none, and judges the request
 /// as with no estimate ([`judge_marking`]).

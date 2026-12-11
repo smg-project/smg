@@ -94,12 +94,9 @@ fn a_limit_of_requests_alone_names_its_requests_and_a_counted_one_names_nothing(
     }
 }
 
-/// A pair's request that a limit refuses ahead of its two sides reads its
-/// amount as a single request does.
-#[test]
-fn a_refused_pair_reads_the_amount_that_had_no_room() {
-    // Three tokens a tenant: less than the cases' body.
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 3, "mode": "enforce" }]);
+/// What the engine answers a pair's request under `limits`, ahead of its
+/// two sides: its typed refusal and the amount the request reads.
+fn pair_refused(limits: Value) -> (Option<Refusal>, Option<LimitAmount>) {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -123,7 +120,20 @@ fn a_refused_pair_reads_the_amount_that_had_no_room() {
         refusal_amount_kept: Some(&kept),
         ..asked(Some("a"), 0, WorkerLists::Pair(lists))
     };
-    let refusal = refusal_of(engine, &request);
-    assert_eq!(refusal, Some(Refusal::Limit { retry_after: None }));
-    assert_eq!(request.refusal_amount(), Some(LimitAmount::Tokens));
+    (refusal_of(engine, &request), request.refusal_amount())
+}
+
+/// A pair's request that a limit refuses ahead of its two sides reads its
+/// amount as a single request does: of all its tokens, and of its input.
+#[test]
+fn a_refused_pair_reads_the_amount_that_had_no_room() {
+    // Three tokens a tenant, of each amount: less than the cases' body.
+    for (amount, named) in [
+        ("tokens_per_minute", LimitAmount::Tokens),
+        ("input_tokens_per_minute", LimitAmount::InputTokens),
+    ] {
+        let limits = json!([{ "by": "tenant", amount: 3, "mode": "enforce" }]);
+        let refused = Some(Refusal::Limit { retry_after: None });
+        assert_eq!(pair_refused(limits), (refused, Some(named)), "{amount}");
+    }
 }

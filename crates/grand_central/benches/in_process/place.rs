@@ -255,8 +255,8 @@ pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
 
 /// [`keyed`] by a host that states the size of each request's body, as a
 /// gateway does under a limit of tokens (`--key-body 1`): the count of the
-/// prompt's token ids. A limit that states an input kind charges it by the
-/// estimate of its cached part, which reads the naming that a key's pin
+/// prompt's token ids. A limit that states a part of the input charges it by
+/// the estimate of its cached part, which reads the naming that a key's pin
 /// spares a request of no stated size. A switch of its own asks it, so no
 /// other run's keyed request holds a test of a body.
 pub(super) fn keyed_sized(host: &Host, key: &str) -> Option<u32> {

@@ -1,5 +1,5 @@
 //! The estimate at the decision, in a host's own process: a made single
-//! request under a limit that states an input kind is charged inside its
+//! request under a limit that states a part of the input is charged inside its
 //! decision, the part of its body that its deepest holder holds as cached
 //! and the rest as uncached. The limits stand ahead of the hold, a held
 //! request is charged once, and the end of its turn corrects each input
@@ -132,7 +132,7 @@ fn lent(document: &PolicySpec) -> &'static InProcess {
 }
 
 /// What the first limit of the admission `batch` has spent of its two
-/// input kinds under the document `engine` runs, as its counter stands:
+/// parts of the input under the document `engine` runs, as its counter stands:
 /// the uncached input's tokens, then the cached input's.
 fn inputs(engine: &InProcess) -> [f64; 2] {
     let document = engine.in_force();
@@ -262,7 +262,7 @@ fn a_request_that_the_count_of_requests_refuses_is_never_named() {
     drop(placed);
 }
 
-/// A limit under `count-only` that states an input kind refuses nothing.
+/// A limit under `count-only` that states a part of the input refuses nothing.
 /// A request that it has no room for is placed, and its host reads the
 /// amount in the cell it lends ([`PlaceRequest::would_refuse_kept`]): the
 /// charge inside the decision tells it, as the step ahead of one does.
@@ -662,8 +662,8 @@ fn a_profile_that_names_no_holders_and_a_pair_charge_the_whole_body() {
     drop(placed);
 }
 
-/// A limit that states no input kind charges a request's whole body as it
-/// did, though a worker holds its prompt: a limit of tokens with no kind,
+/// A limit that states no part of the input charges a request's whole body as
+/// it did, though a worker holds its prompt: a limit of tokens with no kind,
 /// and one that states the output's budget alone, which asks the whole
 /// body of the uncached input and nothing of the cached one.
 #[test]
@@ -696,7 +696,7 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
             "{spent} tokens are spent, not about two whole bodies"
         );
         if by_kind {
-            // The second request's own ask of each input kind: no budget
+            // The second request's own ask of each part of the input: no budget
             // is stated for either, so nothing of an earlier ask stands.
             assert_eq!(inputs(engine), [whole, 0.0], "no part as cached");
         }

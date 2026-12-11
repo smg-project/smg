@@ -15,7 +15,7 @@ use super::{
     *,
 };
 
-/// One limit by admission in `enforce` that states the three kinds: a
+/// One limit by admission in `enforce` that states three kinds: a
 /// hundred uncached tokens a minute, a thousand cached, thirty of output.
 fn by_kind() -> Value {
     json!([{

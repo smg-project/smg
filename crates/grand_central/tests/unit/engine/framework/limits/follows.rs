@@ -104,7 +104,7 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     assert_eq!(refusal(&limit), one_second(LimitAmount::Tokens));
     // A limit that states a kind alone names that kind.
     let kind = Limit::new(RateLimitBy::Admission, None, None, 1.0);
-    let kind = kind.with_kinds([None, Some(100), None], 1.0);
+    let kind = kind.with_kinds([None, Some(100), None, None], 1.0);
     let kind = kind.enforcing(true).following();
     assert_eq!(refusal(&kind), one_second(LimitAmount::UncachedTokens));
 
@@ -125,7 +125,7 @@ fn a_turn_states_each_amount_over_the_count_itself() {
     let built = || {
         let limit = Limit::new(RateLimitBy::Tenant, Some(90), Some(60_000), 1.0);
         limit
-            .with_kinds([Some(700), None, Some(11)], 1.0)
+            .with_kinds([Some(700), None, Some(11), Some(5_000)], 1.0)
             .bursting(7)
     };
     let limit = built().following();

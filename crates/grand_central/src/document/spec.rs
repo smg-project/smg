@@ -1773,6 +1773,12 @@ pub struct AdmissionRateLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub output_tokens_per_minute: Option<u32>,
+    /// The budget in input tokens a minute, the whole prompt, cached or
+    /// not: from 1 to 4294967295. Left out, that kind has no budget of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
     /// a quiet spell passes that part of a minute's amount and no more.
@@ -1821,10 +1827,11 @@ impl AdmissionRateLimit {
         *seconds == Self::BURST_SECONDS_UNSTATED
     }
 
-    /// The limit's five amounts by their names, in the order a refusal
+    /// The limit's six amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
-    /// the output's, the uncached input's and the cached input's.
-    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
+    /// the output's, the uncached input's, the cached input's and the
+    /// whole input's.
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 6] {
         [
             ("requests_per_minute", self.requests_per_minute),
             ("tokens_per_minute", self.tokens_per_minute),
@@ -1834,6 +1841,7 @@ impl AdmissionRateLimit {
                 self.uncached_tokens_per_minute,
             ),
             ("cached_tokens_per_minute", self.cached_tokens_per_minute),
+            ("input_tokens_per_minute", self.input_tokens_per_minute),
         ]
     }
 
