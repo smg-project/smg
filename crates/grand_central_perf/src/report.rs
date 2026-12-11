@@ -316,7 +316,7 @@ fn threshold_text(threshold: f64) -> String {
 }
 
 /// The summary of a run's verdicts: a row a cell at a pool size, a column a metric of
-/// [`SUMMED`] or one a gate judges, each entry the base's middle, the head's and the
+/// `SUMMED` or one a gate judges, each entry the base's middle, the head's and the
 /// change. The rows over a gate stand first, then the rows that moved, in `order` each;
 /// the rows within every gate fold under them.
 pub fn summary(order: &[&str], rows: &[Row]) -> String {

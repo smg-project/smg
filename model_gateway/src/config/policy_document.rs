@@ -471,32 +471,28 @@ impl RouterConfig {
         })
     }
 
-    /// Validates the document over `stages`, with the gateway's own
-    /// headers denied to the view: the form an engine is built from.
+    /// Validates an operator's spec against `stages` with the gateway's own headers
+    /// denied to the view. The gateway and controller reject `audit/` profiles first
+    /// by name ([`PolicySpec::writes_no_audit_profile`]). Controller pushes bypass this method.
     ///
-    /// `stages` is the table of stages a document may name: the stock one
-    /// ([`StageRegistry::builtin`]), or the table a build of the host's own
-    /// hands in, which holds the stages that build added. A document that
-    /// names a stage the table does not hold is refused by the stage's name.
+    /// The validator names stages missing from the stock or host table. With
+    /// [`Self::stage_table`], it checks callers and canary tenants before the spec's
+    /// own checks. A mismatch names the field path, value and reason.
     ///
-    /// Over a table of [`Self::stage_table`] the crate's validator asks the
-    /// table's word ahead of the document's own check. It refuses a
-    /// binding that matches by a caller no request of this gateway has, or
-    /// whose canary lists such a tenant, by the field's path, its value and
-    /// the reason.
-    ///
-    /// A profile under the prefix an audit keeps is refused first, by its
-    /// name ([`PolicySpec::writes_no_audit_profile`]): a start's document
-    /// is an operator's own, and a controller's door refuses the same
-    /// document in the same words. A spec a controller pushes does not
-    /// pass here.
+    /// A standalone gateway logs report age warnings for its default poll interval.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
         document.writes_no_audit_profile()?;
-        AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
+        let spec = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
+        if self.grand_central_address.is_none() {
+            for warning in document.load_limit_age_warnings(self.load_monitor_interval()) {
+                tracing::warn!("Grand Central: {warning}");
+            }
+        }
+        Ok(spec)
     }
 
     /// Refuses a sessions rule whose issued id would come back under
@@ -858,6 +854,10 @@ mod holds;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/audit_names.rs"]
 mod audit_names;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/report_age.rs"]
+mod report_age;
 
 #[cfg(test)]
 mod tests {
