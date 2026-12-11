@@ -1078,6 +1078,12 @@ impl Generations {
         self.synced_term.fetch_max(term, Ordering::Relaxed);
     }
 
+    /// The highest term a stream was applied under.
+    #[cfg(test)]
+    pub(crate) fn synced_term(&self) -> u64 {
+        self.synced_term.load(Ordering::Relaxed)
+    }
+
     /// A restore under `term` that stated no generation: what runs is not known to be the
     /// leader's until a leader's document lands or this replica leads a later term.
     pub(crate) fn restored_without_generation(&self, term: u64) {

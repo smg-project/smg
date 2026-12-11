@@ -1186,6 +1186,7 @@ impl Feed {
             Step::Batch(batch) => Step::Batch(proto::ReplicationBatch {
                 acquired_at_micros: self.take.stamp,
                 acquired_by: self.take.holder.clone(),
+                acquired_term: self.term,
                 ..batch
             }),
             step => step,
@@ -1245,6 +1246,7 @@ impl Feed {
                 head_seq: self.head(),
                 acquired_at_micros: 0,
                 acquired_by: String::new(),
+                acquired_term: 0,
             });
         };
         if first.term == 0 {
@@ -1278,6 +1280,7 @@ impl Feed {
             head_seq: head,
             acquired_at_micros: 0,
             acquired_by: String::new(),
+            acquired_term: 0,
         })
     }
 }
@@ -1312,6 +1315,7 @@ fn fitting(
         head_seq: head,
         acquired_at_micros: u64::MAX,
         acquired_by: String::new(),
+        acquired_term: u64::MAX,
         ..proto::ReplicationBatch::default()
     }
     .encoded_len();

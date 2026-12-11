@@ -85,6 +85,18 @@ impl Said {
             .collect()
     }
 
+    /// The successors' names said since the last call, in order: whether
+    /// each was this replica's own, and the term it was said under.
+    pub(in crate::service::controller) fn named(&self) -> Vec<(bool, u64)> {
+        self.heard
+            .try_iter()
+            .filter_map(|word| match word {
+                Word::Named(own, under) => Some((own, under)),
+                Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
+            })
+            .collect()
+    }
+
     /// The hand-overs said since the last call, in order: each one's
     /// term, and whether its word asks the election for an answer.
     pub(in crate::service::controller) fn hand_overs(&self) -> Vec<(u64, bool)> {

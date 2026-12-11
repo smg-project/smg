@@ -141,6 +141,7 @@ fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
         head_seq: head,
         acquired_at_micros: 0,
         acquired_by: String::new(),
+        acquired_term: 0,
     }
 }
 

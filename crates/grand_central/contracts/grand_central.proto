@@ -2304,6 +2304,9 @@ message ReplicationBatch {
   // stream serves. Empty from a leader of a build before the field: the
   // standby names the holder it dialed.
   string acquired_by = 8;
+  // The term of that take, as its lease record states it: the term the
+  // standby follows under. 0 from a leader of a build before the field.
+  uint64 acquired_term = 9;
 }
 
 // One part of a snapshot a standby is restored from: the leader's rows and

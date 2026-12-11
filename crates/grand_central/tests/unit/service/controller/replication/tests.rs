@@ -188,7 +188,10 @@ impl Leader {
     fn feed(&self, place: Position, backlog: u64) -> Feed {
         Feed {
             term: self.term,
-            take: Take::default(),
+            take: Take {
+                holder: "leader-0@10.0.0.1:50051".to_owned(),
+                stamp: 1,
+            },
             place,
             acked: place.seq,
             backlog,
@@ -271,6 +274,7 @@ fn resync(feed: &mut Feed, at: Instant) -> Why {
         head_seq: feed.source.log.head().seq,
         acquired_at_micros: feed.take.stamp,
         acquired_by: feed.take.holder.clone(),
+        acquired_term: feed.term,
         ..proto::ReplicationBatch::default()
     };
     match (feed.look(at), &feed.restore) {
@@ -753,6 +757,7 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
             // The widest take a frame states.
             acquired_at_micros: u64::MAX,
             acquired_by: String::new(),
+            acquired_term: u64::MAX,
         }
         .encoded_len()
     };

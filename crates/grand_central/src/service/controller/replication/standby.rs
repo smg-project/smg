@@ -495,6 +495,7 @@ impl Lag {
             if changed {
                 *told = lease.cloned();
             }
+            changed
         });
         if changed {
             self.turns.send_modify(|turns| *turns += 1);
@@ -506,15 +507,15 @@ impl Lag {
     /// writes and the decision sit under the one guard, so a frame and the
     /// lease's take that land together start the sync once. A
     /// start is the sync standing after the write where it did not before,
-    /// or stood under another take ([`Lag::syncs`]).
-    fn turning(&self, write: impl FnOnce(&mut Option<Take>, &mut Option<Take>)) {
+    /// or stood under another take ([`Lag::syncs`]); `write` says whether
+    /// it changed either take.
+    fn turning(&self, write: impl FnOnce(&mut Option<Take>, &mut Option<Take>) -> bool) {
         let mut take = self.take.lock();
         let mut lease = self.lease.lock();
-        let was = (take.clone(), lease.clone());
         let before = self.counts(take.as_ref(), lease.as_ref(), Instant::now());
-        write(&mut take, &mut lease);
+        let changed = write(&mut take, &mut lease);
         let after = self.counts(take.as_ref(), lease.as_ref(), Instant::now());
-        if after && (!before || was.0 != *take || was.1 != *lease) {
+        if after && (!before || changed) {
             self.syncs.send_modify(|syncs| *syncs += 1);
         }
     }
@@ -540,19 +541,25 @@ impl Lag {
     }
 }
 
-/// The take a stream serves, as its frame states it whole. A leader of an
-/// older build states neither holder nor stamp: its frame names the holder
-/// this replica dialed, with no stamp ([`Take::counts_for`]).
-fn served(batch: &proto::ReplicationBatch, dialed: &Leader) -> Take {
-    let holder = if batch.acquired_by.is_empty() {
-        identity(&dialed.controller_id, Some(&dialed.address))
-    } else {
-        batch.acquired_by.clone()
-    };
-    Take {
-        holder,
-        stamp: batch.acquired_at_micros,
+/// The take a stream serves and its term, as its frame states them: the
+/// one source of what this replica records of the leader it follows. A
+/// leader of an older build states none of them: its frame names the
+/// holder this replica dialed, with no stamp ([`Take::counts_for`]), under
+/// the term it was dialed at.
+fn served(batch: &proto::ReplicationBatch, dialed: &Leader) -> (Take, u64) {
+    if batch.acquired_by.is_empty() {
+        let holder = identity(&dialed.controller_id, Some(&dialed.address));
+        let take = Take {
+            holder,
+            stamp: batch.acquired_at_micros,
+        };
+        return (take, dialed.term);
     }
+    let take = Take {
+        holder: batch.acquired_by.clone(),
+        stamp: batch.acquired_at_micros,
+    };
+    (take, batch.acquired_term)
 }
 
 /// The one writer of a [`Lag`], made with it ([`Lag::new`]): every other
@@ -568,7 +575,10 @@ impl LagWriter {
     /// ([`Lag::syncs`]).
     pub(crate) fn applied(&self, at: Instant) {
         let mut before = 0;
-        self.lag.turning(|_, _| before = self.store(at));
+        self.lag.turning(|_, _| {
+            before = self.store(at);
+            false
+        });
         // The clock is read after the write: whoever read the frame before
         // this one read it no later.
         self.turn(before, Instant::now());
@@ -594,10 +604,12 @@ impl LagWriter {
     /// forgotten first.
     pub(crate) fn follow_take(&self, take: Take) {
         self.lag.turning(|kept, _| {
-            if kept.as_ref() != Some(&take) {
+            let changed = kept.as_ref() != Some(&take);
+            if changed {
                 self.forget();
                 *kept = Some(take);
             }
+            changed
         });
     }
 
@@ -1120,6 +1132,9 @@ impl Standby {
         };
         // The leader's snapshot while its parts arrive.
         let mut staged: Option<Staged> = None;
+        // The term the stream's frames state ([`served`]); the dialed one
+        // until a frame comes.
+        let mut serving = leader.term;
         loop {
             let landed = applied.load(Ordering::Relaxed);
             let batch = match timeout(self.quiet, batches.message()).await {
@@ -1129,14 +1144,15 @@ impl Standby {
                 }
                 Ok(Err(status)) => {
                     // A leader that left for a named successor says the
-                    // name here, and nowhere else. The term is the one
-                    // this stream's leader was dialed under.
-                    self.shared.stream_ended(&status, leader.term);
+                    // name here, and nowhere else, under its frames' term.
+                    self.shared.stream_ended(&status, serving);
                     return Ended::refused(&status, landed);
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
             let now = Instant::now();
+            let (take, term) = served(&batch, leader);
+            serving = term;
             if batch.resync_required {
                 // The leader's snapshot follows its word, a part a batch,
                 // and its log follows the snapshot. No leader of this build
@@ -1224,8 +1240,8 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
-                self.lag.follow_take(served(&batch, leader));
-                self.follower.at_head(&self.lag, leader.term, now);
+                self.lag.follow_take(take);
+                self.follower.at_head(&self.lag, serving, now);
             }
         }
     }

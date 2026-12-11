@@ -1918,6 +1918,42 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
 
+/// Another holder serves the address the lease named under term 4, and
+/// leads term 5: the standby follows under the term the frames state, and
+/// the successor named at the end is said under it.
+#[tokio::test]
+async fn a_stream_is_followed_under_the_term_its_frames_state_not_the_one_dialed() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    standing.send_replace(bed.holds("leader-1", 4));
+    let leader = standby.shared.leader_elsewhere();
+    let frame = proto::ReplicationBatch {
+        acquired_at_micros: 33,
+        acquired_by: format!("leader-2@{}", bed.addr),
+        acquired_term: 5,
+        ..proto::ReplicationBatch::default()
+    };
+    let left = Status::aborted("this replica no longer leads term 5");
+    let end = names_successor(&left, "standby-0".to_owned());
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened.says(frame).await;
+        opened.refuses(end).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+    assert_eq!(ended.next, Next::Lease);
+    assert_eq!(
+        standby.shared.generations.synced_term(),
+        5,
+        "the frame's term"
+    );
+    assert_eq!(said.named(), vec![(true, 5)], "the successor, under term 5");
+}
+
 /// A leader that left for a named successor says the name at the end of a
 /// stream that stood. The standby tells its election whether the name is
 /// its own. An end with no detail says nothing, as the end a leader of an
