@@ -1076,3 +1076,36 @@ expect:
     )
     .unwrap();
 }
+
+#[test]
+fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
+    // A gauge can fall with no request: a budget refills, a report ages.
+    for name in [
+        "smg_policy_admission_rate_limit_counters",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        let refused = refusal(&format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+expect:
+  - metric: {{ name: {name}, is: 1 }}
+"
+        ));
+        assert!(
+            refused.contains(&format!("`{name}` can move")),
+            "{name}: {refused}"
+        );
+    }
+    let gauges = COUNTED_AT_DECISION
+        .iter()
+        .filter(|name| !name.ends_with("_total"));
+    assert_eq!(
+        gauges.collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "only counters"
+    );
+}

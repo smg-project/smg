@@ -44,13 +44,11 @@ impl Metric {
     }
 }
 
-/// The series that a request's decision moves, and its placement does not:
-/// behind a held send `expect` reads these alone.
-pub const COUNTED_AT_DECISION: [&str; 4] = [
+/// The counters that a request's decision moves, and nothing later does:
+/// behind a held send `expect` reads these alone. A gauge moves with time.
+pub const COUNTED_AT_DECISION: [&str; 2] = [
     "smg_policy_admission_requests_total",
     "smg_policy_admission_rate_limit_requests_total",
-    "smg_policy_admission_rate_limit_counters",
-    "smg_policy_admission_load_limit_workers",
 ];
 
 /// How far a metric's value may stand from the value a cell names and
