@@ -213,7 +213,7 @@ impl TestFeed {
     }
 
     /// Publish `loads` while capturing each live worker's current `load()` as
-    /// `local_at_sample`, matching [`LoadState::publish`].
+    /// `local_at_sample`, matching `LoadState::publish`.
     pub fn publish_with_workers(
         &self,
         workers: &[Arc<dyn Worker>],
