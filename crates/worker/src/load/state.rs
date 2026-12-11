@@ -79,6 +79,9 @@ struct LoadEntry {
     /// process's clock: the report's own instant, else the publish instant
     /// (the latest the sample can have been taken).
     sampled_at: Instant,
+    /// This router's live in-flight count on the worker when the entry was
+    /// published (`None` for synthetic snapshots built without live workers).
+    local_at_sample: Option<usize>,
     /// The exact worker the report came from, so an eviction removes only
     /// its own incarnation's entry and never a same-URL replacement's fresh
     /// one.
@@ -112,6 +115,19 @@ impl LoadSnapshot {
         self.entries
             .get(url)
             .map(|entry| (&*entry.load, entry.sampled_at))
+    }
+
+    /// A worker's report with its sample instant and this router's live
+    /// in-flight count when the entry was published (`None` for synthetic
+    /// snapshots built without live workers).
+    #[inline]
+    pub fn report_with_local(
+        &self,
+        url: &str,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<usize>)> {
+        self.entries
+            .get(url)
+            .map(|entry| (&*entry.load, entry.sampled_at, entry.local_at_sample))
     }
 
     /// A worker's report as [`Self::report`] gives it, and where the
@@ -157,6 +173,7 @@ impl LoadSnapshot {
                 let dangling: Weak<BasicWorker> = Weak::new();
                 let entry = LoadEntry {
                     sampled_at: load.sampled_at.unwrap_or(published_at),
+                    local_at_sample: None,
                     load: Arc::new(load),
                     source: dangling,
                 };
@@ -193,6 +210,35 @@ impl TestFeed {
             .collect();
         self.0
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
+    }
+
+    /// Publish `loads` while capturing each live worker's current `load()` as
+    /// `local_at_sample`, matching [`LoadState::publish`].
+    pub fn publish_with_workers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: &HashMap<String, WorkerLoadResponse>,
+    ) {
+        let published_at = Instant::now();
+        let local_by_url: FxHashMap<&str, usize> =
+            workers.iter().map(|w| (w.url(), w.load())).collect();
+        let entries = loads
+            .iter()
+            .map(|(url, load)| {
+                let dangling: Weak<BasicWorker> = Weak::new();
+                let entry = LoadEntry {
+                    sampled_at: load.sampled_at.unwrap_or(published_at),
+                    local_at_sample: local_by_url.get(url.as_str()).copied(),
+                    load: Arc::new(load.clone()),
+                    source: dangling,
+                };
+                (Arc::<str>::from(url.as_str()), entry)
+            })
+            .collect();
+        self.0.send_replace(Arc::new(LoadSnapshot {
+            entries,
+            kept: FxHashMap::default(),
+        }));
     }
 }
 
@@ -317,6 +363,7 @@ impl<G: Generation> LoadState<G> {
             .map(|(worker, load)| {
                 let entry = LoadEntry {
                     sampled_at: load.sampled_at.unwrap_or(published_at),
+                    local_at_sample: Some(worker.load()),
                     load,
                     source: Arc::downgrade(&worker),
                 };

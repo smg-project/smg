@@ -240,13 +240,27 @@ struct FreshRankLoad {
     running_reqs: u64,
     waiting_reqs: u64,
     queued_tokens: u64,
+    local_at_sample: Option<usize>,
     all_fresh: bool,
+}
+
+/// Resolve queued token-work for one worker's fresh rows: prefers a positive
+/// reported `waiting_uncached_tokens` sum, else estimates from `waiting_reqs`
+/// at `DEFAULT_MEAN_PREFILL_TOKENS` (matching `LeastLoadPolicy::queued_tokens`).
+#[inline]
+fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
+    if waiting_tokens > 0 {
+        waiting_tokens
+    } else {
+        waiting_reqs.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    }
 }
 
 /// Aggregate request and waiting-queue counts over DP-rank entries sampled
 /// within `max_age` of `now`; `None` when every contributing rank is stale.
 fn fresh_rank_load(
     report: &WorkerLoadResponse,
+    local_at_sample: Option<usize>,
     now: Instant,
     fallback: Instant,
     max_age: Duration,
@@ -256,30 +270,51 @@ fn fresh_rank_load(
             running_reqs: 0,
             waiting_reqs: 0,
             queued_tokens: 0,
+            local_at_sample,
             all_fresh: report.dp_rank_count == 0,
         });
     }
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let mut queued_tokens = 0u64;
-    for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback);
-        if now.saturating_duration_since(at) <= max_age {
-            fresh_count += 1;
-            let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
-            let rank_tokens = u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
-            running_reqs = running_reqs
-                .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-            waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
-            let row_queued = if rank_tokens > 0 {
-                rank_tokens
-            } else {
-                rank_waiting.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
-            };
-            queued_tokens = queued_tokens.saturating_add(row_queued);
+    let queued_tokens = if report.ranks_are_dp_ranks() {
+        let mut waiting_tokens = 0u64;
+        for rank in &report.loads {
+            let at = rank.sampled_at.unwrap_or(fallback);
+            if now.saturating_duration_since(at) <= max_age {
+                fresh_count += 1;
+                running_reqs = running_reqs
+                    .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
+                waiting_reqs = waiting_reqs
+                    .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
+                waiting_tokens = waiting_tokens.saturating_add(
+                    u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
+                );
+            }
         }
-    }
+        resolve_worker_queued_tokens(waiting_reqs, waiting_tokens)
+    } else {
+        let mut per_worker: rustc_hash::FxHashMap<Option<&str>, (u64, u64)> =
+            rustc_hash::FxHashMap::default();
+        for rank in &report.loads {
+            let at = rank.sampled_at.unwrap_or(fallback);
+            if now.saturating_duration_since(at) <= max_age {
+                fresh_count += 1;
+                let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
+                let rank_tokens =
+                    u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
+                running_reqs = running_reqs
+                    .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
+                waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
+                let entry = per_worker.entry(rank.worker.as_deref()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(rank_waiting);
+                entry.1 = entry.1.saturating_add(rank_tokens);
+            }
+        }
+        per_worker.into_values().fold(0u64, |acc, (reqs, tokens)| {
+            acc.saturating_add(resolve_worker_queued_tokens(reqs, tokens))
+        })
+    };
     if fresh_count == 0 {
         return None;
     }
@@ -287,6 +322,7 @@ fn fresh_rank_load(
         running_reqs,
         waiting_reqs,
         queued_tokens,
+        local_at_sample,
         all_fresh: fresh_count == report.loads.len() && report.lists_every_rank(),
     })
 }
@@ -300,8 +336,14 @@ fn fresh_rank_load_for(
     now: Option<Instant>,
 ) -> Option<FreshRankLoad> {
     let now = now?;
-    let (report, sampled_at) = loads?.report(worker.url())?;
-    fresh_rank_load(report, now, sampled_at, SPILL_REPORT_MAX_AGE)
+    let (report, sampled_at, local_at_sample) = loads?.report_with_local(worker.url())?;
+    fresh_rank_load(
+        report,
+        local_at_sample,
+        now,
+        sampled_at,
+        SPILL_REPORT_MAX_AGE,
+    )
 }
 
 /// Backend-reported concurrency (`running + waiting`) from a fresh rank summary.
@@ -312,14 +354,20 @@ fn reported_requests(fresh: FreshRankLoad) -> usize {
 
 /// Request load the spill gate reads for one worker: when a fresh backend
 /// report (complete or partial lower bound) is present, the larger of this
-/// router's local in-flight count and `fresh_running + fresh_waiting`, so
-/// multi-replica routers observe real engine concurrency while local bursts
-/// show up immediately and completed requests drop out as soon as `local`
-/// decrements.
+/// router's local in-flight count and
+/// `fresh_running + fresh_waiting + local.saturating_sub(local_at_sample)`,
+/// so multi-replica routers observe real engine concurrency, post-sample local
+/// growth shows up immediately even between slower polls, and completed
+/// requests drop out as soon as `local` decrements.
 #[inline]
 fn effective_load(local: usize, fresh: Option<FreshRankLoad>) -> usize {
     match fresh {
-        Some(fresh) => local.max(reported_requests(fresh)),
+        Some(fresh) => {
+            let growth = fresh
+                .local_at_sample
+                .map_or(0, |baseline| local.saturating_sub(baseline));
+            local.max(reported_requests(fresh).saturating_add(growth))
+        }
         None => local,
     }
 }
@@ -333,10 +381,14 @@ fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
 
 /// Estimated waiting backlog in tokens for a fully-fresh reporting worker's
 /// pool baseline: reported queued token-work plus any local in-flight requests
-/// not yet reflected in the report, priced at `DEFAULT_MEAN_PREFILL_TOKENS`.
+/// not yet reflected in the report (including net local growth since publish),
+/// priced at `DEFAULT_MEAN_PREFILL_TOKENS`.
 #[inline]
 fn worker_backlog(local: usize, fresh: FreshRankLoad) -> u64 {
-    let unaccounted = local.saturating_sub(reported_requests(fresh)) as u64;
+    let growth = fresh
+        .local_at_sample
+        .map_or(0, |baseline| local.saturating_sub(baseline));
+    let unaccounted = local.saturating_sub(reported_requests(fresh)).max(growth) as u64;
     fresh
         .queued_tokens
         .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))

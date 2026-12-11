@@ -7160,7 +7160,7 @@ fn completed_post_sample_requests_do_not_inflate_effective_load_or_backlog() {
         .iter()
         .map(|u| (u.clone(), backend_queue_load(10, 0, 0)))
         .collect();
-    feed.publish(&loads);
+    feed.publish_with_workers(&workers, &loads);
 
     for _ in 0..8 {
         let picked = policy.select_worker(&workers, &info).unwrap();
@@ -7175,6 +7175,33 @@ fn completed_post_sample_requests_do_not_inflate_effective_load_or_backlog() {
         policy.select_worker(&workers, &info),
         Some(holder),
         "holder concurrency remained 10 so the 9th hit must still stay on holder"
+    );
+
+    // Now simulate 10 active post-sample local dispatches on top of 10
+    // external requests (local_at_sample = 0 on a fresh pool): net growth
+    // raises effective load to 20 and spills immediately even before the next
+    // poll arrives.
+    let burst_workers: Vec<Arc<dyn Worker>> = urls
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let burst_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    burst_policy.init_workers(&burst_workers);
+    let burst_feed = TestFeed::attached_to(|rx| burst_policy.set_load_receiver(rx));
+    let burst_holder = burst_policy.select_worker(&burst_workers, &info).unwrap();
+    burst_feed.publish_with_workers(&burst_workers, &loads);
+    let mut spilled = false;
+    for _ in 0..10 {
+        let picked = burst_policy.select_worker(&burst_workers, &info).unwrap();
+        burst_workers[picked].increment_load();
+        if picked != burst_holder {
+            spilled = true;
+            break;
+        }
+    }
+    assert!(
+        spilled,
+        "active post-sample local growth must stack on reported concurrency and spill before the next poll"
     );
 
     // Part B: A large post-sample request that already finished on an idle
@@ -7453,19 +7480,74 @@ fn fresh_dp_rank_queue_survives_stale_peer_rank_and_mixed_rollup_rows_resolve_pe
         ..Default::default()
     };
     assert_eq!(
-        fresh_rank_load(&mixed_rollup, now, now, SPILL_REPORT_MAX_AGE)
+        fresh_rank_load(&mixed_rollup, None, now, now, SPILL_REPORT_MAX_AGE)
             .expect("fresh mixed rollup")
             .queued_tokens,
         2 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1
     );
     mixed_feed.publish(&HashMap::from([
         (workers[0].url().to_string(), mixed_rollup),
-        (workers[1].url().to_string(), idle_peer),
+        (workers[1].url().to_string(), idle_peer.clone()),
     ]));
     assert_eq!(
         mixed_policy.select_worker(&workers, &info),
         Some(1),
-        "one row's positive token count must not suppress another row's reqs-only queue estimate"
+        "one downstream worker's positive token count must not suppress another worker's reqs-only queue"
+    );
+
+    // Part C: Within a single worker's DP ranks (worker: None), summing
+    // across ranks before checking > 0 matches LeastLoadPolicy::queued_tokens:
+    // rank 0 (1 waiting, 0 tokens) + rank 1 (1 waiting, 1 token) = 1 queued
+    // token, keeping the 512-token hit on worker 0.
+    let dp_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    dp_policy.init_workers(&workers);
+    let dp_feed = TestFeed::attached_to(|rx| dp_policy.set_load_receiver(rx));
+    workers[1].increment_load();
+    assert_eq!(dp_policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+    let single_worker_two_ranks = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 1,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        fresh_rank_load(
+            &single_worker_two_ranks,
+            None,
+            now,
+            now,
+            SPILL_REPORT_MAX_AGE
+        )
+        .expect("fresh multi-rank report")
+        .queued_tokens,
+        1
+    );
+    dp_feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), single_worker_two_ranks),
+        (workers[1].url().to_string(), idle_peer),
+    ]));
+    assert_eq!(
+        dp_policy.select_worker(&workers, &info),
+        Some(0),
+        "single-worker DP ranks should sum tokens before fallback, matching LeastLoadPolicy"
     );
 }
 
