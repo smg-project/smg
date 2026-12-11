@@ -300,10 +300,10 @@ impl AppliedSpec {
     /// out: a request that names another profile is not the canary's to
     /// draw. Under a pair plan the name is written on the prefill side and
     /// on the decode side, and the encode side of `epd` stays as it is.
-    /// So that document is validated here, over the same `catalog`
-    /// and denied headers, once for each such binding and each profile but
-    /// the binding's own: the one profile of a single plan, and the one
-    /// that both sides of a pair hold.
+    /// So that document is validated here ([`PolicySpec::named_build`]),
+    /// over the same `catalog` and denied headers, once for each such
+    /// binding and each profile but the binding's own: the one profile of
+    /// a single plan, and the one that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -332,16 +332,17 @@ impl AppliedSpec {
                 continue;
             }
             for name in document.profiles.keys() {
-                let spec = match document.naming_on(at, name) {
-                    None => None,
-                    Some(rewritten) => {
-                        let Ok(built) = rewritten.built(catalog, denied_headers) else {
-                            continue;
-                        };
-                        let mut variant = Self::of(&rewritten, digest, built);
-                        variant.refusals = Arc::clone(&self.refusals);
-                        Some(variant)
-                    }
+                let spec = if document.is_own_profile(at, name) {
+                    None
+                } else {
+                    let Some((rewritten, built)) =
+                        document.named_build(at, name, catalog, denied_headers)
+                    else {
+                        continue;
+                    };
+                    let mut variant = Self::of(&rewritten, digest, built);
+                    variant.refusals = Arc::clone(&self.refusals);
+                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,

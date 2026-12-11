@@ -1,13 +1,13 @@
 //! The rule that ties a binding's overload block to its profiles' filters,
 //! and the document a binding's override turns into.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use super::canary_names;
+use super::{canary_names, Engine, HashDepths, SignalColumn, StageRegistry};
 use crate::{
     document::spec::{
         BindingSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames, ProfileSpec,
-        SpecError,
+        ShadowSpec, SpecError,
     },
     engine::framework::Filter as _,
     stages::filters::NotOverloaded,
@@ -56,20 +56,12 @@ impl PolicySpec {
     /// as a request that names it under `override: allowed` is decided: on
     /// both sides of a pair, the encode side of `epd` kept, and no canary.
     /// None where `name` is already the binding's one profile.
-    pub(in crate::document) fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
+    fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
-        // A pair's one name speaks for its two sides: it is the binding's
-        // own where both sides hold it.
-        let single = binding.plan.unwrap_or_default() == PlanName::Single;
-        let side = |side: &str| binding.profile.as_ref()?.of(side);
-        let own = if single {
-            side("single")
-        } else {
-            side("prefill").filter(|prefill| side("decode") == Some(prefill))
-        };
-        if own == Some(name) {
+        if self.is_own_profile(at, name) {
             return None;
         }
+        let single = binding.plan.unwrap_or_default() == PlanName::Single;
         let mut turned = self.clone();
         let binding = &mut turned.bindings[at];
         match &mut binding.profile {
@@ -82,5 +74,49 @@ impl PolicySpec {
         }
         binding.canary = None;
         Some(turned)
+    }
+
+    /// Whether `name` is the one profile of the binding at `at`: a pair's
+    /// where both its sides hold it.
+    pub(in crate::document) fn is_own_profile(&self, at: usize, name: &str) -> bool {
+        let Some(binding) = self.bindings.get(at) else {
+            return false;
+        };
+        let side = |side: &str| binding.profile.as_ref()?.of(side);
+        let own = if binding.plan.unwrap_or_default() == PlanName::Single {
+            side("single")
+        } else {
+            side("prefill").filter(|prefill| side("decode") == Some(prefill))
+        };
+        own == Some(name)
+    }
+
+    /// The document a request naming `name` on the binding at `at` is
+    /// decided under ([`Self::naming_on`]), with its build: None for the
+    /// binding's own profile, a shadow (unbuilt) and a refused document.
+    /// The overload rule is asked of the submitted document only.
+    #[expect(clippy::type_complexity, reason = "the build is `PolicySpec::built`'s")]
+    pub(in crate::document) fn named_build(
+        &self,
+        at: usize,
+        name: &str,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Option<(Self, (Engine, HashDepths, Arc<[SignalColumn]>))> {
+        if self.bindings.iter().any(|binding| shadows(binding, name)) {
+            return None;
+        }
+        let turned = self.naming_on(at, name)?;
+        let built = turned.built_but_the_overload_rule(catalog, denied_headers);
+        Some((turned, built.ok()?))
+    }
+}
+
+/// Whether `binding` names the profile `name` as its shadow, on any side.
+fn shadows(binding: &BindingSpec, name: &str) -> bool {
+    match &binding.shadow {
+        Some(ShadowSpec::Profile(shadow)) => shadow == name,
+        Some(ShadowSpec::Sides(sides)) => sides.values().any(|shadow| shadow == name),
+        None => false,
     }
 }

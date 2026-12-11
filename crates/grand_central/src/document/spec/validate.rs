@@ -2717,11 +2717,8 @@ impl PolicySpec {
         let built = self.built_but_the_overload_rule(catalog, denied_headers)?;
         // A request may name a profile the binding would load under.
         check_overload_filters(&self.bindings, &self.profiles, |at, name| {
-            let turned = self.naming_on(at, name);
-            turned.is_some_and(|turned| {
-                let built = turned.built_but_the_overload_rule(catalog, denied_headers);
-                built.is_ok()
-            })
+            self.named_build(at, name, catalog, denied_headers)
+                .is_some()
         })?;
         Ok(built)
     }

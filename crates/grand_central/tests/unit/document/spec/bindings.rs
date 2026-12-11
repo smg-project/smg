@@ -1035,3 +1035,120 @@ fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_
         assert_eq!(spec.validate_in(&naming, &[]).err(), refused, "{text}");
     }
 }
+
+/// Rows: a document, the names each binding can take (`false`: its own), the builds.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::document::applied::AppliedSpec;
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&builds);
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+    let yaml = |head: &str, binding: &str, profiles: &str| -> PolicySpec {
+        let text = format!(
+            "apiVersion: smg.policy/v1\ngeneration: 1\n{head}bindings:\n  - {binding}\n\
+             profiles:\n{profiles}"
+        );
+        serde_yaml::from_str(&text).expect("a document")
+    };
+    let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
+    let extra =
+        format!("{CHAT_AND_SPARE}  extra:\n    filter: [not-overloaded]\n    pick: random\n");
+    let shadowed = yaml(
+        "",
+        &format!("{{ profile: chat, {on}, shadow: spare }}"),
+        &extra,
+    );
+    // `manual` leaves the decode side to a rule that covers only prefill,
+    // so the pair cannot name `sticky`.
+    let pair = yaml(
+        "view: { headers: [x-session-id] }\nsessions:\n  \
+         sticky: { sticky_header: x-session-id, sides: [prefill] }\n",
+        &format!(
+            "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
+        ),
+        "  chat:\n    filter: [not-overloaded]\n    pick: random\n  \
+         sticky:\n    pick: manual\n  extra:\n    filter: [not-overloaded]\n    pick: random\n",
+    );
+    // Long prompts under the preset's profile, which sheds; the rest under
+    // `alike`, that profile less its last scorer. `apart` filters by health
+    // alone and reads the holders by rows of its own, so neither binding
+    // can name it beside the other's profile: the document stands.
+    let mut matched = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    matched.generation = 1;
+    let Some(ProfileNames::One(own)) = matched.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
+    let held = matched.profiles[&own].clone();
+    let mut alike = held.clone();
+    assert!(alike.score.pop().is_some());
+    let mut apart = held;
+    apart.filter.truncate(1);
+    let mut turns = alike.clone();
+    turns.score.clear();
+    matched.profiles.insert("alike".to_owned(), alike);
+    matched.profiles.insert("apart".to_owned(), apart);
+    matched.profiles.insert("turns".to_owned(), turns);
+    let bindings = format!(
+        r#"[{{ "match": {{ "model": "*", "prompt_tokens": {{ "min": 8 }} }},
+              "profile": "{own}", "override": "allowed", "overload": {{}} }},
+            {{ "match": {{ "model": "*" }}, "profile": "alike", "override": "allowed" }}]"#
+    );
+    matched.bindings = serde_json::from_str(&bindings).expect("two bindings");
+
+    for (label, document, names, built) in [
+        // A shadow is no name, and its document is not built.
+        (
+            "shadow",
+            &shadowed,
+            vec![(0, "chat", false), (0, "extra", true)],
+            2,
+        ),
+        // The submitted document is built and asked of `sticky`; each name
+        // but the binding's own is built once more.
+        (
+            "pair",
+            &pair,
+            vec![(0, "chat", false), (0, "extra", true)],
+            4,
+        ),
+        (
+            "two bindings",
+            &matched,
+            vec![
+                (0, "alike", true),
+                (0, own.as_str(), false),
+                (0, "turns", true),
+                (1, "alike", false),
+                (1, own.as_str(), true),
+                (1, "turns", true),
+            ],
+            8,
+        ),
+    ] {
+        builds.store(0, Ordering::Relaxed);
+        let mut applied = AppliedSpec::validate_in(document, &catalog, &[])
+            .unwrap_or_else(|refusal| panic!("{label}: {refusal}"));
+        let mut taken: Vec<_> = applied
+            .take_named()
+            .into_iter()
+            .map(|named| (named.binding, named.name, named.spec.is_some()))
+            .collect();
+        taken.sort();
+        let mut names: Vec<_> = names
+            .into_iter()
+            .map(|(at, name, spec)| (at, Box::<str>::from(name), spec))
+            .collect();
+        names.sort();
+        assert_eq!(taken, names, "{label}");
+        assert_eq!(builds.load(Ordering::Relaxed), built, "{label}");
+    }
+}
