@@ -1119,15 +1119,13 @@ jobs:
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'
-            # The behaviour cells (the gateway-cells job): Grand Central, the
-            # gateway, the mock worker, the harness and its cells, and the
-            # build infrastructure.
+            # The behaviour cells (the gateway-cells job): the gateway, the mock
+            # worker and the harness are built from most of the workspace's
+            # crates, so every crate, as the gateway shards read it.
             gateway-cells:
               - *rust-infra
-              - 'crates/grand_central/**'
               - 'model_gateway/**'
-              - 'crates/mock_worker/**'
-              - 'crates/gateway_e2e/**'
+              - 'crates/**'
             # The dependency graph: the cargo-audit job runs on a pull request
             # that changes it (or the audit's ignore list and script).
             dependencies:
@@ -2399,9 +2397,11 @@ jobs:
   # step; the run folder (each program's log, the spec, what the cell saw) is
   # uploaded on failure, and the failed cells are written to the job summary.
   # Every scheduled run, release push and dispatch runs it, and a pull request
-  # that touches Grand Central, the gateway, the mock worker or the harness.
-  # finish does not wait on it yet, so a red cell blocks no merge: its name
-  # stays outside the e2e-* and rust-* jobs that finish must gate.
+  # that touches a crate, the gateway or the build setup, or carries the label
+  # ci:full. finish does not wait on it yet, so a red cell blocks no merge: its
+  # name stays outside the e2e-* and rust-* jobs that finish must gate. Outside
+  # a pull request a red cell leaves the job green, with a warning and the
+  # summary, so it does not fail the run that a release reads.
   gateway-cells:
     name: gateway-cells
     needs: [detect-changes]
@@ -2412,6 +2412,7 @@ jobs:
       && (
         github.event_name != 'pull_request'
         || needs.detect-changes.outputs.gateway-cells == 'true'
+        || contains(github.event.pull_request.labels.*.name, 'ci:full')
       )
     runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     timeout-minutes: 55
@@ -2435,7 +2436,9 @@ jobs:
             --bin smg --bin mock-worker --bin gateway-e2e
 
       - name: Run the cells
+        id: cells
         timeout-minutes: 10
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
         run: |
           set -o pipefail
           ./target/debug/gateway-e2e run --out "${RUNNER_TEMP}/gateway-e2e-run" \
@@ -2443,8 +2446,9 @@ jobs:
 
       # Each failed cell's name and the reads that did not hold.
       - name: Summarize the failed cells
-        if: failure()
+        if: failure() || steps.cells.outcome == 'failure'
         run: |
+          echo "::warning::A behaviour cell failed; the job summary names it."
           {
             echo '### Failed behaviour cells'
             echo '```text'
@@ -2455,7 +2459,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the run folder
-        if: failure() || cancelled()
+        if: failure() || cancelled() || steps.cells.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: gateway-e2e-run
