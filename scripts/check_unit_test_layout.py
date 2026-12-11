@@ -1,7 +1,14 @@
-"""Hold the layout of a package that keeps its unit tests under `tests/unit`.
+"""Hold the layout of a package's tests.
 
-The rule binds a package that holds a `tests/unit` folder, and no other package.
-In such a package:
+In every package, each `.rs` file under `tests` is loaded by a target of the
+package: the library, a binary, a test program, a bench or an example, as the
+manifest names it or as cargo finds it by itself where the manifest leaves that
+on (see `roots_of`). A file that no target loads is built by nobody, and its
+cases run nowhere. A file under `tests/unit` of a package that the unit rule
+binds is that rule's alone.
+
+The unit rule binds a package that holds a `tests/unit` folder and a `src`
+folder, and no other package. In such a package:
 
 - No case and no test module's body stands under `src`.
 - A test module is declared under `src` by a pointer: the test gate, a path
@@ -41,7 +48,13 @@ standard output, and the exit code is 1 where there is one.
 import posixpath
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+try:
+    import tomllib
+except ImportError:
+    # Python before 3.11: the hook installs tomli.
+    import tomli as tomllib
 
 UNIT = "tests/unit"
 # A package that holds this file under its `tests/unit` is in mid-move.
@@ -56,7 +69,14 @@ MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r
 CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
 MACRO = re.compile(r"\bmacro_rules\s*!\s*" + IDENT + r"\s*[({\[]")
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]*)"\s*\]')
-MANIFEST_PATH = re.compile(r'(?m)^\s*path\s*=\s*"([^"]+\.rs)"')
+# Each kind of target a manifest lists in an array: the folder where cargo finds
+# such targets by itself, and the manifest key that turns that off.
+DISCOVERED = {
+    "bin": ("src/bin", "autobins"),
+    "test": ("tests", "autotests"),
+    "bench": ("benches", "autobenches"),
+    "example": ("examples", "autoexamples"),
+}
 
 
 LEXEME = re.compile(r'//[^\n]*(?:\n[ \t]*//[^\n]*)*|/\*|(?<![A-Za-z0-9_])[bc]?r(#*)"|"|\'')
@@ -198,6 +218,8 @@ class Source:
         # Each `mod` line: where its head begins, its name, whether it opens a
         # body, and the inline modules it stands in, outermost first.
         self.mods = []
+        # Each inline module: where its head begins, the span of its body, its name.
+        self.inline = []
         self.blank = None
         if not MOD.search(text):
             # No `mod` line, in code or in a comment: the text is not taken
@@ -208,14 +230,19 @@ class Source:
             for found in MACRO.finditer(self.code)
         ]
         lines = [found for found in MOD.finditer(self.code) if not self.in_macro(found.start())]
-        bodies = [
-            (found.end() - 1, closing(self.code, found.end() - 1), found.group("name"))
+        self.inline = [
+            (
+                found.start(),
+                found.end() - 1,
+                closing(self.code, found.end() - 1),
+                found.group("name"),
+            )
             for found in lines
             if found.group("end") == "{"
         ]
         for found in lines:
             at = found.start()
-            chain = [name for start, end, name in bodies if start < at < end]
+            chain = [name for _, start, end, name in self.inline if start < at < end]
             name = found.group("name")
             self.mods.append(
                 (at, raw(name), found.group("end") == "{", [raw(inner) for inner in chain])
@@ -242,6 +269,23 @@ class Source:
             for found in CASE.finditer(self.code)
             if not any(start <= found.start() < end for start, end in macros)
         ]
+
+    def children(self, at, own, folder):
+        """The folder where a child of the `mod` line at `at` stands: `own`, the
+        folder of the file's first-level children, and each inline module the
+        line stands in adds its name. An inline module's path attribute names
+        that folder itself, from `folder` (the file's own) at the first level."""
+        place = None
+        for head, start, end, name in self.inline:
+            if not start < at < end:
+                continue
+            path = path_of(self.attributes(head)[0])
+            if path is not None:
+                base = folder if place is None else place
+                place = posixpath.normpath(posixpath.join(base, path))
+            else:
+                place = posixpath.join(own if place is None else place, raw(name))
+        return own if place is None else place
 
     def in_macro(self, at):
         return any(start <= at < end for start, end in self.macros)
@@ -285,10 +329,11 @@ def loaded(package, roots, sources):
     The compiler looks for such a child in the folder of the file that holds
     the line where that file owns its folder (a root, a `mod.rs`, a file that a
     path attribute loads), and in the folder of the file's own name for any
-    other file. Each inline module the line stands in adds its name. A path
-    attribute on the line names the file itself: at a file's first level from
-    the file's own folder, inside inline modules from the folder where the
-    innermost one's children stand."""
+    other file. Each inline module the line stands in adds its name, or names
+    the folder by a path attribute of its own. A path attribute on the line
+    names the file itself: at a file's first level from the file's own folder,
+    inside inline modules from the folder where the innermost one's children
+    stand."""
     named = set()
     queue = [(root, True) for root in roots]
     while queue:
@@ -304,7 +349,7 @@ def loaded(package, roots, sources):
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            place = posixpath.join(children, *chain)
+            place = source.children(at, children, folder)
             path = path_of(source.attributes(at)[0])
             if path is not None:
                 start = place if chain else folder
@@ -315,33 +360,144 @@ def loaded(package, roots, sources):
     return named
 
 
+def edition_of(package, settings):
+    """The package's edition, read from its workspace where it inherits it."""
+    edition = settings.get("edition", "2015")
+    if not isinstance(edition, dict):
+        return edition
+    for folder in [package, *package.parents]:
+        if (folder / "Cargo.toml").is_file():
+            workspace = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
+            if "workspace" in workspace:
+                return workspace["workspace"].get("package", {}).get("edition", "2015")
+    return "2015"
+
+
+def found_in(package, folder):
+    """The targets cargo finds by itself in a folder of the package, as (name,
+    path): each `.rs` file by its stem, and each folder that holds a `main.rs`
+    by its own name. Cargo passes over a name that begins with a dot, and over
+    a link to a folder."""
+    directory = package / folder
+    if not directory.is_dir():
+        return []
+    found = []
+    for entry in sorted(directory.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            if (entry / "main.rs").exists():
+                found.append((entry.name, f"{folder}/{entry.name}/main.rs"))
+        elif entry.suffix == ".rs":
+            found.append((entry.stem, f"{folder}/{entry.name}"))
+    return found
+
+
+def legacy_paths(kind, name, has_library):
+    """Where cargo looks, in the 2015 edition, for a target that the manifest
+    names without a path and that it does not find by itself, in this order."""
+    if kind == "bin":
+        return ([] if has_library else [f"src/{name}.rs"]) + ["src/main.rs", "src/bin/main.rs"]
+    if kind == "bench" and name == "bench":
+        return ["src/bench.rs"]
+    return []
+
+
 def roots_of(package):
-    """The package's roots as cargo finds them by itself, with each file its
-    manifest names by a path: (those of product code, those of test programs)."""
-    manifest = (package / "Cargo.toml").read_text(encoding="utf-8")
-    named = [path for path in MANIFEST_PATH.findall(manifest) if not path.startswith("..")]
-    product = ["src/lib.rs", "src/main.rs"]
-    product += sorted(path.relative_to(package).as_posix() for path in package.glob("src/bin/*.rs"))
-    product += sorted(
-        path.relative_to(package).as_posix() for path in package.glob("src/bin/*/main.rs")
-    )
-    product += [path for path in named if path.startswith("src/")]
-    programs = sorted(path.relative_to(package).as_posix() for path in package.glob("tests/*.rs"))
-    programs += sorted(
-        path.relative_to(package).as_posix() for path in package.glob("tests/*/main.rs")
-    )
-    programs += [path for path in named if path.startswith("tests/")]
-    return product, programs
+    """The package's target roots, by their paths from its folder: (those of
+    the library and the binaries, those of the test programs, those of the
+    benches, the examples and the build script). They are the targets that
+    `cargo metadata` gives, and the tests hold that for every package of the
+    tree. Cargo reads the manifest so:
+
+    - The package's table is `[package]`, or `[project]`, its older name.
+    - The library stands at `[lib] path`, else at `src/lib.rs`, else, in the
+      2015 edition, at `src/<its name>.rs`. Without a `[lib]` table, the
+      library is `src/lib.rs` where that stands and `autolib` is not false.
+    - Another target the manifest names stands at its path. Without one, it
+      stands at the one target of its kind and name that cargo finds by itself
+      (`found_in`); where there is not one, in the 2015 edition, at the first
+      of its `legacy_paths` that stands.
+    - Where the manifest holds no array of a kind, the package has each target
+      of that kind that cargo finds, unless the kind's `auto` key is false.
+    - Where it holds one, the package has as well each found target whose name
+      no named target takes and whose path no named target writes, where the
+      key is true, or where it is not set and the edition is not 2015.
+    - The build script stands at `package.build`, or at `build.rs` where the
+      key is true, or where it is not set and that file stands.
+    """
+    manifest = tomllib.loads((package / "Cargo.toml").read_text(encoding="utf-8"))
+    settings = manifest.get("package", manifest.get("project"))
+    if settings is None:
+        return [], [], []
+    after_2015 = edition_of(package, settings) != "2015"
+    home = package.as_posix()
+
+    def first_standing(paths):
+        return next((path for path in paths if (package / path).is_file()), None)
+
+    roots = {"lib": [], "build": []}
+    library = manifest.get("lib")
+    if library is None and settings.get("autolib", True) and first_standing(["src/lib.rs"]):
+        library = {}
+    if library is not None:
+        name = library.get("name", settings["name"].replace("-", "_"))
+        legacy = [] if after_2015 else [f"src/{name}.rs"]
+        path = library.get("path") or first_standing(["src/lib.rs", *legacy])
+        roots["lib"] += [path] if path else []
+    for kind, (folder, auto) in DISCOVERED.items():
+        found = found_in(package, folder)
+        if kind == "bin" and first_standing(["src/main.rs"]):
+            found.append((settings["name"], "src/main.rs"))
+        named = manifest.get(kind)
+        if named is None:
+            roots[kind] = [path for _, path in found] if settings.get(auto, True) else []
+            continue
+        roots[kind] = []
+        for target in named:
+            matches = [path for name, path in found if name == target.get("name")]
+            if "path" in target:
+                roots[kind].append(target["path"])
+            elif len(matches) == 1:
+                roots[kind].append(matches[0])
+            elif not after_2015:
+                legacy = legacy_paths(kind, target.get("name"), bool(roots["lib"]))
+                roots[kind] += [path for path in [first_standing(legacy)] if path]
+        if settings.get(auto, after_2015):
+            names = {target.get("name") for target in named}
+            # Cargo compares paths joined to the package's folder, where a `.`
+            # part counts for nothing and a `..` part does.
+            written = {PurePosixPath(home, target["path"]) for target in named if "path" in target}
+            roots[kind] += [
+                path
+                for name, path in found
+                if name not in names and PurePosixPath(home, path) not in written
+            ]
+    build = settings.get("build")
+    if isinstance(build, str):
+        roots["build"].append(build)
+    elif build or (build is None and first_standing(["build.rs"])):
+        roots["build"].append("build.rs")
+
+    def normal(*kinds):
+        return [
+            posixpath.relpath(posixpath.join(home, path), home)
+            for kind in kinds
+            for path in roots[kind]
+        ]
+
+    return normal("lib", "bin"), normal("test"), normal("bench", "example", "build")
 
 
-def check_package(package, label, moving=False):
+def check_package(package, label, sources, moving=False):
     """The faults of one bound package, each a line that begins with its place.
 
-    `moving` says the package is in mid-move: what has not moved yet is no fault.
+    `sources` holds the package's files read so far, by their paths from its
+    folder. `moving` says the package is in mid-move: what has not moved yet is
+    no fault.
     """
     faults = []
-    sources = {}
-    product, programs = roots_of(package)
+    product, programs, _ = roots_of(package)
     compiled = loaded(package, product, sources)
     shared = None
     pointers = []
@@ -442,6 +598,23 @@ def check_package(package, label, moving=False):
     return faults
 
 
+def check_test_files(package, label, sources, bound):
+    """The faults of a package's `tests` folder: each `.rs` file there that no
+    target of the package loads. Where `bound`, the unit rule holds `tests/unit`."""
+    if not (package / "tests").is_dir():
+        return []
+    built = loaded(package, [root for roots in roots_of(package) for root in roots], sources)
+    faults = []
+    for path in sorted((package / "tests").rglob("*.rs")):
+        rel = path.relative_to(package).as_posix()
+        if not path.is_file() or rel in built or (bound and rel.startswith(UNIT + "/")):
+            continue
+        faults.append(
+            f"{label}/{rel}: no target of the package loads it, so cargo builds it into nothing"
+        )
+    return faults
+
+
 def packages(root):
     """Each folder under `root` that holds a manifest, in the order of the paths."""
     found = []
@@ -459,20 +632,23 @@ def packages(root):
 
 
 def check(root):
-    """The faults of every package under `root` that the rule binds."""
+    """The faults of every package under `root`."""
     faults = []
     for package in packages(root):
-        if (package / UNIT).is_dir() and (package / "src").is_dir():
-            label = package.relative_to(root).as_posix()
+        label = package.relative_to(root).as_posix()
+        bound = (package / UNIT).is_dir() and (package / "src").is_dir()
+        sources = {}
+        if bound:
             moving = (package / UNIT / MOVING).is_file()
-            found = check_package(package, label, moving)
+            found = check_package(package, label, sources, moving)
             # Mid-move only takes faults away: where it takes none, nothing waits to move.
-            if moving and found == check_package(package, label):
+            if moving and found == check_package(package, label, sources):
                 found.append(
                     f"{label}/{UNIT}/{MOVING}: nothing under src waits to move, "
                     "so the move is done: this file goes"
                 )
             faults += found
+        faults += check_test_files(package, label, sources, bound)
     return faults
 
 
@@ -483,7 +659,7 @@ def main(arguments):
         print(fault)
     if faults:
         count = "1 fault" if len(faults) == 1 else f"{len(faults)} faults"
-        print(f"{count} of the unit-test layout: the rule stands at the head of {RULE}")
+        print(f"{count} of the test layout: the rule stands at the head of {RULE}")
     return 1 if faults else 0
 
 
