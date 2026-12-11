@@ -236,8 +236,10 @@ Every other load limit refuses it.
 | `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
 A request whose band no queue takes is never held.
+
 Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
 An SMG gateway does not put a request back yet: it answers 503, and it reads `always` as `before_first_byte`.
+
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
