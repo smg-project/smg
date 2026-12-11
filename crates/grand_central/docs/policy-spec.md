@@ -492,12 +492,13 @@ A host that states no count is one host alone: `auto` reads the whole there, and
 The standalone service takes the word and judges at the whole share, as it does under a number, and says no such line.
 
 An SMG gateway states its count where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`).
-It counts the mesh's live members, or the Ready router pods under that selector that are not terminating, its own where it matches; never under 1.
+It counts the Ready router pods under that selector that are not terminating, else the mesh's live members once per address; never under 1.
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
 Any other gateway states none of its own, so it is one host alone under its own spec: one with no router selector, and one under a controller's address.
 
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
-A gateway with no count yet reads not ready there: its `/readiness` answers 503 until its controller's first count, 12 seconds behind a new leader's take while its session holds.
+A gateway with no count yet reads not ready there, where an admission that a binding names follows the count.
+Its `/readiness` answers 503 until its controller's first count, 12 seconds behind a new leader's take while its session holds.
 No gateway case measures that part yet: [What works where](what-works-where.md) has the row.
 
 Under `enforce` the engine holds a request of a held band that finds no room.

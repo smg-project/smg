@@ -147,7 +147,7 @@ admissions:                        # at most 16
   batch:                           # example name
     share: auto                    # auto | a number above 0, at most 1: the part of the limits and budgets that one gateway uses,
                                    # where several decide by themselves; auto = one part in as many as there are gateways;
-                                   # a gateway counts its mesh's live members, or the Ready pods its --router-selector finds;
+                                   # a gateway counts the Ready pods its --router-selector finds, else its mesh's live members;
                                    # a gateway that states no count is one gateway alone;
                                    # under a controller, the controller tells each gateway the count
 

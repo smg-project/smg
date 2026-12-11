@@ -631,6 +631,8 @@ With no controller, each gateway keeps its own hold and its own view of the work
 `share` is the part of a load limit's room that one gateway may use: a number above 0 and at most 1, or `auto`, the default.
 
 Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) takes one part in as many as there are gateways.
+It counts the Ready pods under its selector, or without one its mesh's members once per address.
+Gateways outside the selector that share the workers are not counted: there, write `share` as a number.
 Any other gateway takes the whole: set its `share` to one over the number of gateways, or together they can pass that many times the room.
 The scheduler's cap then bounds each gateway, not all of them together.
 

@@ -2236,10 +2236,11 @@ pub(crate) async fn start_observability_guarded(
 /// [`DiscoveryTasks`] so shutdown cancels it. A discovery that fails to start
 /// is logged and the gateway goes on without it.
 ///
-/// Where the engine runs, the watch of router pods and the mesh (`mesh_name`
-/// in it) feed one count of gateways ([`GatewayCount`]). Settings that name
-/// no router selector fall back to the router settings' watch, which writes
-/// no member of a caller's mesh ([`watch_handed`]).
+/// Where the engine runs, one source feeds its count of gateways
+/// ([`GatewayCount`]): the watch of router pods where one starts, else the mesh
+/// (`mesh_name` in it). Settings that name no router selector fall back to the
+/// router settings' watch, which writes no member of a caller's mesh
+/// ([`watch_handed`]).
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
@@ -2266,22 +2267,22 @@ async fn start_discovery(
         }
     }
 
-    // The engine's count source, where a watch or the mesh can feed it.
     let engine = app_context.policy_registry.engine();
     let watch = engine.and_then(|_| app_context.router_config.router_watch());
-    let mesh = mesh_cluster_state.clone().zip(mesh_name);
-    let count = engine
-        .filter(|_| watch.is_some() || mesh.is_some())
-        .map(|engine| GatewayCount::new(move |hosts| engine.set_hosts(hosts)));
-    if let Some(((state, (name, gossip_started)), count)) = mesh.zip(count.clone()) {
+    let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state.clone());
+    // A watch with a selector starts wherever an engine runs, and alone feeds its count.
+    let pods_count = handed.as_ref().is_some_and(|(watch, _)| watch.is_enabled());
+    let mesh = mesh_cluster_state.zip(mesh_name).filter(|_| !pods_count);
+    if let Some(((state, (name, gossip_started)), engine)) = mesh.zip(engine) {
+        let count = GatewayCount::new("the mesh", move |hosts| engine.set_hosts(hosts));
         let handle = count_by_mesh(count, state, name, gossip_started);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
-    let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state);
     if let Some((mesh_discovery_config, mesh_cluster_state)) = handed {
-        let hosts = count.map(|count| -> Box<dyn Fn(NonZeroU32) + Send> {
-            Box::new(move |hosts| count.kubernetes_counted(hosts))
+        let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
+            let count = GatewayCount::new("Kubernetes", move |hosts| engine.set_hosts(hosts));
+            Box::new(move |hosts| count.counted(hosts))
         });
         match (
             mesh_discovery_config.is_enabled(),

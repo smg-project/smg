@@ -414,8 +414,8 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 - `smg_policy_hosts` is the count of hosts that the host last stated to its engine, and 0 while it has stated none.
   An admission's `share: auto` divides by it.
 
-- An SMG gateway's gauge reads its own count under a mesh or, with Kubernetes discovery, a router selector (`--router-selector`).
-  Under a controller's address it reads the count its controller told last.
+- An SMG gateway's gauge reads the Ready pods under its router selector (`--router-selector`), else its mesh's members.
+  Under a controller's address, where a mesh is refused, it reads its controller's last count.
   Anywhere else it reads 0.
   A controller's own gauge reads the count that its frames stated last.
 

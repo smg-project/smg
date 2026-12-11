@@ -1,16 +1,18 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smg_mesh::gossip::NodeState;
 use tokio::sync::oneshot;
-use tracing_test::traced_test;
 
 use super::*;
 
-fn told_source() -> (Arc<GatewayCount>, Arc<Mutex<Vec<u32>>>) {
+fn told_source() -> (GatewayCount, Arc<Mutex<Vec<u32>>>) {
     let told = Arc::new(Mutex::new(Vec::new()));
     let engine = Arc::clone(&told);
-    let count = GatewayCount::new(move |hosts: NonZeroU32| engine.lock().push(hosts.get()));
+    let count = GatewayCount::new("the mesh", move |hosts| engine.lock().push(hosts.get()));
     (count, told)
 }
 
@@ -42,13 +44,13 @@ fn a_peer_that_leaves_the_mesh_tells_every_remaining_engine_one_fewer() {
     let all_alive = names.map(|name| (name, NodeStatus::Alive));
     let gateways = names.map(|name| (name, table(&all_alive), told_source()));
     for (name, state, (source, _)) in &gateways {
-        source.mesh_counted(mesh_count(state, name, false).expect("peers heard"));
+        source.counted(mesh_count(state, name, false).expect("peers heard"));
     }
     for (name, state, (source, told)) in &gateways[..2] {
         if let Some(gone) = state.write().get_mut("g3") {
             gone.status = NodeStatus::Down as i32;
         }
-        source.mesh_counted(mesh_count(state, name, false).expect("peers heard"));
+        source.counted(mesh_count(state, name, false).expect("peers heard"));
         assert_eq!(*told.lock(), [3, 2], "{name}");
     }
 }
@@ -57,10 +59,10 @@ fn a_peer_that_leaves_the_mesh_tells_every_remaining_engine_one_fewer() {
 fn a_peer_that_joins_the_mesh_tells_the_engine_one_more() {
     let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
     let (source, told) = told_source();
-    source.mesh_counted(mesh_count(&state, "g1", false).expect("a peer heard"));
+    source.counted(mesh_count(&state, "g1", false).expect("a peer heard"));
     let joined = table(&[("g3", NodeStatus::Alive)]).read().clone();
     state.write().extend(joined);
-    source.mesh_counted(mesh_count(&state, "g1", false).expect("peers heard"));
+    source.counted(mesh_count(&state, "g1", false).expect("peers heard"));
     assert_eq!(*told.lock(), [2, 3]);
 }
 
@@ -82,17 +84,16 @@ fn the_mesh_count_never_falls_to_0_while_this_gateway_runs() {
     assert_eq!(mesh_count(&table(&[]), "g1", true), Some(count(1)));
 }
 
-/// Under its pod's name both sources write one member, whichever address
-/// gossip advertises.
 #[test]
-fn a_gateway_that_advertises_a_second_address_counts_once() {
+fn two_names_at_one_address_count_as_one_gateway() {
     let state = [
-        member("router-a", "10.1.0.1:7000", NodeStatus::Alive),
-        member("router-b", "10.1.0.2:7000", NodeStatus::Alive),
-        member("router-c", "10.1.0.1:7000", NodeStatus::Alive),
+        member("g1", "10.1.0.1:7000", NodeStatus::Alive),
+        member("g1-before", "10.1.0.1:7000", NodeStatus::Alive),
+        member("g2", "10.1.0.2:7000", NodeStatus::Alive),
+        member("g2-before", "10.1.0.2:7000", NodeStatus::Suspected),
     ];
     let state = Arc::new(RwLock::new(BTreeMap::from(state)));
-    assert_eq!(mesh_count(&state, "router-a", false), Some(count(3)));
+    assert_eq!(mesh_count(&state, "g1", false), Some(count(2)));
 }
 
 #[test]
@@ -106,26 +107,6 @@ fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_its_wait_ends() {
 fn a_source_with_no_answer_yet_tells_the_engine_nothing() {
     let (_source, told) = told_source();
     assert!(told.lock().is_empty());
-}
-
-#[traced_test]
-#[test]
-fn the_larger_count_stands_when_both_sources_answer() {
-    let (source, told) = told_source();
-    source.kubernetes_counted(count(2));
-    source.mesh_counted(count(3));
-    source.mesh_counted(count(1));
-    source.kubernetes_counted(count(1));
-    assert_eq!(*told.lock(), [2, 3, 2, 1]);
-    assert!(logs_contain(
-        "The count of gateways moves from none to 2, by Kubernetes"
-    ));
-    assert!(logs_contain(
-        "The count of gateways moves from 3 to 2, by Kubernetes"
-    ));
-    assert!(logs_contain(
-        "The mesh's count of gateways, 1, is under the Ready pods' count, 2"
-    ));
 }
 
 #[tokio::test(start_paused = true)]

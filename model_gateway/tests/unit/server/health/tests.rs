@@ -1670,10 +1670,32 @@ mod under_a_share_of_auto {
         }
     }
 
-    /// A mesh-only start keeps the promise of a count: the mesh's task tells it.
-    #[traced_test]
+    /// The count of gateways as a scrape of `engine` shows it.
+    fn hosts_shown(engine: &InProcess) -> String {
+        let mut page = String::new();
+        engine.render_series(&mut page);
+        let shown = page
+            .lines()
+            .find(|line| line.starts_with("smg_policy_hosts "));
+        shown.unwrap_or_default().to_owned()
+    }
+
+    /// A mesh of these members, each `Alive`, by name and address.
+    fn mesh_of(members: &[(&str, &str)]) -> smg_mesh::ClusterState {
+        let member = |&(name, address): &(&str, &str)| smg_mesh::gossip::NodeState {
+            name: name.to_owned(),
+            address: address.to_owned(),
+            status: smg_mesh::gossip::NodeStatus::Alive as i32,
+            ..Default::default()
+        };
+        let members = members
+            .iter()
+            .map(|named| (named.0.to_owned(), member(named)));
+        Arc::new(parking_lot::RwLock::new(members.collect()))
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_mesh_only_start_tells_its_engine_the_mesh_count() {
+    async fn a_mesh_only_start_tells_its_engine_1_after_the_lone_wait() {
         let mut config = discovering(&[]);
         config.health_check.disable_health_check = true;
         let spec = sharing(&config, 1, None);
@@ -1681,16 +1703,47 @@ mod under_a_share_of_auto {
         let context = Arc::new(context.expect("a context"));
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         context.policy_registry.set_engine(engine);
-        let mesh: smg_mesh::ClusterState = Arc::default();
         let (gossip, started) = oneshot::channel();
         let named = Some(("g1".to_owned(), started));
-        let tasks = start_discovery(None, None, &context, Some(mesh), named, Some(39527)).await;
+        let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
+        let mesh = Some(mesh_of(&restarted));
+        let tasks = start_discovery(None, None, &context, mesh, named, Some(39527)).await;
         assert_eq!(tasks.0.len(), 1, "the mesh's count");
+        assert_eq!(hosts_shown(engine), "smg_policy_hosts 0");
         gossip.send(()).expect("the task waits for gossip");
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert!(logs_contain(
-            "The count of gateways moves from none to 1, by the mesh"
-        ));
+        assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
+    }
+
+    /// Ends early where client settings can be inferred (a runner inside a cluster).
+    #[tokio::test(start_paused = true)]
+    async fn beside_a_watch_of_router_pods_the_mesh_tells_its_engine_no_count() {
+        if kube::Config::infer().await.is_ok() {
+            return;
+        }
+        let mut config = counting();
+        config.health_check.disable_health_check = true;
+        let spec = sharing(&config, 1, None);
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = Arc::new(context.expect("a context"));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        context.policy_registry.set_engine(engine);
+        let peers = [
+            ("g0", "10.1.0.1:7000"),
+            ("g2", "10.1.0.2:7000"),
+            ("g3", "10.1.0.3:7000"),
+        ];
+        for mesh in [mesh_of(&[]), mesh_of(&peers)] {
+            let (gossip, started) = oneshot::channel();
+            let named = Some(("g0".to_owned(), started));
+            let own = context.router_config.router_watch();
+            let mesh = Some(mesh);
+            let tasks = start_discovery(None, own, &context, mesh, named, Some(39527)).await;
+            let _ = gossip.send(());
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(hosts_shown(engine), "smg_policy_hosts 0");
+            assert!(tasks.0.is_empty(), "no task: the watch fails to start");
+        }
     }
 
     /// The router settings' watch is read only for an engine promised a count.

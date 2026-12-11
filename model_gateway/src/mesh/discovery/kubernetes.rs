@@ -153,8 +153,8 @@ impl RouterPods {
                 self.listed = false;
             }
             Event::InitDone if !self.listed => warn!(
-                "The router selector '{}' matches no pod (namespace: {}): the pods' count of \
-                 gateways reads 1",
+                "The router selector '{}' matches no pod (namespace: {}): the count of gateways \
+                 reads 1, so this gateway takes the whole of a share of auto",
                 config.label_selector(),
                 config.namespace.as_deref().unwrap_or("any")
             ),

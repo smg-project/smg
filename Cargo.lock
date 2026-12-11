@@ -7642,6 +7642,7 @@ dependencies = [
  "openai-protocol",
  "prost",
  "pyo3",
+ "rand 0.10.4",
  "rayon",
  "serde_json",
  "serde_path_to_error",

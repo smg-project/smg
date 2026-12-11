@@ -1499,9 +1499,9 @@ A number keeps its meaning.
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
 - **An SMG gateway states its count under a router selector or a mesh.**
-  Its Kubernetes discovery names a selector by `--router-selector`, and its watch then counts the Ready pods under it, never under 1.
+  Its Kubernetes discovery names a selector by `--router-selector`, and its watch then counts the Ready pods under it that are not terminating, never under 1.
   A selector whose pods are none of them Ready counts 1, with no warning.
-  With `--enable-mesh` it counts the mesh's live members, itself among them; with both, the larger count stands.
+  Without a selector, `--enable-mesh` counts the mesh's live members once per address, itself among them; beside a selector the mesh is not read.
   [Run several gateways](run-in-the-gateway.md#run-several-gateways) says how fast each notices a gateway that died.
   Where an admission that a binding names follows the count, the gateway's `/readiness` answers 503 until a first count is in force.
   Any other gateway states no count of its own, so it is one host alone under its own spec: one with neither, and one under a controller's address.

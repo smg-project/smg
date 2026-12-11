@@ -386,8 +386,8 @@ Gateways that must decide as one run in remote mode, where one controller decide
 
 **Where the count comes from.**
 `share: auto` is one rule, written or left out.
-A gateway counts its mesh's live members, itself among them, or the Ready gateway pods that its `--router-selector` finds on Kubernetes, its own where its pod matches.
-With both, the larger count stands.
+A gateway counts the Ready gateway pods, not terminating, that its `--router-selector` finds on Kubernetes, its own where its pod matches.
+Without a selector it counts its mesh's live members once per address, itself among them.
 
 A gateway with no such watch states no count, even where its peers are given by address.
 It is then one gateway alone: it takes the whole, and it says so in one line when it starts.

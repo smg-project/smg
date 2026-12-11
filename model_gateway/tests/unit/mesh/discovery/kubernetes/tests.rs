@@ -440,7 +440,7 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     assert_eq!(heard(Event::Init), None);
     assert_eq!(heard(Event::InitDone), None, "the count read 1 before");
     assert!(logs_contain(
-        "The router selector 'role=router' matches no pod (namespace: routers): the pods' count \
-         of gateways reads 1"
+        "The router selector 'role=router' matches no pod (namespace: routers): the count of \
+         gateways reads 1, so this gateway takes the whole of a share of auto"
     ));
 }

@@ -1081,21 +1081,6 @@ fn valid_mesh_server_name_is_accepted() {
 }
 
 #[test]
-fn an_unnamed_mesh_node_beside_the_pod_watch_takes_its_pod_name() {
-    let pod = Some("router-a".to_owned());
-    assert_eq!(
-        mesh_server_name(None, pod.clone()).ok().as_deref(),
-        Some("router-a")
-    );
-    assert_eq!(
-        mesh_server_name(Some("node-a"), pod).ok().as_deref(),
-        Some("node-a")
-    );
-    let random = mesh_server_name(None, None).unwrap_or_default();
-    assert!(random.starts_with("Mesh_") && random.len() == 9, "{random}");
-}
-
-#[test]
 fn worker_url_accepts_allowed_schemes() {
     for url in [
         "http://10.0.0.5:8000",
