@@ -203,6 +203,10 @@ pub fn shed_if_worker_overloaded(
     ))
 }
 
+/// Client-visible code for a disaggregated request that needs more decode
+/// rooms at once than the decode worker's running window holds.
+const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
+
 /// Shed a disaggregated dispatch the decode side cannot admit: the `rooms`
 /// bootstrap rooms it needs do not fit in the engine's running `window`, and
 /// none freed inside the admission wait.
@@ -210,9 +214,7 @@ pub fn shed_if_worker_overloaded(
 /// Same client-visible answer as the two vetoes above — the request was never
 /// sent, and the wait already outlived any backoff a retry would add — under
 /// its own decision branch, because here the *pair* is full rather than a
-/// threshold being crossed. The counts are in the message because the two
-/// causes need different operator responses: a transient full window versus a
-/// batched request that is permanently wider than the pair.
+/// threshold being crossed.
 pub(crate) fn shed_pd_admission(
     worker: &str,
     model_id: &str,
@@ -226,6 +228,24 @@ pub(crate) fn shed_pd_admission(
         format!(
             "Decode worker '{worker}' for model '{model_id}' could not admit {rooms} \
              request(s) within its running window of {window}"
+        ),
+    )
+}
+
+/// Refuse a disaggregated dispatch whose `rooms` exceed the decode worker's
+/// running `window`. No wait can admit it, so the answer is a 400 with no
+/// `Retry-After`, and it is not counted as an overload shed.
+pub(crate) fn refuse_wider_than_decode_window(
+    worker: &str,
+    model_id: &str,
+    window: usize,
+    rooms: usize,
+) -> Response {
+    error::bad_request(
+        PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE,
+        format!(
+            "Request for model '{model_id}' needs {rooms} decode rooms at once, more than \
+             decode worker '{worker}' runs in its window of {window}"
         ),
     )
 }

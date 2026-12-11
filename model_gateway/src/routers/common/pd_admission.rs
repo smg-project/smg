@@ -229,8 +229,8 @@ async fn claim_within(
 /// claiming the `rooms` bootstrap rooms it is about to post.
 ///
 /// `Ok(Some(guard))` holds the claim; `Ok(None)` means the engine reports no
-/// window and admission is not the gateway's to decide; `Err` is the shed the
-/// caller must return instead of dispatching.
+/// window and admission is not the gateway's to decide; `Err` is the shed or
+/// refusal the caller must return instead of dispatching.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
     model_id: &str,
@@ -245,15 +245,17 @@ pub(crate) async fn admit_decode(
     let rooms = rooms.max(1);
 
     // A batched plan can demand more rooms than the pair will ever run at
-    // once. No wait can free more than the window holds, so answer now
-    // instead of sleeping out the budget to reach the same shed.
+    // once. No wait can free more than the window holds, so refuse it now,
+    // without a Retry-After that would invite the same request again.
     if rooms > window {
-        Metrics::record_pd_admission_shed();
         debug!(
             worker = decode.redacted_url(),
-            model_id, window, rooms, "PD admission shed: more rooms than the decode window holds"
+            model_id,
+            window,
+            rooms,
+            "PD admission refused: more rooms than the decode window holds"
         );
-        return Err(overload::shed_pd_admission(
+        return Err(overload::refuse_wider_than_decode_window(
             decode.redacted_url(),
             model_id,
             window,

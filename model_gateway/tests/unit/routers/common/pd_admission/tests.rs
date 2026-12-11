@@ -219,18 +219,34 @@ async fn a_batched_plan_claims_one_room_per_sub_request() {
     set_pd_admission_wait_secs(DEFAULT_PD_ADMISSION_WAIT_SECS);
 }
 
-/// A plan wider than the window can never be admitted, so it sheds at
-/// once rather than sleeping out the budget to reach the same answer.
+/// A plan wider than the window can never be admitted: it is refused at
+/// once as the request's fault, with no `Retry-After` to invite the same
+/// request again.
 #[tokio::test(start_paused = true)]
-async fn a_plan_wider_than_the_window_sheds_without_waiting() {
+async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     let decode = decode_worker("grpc://127.0.0.1:9905", Some(4));
     let started = Instant::now();
 
-    let response = admit_decode(&decode, "m", 5).await.expect_err("shed");
+    let response = admit_decode(&decode, "m", 5).await.expect_err("refused");
 
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(decode.pd_admitted(), 0, "a shed claims nothing");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "pd_request_wider_than_decode_window"
+    );
+    assert!(response.headers().get(RETRY_AFTER).is_none());
+    assert!(!is_retryable_response(&response));
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("a body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("5 decode rooms") && body.contains("window of 4"),
+        "the message names the rooms asked and the window: {body}"
+    );
+    assert_eq!(decode.pd_admitted(), 0, "a refusal claims nothing");
+    assert_eq!(decode.pd_waiting_rooms(), 0, "a refusal takes no place");
 }
 
 /// A room freeing mid-wait releases the request instead of shedding it.
