@@ -7821,14 +7821,17 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
     );
 
     // Part B: Even when a pushed snapshot sets `dp_rank_count == 2` matching its
-    // two listed rows, a worker registered with `dp_size == Some(4)` (unranked)
-    // is still incomplete and must not enter pool baselines.
+    // two listed rows, a ready worker registered with `dp_size == Some(4)`
+    // (unranked) is still incomplete and must not enter pool baselines; once
+    // all four idle ranks (or a 1-row whole-worker `/metrics` aggregate) arrive,
+    // the holder spills onto the idle peer.
     let peer_four_ranks: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://p1-dp4:8000")
             .worker_type(WorkerType::Prefill)
             .zmq_engine_group(4)
             .build(),
     );
+    peer_four_ranks.set_status(WorkerStatus::Ready);
     let dp4_workers: Vec<Arc<dyn Worker>> = vec![
         worker_of("http://p0:8000", WorkerType::Prefill),
         peer_four_ranks,
@@ -7857,13 +7860,49 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         ..Default::default()
     };
     dp4_feed.publish(&HashMap::from([
-        (dp4_workers[0].url().to_string(), full_holder),
+        (dp4_workers[0].url().to_string(), full_holder.clone()),
         (dp4_workers[1].url().to_string(), pushed_two_of_four),
     ]));
     assert_eq!(
         dp4_policy.select_worker(&dp4_workers, &info),
         Some(0),
-        "a pushed 2-row snapshot for a registered dp_size=4 worker must not lower min_backlog"
+        "a pushed 2-row snapshot for a ready dp_size=4 worker must not lower min_backlog"
+    );
+
+    let full_four_ranks = WorkerLoadResponse {
+        dp_rank_count: 4,
+        sampled_at: Some(now),
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                sampled_at: Some(now),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    dp4_feed.publish(&HashMap::from([
+        (dp4_workers[0].url().to_string(), full_holder.clone()),
+        (dp4_workers[1].url().to_string(), full_four_ranks),
+    ]));
+    assert_eq!(
+        dp4_policy.select_worker(&dp4_workers, &info),
+        Some(1),
+        "publishing all four idle ranks for the dp_size=4 peer must spill the queued holder"
+    );
+
+    // Part C: A 1-row whole-worker HTTP `/metrics` aggregate on a dp_size=4
+    // peer is complete and allows spilling the queued holder.
+    let mut http_metrics_aggregate = backend_queue_load(0, 0, 0);
+    http_metrics_aggregate.sampled_at = Some(now);
+    dp4_feed.publish(&HashMap::from([
+        (dp4_workers[0].url().to_string(), full_holder),
+        (dp4_workers[1].url().to_string(), http_metrics_aggregate),
+    ]));
+    assert_eq!(
+        dp4_policy.select_worker(&dp4_workers, &info),
+        Some(1),
+        "a 1-row whole-worker /metrics aggregate on a dp_size=4 peer must enter pool baselines"
     );
 }
 

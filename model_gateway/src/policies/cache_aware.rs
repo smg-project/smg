@@ -244,13 +244,18 @@ struct FreshRankLoad {
     newest_fresh_sampled_at: Instant,
 }
 
+/// Maximum number of per-rank rows the load monitor retains for an unranked
+/// multi-rank worker (matching `smg_worker::value_bounds::MAX_RANKS`).
+const MONITOR_MAX_RANKS: usize = 64;
+
 /// Number of DP ranks a worker object represents: its registered `dp_size`
-/// when unranked (aggregated multi-rank worker), else 1.
+/// (capped at [`MONITOR_MAX_RANKS`]) when unranked (aggregated multi-rank
+/// worker), else 1.
 #[inline]
 fn expected_dp_ranks(worker: &dyn Worker) -> usize {
     let spec = &worker.metadata().spec;
     match (spec.dp_rank, spec.dp_size) {
-        (None, Some(width)) => width.max(1),
+        (None, Some(width)) => width.clamp(1, MONITOR_MAX_RANKS),
         _ => 1,
     }
 }
@@ -297,13 +302,17 @@ fn fresh_rank_load(
     }
     let oldest_fresh_sampled_at = oldest?;
     let newest_fresh_sampled_at = newest?;
+    let listed = report.loads.len();
+    // Match Grand Central's `whole()` contract (`records/mod.rs`): a single-row
+    // report (such as the HTTP `/metrics` whole-worker aggregate) is complete
+    // regardless of `dp_size`, while multi-rank reports must list every rank up
+    // to both `dp_rank_count` and `expected_ranks`.
+    let complete = report.lists_every_rank() && (listed <= 1 || listed >= expected_ranks);
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
         waiting_uncached_tokens,
-        all_fresh: fresh_count == report.loads.len()
-            && report.lists_every_rank()
-            && report.loads.len() >= expected_ranks,
+        all_fresh: fresh_count == listed && complete,
         oldest_fresh_sampled_at,
         newest_fresh_sampled_at,
     })
