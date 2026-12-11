@@ -11,9 +11,9 @@
 //! - Under a tree index a tree the host lends (the engine keeps none) replaces the record for a
 //!   decision named its rows ([`CacheIndexes::token_tree`], [`CacheIndexes::string_tree`]),
 //!   except for a single reader under an accounting time (`Table::named_by_record`).
-//! - A pair decision, and a single decision whose profile is named no row, reads one column
-//!   per side instead of rows ([`AffinityFacts`], `decide_by_columns`), and can read and write
-//!   the record under either index.
+//! - A pair decision, and a single decision whose profile is named no row, reads one column per
+//!   side instead of rows ([`AffinityFacts`], `decide_by_columns`); it can read and write the
+//!   record, or under a tree index a lent tree's match in its place (`Table::column_tree`).
 //!
 //! Kept: per list of workers, a table ([`PoolAffinity`]) read from the index and the worker
 //! objects, never a copy of health or load; per model, the record ([`Affinity`]) behind one
@@ -30,6 +30,8 @@
 //!   the pass tests them and the decision runs.
 //! - The naming may take the tickets file's lock (a held band's admission sized by its
 //!   estimate, `deepest`, `hold`); no lock here is held then, and that file takes none of these.
+//! - The records' map is locked only by a table's read, a membership change, the registry's
+//!   follow, the sweep, [`Affinity::left_out`] and `Debug`.
 //!
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
@@ -612,8 +614,8 @@ struct PrefixRecord {
     /// The bound the last table set: a table's read takes the record's write
     /// lock only where it changed.
     bound: AtomicUsize,
-    /// The block sizes lists asked with: once a list read the record from behind its first model,
-    /// lists of other sizes share it, and the bound must not follow which worker heads a list ([`Self::hold`]).
+    /// The block sizes lists asked with: lists of other sizes share a record read behind a list's
+    /// first model, and the bound must not follow which worker heads a list ([`Self::hold`]).
     sizes: Mutex<Sizes>,
     /// Work waits for a sweep: a worker left, or the bound came down.
     sweeping: AtomicBool,
@@ -2367,6 +2369,8 @@ impl Table {
             ..
         } = buffers;
         let later = millis(facts.now_micros.saturating_sub(self.read_at));
+        // The thread's copy is kept from its last decision on this table, so the list is copied
+        // once a thread while the table is current, not once a decision.
         column.stand(self.serial, &self.column, rows, later);
         if facts.block_hashes.is_empty() {
             return None;
@@ -3624,15 +3628,15 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// A pair's decision over its two lists' columns, the prefills' first, and what each side's record
 /// keeps of where the prompt went; an encode request's is made here too. No tree is asked for: a
 /// side that may walk one goes through [`decide_in_trees`]. `prefill` is `None` for the decode
-/// asked again. Each list is a closure answering the same list at each call, asked only where its
-/// side's phase reads affinity, so no list is kept across the decision; a side whose phase reads
-/// none is shown an empty column ([`Column::rest`]). `decide` writes into `room`, which the caller
-/// lends; `turn` then changes the decision in place by the two columns (a pair states its prefill
-/// and names a held decode again), ahead of each side's notification test and write; `scratch` goes
-/// to both. After the pick, each side whose fill read its record and whose profile is notified of
-/// the side writes there the first target the caller sends to ([`record_by_column`], [`sent_to`]):
-/// a sessions rule may have placed one side alone, and that side writes nothing. Where neither side
-/// writes, `sends_to` is not called.
+/// asked again. Each list is a closure answering the same list at each call (lists as values cost
+/// more), asked only where its side's phase reads affinity, so no list is kept across the decision;
+/// a side whose phase reads none is shown an empty column ([`Column::rest`]). `decide` writes into
+/// the caller's `room`; `turn` then changes it there by the two columns (a pair states its prefill
+/// and names a held decode again), ahead of each side's notification test and write, so the
+/// decision is not copied out; `scratch` goes to both. After the pick, each side whose fill read
+/// its record and whose profile is notified of the side writes there the first target the caller
+/// sends to ([`record_by_column`], [`sent_to`]): a sessions rule may have placed one side alone,
+/// and that side writes nothing. Where neither side writes, `sends_to` is not called.
 // Inlined at both callers: a call slowed a pair whose sides read no
 // affinity.
 #[inline(always)]
@@ -3702,9 +3706,10 @@ pub(super) fn decide_by_columns<'a, S>(
 /// where the pick is no holder or a draw past the cap left it out. A pair's first target is its
 /// prefill: handed the prefills' column, the pick states what its prefill holds and nothing of the
 /// decode. Nothing is stated where nobody was picked or the profile is not notified of the pick
-/// ([`told_target`]), as a gateway's sticky map hands a request it places to no policy. `facts`
-/// give the request's size; `block` is the spec's block size, for a host that counted with none.
-/// The one place a pick's overlap is stated; callers ask it where the own profile reads it.
+/// ([`told_target`]), as a gateway's sticky map hands a request it places to no policy. `feed` is
+/// handed, not the decision's facts, so a decision that reads none (a pin's answer) copies none.
+/// `facts` give the request's size; `block` is the spec's block size, for a host that counted with
+/// none. The one place a pick's overlap is stated; callers ask it where the own profile reads it.
 pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFacts<'_>, block: u32) {
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
@@ -4394,8 +4399,8 @@ impl Table {
     /// One decision in a lent tree's match: `walk` hands [`Over`] the workers sent the deepest
     /// prefix, the match's numbers and blocks; the descent writes the request for the first target
     /// the caller sends to, if any (the path is marked used anyway). A draw past the cap is tested
-    /// ([`Self::sent_kept`], `sent_drawn`); no record is touched. Where the tree asked for a worker,
-    /// a room lent with `kept` ([`Keeps`]) takes the decision and [`undecided`] is returned.
+    /// ([`Self::sent_kept`], `sent_drawn`); no record is touched. Where the tree asked for a
+    /// worker, a room lent with `kept` ([`Keeps`]) takes the decision and it returns [`undecided`].
     fn decide_in_tree<'w, 'r, A: Again>(
         &self,
         (walk, sends_to, kept): (
@@ -4472,8 +4477,8 @@ impl Table {
     ///   ([`TokenKey::page_tokens`]): named nobody, nothing written, `now` not asked.
     /// - `None` keeps the head for the pass, whose soft filter may step aside: a retry that tried
     ///   all is named a holder the hard filters keep, as in the classic policy without KV shedding.
-    /// - The test is not the pass: with two soft filters no worker passes both, the first can drop
-    ///   a holder before the second steps aside, naming nobody where the pass would try a next head.
+    /// - The test is not the pass: with two soft filters and no worker passing both, the pass's
+    ///   first can empty the head before the second steps aside, and no next head is tried.
     /// - Heads are read down to the one kept ahead of the decision, whatever it then does (KV
     ///   pressure, a pin's answer), where the classic policy under KV pressure reads none.
     /// - No pick states a share ([`Self::states`]), as the classic policy observes none under a
@@ -4515,7 +4520,8 @@ impl Table {
         });
         let reached = reached.map(|reached| (reached, now()));
         // Deepest head first; pass over a head with no live holder in the
-        // list, or none the decision's own pass keeps.
+        // list, or none the decision's own pass keeps. Past the cap only the
+        // draw is named and tested (`name_sent`).
         let mut head = None;
         if let Some(((placed, marker, ids, reached), now)) = reached {
             for &end in reached.iter().rev() {
