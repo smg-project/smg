@@ -62,12 +62,18 @@ struct MockTreeHandle {
     /// Pages received via `apply_repair_page` (d-2c). Tests
     /// use this to assert what the receiver actually applied.
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
+    seed_states: DashMap<(String, TreeKind), TreeSeedState>,
 }
 
 impl MockTreeHandle {
     fn mark_known(&self, model_id: &str, tree_kind: TreeKind, node_hash: u64) {
         self.known
             .insert((model_id.to_string(), tree_kind, node_hash), ());
+    }
+
+    fn set_seed_state(&self, model_id: &str, tree_kind: TreeKind, state: TreeSeedState) {
+        self.seed_states
+            .insert((model_id.to_string(), tree_kind), state);
     }
 
     fn applied_calls(&self) -> Vec<(String, TreeKind, u64, String)> {
@@ -101,6 +107,12 @@ impl TreeHandle for MockTreeHandle {
             worker_url.to_string(),
         ));
         true
+    }
+
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        self.seed_states
+            .get(&(model_id.to_string(), tree_kind))
+            .map_or(TreeSeedState::Unseeded(1), |s| *s.value())
     }
 
     fn open_repair_stream(
@@ -650,6 +662,24 @@ async fn no_alive_peers_skips_repair_silently() {
         adapter.outstanding_repairs.is_empty(),
         "no session recorded so the next delta can retry",
     );
+}
+
+#[tokio::test]
+async fn no_policy_skips_repair_request_for_unknown_hash() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    tree.set_seed_state("model-1", TreeKind::String, TreeSeedState::NoPolicy);
+    let adapter = adapter_over(&mesh, tree, MockPeerList::with(&["node-b"]));
+
+    let batch = vec![delta(99, "http://w1")];
+    let bytes = Bytes::from(bincode::serialize(&batch).unwrap());
+    adapter.handle_incoming_batch("model-1", &[bytes]);
+
+    assert!(
+        drain_repair_publishes(&mesh).is_empty(),
+        "NoPolicy gateway must not request repairs it cannot apply",
+    );
+    assert!(adapter.outstanding_repairs.is_empty());
 }
 
 #[tokio::test]
