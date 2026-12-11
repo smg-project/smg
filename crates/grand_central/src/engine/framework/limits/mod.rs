@@ -1016,8 +1016,7 @@ impl<const N: usize> Tenants<N> {
         counter.true_up(budget, end, now);
     }
 
-    /// A new tenant has the whole budget and takes no slot. A full
-    /// table passes that tenant uncounted, as it does at a charge.
+    /// A new tenant takes no slot and has its whole budget. A full table passes it uncounted.
     fn inspect<R>(
         &self,
         budget: &Budget,
@@ -1709,16 +1708,14 @@ impl Limit {
         &self,
         counters: &Counters<N>,
         ask: Ask,
-        longest: Wait,
+        mut longest: Wait,
         rest: &[Self],
     ) -> Option<NoRoom> {
         let check = |counter: &Counter<N>, judged: &mut Judged<N>| {
             let wait = counter.wait_before_estimate(&self.budget, ask.tokens)?;
-            let longest = if self.enforces {
-                longest.max(wait)
-            } else {
-                longest
-            };
+            if self.enforces {
+                longest = longest.max(wait);
+            }
             let mut refusal = Self::refuse_ahead(rest, ask, longest)?;
             if wait != Wait::None {
                 let amount = counter.lacks(&self.budget, ask.tokens);
@@ -1730,9 +1727,12 @@ impl Limit {
             }
             Some(refusal)
         };
-        counters
-            .inspect(&self.budget, ask, check)
-            .unwrap_or_else(|| Self::refuse_ahead(rest, ask, longest))
+        match counters.inspect(&self.budget, ask, check) {
+            Some(refusal) => refusal,
+            None if ask.tenant == 0 => Self::refuse_ahead(rest, ask, longest),
+            // A sweep can free a slot as soon as inspect releases the shard.
+            None => None,
+        }
     }
 
     /// Latches `cause`, by a read alone where it is latched already: a

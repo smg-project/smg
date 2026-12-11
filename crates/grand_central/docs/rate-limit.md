@@ -351,9 +351,12 @@ Its answers may hold 400,000 tokens.
   It tests one thing: that the output budget is not in debt.
   With no estimate the cached budget takes the same test.
 
-- **An early refusal can skip the cache lookup** once any required host counts are known and each cached and uncached budget can fit the whole body.
+- **An early refusal can skip the cache lookup** only if all required host counts are known and each cached and uncached budget can fit the whole body.
   This includes `count-only` budgets.
   Otherwise the engine needs the split even if another budget has run out.
+
+- **If a new tenant finds a full table**, the early check leaves the decision until after the estimate.
+  A sweep can free a slot and another request can spend the tenant's budget before the other limits answer.
 
 ### The true-up at a request's end
 
@@ -948,7 +951,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A request under a limit of requests alone reads level.
 
 - **A refusal after the cache lookup** pays for the estimate and skips the pick.
-  A refusal by request count can skip the lookup if each cached and uncached budget can fit the whole body.
+  A refusal by request count can skip the lookup [when the limits can answer early](#the-charge-at-the-decision).
 
 - **Inside a tree that the host lends**, the estimate is one read-only descent more.
   No run has counted it.

@@ -183,6 +183,57 @@ fn a_look_neither_charges_a_tenant_nor_reserves_a_slot() {
 }
 
 #[test]
+fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
+    use LimitAmount::{InputTokens, UncachedTokens};
+
+    let count = u64::try_from(TENANTS).expect("a count that fits");
+    let new = tenant(count);
+    for (enforces, result, refusal) in [
+        (true, "refused", out_of(UncachedTokens, 0)),
+        (false, "would-refuse", out_of(InputTokens, 24)),
+    ] {
+        let by_tenant = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+            .with_kinds([None, Some(50), None, None], 1.0)
+            .enforcing(enforces);
+        let shared = Limit::new(RateLimitBy::Admission, None, None, 1.0)
+            .with_kinds([None, None, None, Some(100)], 1.0)
+            .enforcing(true);
+        for number in 0..count {
+            by_tenant.charge(tenant(number), 1, 0, |_| ());
+        }
+        assert_eq!(by_tenant.held(), TENANTS);
+        assert_eq!(shared.charge(NOBODY, 60, MINUTE, |_| ()), Answer::Passed);
+        let mut limits = [by_tenant, shared];
+        for (who, tokens, early) in [
+            (new, 60, None),
+            (new, 50, None),
+            (NOBODY, 60, Some(out_of(InputTokens, 12))),
+            (tenant(0), 50, Some(out_of(InputTokens, 6))),
+        ] {
+            let answer = look_ahead(&limits, who, tokens, MINUTE);
+            assert_eq!(answer, early, "{who} asking {tokens}");
+        }
+        assert_eq!(limits[1].counted("refused"), 2);
+        let full = judge_estimated(&limits, new, Held::of(60, 0), MINUTE, |_| ());
+        assert_eq!(full, Err(out_of(InputTokens, 12)));
+        assert_eq!(limits[0].counted(result), 0);
+
+        limits.reverse();
+        let [shared, by_tenant] = &limits;
+        assert_eq!(look_ahead(&limits, new, 60, MINUTE), None);
+        assert_eq!(shared.counted("refused"), 3);
+        by_tenant.sweep(MINUTE);
+        let judge = |tokens| judge_estimated(&limits, new, Held::of(tokens, 0), MINUTE, |_| ());
+        assert_eq!(judge(20), Ok(0b11));
+        assert_eq!(judge(60), Err(refusal));
+        assert_eq!(by_tenant.counted(result), 1);
+        assert_eq!(shared.counted("refused"), 4);
+        assert_eq!(by_tenant.spent(new), Some(20.0));
+        assert_eq!(shared.spent(new), Some(80.0));
+    }
+}
+
+#[test]
 fn a_part_in_debt_needs_the_estimate_for_its_wait() {
     let limits = [by_kind((None, None), [None, None, Some(40)])];
     let word = estimated(&limits, 60, 30, MINUTE);
