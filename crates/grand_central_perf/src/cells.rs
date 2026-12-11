@@ -294,6 +294,7 @@ fn run_cell(
     lengths: Lengths,
     workers: u32,
     record: &mut CellRecord,
+    name: &str,
 ) -> Result<Option<Count>> {
     let program = &side.table.programs[&cell.program];
     record.program = program.text();
@@ -316,6 +317,7 @@ fn run_cell(
         .counted_repeats
         .is_none_or(|first| record.repeat <= first);
     let count = settings.counters.filter(|_| counting).map(|counter| Count {
+        name: name.to_string(),
         counter,
         exe: exe.clone(),
         lines: lengths.counted.map(|length| cell.line(workers, length)),
@@ -347,6 +349,8 @@ fn run_cell(
 /// not follow the machine's load, so they may run beside other runs ([`count_beside`]).
 #[derive(Clone, Debug)]
 pub struct Count {
+    /// The record's name, `side/cell/workers/rrepeat`.
+    name: String,
     counter: Counter,
     exe: PathBuf,
     lines: [Vec<String>; 2],
@@ -356,13 +360,16 @@ pub struct Count {
 }
 
 impl Count {
-    /// The two counted runs, one after the other, each in `scratch`.
+    /// The two counted runs, one after the other, each in `scratch`. An error names the
+    /// cell, wherever the runs ran.
     fn run(&self, cores: Option<&str>, scratch: &Path) -> Result<(Executed, f64)> {
+        let cell = || format!("cell {}", self.name);
         let mut instructions = [0.0; 2];
         let mut seconds = 0.0;
         for ((slot, line), length) in instructions.iter_mut().zip(&self.lines).zip(self.lengths) {
-            let (counted, ran) = run::counted(self.counter, &self.exe, line, cores, scratch)?;
-            said(&ran, &self.counted, length)?;
+            let (counted, ran) =
+                run::counted(self.counter, &self.exe, line, cores, scratch).with_context(cell)?;
+            said(&ran, &self.counted, length).with_context(cell)?;
             seconds += ran.seconds;
             *slot = counted;
         }
@@ -414,14 +421,12 @@ pub fn measure(
         ..CellRecord::default()
     };
     let name = format!("{}/{}/{workers}/r{repeat}", side.name, cell.name);
-    let mut count = run_cell(settings, side, cell, lengths, workers, &mut record)
+    let mut count = run_cell(settings, side, cell, lengths, workers, &mut record, &name)
         .with_context(|| format!("cell {name}"))?;
     if settings.counted_jobs.is_none() {
         if let Some(count) = count.take() {
             let scratch = settings.out.join("work");
-            let (executed, seconds) = count
-                .run(settings.cores.as_deref(), &scratch)
-                .with_context(|| format!("cell {name}"))?;
+            let (executed, seconds) = count.run(settings.cores.as_deref(), &scratch)?;
             record.take(executed, seconds);
         }
     }
@@ -539,6 +544,20 @@ fn count_beside<T>(
         }
         Ok((made?, counted))
     })
+}
+
+/// The first bar judged by instructions counted in fewer repeats than a side runs. A bar
+/// reads every repeat of the head, and judges only a cell the head runs (`ran`).
+fn bar_counted_short<'a>(
+    bars: &'a Bars,
+    ran: &[&str],
+    counted_repeats: Option<usize>,
+    repeats: usize,
+) -> Option<&'a Bar> {
+    counted_repeats.filter(|first| *first < repeats)?;
+    let judged =
+        |bar: &&Bar| bar.metric.contains("_instructions_") && ran.contains(&bar.cell.as_str());
+    bars.bars.iter().find(judged)
 }
 
 /// Each cell read beside its control: the differences of [`added`] join the cell's
@@ -755,21 +774,17 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             );
         }
     }
-    // A bar reads every repeat of the head: a figure counted in fewer has none to give.
     let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
-    if let Some(first) = settings
-        .counted_repeats
-        .filter(|first| *first < settings.repeats)
-    {
-        let counted = |bar: &&Bar| bar.metric.contains("_instructions_");
-        if let Some(bar) = read_bars.bars.iter().find(counted) {
-            bail!(
-                "bar {}/{} reads every repeat, and --counted-repeats {first} counts instructions in fewer than the {} repeats",
-                bar.cell,
-                bar.metric,
-                settings.repeats
-            );
-        }
+    let ran: Vec<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
+    let short = bar_counted_short(&read_bars, &ran, settings.counted_repeats, settings.repeats);
+    if let Some(bar) = short {
+        bail!(
+            "bar {}/{} reads every repeat, and --counted-repeats {} counts instructions in fewer than the {} repeats",
+            bar.cell,
+            bar.metric,
+            settings.counted_repeats.unwrap_or_default(),
+            settings.repeats
+        );
     }
     fs::create_dir_all(&settings.out)
         .with_context(|| format!("creating {}", settings.out.display()))?;

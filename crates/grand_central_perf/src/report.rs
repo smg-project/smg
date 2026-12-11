@@ -310,6 +310,11 @@ fn column(metric: &str, gated: bool) -> Option<(usize, String)> {
     gated.then(|| (SUMMED.len(), title.to_string()))
 }
 
+/// A gate's threshold as the summary shows it.
+fn threshold_text(threshold: f64) -> String {
+    format!("gate {} %", (threshold * 1000.0).round() / 10.0)
+}
+
 /// The summary of a run's verdicts: a row a cell at a pool size, a column a metric of
 /// [`SUMMED`] or one a gate judges, each entry the base's middle, the head's and the
 /// change. The rows over a gate stand first, then the rows that moved, in `order` each;
@@ -331,6 +336,19 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
             columns.insert((at, metric), heading);
         }
     }
+    // A column's threshold, where every row of its metric is gated by one; a column
+    // without names each entry's own.
+    let mut thresholds: BTreeMap<&str, BTreeSet<Option<String>>> = BTreeMap::new();
+    for row in rows {
+        if let Some((_, _, metric)) = parts(&row.bench_id) {
+            let threshold = row.gate.as_ref().map(|gate| threshold_text(gate.threshold));
+            thresholds.entry(metric).or_default().insert(threshold);
+        }
+    }
+    let shared = |key: &str| match thresholds.get(key) {
+        Some(one) if one.len() == 1 => one.first().cloned().flatten(),
+        _ => None,
+    };
     let first = order
         .iter()
         .copied()
@@ -357,7 +375,14 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
                     (!base.is_empty()).then_some(base),
                     (!head.is_empty()).then_some(head),
                 );
-                entries.push(format!("{shown}{words}"));
+                let own = row
+                    .gate
+                    .as_ref()
+                    .filter(|_| shared(key).is_none())
+                    .map_or_else(String::new, |gate| {
+                        format!(", {}", threshold_text(gate.threshold))
+                    });
+                entries.push(format!("{shown}{own}{words}"));
             }
             let name = if stands == Standing::Over {
                 format!("**{cell}**")
@@ -374,19 +399,7 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
     let headings: Vec<String> = columns
         .iter()
         .map(|(&(_, key), heading)| {
-            let gate = rows
-                .iter()
-                .find(|row| parts(&row.bench_id).is_some_and(|(_, _, m)| m == key));
-            let threshold = gate.and_then(|row| row.gate.as_ref());
-            threshold.map_or_else(
-                || heading.to_string(),
-                |gate| {
-                    format!(
-                        "{heading}, gate {} %",
-                        (gate.threshold * 1000.0).round() / 10.0
-                    )
-                },
-            )
+            shared(key).map_or_else(|| heading.to_string(), |gate| format!("{heading}, {gate}"))
         })
         .collect();
     let head = format!(

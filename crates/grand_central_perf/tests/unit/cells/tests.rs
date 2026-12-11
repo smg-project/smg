@@ -692,6 +692,7 @@ fn the_base_counts_by_the_head_cells_lengths_in_the_counted_repeats() {
 
 fn owed_count(lengths: [u64; 2]) -> Count {
     Count {
+        name: "base/plain/4/r1".to_string(),
         counter: Counter::Valgrind,
         exe: PathBuf::from("engine"),
         lines: [Vec::new(), Vec::new()],
@@ -780,4 +781,102 @@ fn a_run_refuses_an_instruction_bar_it_counts_in_fewer_repeats() {
         "{error}"
     );
     assert!(!out.exists());
+}
+
+/// A bar judges only a cell the head runs, so a bar on a cell this run leaves out
+/// refuses nothing.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_bar_on_a_cell_the_run_leaves_out_refuses_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let cells = format!("{}{}", cell("plain", "", ""), cell("turn", " --turn", ""));
+    let base = side("base", &dir.path().join("base"), &cells, &program);
+    let head = side("pr", &dir.path().join("head"), &cells, &program);
+    let bars = dir.path().join("bars.toml");
+    let bar =
+        "[[bar]]\ncell = \"turn\"\nmetric = \"valgrind_instructions_per_decision\"\nunder = 9000\n";
+    fs::write(&bars, bar).unwrap();
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        counted_repeats: Some(1),
+        ..settings(&dir.path().join("out"), base, head)
+    };
+    assert_eq!(run_cells(&asked, None, Some(&bars)).unwrap(), 0);
+}
+
+/// A counted run beside the plain runs names its cell in its error, as one in its
+/// cell's turn does.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_counted_runs_error_beside_the_plain_runs_names_its_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    // Asked 999 decisions, the program makes 7.
+    let program = stand_in("1.0000").replace(
+        "sleep 0.1\n",
+        "sleep 0.1\n[ \"$count\" = 999 ] && count=7\n",
+    );
+    let cells = cell("plain", "", "");
+    let base = side("base", &dir.path().join("base"), &cells, &program);
+    let head = side("pr", &dir.path().join("head"), &cells, &program);
+    let asked = Settings {
+        counters: Some(Counter::Valgrind),
+        counted_counts: Some([999, 1500]),
+        counted_jobs: Some(1),
+        ..settings(&dir.path().join("out"), base, head)
+    };
+    let error = format!("{:#}", run_cells(&asked, None, None).unwrap_err());
+    assert!(error.contains("/plain/4/r1"), "{error}");
+}
+
+/// A run refuses a bar only where the bar reads instructions of a cell the head runs,
+/// counted in fewer repeats than the run's.
+#[test]
+fn a_bar_is_counted_short_only_on_instructions_of_a_cell_the_head_runs() {
+    let bar = |cell: &str, metric: &str| Bar {
+        cell: cell.to_string(),
+        metric: metric.to_string(),
+        under: 9000.0,
+        note: String::new(),
+    };
+    let counted = "valgrind_instructions_per_decision";
+    // (bar, cells the head runs, --counted-repeats, repeats, refused)
+    let table = [
+        (bar("plain", counted), vec!["plain"], Some(1), 3, true),
+        (
+            bar("plain", "user_instructions_added_per_decision"),
+            vec!["plain"],
+            Some(2),
+            3,
+            true,
+        ),
+        (bar("turn", counted), vec!["plain"], Some(1), 3, false),
+        (
+            bar("plain", "ns_per_decision"),
+            vec!["plain"],
+            Some(1),
+            3,
+            false,
+        ),
+        (bar("plain", counted), vec!["plain"], Some(3), 3, false),
+        (bar("plain", counted), vec!["plain"], None, 3, false),
+        (bar("plain", counted), Vec::new(), Some(1), 3, false),
+    ];
+    for (bar, ran, first, repeats, refused) in table {
+        let bars = Bars {
+            bars: vec![bar.clone()],
+        };
+        let short = bar_counted_short(&bars, &ran, first, repeats);
+        assert_eq!(
+            short.is_some(),
+            refused,
+            "{bar:?} on {ran:?}, {first:?} of {repeats}"
+        );
+    }
 }

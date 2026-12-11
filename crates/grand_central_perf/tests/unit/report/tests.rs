@@ -361,3 +361,35 @@ fn the_gate_page_names_the_metrics_of_fewer_runs_than_the_repeats() {
     let said = "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision 1.";
     assert!(pages.gate.contains(said), "{}", pages.gate);
 }
+
+/// A column's heading names a threshold only where every row of its metric is gated by
+/// it; otherwise each gated entry names its own.
+#[test]
+fn a_column_whose_rows_differ_in_threshold_names_each_beside_its_entry() {
+    let ids: &[(&str, &[f64])] = &[
+        ("plain/8/ns_per_decision", &[100.0, 100.0, 100.0]),
+        ("turn/8/ns_per_decision", &[100.0, 100.0, 100.0]),
+    ];
+    let results = results(ids, ids);
+    let dir = tempfile::tempdir().unwrap();
+    let gates = dir.path().join("gates.toml");
+    let more = "[[gate]]\npattern = \"^plain/.*/ns_per_decision$\"\nthreshold = 0.01\n\
+                [[gate]]\npattern = \"^turn/.*/ns_per_decision$\"\nthreshold = 0.1\n";
+    fs::write(&gates, format!("{GATES}\n{more}")).unwrap();
+    let rows = verdicts(&results, Some(&gates)).unwrap();
+    let page = summary(&["plain", "turn"], &rows);
+    assert!(
+        page.contains(
+            "| cell | workers | nanoseconds per decision (a time: it follows the machine's load) |"
+        ),
+        "{page}"
+    );
+    assert!(
+        page.contains("| plain | 8 | 100.0 -> 100.0 (+0.0 %), gate 1 % |"),
+        "{page}"
+    );
+    assert!(
+        page.contains("| turn | 8 | 100.0 -> 100.0 (+0.0 %), gate 10 % |"),
+        "{page}"
+    );
+}
