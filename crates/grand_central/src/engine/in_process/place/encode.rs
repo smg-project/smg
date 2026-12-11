@@ -11,11 +11,12 @@
 //!   up by name, the encoder and each side that cannot be sent to join the workers the call's next
 //!   decision leaves out, and the call decides again, three decisions at most ([`asks`]).
 //! - A rule the request states is asked of the pair's two lists, of no encoder, and no item is
-//!   held to its places. It is asked once: behind a first decision that takes no target or whose
+//!   held to its places. It is asked once behind a first decision that takes no target or whose
 //!   shed or wait goes to the rule ([`pair::goes_to_the_rule`]), later decisions then held to the
-//!   workers it takes on each list ([`pair::again`]); or, where a picker that may decide a side of
-//!   the pair takes turns, ahead of the first decision, every decision then held to the workers it
-//!   takes on a list it refuses a worker of ([`held_first`]). A shed made for the encoders stands.
+//!   workers it takes on each list ([`pair::again`]). Where a picker that may decide a side of the
+//!   pair takes turns, it is asked ahead of the first decision too, every decision then held to the
+//!   workers it takes on a list it refuses a worker of ([`held_first`]). A shed made for the
+//!   encoders stands.
 //! - Three lists with no item stated are placed as their pair ([`super::pair`]).
 //! - Under a document that names a target source, a request that names its worker has its pair
 //!   held to that worker on each side that reads the number ([`super::target::encode`]). A pair
@@ -153,9 +154,9 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // thread's buffers, as a pair's does ([`pair::ask`]): the walk behind
     // it runs under none.
     let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
-    // The answer's room is this ask's own, as a pair's is ([`pair::ask`]): the decision
-    // writes it there and the walk reads it there. An answer handed back as a value would be
-    // copied whole at each of its three moves to this ask.
+    // The answer's room is this ask's own, as a pair's is ([`pair::ask`]): the decision writes it
+    // there and the walk reads it there. Handed back as a value, it was copied whole at each of
+    // its three moves to this ask: 27 to 29 instructions more a request, counted with Callgrind.
     let mut whole = None;
     let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
     // What the decision was answered on the encoders it asked of. Taken
@@ -312,6 +313,7 @@ pub(super) fn place<'a>(
 /// [`pair::kept_held`] answers, the places and word of the cell it lends with its rule (filled by
 /// a request that asked the rule there, on its own time). A rule taking a worker of each of the
 /// pair's lists marks the call held to them: an ask's shed or wait answers it ([`pair::again`]).
+// Out of line: a request with no rule runs none of it.
 #[inline(never)]
 fn held_first<'a, const LENT: bool>(
     engine: Loaded<'static, '_>,
@@ -375,11 +377,11 @@ fn held_asks<'a>(
     asks::<true, false>(engine, request, &held, items, &lent, call)
 }
 
-/// The asks of one call for an encode request nobody can take, as for its pair
-/// ([`pair::asks_turnless`]): the first decision is lent every place of the pair's two lists
-/// stated and the encoders' list as it stands, and its picks take no turn of a list of the pair
-/// ([`ask`], `TURNLESS`); an item's encoder is picked as ever. A decision behind the first is held
-/// to the rule's places and says no word ([`asks`]).
+/// The asks of one call for an encode request nobody can take (out of line: a request somebody
+/// can take runs none of it), as for its pair ([`pair::asks_turnless`]): the first decision is
+/// lent every place of the pair's two lists stated and the encoders' list as it stands, and its
+/// picks take no turn of a list of the pair ([`ask`], `TURNLESS`); an item's encoder is picked as
+/// ever. A decision behind the first is held to the rule's places and says no word ([`asks`]).
 #[inline(never)]
 fn asks_turnless<'a>(
     engine: Loaded<'static, '_>,
@@ -513,11 +515,11 @@ pub(super) fn three_in<'a>(
     }
 }
 
-/// Three lists with no item under a document a load limit of which reads the encoders' pool:
-/// the encoders' list is asked its word
-/// ([`admitted::encoders_asked`](super::super::admitted::encoders_asked)) where the pair's
-/// prefills' list says the load limits of the request's own model may read that pool, and the
-/// lists are then placed as their pair.
+/// Three lists with no item under a document a load limit of which reads the encoders' pool: where
+/// the pair's prefills' list says the load limits of the request's model may read that pool, the
+/// encoders' list is asked its word ([`super::super::admitted::encoders_asked`]), then the lists
+/// are placed as their pair. Out of line: inline, Callgrind counted 8 instructions more in
+/// [`three`] a request with an item under a document that turns no admission on.
 #[inline(never)]
 fn asked_then_paired<'a>(
     engine: Loaded<'static, '_>,
