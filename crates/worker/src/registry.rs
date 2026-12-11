@@ -297,9 +297,9 @@ pub struct WorkerRegistry<G> {
     /// Serializes overload *edges* so a flag flip and its counter adjustment
     /// land as one step. Two group loops flipping the same worker in opposite
     /// directions would otherwise be free to apply their deltas in the reverse
-    /// order and leave the counter disagreeing with the flag. Never taken when
-    /// the verdict is unchanged, which is every poll but the crossing ones, and
-    /// never taken on a request path.
+    /// order and leave the counter disagreeing with the flag. A poll takes it
+    /// only where its verdict changes, a replacement or a removal until the
+    /// worker leaves `workers`, and no request path takes it.
     overload_transitions: Arc<parking_lot::Mutex<()>>,
 
     /// How many overload edges the registry applied ([`Self::overload_edges`]):
@@ -729,7 +729,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Apply the absolute overload veto to `worker`, returning `true` when the
-    /// flag transitioned. The only sanctioned writer of
+    /// flag transitioned. Outside the registry, the only sanctioned writer of
     /// [`Worker::set_overloaded`]: counters and gauge move once per edge.
     ///
     /// Writes through a handle the registry no longer holds are dropped — the
@@ -749,29 +749,52 @@ impl<G: Generation> WorkerRegistry<G> {
         // pin a stale value until the next transition. Counter GC re-locks a
         // `model_overloaded` shard, so it stays outside.
         let model_ids = worker_model_ids(worker);
-        let mut updates = Vec::with_capacity(model_ids.len());
-        {
-            let _edge = self.overload_transitions.lock();
+        let counts = {
+            let edge = self.overload_transitions.lock();
             if !self.is_current_handle(worker) {
                 return false;
             }
-            if !worker.set_overloaded(overloaded) {
-                return false;
-            }
-            self.overload_edges.fetch_add(1, Ordering::Relaxed);
-            for model_id in model_ids {
+            self.apply_overload_edge(&edge, worker, overloaded, model_ids)
+        };
+        let flipped = counts.is_some();
+        self.forget_emptied_overload_counts(counts);
+        flipped
+    }
+
+    /// Flip `worker`'s flag to `overloaded` and move the count and gauge of
+    /// each of `model_ids`, answering each model's count, or `None` where the
+    /// flag already read so. `worker` must be the current handle.
+    fn apply_overload_edge(
+        &self,
+        _edge: &parking_lot::MutexGuard<'_, ()>,
+        worker: &Arc<dyn Worker>,
+        overloaded: bool,
+        model_ids: Vec<String>,
+    ) -> Option<Vec<(String, usize)>> {
+        if !worker.set_overloaded(overloaded) {
+            return None;
+        }
+        self.overload_edges.fetch_add(1, Ordering::Relaxed);
+        let counts = model_ids
+            .into_iter()
+            .map(|model_id| {
                 let updated = self.adjust_model_overloaded(&model_id, overloaded);
                 Metrics::set_workers_overloaded(&model_id, updated);
-                updates.push((model_id, updated));
-            }
-        }
-        for (model_id, updated) in updates {
+                (model_id, updated)
+            })
+            .collect();
+        Some(counts)
+    }
+
+    /// Drop the count of each model an edge left at zero, after the edge
+    /// lock is let go.
+    fn forget_emptied_overload_counts(&self, counts: Option<Vec<(String, usize)>>) {
+        for (model_id, updated) in counts.into_iter().flatten() {
             if updated == 0 {
                 self.model_overloaded
                     .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
             }
         }
-        true
     }
 
     /// How many times the overload veto of a worker changed since the
@@ -1700,11 +1723,14 @@ impl<G: Generation> WorkerRegistry<G> {
             return false;
         }
 
-        // Release the verdict while `old_worker` is still the current handle:
-        // the replacement inherits the shared runtime, and a flag carried onto
-        // a possibly different model set would leak its counter. The next poll
-        // re-derives the verdict for the URL.
-        self.set_worker_overloaded(&old_worker, false);
+        // Release the verdict while `old_worker` is still the current handle,
+        // and hold the edge lock through the swap so that no verdict lands in
+        // between: the replacement inherits the shared runtime, and a flag
+        // carried onto a possibly different model set would leak its counter.
+        // The next poll re-derives the verdict for the URL.
+        let old_model_ids = worker_model_ids(&old_worker);
+        let edge = self.overload_transitions.lock();
+        let lowered = self.apply_overload_edge(&edge, &old_worker, false, old_model_ids);
 
         if !new_worker.inherit_shared_state_from(&*old_worker) {
             tracing::warn!(
@@ -1742,6 +1768,8 @@ impl<G: Generation> WorkerRegistry<G> {
             self.workers.insert(worker_id.clone(), new_worker.clone());
             self.bump_global_routing_epoch();
         }
+        drop(edge);
+        self.forget_emptied_overload_counts(lowered);
 
         // The old instance stays alive in the handles that hold it (a load
         // guard taken before the replacement) and writes under the URL until
@@ -2448,16 +2476,22 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         // Release the overload count and demote the worker before it leaves
-        // `self.workers` — stale-handle writes are dropped after removal, so
-        // clearing afterwards would leak the count, and routing snapshots
-        // that still hold this worker must already see it ineligible by the
-        // time the removal becomes visible.
-        if let Some(entry) = self.workers.get(worker_id) {
-            let worker = Arc::clone(entry.value());
-            drop(entry);
-            self.set_worker_overloaded(&worker, false);
+        // `self.workers`, the edge lock held through the removal — stale-handle
+        // writes are dropped after removal, so a flag set after the clear
+        // would leak the count, and routing snapshots that still hold this
+        // worker must already see it ineligible by the time the removal
+        // becomes visible.
+        let leaving = self
+            .workers
+            .get(worker_id)
+            .map(|entry| Arc::clone(entry.value()));
+        let leaving_model_ids = leaving.as_ref().map(worker_model_ids).unwrap_or_default();
+        let edge = self.overload_transitions.lock();
+        let lowered = leaving.and_then(|worker| {
+            let lowered = self.apply_overload_edge(&edge, &worker, false, leaving_model_ids);
             Self::demote_before_removal(&worker);
-        }
+            lowered
+        });
 
         // The membership-order read guard keeps the rebuild scan from
         // interleaving with this write.
@@ -2469,6 +2503,8 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             removed
         };
+        drop(edge);
+        self.forget_emptied_overload_counts(lowered);
         if let Some((_, worker)) = removed {
             // Retire the URL's series while the URL still maps to this id: a
             // registration of the same URL cannot slip in between and have its
@@ -3722,5 +3758,7 @@ pub struct WorkerRegistryStats {
 
 #[cfg(test)]
 mod generation_tests;
+#[cfg(test)]
+mod overload_flag_tests;
 #[cfg(test)]
 mod tests;
