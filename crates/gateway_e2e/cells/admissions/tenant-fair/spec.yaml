@@ -18,8 +18,9 @@ profiles:
 admissions:
   gate:
     load_limits:
-      - used: { load.running: 1, sent.requests: 1 }
-        capacity_per_worker: 1
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }

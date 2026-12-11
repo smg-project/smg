@@ -481,6 +481,24 @@ impl Loaded<'_, '_> {
             }
         }
     }
+
+    /// A decode call issued the decode of the lease `lease`, and the counts took it with no word
+    /// of the lease: its listing holds the decodes as behind a counted send.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decode_call_issued(self, lease: u64) {
+        let admitted = self.document.spec.engine().admitted();
+        let Some(admitted) = admitted.filter(|on| on.puts_out()) else {
+            return;
+        };
+        let Some(kept) = admitted.take_out(lease) else {
+            return;
+        };
+        if let OfLease::Listed { room, listed } = &kept {
+            room.sent_listed(listed, Side::Decode, Some(0));
+        }
+        admitted.keep_out(lease, kept);
+    }
 }
 
 /// A placed request that an arrival may put out, as its host holds it. Until

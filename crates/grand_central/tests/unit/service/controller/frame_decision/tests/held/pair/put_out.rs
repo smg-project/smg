@@ -248,48 +248,69 @@ fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
     );
 }
 
-/// A chosen decode whose first dispatch names no target sends nothing, and its booking ends.
-/// Its next dispatch names one: the counts take that send, and the pair holds a decode's room
-/// again. Two pairs of chosen decodes fill the decodes, the newer sent so. The arrival names it.
-#[test]
-fn a_chosen_decode_sent_behind_a_dispatch_that_named_no_target_is_credited_its_send() {
-    let bed = full_at_two_decodes();
-    let store = &bed.0;
-    let hand = open(store, GATEWAY);
-    let session = session_of(store, GATEWAY);
-    let [(older, _), (newer, _)] = two_sent(&bed, &hand, true);
-    send(&bed, &hand, &older, proto::Side::Decode);
-    let nowhere = sent(&newer, proto::Side::Decode, 5);
-    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
-    send(&bed, &hand, &newer, proto::Side::Decode);
-
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
-    assert_eq!(
-        session.take_named(),
-        [newer.id.0],
-        "the counts hold its decode"
-    );
+/// A word or a call of a pair's decode side.
+#[derive(Clone, Copy, Debug)]
+enum Decodes {
+    /// A dispatch under an index its pick holds no target at.
+    Nowhere,
+    /// A dispatch to the pick's first target.
+    Sent,
+    /// A decode call that issues the side.
+    Called,
 }
 
-/// A decode issued with its prefill is counted at that issue. Its dispatch that names no target
-/// counts nothing more and leaves that count: the pair still holds a decode's room. Two pairs
-/// fill the decodes by their issues, the newer sent so. The arrival names it.
+/// Of two pairs, an arrival names the newer where its row left its decode counted, else has room.
 #[test]
-fn an_issued_decode_whose_dispatch_named_no_target_is_credited_its_issue() {
-    let bed = full_at_two_decodes();
-    let store = &bed.0;
-    let hand = open(store, GATEWAY);
-    let session = session_of(store, GATEWAY);
-    let [_, (newer, _)] = two_sent(&bed, &hand, false);
-    let nowhere = sent(&newer, proto::Side::Decode, 5);
-    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
+fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
+    use Decodes::{Called, Nowhere, Sent};
+    // Whether the decode is issued with its prefill, its side's words, whether the counts hold it.
+    let rows: [(bool, &[Decodes], bool); 11] = [
+        (true, &[], true),
+        (true, &[Sent], true),
+        (true, &[Nowhere], true),
+        (false, &[], true),
+        (false, &[Sent], true),
+        (false, &[Nowhere], false),
+        (false, &[Nowhere, Sent], true),
+        (false, &[Nowhere, Called], true),
+        (false, &[Called], true),
+        (false, &[Called, Sent], true),
+        (false, &[Called, Nowhere], true),
+    ];
+    for (issued, words, held) in rows {
+        let bed = full_at_two_decodes();
+        let (store, objects) = (&bed.0, &bed.1);
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let [(older, _), (newer, _)] = two_sent(&bed, &hand, !issued);
+        send(&bed, &hand, &older, proto::Side::Decode);
+        for word in words {
+            match word {
+                Nowhere => {
+                    let frame = sent(&newer, proto::Side::Decode, 5);
+                    let read = lifecycle::dispatched(store, &hand, &frame, Instant::now());
+                    read.expect("the frame reads");
+                }
+                Sent => send(&bed, &hand, &newer, proto::Side::Decode),
+                Called => {
+                    let mut call = at_call(2, newer.id, WireModes::NONE, None);
+                    call.facts.as_mut().expect("the frame's facts").priority = -100;
+                    call.holds_requests = true;
+                    let (_, side) = leased_call(store, objects, call, Instant::now());
+                    assert!(side.is_some(), "{words:?}: the call issues the side");
+                }
+            }
+        }
 
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
-    assert_eq!(
-        session.take_named(),
-        [newer.id.0],
-        "the counts hold its issue"
-    );
+        let answer = pair_answered(&bed, arrival(3), false);
+        let named = session.take_named();
+        if held {
+            assert_eq!(named, [newer.id.0], "{issued} {words:?}: {answer:?}");
+        } else {
+            assert!(answer.pick().is_some(), "{issued} {words:?}: {answer:?}");
+            assert!(named.is_empty(), "{issued} {words:?}: {named:?}");
+        }
+    }
 }
 
 /// The last word of a pair that was put out restates its decode's worker

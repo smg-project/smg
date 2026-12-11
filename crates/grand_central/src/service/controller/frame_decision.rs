@@ -2187,6 +2187,7 @@ pub(crate) fn issue_decode(
     if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
         if hears {
             decode_taken(stages, lease);
+            front.decode_call_issued(lease.0);
         }
         // Under a limit of tokens the charge waits for the pair's next word ([`decode_unasked`]).
         // No word of the lease is told between the issue and this move: a decode call runs on its

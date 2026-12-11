@@ -213,9 +213,9 @@ pub(crate) struct Listed {
     /// counts ([`LoadLimits::sent_listed`]).
     uncached: AtomicU32,
     pools: u8,
-    /// The pools of `pools` on which the request stands booked or its
-    /// send is counted: a dispatch that sends nothing clears its pool, and
-    /// a later one that is counted sets it again ([`LoadLimits::sent_listed`]).
+    /// The pools of `pools` on which the request stands booked or its side
+    /// is counted: a dispatch that sends nothing clears its pool, and a later
+    /// send or decode call's issue sets it again ([`LoadLimits::sent_listed`]).
     holding: AtomicU8,
     /// Its class and its shard: where its count stands.
     class: u8,
@@ -765,12 +765,12 @@ impl LoadLimits {
         self.outs.as_deref()?.room.upgrade()
     }
 
-    /// A dispatch of `listed` on `side` was told, its booking on that
-    /// side's pool ended ([`Listed::pool_sent_by`]). `held` says what the
-    /// counts hold of that side behind it: the tokens of its prompt that
-    /// its worker holds where they hold its send, by which the first pool
-    /// counts what is left to prefill ([`Self::left`]), and `None` where
-    /// they hold nothing of it.
+    /// A dispatch of `listed` on `side` was told, or a decode call issued
+    /// that side: its booking on the side's pool ended
+    /// ([`Listed::pool_sent_by`]). `held` says what the counts hold of the
+    /// side behind it: the tokens of its prompt that its worker holds where
+    /// they hold its send, by which the first pool counts what is left to
+    /// prefill ([`Self::left`]), and `None` where they hold nothing of it.
     pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<u32>) {
         let pool = listed.pool_sent_by(side);
         let Some(held) = held else {
