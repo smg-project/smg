@@ -340,6 +340,7 @@ fn a_file_that_moves_under_its_read_is_read_again() {
     });
     assert_eq!(moving, Look::Settling, "the bytes read while it moved");
     assert_eq!(watched.generation(), 1);
+    assert_eq!(file.poll(), Look::Settling, "the state after, read once");
     assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(9))));
 }
 
@@ -515,14 +516,10 @@ fn a_state_whose_read_failed_is_read_again_at_the_look_after() {
 fn a_file_over_the_bound_is_not_read_again_while_it_stands() {
     let bed = bed(LEAST_LOAD.as_bytes());
     let mut file = bed.start();
-    replace(&bed.path, RANDOM.as_bytes());
-    assert_eq!(file.poll(), Look::Settling);
+    let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
+    replace(&bed.path, &vec![b'#'; bound + 5]);
 
-    let over = |identity: &Identity| Some(Err(SpecRejected::TooLarge(identity.len)));
-    assert!(matches!(
-        file.poll_reading(look, over),
-        Look::Read(Err(SpecRejected::TooLarge(_)))
-    ));
+    assert!(matches!(settle(&mut file), Err(SpecRejected::TooLarge(_))));
     assert_eq!(file.poll(), Look::Same);
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }

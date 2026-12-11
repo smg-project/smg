@@ -1224,3 +1224,117 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
     }
     assert!(most_waiting > LISTED, "{most_waiting}");
 }
+
+/// Decode candidates always drain at `default_throughput` even when their
+/// `LoadRow` carries a live generation rate, and they do not contribute that
+/// rate to the pool's `mean_rate`.
+#[test]
+fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut busy = candidate(0, 61);
+    busy.role = Role::Decode;
+    busy.load = Some(LoadRow {
+        running: 54,
+        queued: 7,
+        kv_usage_permille: 600,
+        active_kv_permille: 600,
+        live_rate: 1_620,
+        ..LoadRow::default()
+    });
+    busy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 14);
+    light.role = Role::Decode;
+    light.load = Some(LoadRow {
+        running: 14,
+        queued: 0,
+        kv_usage_permille: 110,
+        active_kv_permille: 110,
+        live_rate: 420,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let mut dark = candidate(2, 1);
+    dark.role = Role::Decode;
+
+    let pool = [busy, light, dark];
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()),
+        ll.default_throughput,
+        "decode live_rate must not enter mean_rate"
+    );
+
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 3];
+    ll.score(&facts, &pool, &kept(3), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "light decode worker must beat busy decode worker: {scores:?}"
+    );
+    // Unreported decode worker starts from light's baseline (7.19s) plus one
+    // in-flight request at default_throughput (0.512s), still beating busy (31.46s).
+    assert!(
+        scores[1] > scores[2] && scores[2] > scores[0],
+        "unreported decode worker must drain at default_throughput: {scores:?}"
+    );
+
+    // After a 128k-token dispatch to the light worker, both workers receive
+    // the same +64s increment at default_throughput, so a second 128k dispatch
+    // lands on busy and the third returns to light rather than herding onto busy.
+    send_to(&ll, &pool[1], 2_000, 128_000);
+    let mut pair_scores = [0.0f32; 2];
+    ll.score(&facts, &pool[..2], &kept(2), &mut pair_scores);
+    assert!(
+        pair_scores[0] > pair_scores[1],
+        "busy wins the single turn after light takes a 128k prompt: {pair_scores:?}"
+    );
+    send_to(&ll, &pool[0], 2_001, 128_000);
+    ll.score(&facts, &pool[..2], &kept(2), &mut pair_scores);
+    assert!(
+        pair_scores[1] > pair_scores[0],
+        "light retakes the lead once both hold a 128k prompt: {pair_scores:?}"
+    );
+    let mut front = [0.0f32; 2];
+    let (_, word) = ll.score_front(&facts, &pool[..2], &kept(2), &[0, 1], &mut front);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert_eq!(front, pair_scores);
+
+    // Mixed-role overflow check: > LISTED non-decode waiting rows ahead of a
+    // decode row with live_rate == 0 must not cost the decode row twice.
+    let overflow_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut overflow: Vec<Candidate> = (0..(LISTED + 3))
+        .map(|at| {
+            let mut row = candidate(at as u32, 0);
+            row.load = Some(LoadRow {
+                running: 1,
+                live_rate: 0,
+                ..LoadRow::default()
+            });
+            row
+        })
+        .collect();
+    overflow[0].load = Some(LoadRow {
+        running: 1,
+        live_rate: 20_000,
+        ..LoadRow::default()
+    });
+    let decode_idx = LISTED + 2;
+    overflow[decode_idx].role = Role::Decode;
+    overflow[decode_idx].load = Some(LoadRow {
+        running: 1,
+        live_rate: 0,
+        ..LoadRow::default()
+    });
+    let all_kept = kept(overflow.len() as u32);
+    let mut mixed_scores = vec![0.0f32; overflow.len()];
+    overflow_ll.score(&facts, &overflow, &all_kept, &mut mixed_scores);
+    // Non-decode rows drain at 20,000 tok/s (0.0512s), while the decode row
+    // drains once at default_throughput 2,000 tok/s (0.512s, highest cost -> 0.0).
+    assert_eq!(
+        mixed_scores[decode_idx], 0.0,
+        "decode row behind LISTED waiting rows drains once at default_throughput"
+    );
+    assert_eq!(mixed_scores[0], 1.0);
+    assert_eq!(mixed_scores[1], 1.0);
+}

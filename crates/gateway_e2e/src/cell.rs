@@ -29,7 +29,11 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{files, suite};
+use crate::{
+    files,
+    metrics::{Metric, COUNTED_AT_DECISION},
+    suite,
+};
 
 /// The file of a cell's workers, script and expected answers.
 pub const CELL_FILE: &str = "cell.yaml";
@@ -87,6 +91,7 @@ pub enum Step {
     Send(SendStep),
     Wait(Wait),
     Until(Until),
+    StateLoad(StateLoad),
 }
 
 /// A step as the file writes it: a map of exactly one of the kinds.
@@ -99,19 +104,30 @@ struct StepFile {
     wait: Option<Option<Wait>>,
     #[serde(default, deserialize_with = "kind_written")]
     until: Option<Option<Until>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    state_load: Option<Option<StateLoad>>,
 }
 
 impl TryFrom<StepFile> for Step {
     type Error = String;
 
     fn try_from(file: StepFile) -> Result<Self, String> {
-        let StepFile { send, wait, until } = file;
+        let StepFile {
+            send,
+            wait,
+            until,
+            state_load,
+        } = file;
         let kinds = [
             send.map(|kind| kind.map(Step::Send)),
             wait.map(|kind| kind.map(Step::Wait)),
             until.map(|kind| kind.map(Step::Until)),
+            state_load.map(|kind| kind.map(Step::StateLoad)),
         ];
-        only_one(kinds, "a step is one of `send`, `wait` and `until`")
+        only_one(
+            kinds,
+            "a step is one of `send`, `wait`, `until` and `state_load`",
+        )
     }
 }
 
@@ -154,6 +170,10 @@ pub struct SendStep {
     /// cell.
     #[serde(default)]
     pub open: bool,
+    /// Whether the gateway holds the open requests: the script goes on when
+    /// the gateway has counted them held, and no worker counts them.
+    #[serde(default)]
+    pub held: bool,
     /// The route. Unwritten, the chat route.
     pub path: Option<String>,
     /// Headers of each request. A value may hold a placeholder.
@@ -186,16 +206,99 @@ pub struct Wait {
     pub ms: u64,
 }
 
+/// A load that a mock worker states in its reports, in the place of its own
+/// counts, from the step on: the body of its admin API's
+/// `POST /admin/load/{name}`, `{name}` the worker's name in its process.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateLoad {
+    /// The worker, by the cell's name.
+    pub worker: String,
+    /// The fields stated, as `num_waiting_reqs: 8`.
+    pub load: serde_json::Map<String, Value>,
+}
+
+/// The fields a mock worker's `POST /admin/load/{name}` takes.
+const LOAD_FIELDS: [&str; 11] = [
+    "num_running_reqs",
+    "num_waiting_reqs",
+    "num_waiting_uncached_tokens",
+    "num_used_tokens",
+    "max_total_num_tokens",
+    "max_running_requests",
+    "token_usage",
+    "active_token_usage",
+    "num_resident_tokens",
+    "values",
+    "ranks",
+];
+
+impl StateLoad {
+    /// The step held against the cell's names and the fields a worker takes.
+    fn check(&self, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
+        known(&self.worker)?;
+        ensure!(!self.load.is_empty(), "`state_load` states no field");
+        if let Some(field) = self
+            .load
+            .keys()
+            .find(|field| !LOAD_FIELDS.contains(&field.as_str()))
+        {
+            bail!("`state_load` states `{field}`, which a mock worker's load does not have");
+        }
+        Ok(())
+    }
+}
+
 /// A pause of the script that ends when a condition holds, and fails the
 /// cell when it does not hold in time.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "UntilFile")]
 pub struct Until {
-    /// What the gateway last read of a worker's load report.
-    pub gateway_reads: LoadRead,
+    /// What the script waits for.
+    pub condition: Condition,
     /// How long the script waits for it, in milliseconds.
-    #[serde(default = "ten_seconds")]
     pub within_ms: u64,
+}
+
+/// What an `until` waits for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    /// What the gateway last read of a worker's load report.
+    GatewayReads(LoadRead),
+    /// A series of the gateway's metrics page.
+    Metric(Metric),
+}
+
+/// An `until` as the file writes it: one condition and its time.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntilFile {
+    #[serde(default, deserialize_with = "kind_written")]
+    gateway_reads: Option<Option<LoadRead>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    metric: Option<Option<Metric>>,
+    #[serde(default = "ten_seconds")]
+    within_ms: u64,
+}
+
+impl TryFrom<UntilFile> for Until {
+    type Error = String;
+
+    fn try_from(file: UntilFile) -> Result<Self, String> {
+        let kinds = [
+            file.gateway_reads
+                .map(|kind| kind.map(Condition::GatewayReads)),
+            file.metric.map(|kind| kind.map(Condition::Metric)),
+        ];
+        let condition = only_one(
+            kinds,
+            "`until` waits for one of `gateway_reads` and `metric`",
+        )?;
+        Ok(Self {
+            condition,
+            within_ms: file.within_ms,
+        })
+    }
 }
 
 fn ten_seconds() -> u64 {
@@ -283,24 +386,9 @@ pub struct Answers {
     pub in_turn: bool,
     /// How long each answer took, in milliseconds.
     pub took_ms: Option<Bound>,
-}
-
-/// What a series of the gateway's metrics page must read when the script
-/// has ended: the sum of the samples that carry every label named.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Metric {
-    /// The series' name.
-    pub name: String,
-    /// Labels a sample must carry. A value may hold a placeholder.
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    /// The value itself.
-    pub is: Option<f64>,
-    /// The least value.
-    pub min: Option<f64>,
-    /// The greatest value.
-    pub max: Option<f64>,
+    /// The one status whose answers the entry reads: every other rule of
+    /// the entry holds of those answers alone.
+    pub only: Option<u16>,
 }
 
 /// A count: one number, or a range of `min` and `max`. A range read from a
@@ -638,12 +726,26 @@ impl Cell {
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
         let mut at_once = BTreeSet::new();
+        // The first held send: its requests may reach a worker at any step
+        // after it.
+        let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
                 Step::Send(send) => {
                     send.check(&known, &filled).with_context(at)?;
                     let name = send.name.as_str();
+                    let counts = send.to.is_some() || (send.open && !send.held);
+                    if let Some(held) = held_at.filter(|_| counts) {
+                        bail!(
+                            "{}: the send `{name}` counts arrivals at a worker, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                    if send.held && held_at.is_none() {
+                        held_at = Some(index + 1);
+                    }
                     ensure!(
                         !read.contains(name) && !open.contains(name),
                         "{}: two sends are named `{name}`",
@@ -657,8 +759,23 @@ impl Cell {
                     if send.at_once {
                         at_once.insert(name);
                     }
+                    // Nothing else waits for held requests: without such a
+                    // step they could still be on their way.
+                    let next = self.script.get(index + 1);
+                    let waited = matches!(next, Some(Step::Until(until))
+                        if matches!(until.condition, Condition::Metric(_)));
+                    ensure!(
+                        !send.held || waited,
+                        "{}: the send `{name}` is held, and the next step is no `until` of a \
+                         metric that waits for its requests",
+                        at()
+                    );
                 }
-                Step::Until(until) => until.gateway_reads.check(&known).with_context(at)?,
+                Step::Until(until) => match &until.condition {
+                    Condition::GatewayReads(reads) => reads.check(&known).with_context(at)?,
+                    Condition::Metric(metric) => metric.check(&filled).with_context(at)?,
+                },
+                Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Wait(_) => {}
             }
         }
@@ -683,7 +800,23 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
-                    unread.remove(of);
+                    // An entry of one status leaves the send's other answers
+                    // unread: another entry names every status.
+                    if answers.only.is_none() {
+                        unread.remove(of);
+                    }
+                    if let Some(only) = answers.only {
+                        let named = match &answers.status {
+                            Statuses::Every(status) => *status == only,
+                            Statuses::Counted(counts) => counts.keys().all(|key| *key == only),
+                        };
+                        ensure!(
+                            named,
+                            "{}: the entry reads the answers of status {only} alone, and its \
+                             `status` names another",
+                            at()
+                        );
+                    }
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
                         ensure!(
@@ -731,6 +864,13 @@ impl Cell {
                 }
                 Expectation::Received(counts) => {
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: a worker's count is read at the script's end, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
                     for (worker, count) in counts {
                         known(worker).with_context(at)?;
                         ensure!(
@@ -741,23 +881,14 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    ensure!(
-                        metric.is.is_some() || metric.min.is_some() || metric.max.is_some(),
-                        "{}: the metric `{}` has none of `is`, `min` and `max`",
-                        at(),
-                        metric.name
-                    );
-                    // No value compares with NaN, so no sample could break
-                    // such an expectation.
-                    let values = [metric.is, metric.min, metric.max];
-                    ensure!(
-                        values.iter().flatten().all(|value| !value.is_nan()),
-                        "{}: the metric `{}` expects a value that is no number",
-                        at(),
-                        metric.name
-                    );
-                    for value in metric.labels.values() {
-                        filled(value, false).with_context(at)?;
+                    metric.check(&filled).with_context(at)?;
+                    let name = metric.name.as_str();
+                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                        bail!(
+                            "{}: `{name}` can move when a held request of step {held} is placed, \
+                             after the script's end: read it in an `until`",
+                            at()
+                        );
                     }
                 }
             }
@@ -781,6 +912,11 @@ impl SendStep {
         if let Some(worker) = &self.to {
             known(worker)?;
         }
+        // Only the gateway holds a request, and only one that stays open.
+        ensure!(
+            !self.held || (self.open && self.to.is_none()),
+            "a send `held` is open and goes to the gateway"
+        );
         ensure!(
             self.body.is_none() || self.prompt_tokens.is_none(),
             "a send states `body` or `prompt_tokens`, not both"

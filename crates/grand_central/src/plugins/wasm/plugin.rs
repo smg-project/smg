@@ -71,15 +71,11 @@ const TABLE_ELEMENTS: usize = 1 << 16;
 const TABLES: usize = 4;
 /// Core instances one store may hold: a component's module, shim and fixup.
 const INSTANCES: usize = 8;
-/// The fuel frame of a decision resource's destructor, in microseconds at
-/// the plugin's calibration. It is guest code run for the host's cleanup,
-/// so it has a frame of its own outside the decision's remainder: a spent
-/// budget drops no healthy instance.
+/// A decision resource's destructor's own fuel frame, in microseconds at the plugin's calibration,
+/// outside the decision's remainder: a spent budget drops no healthy instance.
 const DESTRUCTOR_FRAME_MICROS: u32 = 100;
-/// A destructor's own bound on the clock, in milliseconds, so one the
-/// calibration underprices, or one long on the CPU in its host calls,
-/// cannot stretch a decision by a frame. Like every call's bound it counts
-/// CPU time of the thread: a destructor the host held is not ended.
+/// A destructor's own clock bound, in ms: one underpriced or CPU-long in host calls cannot stretch
+/// a decision by a frame. Like every bound it counts thread CPU time: a held one is not ended.
 const DESTRUCTOR_BOUND_MILLIS: u32 = 2;
 const DESTRUCTOR_BOUND_MICROS: u32 = DESTRUCTOR_BOUND_MILLIS * 1_000;
 
@@ -193,9 +189,8 @@ impl Drop for Stands {
 /// sequence (`None` leaves the instance's own).
 struct Frame<'a> {
     cap: u64,
-    /// The decision's budget, or a call's own outside every decision
-    /// ([`Budget::alone`]); a grant draws it down by the call's fuel at the
-    /// plugin's calibration.
+    /// The decision's budget, or a call's own outside every decision ([`Budget::alone`]); a call
+    /// that runs draws it down by the larger of its fuel time and its elapsed time.
     budget: &'a mut Budget,
     fuel_per_micro: u64,
     frame_micros: u32,
@@ -225,14 +220,16 @@ enum Call<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Trap,
-    /// The frame ran out, on fuel or on the clock. Under a grant the
-    /// decision's remainder clamped, it is the plugin's fault too: its calls
-    /// together exceeded the decision's budget.
+    /// The frame ran out, on fuel or on the clock; under a grant the remainder clamped, only where
+    /// the plugin's own calls together reached the decision's budget ([`Budget::own_bound`]).
     Fuel,
     Invalid,
 }
 
-/// The counters of one plugin, read through [`Plugin::stats`].
+/// The counters of one plugin, read through [`Plugin::stats`]. On a host with a thread clock, a
+/// call no clock reading covered spends only its fuel, so a call starved by a host hold of an
+/// earlier one counts in `budget_spent` (and in `unread` where the earlier calls' time makes it
+/// the plugin's).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
@@ -242,22 +239,14 @@ pub struct Stats {
     pub declined: u64,
     /// Calls that trapped.
     pub traps: u64,
-    /// Calls that ran past the plugin's own frame: out of fuel under a grant
-    /// its own spend bounded, or past their bound on the thread's CPU clock
-    /// (the wall clock where a host has no thread clock).
+    /// Calls that ran out under the plugin's own bound: of fuel, or of their bound on the thread's
+    /// CPU clock (the wall clock where a host has no thread clock).
     pub fuel_exhausted: u64,
     /// Decisions whose frame budget was gone on arrival: no call, the stages
     /// fell back, the breaker counted a budget hit.
     pub budget_gone: u64,
-    /// Opens and calls the decision's remainder ended short of the plugin's
-    /// own bounds (granted less than their frame, by a plugin that did not
-    /// consume the budget alone): no call, a call out of fuel (its instance
-    /// is dropped mid-call), or a cold slot's `init` clamped below its cost.
-    /// The stage fell back; the breaker, which judges a plugin against its
-    /// own frames, counted nothing. On a host with a thread clock, a call no
-    /// clock reading covered spends only its fuel, so a call starved by a
-    /// host hold before it is counted here (and in `unread`, where the time
-    /// the earlier calls took would have made it the plugin's own).
+    /// Opens, calls and cold `init`s the decision's remainder ended short of the plugin's own bound
+    /// (no call, a fuel or clock run-out, or clamped): the stage fell back, the breaker untouched.
     pub budget_spent: u64,
     /// Calls whose answer broke a validity rule.
     pub invalid: u64,
@@ -274,46 +263,29 @@ pub struct Stats {
     pub fuel_used: u64,
     /// `observe` calls made.
     pub observed: u64,
-    /// A lease's events and signals dropped: notified on a thread that names
-    /// no decider and is not a decider of its own (no instance of the plugin
-    /// came to stand in its slot), so no instance was theirs to reach and
-    /// none was made. The first writes the plugin's one warning. Membership
-    /// changes go through the feed and are never dropped.
+    /// A lease's events and signals dropped, notified on a thread that names no decider and is not
+    /// one of its own (`Plugin::telling`). Membership changes go through the feed, never dropped.
     pub events_dropped: u64,
-    /// Late calls the host held that answered or declined, by a reading: the
-    /// wall clock put the call at or past its bound in whole ticks, and the
-    /// thread's CPU clock, read at the call's start and end, says the thread
-    /// had less than the bound. A signal of the host (a starved or throttled
-    /// thread), never a failure of the call: the hold drops no instance and
-    /// moves no breaker. A hold excuses lateness, never a fault: a held call
-    /// that failed by itself (a trap, its fuel) is that failure alone, and an
-    /// answer the stage then refuses is counted in `invalid` as well as
-    /// here. A thread reads its clock at a call's start only while armed
-    /// (`unread`), so a quiet thread's first hold is not counted here.
+    /// Late calls the host held that answered or declined: the thread's CPU clock, read at the
+    /// call's start and end, says it had less than the bound. A host signal, never a failure.
+    /// # Invariants
+    /// - The hold drops no instance and moves no breaker.
+    /// - A hold excuses lateness, never a fault: a held call that failed by itself (a trap, its
+    ///   fuel) is that failure alone; an answer the stage then refuses counts in `invalid` too.
+    /// - Only an armed thread (`unread`) reads a call's start: a quiet thread's first hold is not
+    ///   counted here.
     pub stalls: u64,
-    /// Events no clock reading covers; each arms its thread:
-    /// - a late call: the wall clock put it at or past its bound in whole
-    ///   ticks, the bound did not end it, and its thread had not read its
-    ///   clock at the call's start. The host held it or it overran a bound
-    ///   its fuel did not price; nothing says which, so the call is sampled
-    ///   at the time it took;
-    /// - a call that ran out under a remainder where the plugin's unread
-    ///   calls decide whose it was: by their fuel the budget's, by their
-    ///   time the plugin's. It is the budget's, and `budget_spent` counts it
-    ///   too. One call can be both kinds, and counts twice;
-    /// - a decision's sample slow by unread time alone, on a thread nothing
-    ///   armed: past half of its frames, or past them, by the time its calls
-    ///   and a cold slot's `init` took, and short of that mark by their fuel.
-    ///
-    /// For the next 128 decisions the plugin samples on an armed thread,
-    /// each of its calls and a cold slot's `init` reads the clock at its
-    /// start, and at its end unless it is a call that is not late and whose
-    /// fuel covers its time. That window is short on a busy thread (128 ms
-    /// at a thousand decisions a second), so a host that holds a thread less
-    /// often leaves every hold here and none in `stalls`: read the two
-    /// together. A decision's sample where the bound ended one of the
-    /// plugin's calls under the plugin's own bound arms its thread too but
-    /// is never counted here: at its bound a call is the plugin's.
+    /// Events no clock reading covers. Each arms its thread: for the next 128 decisions the plugin
+    /// samples there, its calls and a cold slot's `init` read the CPU clock at their start.
+    /// # Invariants
+    /// - Counted: a late call (whole wall-clock ticks at or past its bound) the bound did not end,
+    ///   on a thread that had not read the call's start. It is sampled at the time it took.
+    /// - Counted, also in `budget_spent`: a run-out under the remainder, the budget's by the unread
+    ///   calls' fuel, the plugin's by their time. A call of both kinds counts twice.
+    /// - Counted: a decision's sample slow by unread time alone, on a thread nothing armed; never
+    ///   where the bound ended a call under the plugin's own bound (that still arms the thread).
+    /// - The window is short on a busy thread (128 ms at 1,000 decisions a second): a host that
+    ///   holds a thread less often leaves every hold here and none in `stalls`: read them together.
     pub unread: u64,
     /// Times the breaker opened.
     pub breaker_opens: u64,
@@ -343,9 +315,8 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How many membership changes a plugin's feed keeps for instances behind
-/// it. An instance further behind hears the current list, ids and no pool,
-/// so a `Left` among the changes it missed is not delivered.
+/// How many membership changes a feed keeps for instances behind it. One further behind hears the
+/// current list (ids, no pool), so a `Left` among the changes it missed is not delivered.
 const FEED_CHANGES: usize = 64;
 
 /// The membership feed of a plugin that observes membership: the one
@@ -435,8 +406,7 @@ type Resting = Mutex<Option<Box<Rest>>>;
 /// What a thread is to a plugin, beside what is in its working slot.
 #[derive(Clone, Copy, Default)]
 struct Standing {
-    /// An instance came to stand in the thread's slot under no name (the
-    /// thread decided, warmed or took the apply's own): it is a decider of
+    /// An instance came to stand in the thread's slot under no name: the thread is a decider of
     /// its own, and the events it notifies reach its instance.
     own: bool,
     /// The named decider whose kept state the thread holds (its instance in
@@ -451,13 +421,8 @@ struct Standing {
 #[derive(Default)]
 struct Working {
     standing: Cell<Standing>,
-    /// The number on this thread of the decision whose open brought the
-    /// hold in this place or last checked it, zero where none did: its later
-    /// opens take the hold as theirs. No later decision gets that number
-    /// here: the thread's count rises by one per decision, and a thread that
-    /// takes an exited thread's place takes its count too
-    /// ([`OpenDecisions`]). A field of its own keeps the copied `Standing`
-    /// small: a bring stores this and does not read it.
+    /// The decision that brought or last checked the hold here (0: none); its later opens take it.
+    /// Never reused: a thread's count only rises and passes on with its place ([`OpenDecisions`]).
     checked: Cell<u64>,
     slot: RefCell<Option<Instance>>,
 }
@@ -513,25 +478,11 @@ pub struct Plugin {
     counters: Counters,
     breaker: Breaker,
     tally: Tally,
-    /// A thread's working place, by `thread_local`'s thread id. Its slot
-    /// holds the kept instance of a thread that names no decider, and is
-    /// where a named decider's instance is brought for a decision or a
-    /// notified event. `thread_local` recycles an exited thread's id, so a
-    /// later thread may adopt the instance a dead one left: an instance is
-    /// `Send`, one live thread holds an id at a time, and the adopter keeps
-    /// it warm. An adopter also reads a state the dead thread left lent
-    /// there, and gives it back before it acts under another name or none.
-    /// Under that decider's own name it checks the hold at its first act:
-    /// the state is kept if the rest still names this place, and replaced by
-    /// the state at rest if not.
+    /// Each thread's working place. `thread_local` recycles an exited thread's id (one live thread
+    /// at a time): a later thread may adopt the instance and lent state it left ([`Plugin::lend`]).
     places: ThreadLocal<Working>,
-    /// Where each named decider's kept state rests between its decisions,
-    /// one place per name ([`DecisionSlot`]), made at the first named use.
-    /// A place's lock is taken where a decision brings the state and where
-    /// it gives it back, never by a stage call. It is uncontended unless a
-    /// host lets two threads act as one decider at once: the second then
-    /// finds no instance and makes one, and the state of the later bring is
-    /// kept, whichever of the two gives back last.
+    /// Each named decider's kept state between its decisions ([`DecisionSlot`]). Locked to bring or
+    /// give back a state, never by a stage call; contended only if two threads act as one decider.
     rests: OnceLock<Box<[Resting]>>,
     /// Per thread: the thread's own instance (it also decides under no
     /// name) while a named decider's stands in its working slot.
@@ -547,35 +498,17 @@ pub struct Plugin {
     /// Per thread: this decision emptied the slot (dropped its instance), so
     /// its later opens make no instance and its close rebuilds it.
     emptied: ThreadLocal<Cell<bool>>,
-    /// Per thread, in order:
-    /// - the decision's number;
-    /// - the plugin's own time in it (constructor and stage calls): its
-    ///   spend. A call the budget ends is charged to the plugin only once
-    ///   that spend reached the decision's budget, and it is the plugin's
-    ///   part of the decision's latency sample;
-    /// - the frames of those calls, in microseconds: what the sample is
-    ///   taken over where they are less than the budget;
-    /// - whether the bound ended one of them under the plugin's own bound.
+    /// Per thread: the decision's number, the plugin's own time and calls' frames in it, in µs
+    /// ([`Plugin::spend`]), and whether the bound ended a call under the plugin's own bound.
     spent: ThreadLocal<Cell<(u64, OwnTime, u64, bool)>>,
-    /// Per thread: the latency ring and its arm. One sample per decision:
-    /// the plugin's own charged time in it and a lazy `init` the decision
-    /// paid, over the decision's frame ([`Budget::sample_frame`]). Kept
-    /// across rebuilds, so a plugin dropped every decision still completes
-    /// a window.
+    /// Per thread: the latency ring and its arm, one sample per decision ([`Plugin::note_close`]).
+    /// Kept across rebuilds, so a plugin dropped every decision still completes a window.
     latency: ThreadLocal<RefCell<ThreadRing>>,
-    /// Per thread, in order:
-    /// - this plugin's part in the open decision: its number, the plugin's
-    ///   opens of it still to close (each side of a pair and each binding),
-    ///   so the sample is taken at the plugin's last close, and whether the
-    ///   plugin already failed it. The decision is the breaker's unit, so it
-    ///   counts one failure however many opens fail;
-    /// - the time of a lazy `init` the decision paid, at its two ends: part
-    ///   of its sample, not of its spend;
-    /// - the sum of those inits' frames.
+    /// Per thread: the plugin's part in the open decision ([`Part`]: opens left, failed or not),
+    /// and the time and frames of the lazy `init`s the decision paid ([`Plugin::note_init`]).
     decision_opens: ThreadLocal<Cell<(Part, OwnTime, u64)>>,
-    /// Per thread: the number of the decision whose open caught the thread's
-    /// instance up with the membership feed, once per decision, at the
-    /// plugin's first open of it that reaches the instance. Zero: none yet.
+    /// Per thread: the decision whose open caught the instance up with the feed (zero: none yet),
+    /// so a decision catches up once, at the plugin's first open of it that reaches the instance.
     heard_in: ThreadLocal<Cell<u64>>,
     /// The digest of the component's bytes as the host passed them, hashed
     /// once at load, for operators ([`Self::shown`]).
@@ -750,11 +683,9 @@ impl Plugin {
             };
             self.seat(&mut slot.borrow_mut(), instance);
         }
-        // A plugin fed the membership hears it here, not at the decider's
-        // first decision. A catch-up that faults the instance leaves the
-        // slot cold for the next decision to fill, and the fault is the
-        // breaker's. Its mark is cleared as a notified event clears it: the
-        // warm-up is no decision's.
+        // A fed plugin hears the membership here, not at the decider's first decision. A catch-up
+        // fault (the breaker's) leaves the slot cold for the next decision to fill. The emptied
+        // mark is cleared as a notified event clears it: the warm-up is no decision's.
         self.catch_up(&mut slot.borrow_mut());
         self.emptied.get_or_default().set(false);
         Ok(())
@@ -922,19 +853,11 @@ impl Plugin {
         &rests[usize::from(decider.number())]
     }
 
-    /// Brings the kept state of the decider the calling thread acts as to
-    /// the thread (its instance into the working place), where the thread
-    /// names one and does not hold it already; says whether it did. The
-    /// decider's rest then names this place as its last bring. A decision's
-    /// first open brings it and the plugin's last close of the decision
-    /// gives it back; a notified event holds it for its one call. What the
-    /// place never gave back (after a close that did not return, on this
-    /// thread or on an exited one whose place it took) goes back first,
-    /// under another name or none: a thread decides only on the instance of
-    /// the decider it acts as. `decision` numbers the calling open, zero
-    /// outside a decision: later opens of the decision that brought or last
-    /// checked a hold of the same decider take it as it is; every other
-    /// call checks it.
+    /// Brings the acting decider's kept state into `working`, where the thread names one and does
+    /// not hold it already; says whether it did. The rest then names this place. A state left lent
+    /// here (by a close that did not return, here or on an exited thread) goes back first under
+    /// another name or none. `decision` numbers the calling open, zero outside one: later opens of
+    /// the decision that brought or last checked the hold take it as is; other calls check it.
     fn lend(&self, working: &Working, decision: u64) -> bool {
         let mut now = working.standing.get();
         let Some(decider) = DecisionSlot::acting() else {
@@ -947,13 +870,9 @@ impl Plugin {
             return false;
         };
         match now.lent {
-            // An open of the decision that brought or last checked the hold
-            // takes it as it is, so a decision of two opens decides both on
-            // one instance. Any other call takes it only if the rest still
-            // names this place: a close that did not return can have left
-            // the hold, and the decider been brought elsewhere since. Such a
-            // hold is stale: its instance is dropped and the state at rest
-            // is brought.
+            // The decision that brought or last checked the hold takes it as is: its opens share
+            // one instance. Other calls keep it only if the rest still names this place, else it is
+            // stale (a close that did not return can leave one) and the rest's state replaces it.
             Some(held) if held == decider => {
                 if decision != 0 && working.checked.get() == decision {
                     return false;
@@ -1015,16 +934,11 @@ impl Plugin {
         }
     }
 
-    /// Gives `decider`'s state back from this working place: the thread's own
-    /// instance, set aside, returns to the slot. Where the rest names this
-    /// place as its last bring, the slot's instance and the thread's ring go
-    /// to the rest and the thread's own ring comes back. Where it names
-    /// another, the state is late: the decider was brought elsewhere since.
-    /// That is within the turn rule ([`DecisionSlot`]) after a close that did
-    /// not return left the state here, and against it where a second thread
-    /// acts as the decider at the same time. What rests is not touched: the
-    /// late instance is dropped, and the ring, which was that state's, stays
-    /// the thread's.
+    /// Gives `decider`'s state back from `working`; the thread's own instance, set aside, returns.
+    /// Where the rest names this place, the slot's instance goes to it and the rings swap back.
+    /// Else the state is late (brought elsewhere since: after a close that did not return, or by a
+    /// second thread acting as the decider against [`DecisionSlot`]'s turn rule): the rest is not
+    /// touched, so the later bring's state is kept; the late instance is dropped, its ring stays.
     fn give_back(&self, working: &Working, decider: DecisionSlot) {
         let mut rest = self.rest_of(decider).lock();
         let rest = rest.get_or_insert_with(Rest::new);
@@ -1055,13 +969,10 @@ impl Plugin {
         }
     }
 
-    /// The start of a notified event: the kept state of the decider the
-    /// calling thread acts as is this thread's until the guard drops. `None`
-    /// where the event has no instance to reach: the thread names no decider
-    /// and is not one of its own (no instance came to stand in its slot, and
-    /// the apply's is not its to take), so an instance made for it would
-    /// hear what no decision reads. Such an event is dropped and counted;
-    /// the first writes the plugin's one warning.
+    /// The start of a notified event: the acting decider's kept state is this thread's until the
+    /// guard drops. `None`, the event dropped and counted (the first warns), where the thread names
+    /// no decider, is not one of its own and may not take the apply's instance: an instance made
+    /// for it would hear what no decision reads.
     fn telling(&self) -> Option<Lent<'_>> {
         let working = self.places.get();
         if DecisionSlot::acting().is_none()
@@ -1218,11 +1129,9 @@ impl Plugin {
         if inst.store.set_fuel(grant).is_err() {
             return Call::Failed;
         }
-        // The bound on the clock is what the decision has left, at most the
-        // frame. With a thread clock it counts this thread's CPU time since
-        // a reading (`tick`): the call's start on a thread whose ring is
-        // armed, which the call's end is judged on, else the first tick the
-        // call meets. Without one the call ends at its wall-clock deadline.
+        // The clock bound is what the decision has left, at most the frame. With a thread clock it
+        // counts CPU time from a reading (`tick`): the call's start on an armed thread, else the
+        // first tick the call meets. Without one the call ends at its wall-clock deadline.
         let watched = self.runtime.thread_clock;
         let start = if watched && self.armed() {
             thread_cpu_micros()
@@ -1249,10 +1158,9 @@ impl Plugin {
         };
         let elapsed = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
         let used = grant.saturating_sub(inst.store.get_fuel().unwrap_or(0));
-        // The decision's deadline is on the wall clock: the call draws the
-        // remainder by the larger of its fuel at the calibration and its
-        // elapsed time, so underpriced calls, long host calls and held calls
-        // all draw it down.
+        // The decision's deadline is on the wall clock: the call draws the remainder by the larger
+        // of its fuel time and its elapsed time, so underpriced calls, long host calls and held
+        // calls all draw it down.
         let fuel_micros = used.div_ceil(fuel_per_micro);
         let charged = fuel_micros.max(u64::from(elapsed));
         frame.budget.draw(charged);
@@ -1267,11 +1175,8 @@ impl Plugin {
             Err(error) if error.downcast_ref::<Trap>() == Some(&Trap::Interrupt) => End::OnTheClock,
             Err(_) => End::Failed,
         };
-        // A late call is judged once, here, with its answer read. One a
-        // reading says the host held, and that answered, is the host's
-        // signal, not the plugin's failure; one that failed by itself is
-        // that failure alone. One no reading covers is counted as unread and
-        // arms the thread, so the next calls there have a reading.
+        // A late call is judged once, here, with its answer read (`judge`). One judged unread arms
+        // the thread, so the next calls there have a reading.
         let (own, verdict) = judge(
             &watch,
             u64::from(elapsed),
@@ -1287,10 +1192,9 @@ impl Plugin {
                 self.arm();
             }
         }
-        // The plugin's two sums of own time in the decision before this
-        // call. The call's frame joins the decision's frames whole, whatever
-        // the remainder left of its grant: a call others' draws starved is
-        // not read against the little it was left.
+        // The plugin's two sums of own time in the decision before this call. The call's frame
+        // joins the decision's frames whole: a call others' draws starved is not read against the
+        // little it was left.
         let before = if frame.decision == 0 {
             OwnTime::default()
         } else {
@@ -1315,21 +1219,9 @@ impl Plugin {
                     error.downcast_ref::<Trap>(),
                     Some(Trap::OutOfFuel | Trap::Interrupt)
                 );
-                // A call the budget ended is charged to the plugin only when
-                // the bound it ran out under was its own: it was granted its
-                // whole frame and burned it, or the plugin's own spend in the
-                // decision (constructor, earlier calls and this grant in
-                // full) reaches the budget. Otherwise the remainder clamped
-                // the call (other plugins drew it, or the host held a call of
-                // this one) and it is the decision's budget spent, whichever
-                // bound ran first: the instance is dropped (its memory is
-                // mid-call), the breaker is untouched, and chronic slowness
-                // opens it through the latency sample instead. Judged on the
-                // grant, not the clock, so a stalled call is not charged for
-                // the stall; and against the spend, the low end of the
-                // earlier calls' time (`OwnTime`), so a call a hold starved is
-                // not charged for that hold. Without a thread clock there is
-                // no low end: the spend is the time they took.
+                // `Budget::own_bound` says whose bound ran out, by the grant and the spend's low
+                // end (`OwnTime`): no stall, nor with a thread clock a hold that starved the call,
+                // is charged. Not the plugin's: budget spent, instance dropped, breaker untouched.
                 let granted = grant.div_ceil(fuel_per_micro);
                 let whole = grant == frame.cap;
                 let under_its_own = frame.budget.own_bound(whole, before.spend, granted);
@@ -1340,12 +1232,9 @@ impl Plugin {
                     );
                     bump(&self.tally.budget_spent);
                     if frame.budget.own_bound(whole, before.sample, granted) {
-                        // The two ends disagree: the unread calls' time
-                        // reaches the budget, their fuel does not, and
-                        // nothing says whether a hold or their own time is
-                        // the difference. The run-out is the budget's, is
-                        // also counted unread, and arms the thread so a
-                        // later run-out there has one answer.
+                        // The ends disagree: the unread calls' time reaches the budget, their
+                        // fuel not, and nothing says if a hold made the gap. It is the budget's,
+                        // counts unread, and arms the thread so a later run-out has one answer.
                         bump(&self.tally.unread);
                         self.arm();
                     }
@@ -1452,12 +1341,10 @@ impl Plugin {
         }
     }
 
-    /// One of this plugin's closes of decision `decision`; says whether it
-    /// was the last. The last takes the decision's latency sample: the
-    /// plugin's own charged time in it (constructor and stage calls, however
-    /// they ended) plus a lazy `init` it paid, over the decision's `budget`
-    /// or over those calls' frames where less ([`Budget::sample_frame`]). A
-    /// decision that charged the plugin nothing records nothing.
+    /// One of this plugin's closes of `decision`; says whether it was the last, which takes the
+    /// decision's latency sample: the plugin's charged time in it (its calls however they ended,
+    /// plus a lazy `init` it paid) over their frames, at most `budget` ([`Budget::sample_frame`]).
+    /// A decision that charged the plugin nothing records nothing.
     fn note_close(&self, decision: u64, budget: &Budget) -> bool {
         let opens = self.decision_opens.get_or_default();
         let (mut part, init, init_frames) = opens.get();
@@ -1478,17 +1365,11 @@ impl Plugin {
         true
     }
 
-    /// One latency sample into the thread's ring: a decision's time as a
-    /// share of its frame, with unread time at its high end; a window that
-    /// reads slow opens the breaker. A sample slow at that end alone (past a
-    /// ring mark its low end is short of) is slow by unread time, a host
-    /// hold or the guest's own, and nothing says which. It is recorded as
-    /// is, counted unread, and arms the thread, so the decisions sharing its
-    /// window are read and no window holds two such samples. That bounds the
-    /// unread samples, not what one completes: the ring's allowance of one
-    /// outlier is per window, and a host hold spends it. Where the bound
-    /// `ended` a call of the decision as the plugin's own, such a sample
-    /// arms the thread and is not counted ([`ThreadRing::take`]).
+    /// One latency sample into the thread's ring: a decision's time, unread time at its high end,
+    /// as a share of its frame; a window that reads slow opens the breaker. On an unarmed thread, a
+    /// sample slow by unread time alone arms the thread and, unless `ended`, counts unread
+    /// ([`ThreadRing::take`]), so no window holds two. A host hold can still spend the window's
+    /// allowance of one outlier.
     fn sample(&self, own: OwnTime, frame_micros: u32, ended: bool) {
         let micros = |micros: u64| u32::try_from(micros).unwrap_or(u32::MAX);
         let (sample, low) = (micros(own.sample), micros(own.spend));
@@ -1607,19 +1488,11 @@ impl Plugin {
         feed.place.fetch_add(1, Ordering::Release);
     }
 
-    /// Delivers to the instance in `slot` what the feed holds past its
-    /// position, before its decider reads it:
-    /// - nothing where it is level (one load and one compare);
-    /// - each change, in the host's order, where the feed still keeps them all;
-    /// - the current list as one snapshot where the instance is new to the
-    ///   feed (made at the warm-up, lazily or after a fault), further behind
-    ///   than the changes kept, or behind a snapshot.
-    ///
-    /// So an instance hears each change once, or a snapshot that holds it.
-    /// A change that faults the instance ends the delivery: the instance
-    /// made after it is new to the feed. Each call is an event's
-    /// ([`Plugin::tell`]), also from a decision's open: a frame of its own,
-    /// outside the decision's sums.
+    /// Delivers to the instance in `slot` what the feed holds past its position: each change in the
+    /// host's order, or one snapshot of the current list where the instance is new to the feed,
+    /// further behind than the changes kept, or behind a snapshot. So it hears each change once or
+    /// in a snapshot. A fault ends the delivery (the next instance is new to the feed). Each call
+    /// is an event's ([`Plugin::tell`]), even from a decision's open: outside the decision's sums.
     fn catch_up(&self, slot: &mut Option<Instance>) {
         let (Some(feed), Some(instance)) = (&self.feed, slot.as_mut()) else {
             return;

@@ -22,10 +22,16 @@ use engine_zmq_client::{
         connect_to_frontend, default_ready_response, hello, MockEngine, MockEngineInput,
         MockEngineOutput, MOCK_DEADLINE,
     },
-    protocol::sglang::{
-        output::{BatchEmbeddingSlimOutput, BatchTokenIDSlimOutput, ControlReplySlim, MatchedStop},
-        request::{
-            RequestMeta, SglangRequestType, TokenizedEmbeddingReqInput, TokenizedGenerateReqInput,
+    protocol::{
+        handshake::{EngineCoreReadyResponse, KvEventsConfig},
+        sglang::{
+            output::{
+                BatchEmbeddingSlimOutput, BatchTokenIDSlimOutput, ControlReplySlim, MatchedStop,
+            },
+            request::{
+                RequestMeta, SglangRequestType, TokenizedEmbeddingReqInput,
+                TokenizedGenerateReqInput,
+            },
         },
     },
     EngineId,
@@ -5833,6 +5839,419 @@ async fn prepared_prefill_refuses_a_request_the_road_does_not_carry_before_the_e
     assert_scheduler_idle(&mut engine_in).await;
     wait_until(|| server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
+}
+
+fn test_kv_events_config(endpoint: &str, topic: &str) -> KvEventsConfig {
+    KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".to_string(),
+        endpoint: endpoint.to_string(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: topic.to_string(),
+    }
+}
+
+/// Start an SGLang TCP servicer on a free loopback port, retrying if another
+/// parallel test grabs the ephemeral port before the servicer's background
+/// ZMQ handshake task binds it.
+async fn start_tcp_sglang_servicer(
+    engine_count: usize,
+    startup_timeout: Duration,
+    configure_model: impl Fn(&mut SglangModelInfo),
+) -> (SglangServicerServer, String) {
+    let mut attempt = 0;
+    'retry: loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+        let handshake_port = listener.local_addr().unwrap().port();
+        let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+        let mut model = model_info();
+        model.data_parallel_size = i32::try_from(engine_count).unwrap();
+        configure_model(&mut model);
+        let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+        servicer_cfg.engine_count = engine_count;
+        servicer_cfg.engine_startup_timeout = startup_timeout;
+        servicer_cfg.engine_startup_ceiling = None;
+        drop(listener);
+        let server = SglangServicerServer::start(SglangServicerConfig {
+            servicer: servicer_cfg,
+            model,
+            encode_dispatcher: None,
+            media_processor: None,
+        })
+        .expect("tcp servicer starts");
+
+        // Wait briefly for the background ZMQ handshake task to bind the port
+        // or report Address already in use (if another parallel test stole the
+        // ephemeral port between `drop(listener)` and bind).
+        let bind_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(err) = server.last_error().unwrap() {
+                if attempt < 7 && err.to_ascii_lowercase().contains("address already in use") {
+                    let _ = server.stop(Duration::from_secs(2));
+                    attempt += 1;
+                    continue 'retry;
+                }
+                return (server, tcp_addr);
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", handshake_port))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if let Some(err) = server.last_error().unwrap() {
+                    if attempt < 7 && err.to_ascii_lowercase().contains("address already in use") {
+                        let _ = server.stop(Duration::from_secs(2));
+                        attempt += 1;
+                        continue 'retry;
+                    }
+                }
+                return (server, tcp_addr);
+            }
+            if Instant::now() >= bind_deadline {
+                return (server, tcp_addr);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Multi-node attention-DP over `tcp://`: before handshake the KV relay is
+/// pending (`SubscribeKvEvents` returns retryable `UNAVAILABLE` while
+/// `loads_only` succeeds); once both ranks handshake over TCP, pinned
+/// `Generate` routes to each rank with `routed_dp_rank` and
+/// `SubscribeKvEvents` discovers each rank's independent PUB socket and topic
+/// from `EngineCoreReadyResponse.kv_events_config`.
+#[tokio::test]
+async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
+    use zeromq::{
+        prelude::{Socket, SocketSend},
+        PubSocket, ZmqMessage,
+    };
+
+    let mut pub0 = PubSocket::new();
+    let pub0_ep = pub0.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+    let mut pub1 = PubSocket::new();
+    let pub1_ep = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+
+    let (server, tcp_addr) = start_tcp_sglang_servicer(2, Duration::from_secs(10), |_| {}).await;
+
+    assert!(
+        !server.kv_relay_subscribed(),
+        "pending TCP KV relay must not report subscribed before handshake"
+    );
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let early = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early.code(), Code::Unavailable);
+    let _loads_only = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only succeeds even while KV relay is Pending");
+
+    let dial = |rank: u32, ep: &str, topic: &str| {
+        connect_to_frontend(
+            &tcp_addr,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(test_kv_events_config(ep, topic)),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (rank0, rank1) = tokio::join!(dial(0, &pub0_ep, ""), dial(1, &pub1_ep, "kv"));
+    let (mut rank0_in, mut rank0_out) = rank0.expect("rank 0 handshake").split();
+    let (mut rank1_in, mut rank1_out) = rank1.expect("rank 1 handshake").split();
+    wait_until(|| server.engine_ready()).await;
+    wait_until(|| server.kv_relay_subscribed()).await;
+
+    let mut req0 = generate_request("tcp-r0", false, Vec::new());
+    req0.data_parallel_rank = Some(0);
+    let mut stream0 = client.generate(req0).await.unwrap().into_inner();
+    let add0 = recv_add(&mut rank0_in).await;
+    assert_eq!(
+        (add0.rid.as_str(), add0.routed_dp_rank),
+        ("tcp-r0", Some(0))
+    );
+    send(
+        &mut rank0_out,
+        &batch("tcp-r0", vec![10], 1, Some("stop"), None),
+    )
+    .await;
+    assert_eq!(
+        complete(stream0.message().bounded().await.unwrap().unwrap()).output_ids,
+        vec![10]
+    );
+    assert!(stream0.message().bounded().await.unwrap().is_none());
+
+    let mut req1 = generate_request("tcp-r1", false, Vec::new());
+    req1.data_parallel_rank = Some(1);
+    let mut stream1 = client.generate(req1).await.unwrap().into_inner();
+    let add1 = recv_add(&mut rank1_in).await;
+    assert_eq!(
+        (add1.rid.as_str(), add1.routed_dp_rank),
+        ("tcp-r1", Some(1))
+    );
+    rank1_out
+        .send_frames(vec![Bytes::from(
+            encode_msgpack(&BatchTokenIDSlimOutput {
+                engine_index: 1,
+                ..batch("tcp-r1", vec![11], 1, Some("stop"), None)
+            })
+            .unwrap(),
+        )])
+        .await
+        .unwrap();
+    assert_eq!(
+        complete(stream1.message().bounded().await.unwrap().unwrap()).output_ids,
+        vec![11]
+    );
+    assert!(stream1.message().bounded().await.unwrap().is_none());
+
+    let mut kv_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("kv events discovered from handshake")
+        .into_inner();
+
+    let payload = |rank: i32, hash: i64| {
+        let event_batch = serde_json::json!([1.0, [{
+            "type": "BlockStored",
+            "block_hashes": [hash],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }], rank]);
+        rmp_serde::to_vec_named(&event_batch).expect("encodes")
+    };
+    async fn send_kv(sock: &mut PubSocket, topic: &[u8], seq: u64, body: Vec<u8>) {
+        let mut msg = ZmqMessage::from(Bytes::copy_from_slice(topic));
+        msg.push_back(Bytes::from(seq.to_be_bytes().to_vec()));
+        msg.push_back(Bytes::from(body));
+        sock.send(msg).await.expect("publish kv batch");
+    }
+    let stored_hashes = |event_batch: &common::KvEventBatch| -> Vec<i64> {
+        event_batch
+            .events
+            .iter()
+            .filter_map(|event| match event.data.as_ref() {
+                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                _ => None,
+            })
+            .flat_map(|stored| stored.blocks.iter().map(|block| block.block_hash))
+            .collect()
+    };
+
+    let mut seen_hashes = BTreeMap::new();
+    for _ in 0..250 {
+        if !seen_hashes.contains_key(&Some(0)) {
+            send_kv(&mut pub0, b"", 0, payload(0, 100)).await;
+        }
+        if !seen_hashes.contains_key(&Some(1)) {
+            send_kv(&mut pub1, b"kv", 0, payload(1, 200)).await;
+        }
+        while let Ok(item) =
+            tokio::time::timeout(Duration::from_millis(20), kv_stream.message()).await
+        {
+            let next = item.expect("kv stream ok").expect("kv batch");
+            let hashes = stored_hashes(&next);
+            if !hashes.is_empty() {
+                seen_hashes.entry(next.dp_rank).or_insert(hashes);
+            }
+            if seen_hashes.len() == 2 {
+                break;
+            }
+        }
+        if seen_hashes.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_hashes,
+        BTreeMap::from([(Some(0), vec![100]), (Some(1), vec![200])])
+    );
+
+    send_kv(&mut pub1, b"other", 1, payload(1, 999)).await;
+    send_kv(&mut pub1, b"kv", 1, payload(1, 201)).await;
+    let rank1_followup = tokio::time::timeout(MOCK_DEADLINE, async {
+        loop {
+            let next = kv_stream
+                .message()
+                .await
+                .expect("kv stream ok")
+                .expect("kv batch");
+            if next.dp_rank == Some(1) {
+                let hashes = stored_hashes(&next);
+                if !hashes.is_empty() {
+                    break hashes;
+                }
+            }
+        }
+    })
+    .await
+    .expect("rank 1 follow-up KV event arrived before deadline");
+    assert_eq!(
+        rank1_followup,
+        vec![201],
+        "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// On multi-rank `tcp://` transport, if any connected rank reports a wildcard
+/// KV-event endpoint (such as `tcp://*:5557`), the servicer refuses to install
+/// a partial or loopback-rewritten relay and reports `UNIMPLEMENTED`.
+#[tokio::test]
+async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_relay() {
+    let (server, tcp_addr) = start_tcp_sglang_servicer(2, Duration::from_secs(10), |model| {
+        model.kv_events_endpoint = "tcp://*:5557".to_string();
+    })
+    .await;
+
+    let dial = |rank: u32, ep: &str| {
+        connect_to_frontend(
+            &tcp_addr,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(test_kv_events_config(ep, "")),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (rank0, rank1) = tokio::join!(dial(0, "tcp://127.0.0.1:41001"), dial(1, "tcp://*:5557"));
+    let _rank0 = rank0.expect("rank 0 handshake");
+    let _rank1 = rank1.expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    assert!(
+        server.state.shared.kv_relay().is_none(),
+        "wildcard kv_events_config on multi-rank tcp:// must not install a relay"
+    );
+    assert!(
+        server.kv_relay_subscribed(),
+        "disabled TCP KV relay after handshake reports subscribed"
+    );
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let err = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("SubscribeKvEvents must be UNIMPLEMENTED when relay is refused");
+    assert_eq!(err.code(), Code::Unimplemented);
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// Same-host `ipc://` DP>=2 launches keep their boot-time `KvEventRelay`
+/// untouched at handshake even when ranks report a wildcard base endpoint.
+#[tokio::test]
+async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let ipc_base = format!("ipc://{}/wire", dir.path().display());
+    let handshake = format!("ipc://{}/handshake.sock", dir.path().display());
+
+    let mut model = model_info();
+    model.data_parallel_size = 2;
+    model.kv_events_endpoint = "tcp://127.0.0.1:45557".to_string();
+    model.kv_events_topic = "boot-topic".to_string();
+    let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &ipc_base, &handshake);
+    servicer_cfg.engine_count = 2;
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+
+    let server = SglangServicerServer::start(SglangServicerConfig {
+        servicer: servicer_cfg,
+        model,
+        encode_dispatcher: None,
+        media_processor: None,
+    })
+    .expect("servicer starts");
+
+    let boot_relay = server.state.shared.kv_relay().expect("boot relay");
+    let boot_weak = Arc::downgrade(&boot_relay);
+    assert_eq!(boot_relay.sources().len(), 2);
+    assert_eq!(boot_relay.sources()[0].endpoint, "tcp://127.0.0.1:45557");
+    assert_eq!(boot_relay.sources()[1].endpoint, "tcp://127.0.0.1:45558");
+    drop(boot_relay);
+
+    let dial = |rank: u32| {
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: rank,
+                kv_events_config: Some(test_kv_events_config("tcp://*:45557", "handshake-topic")),
+                ..default_ready_response()
+            },
+        )
+    };
+    let (r0, r1) = tokio::join!(dial(0), dial(1));
+    let _r0 = r0.expect("rank 0 handshake");
+    let _r1 = r1.expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let after = server
+        .state
+        .shared
+        .kv_relay()
+        .expect("boot relay preserved");
+    assert!(
+        Arc::ptr_eq(&after, &boot_weak.upgrade().expect("boot relay alive")),
+        "same-host ipc:// handshake must not replace the boot KvEventRelay"
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// On `tcp://` transport, if the engine handshake fails while the KV relay is
+/// still `Pending`, `SubscribeKvEvents` surfaces the engine connection failure
+/// reason instead of claiming the engine is still connecting.
+#[tokio::test]
+async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_handshake_fails() {
+    let (server, _tcp_addr) =
+        start_tcp_sglang_servicer(1, Duration::from_millis(300), |_| {}).await;
+
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.last_error().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "expected handshake timeout");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let err = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect_err("SubscribeKvEvents after failed handshake must fail with UNAVAILABLE");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(
+        err.message().contains("engine connection failed:"),
+        "expected connection failure reason, got: {}",
+        err.message()
+    );
+    assert!(
+        err.message().contains("timed out"),
+        "expected timeout detail, got: {}",
+        err.message()
+    );
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 /// Managed P/D admits stand-in bootstrap text warmup while readiness is held,

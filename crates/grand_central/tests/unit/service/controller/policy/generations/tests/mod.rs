@@ -37,6 +37,7 @@ impl Generations {
         Self::over(
             DocumentManager::validating(store, catalog, Vec::new(), one_switch),
             None,
+            Lag::new(Duration::ZERO).1,
         )
     }
 
@@ -52,7 +53,7 @@ impl Generations {
         fence: Option<Arc<Fence>>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), validate);
-        Self::over(door, fence)
+        Self::over(door, fence, Lag::new(Duration::ZERO).1)
     }
 
     /// Whether the source writes now: always for a replica alone over its

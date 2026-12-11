@@ -1,0 +1,21 @@
+shows: A binding that lists a label sends its requests only to the workers that carry it, where its round-robin profile alone would take both workers in turn.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: short
+
+script:
+  - send: { as: turns, count: 8 }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { long: 8 }
+  - received: { long: 8, short: 0 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 8

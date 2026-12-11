@@ -449,14 +449,9 @@ pub fn available_cpus() -> usize {
 pub(crate) struct ConfigValidator;
 impl ConfigValidator {
     /// The shapes of the routing part: the mode, the bounds, the policy, the
-    /// routing-key headers and the cache boundaries. A start's first checks.
-    fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_routing_shapes_at(config, config.door_settings())
-    }
-
-    /// [`Self::validate_routing_shapes`], with the worker URLs asked at
-    /// `door`.
-    fn validate_routing_shapes_at(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
+    /// routing-key headers and the cache boundaries, with the worker URLs
+    /// asked at `door`. A start's first checks.
+    fn validate_routing_shapes(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
         Self::validate_mode(&config.mode, door)?;
         if config.is_sglang_epd()
             && (config.enable_igw
@@ -516,11 +511,10 @@ impl ConfigValidator {
     /// The validator's checks of the routing part, in a start's order: its
     /// shapes, the overload thresholds, the tenant header's name, the
     /// discovery settings, then the fit of the policies to the pools. A
-    /// start runs them among its other checks ([`Self::validate`]), and
-    /// then resolves a discovery provider's runtime settings. Consul's
-    /// address syntax and environment are checked during that resolution.
-    /// `--print-policy-spec` runs these alone, over a configuration that
-    /// holds the routing part alone. None reads a file.
+    /// start runs them first in [`Self::validate`], then resolves a discovery
+    /// provider's runtime settings, which checks Consul's address syntax and
+    /// environment. `--print-policy-spec` runs these alone, over a
+    /// configuration that holds the routing part alone. None reads a file.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
         // The settings that dial `grpcs://` workers are files, which a
         // start reads and this does not: a `grpcs://` worker passes here,
@@ -531,7 +525,13 @@ impl ConfigValidator {
             grpcs: true,
             tls_only: config.require_peer_tls,
         };
-        Self::validate_routing_shapes_at(config, door)?;
+        Self::validate_routing_at(config, door)
+    }
+
+    /// [`Self::validate_routing`], with the worker URLs asked at `door`: a
+    /// start asks them at the door its own settings open.
+    fn validate_routing_at(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
+        Self::validate_routing_shapes(config, door)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
@@ -542,7 +542,8 @@ impl ConfigValidator {
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_peer_tls_switch(config, &|name| std::env::var(name).ok())?;
-        Self::validate_routing_shapes(config)?;
+        // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
+        Self::validate_routing_at(config, config.door_settings())?;
         Self::validate_server_settings(config)?;
         Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
@@ -550,7 +551,6 @@ impl ConfigValidator {
         Self::validate_log_dir(config)?;
         Self::validate_access_log_fields(config)?;
         Self::validate_storage_context_headers(config)?;
-        Self::validate_tenant_resolution(config)?;
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
@@ -561,16 +561,10 @@ impl ConfigValidator {
         .map_err(|error| ConfigError::ValidationFailed {
             reason: error.to_string(),
         })?;
-        // A path whose document was never loaded is refused for that first:
-        // the rule below reads such a path as a gateway with no spec.
-        Self::validate_policy_document(config)?;
         Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
-        if let Some(discovery) = &config.discovery {
-            Self::validate_discovery(discovery, &config.mode)?;
-        }
 
         if let Some(metrics) = &config.metrics {
             Self::validate_metrics(metrics)?;
@@ -579,8 +573,6 @@ impl ConfigValidator {
         if let Some(trace_config) = &config.trace_config {
             Self::validate_trace(trace_config)?;
         }
-
-        Self::validate_compatibility(config)?;
 
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -1617,8 +1609,6 @@ impl ConfigValidator {
             ));
         }
 
-        Self::validate_overload_thresholds(config)?;
-
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
 
         // The connection limit is a semaphore's permit count, and the
@@ -2509,3 +2499,7 @@ mod scheduler_beside_a_waiting_pair;
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]
 mod grand_central_address;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/routing_checks.rs"]
+mod routing_checks;

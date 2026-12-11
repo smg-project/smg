@@ -31,6 +31,8 @@ pub(crate) mod spec_store;
 pub(crate) mod test_support;
 mod turn;
 
+#[cfg(feature = "controller")]
+pub(crate) use answers::Stored;
 pub use answers::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, NeedsRow, NotHeld,
     OnFile, SpecRejected, Status,

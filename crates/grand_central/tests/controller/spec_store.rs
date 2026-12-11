@@ -410,6 +410,51 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(told.retained, [1, 2, 3]);
 }
 
+/// A start on a store whose newest generation does not validate runs the
+/// newest one that does. The refused one is counted and logged once, by
+/// its number, and stays on file. The next apply is numbered above it, and
+/// a rollback to it is refused by its field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_runs_the_newest_stored_generation_that_validates() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fs::write(dir.path().join(name(1)), LEAST_LOAD).expect("a generation on file");
+    fs::write(dir.path().join(name(2)), unweighed()).expect("a generation on file");
+    let replica = start("store-refused", dir.path());
+    let stands = answers(&replica, 1).await;
+    assert_eq!(stands.document, LEAST_LOAD.as_bytes());
+    let metrics = page(&replica, "/metrics", Some("smg_policy_spec_generation 1")).await;
+    let rejected = "smg_policy_spec_apply_total{result=\"rejected\"} 1";
+    assert!(metrics.lines().any(|line| line == rejected), "{metrics}");
+    let refusal = |line: &&str| {
+        line.contains("policy spec rejected: the running generation stays")
+            && line.contains("generation 2: ")
+            && line.contains("profiles.default.score[0]")
+    };
+    let told_once = |replica: &Replica| replica.log().lines().filter(refusal).count() == 1;
+    assert!(replica.logs(told_once).await, "{}", replica.log());
+    let told = status(&replica).await.expect("the leader's status");
+    assert_eq!((told.generation, told.retained), (1, vec![2]));
+
+    let led = until(
+        || apply(&replica, ApplyMode::Enforce, RANDOM),
+        Result::is_ok,
+    );
+    let next = led.await.expect("the leader answers").expect("a verdict");
+    assert!(next.accepted, "{next:?}");
+    assert_eq!(next.generation, 3);
+    let back = rollback(&replica, 2).await.expect("a verdict");
+    assert!(!back.accepted, "{back:?}");
+    let [issue] = back.issues.as_slice() else {
+        panic!("one issue: {back:?}")
+    };
+    assert!(
+        issue.field_path.starts_with("profiles.default.score[0]"),
+        "{issue:?}"
+    );
+    let kept = BTreeSet::from([name(1), name(2), name(3)]);
+    assert_eq!(on_file(dir.path()), kept);
+}
+
 /// A start on a directory another controller holds waits for that one to
 /// stop, as a pod replaced outside an upgrade starts beside the one it
 /// replaces. One still held at the end of its wait exits, naming why, and

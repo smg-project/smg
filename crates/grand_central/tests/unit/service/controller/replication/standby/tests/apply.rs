@@ -888,7 +888,14 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     // Under a shared lease, and it has not led: its door writes no row.
     let elector = election();
     let fence = Some(elector.fence());
-    let following = Generations::stating(Arc::clone(&store), catalog, Arc::clone(&objects), fence);
+    let lag = Lag::new(Duration::ZERO).1;
+    let following = Generations::stating(
+        Arc::clone(&store),
+        catalog,
+        Arc::clone(&objects),
+        fence,
+        lag,
+    );
     let follower = Follower::new(store, log, Arc::clone(&objects)).through(Arc::new(following));
     let object = |url: &str| objects.registry().get_by_url(url).expect("an object");
     let at = Instant::now();

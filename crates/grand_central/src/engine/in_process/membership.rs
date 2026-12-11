@@ -58,30 +58,22 @@ use crate::{
     tracking::lease::Membership,
 };
 
-/// A host's worker registry, as far as the engine follows it: its events,
-/// the workers in it, and what the host says of a worker beside its
-/// object. The worker crate's registry is one, of a host that states no id
-/// of its own.
+/// A host's worker registry, as far as the engine follows it: its events, the workers in it,
+/// and what the host says of a worker beside its object. The worker crate's registry is one,
+/// of a host that states no id of its own.
 ///
-/// The engine's own task calls all three. A call that blocks holds back
-/// the task's other work: the upkeep, and the newest load snapshot. A call
-/// that puts a new spec in force calls the last two on its caller's thread
-/// ([`InProcess::apply`]), under the lock membership changes are notified
-/// under: neither may call [`InProcess::forget`], [`InProcess::joined`] or
-/// [`InProcess::apply`].
+/// # Invariants
 ///
-/// The follow knows one life of a worker by the object an event or
-/// [`Self::standing`] hands it, and by the state that object keeps
-/// ([`Worker::runtime_state`]). A host that wraps a worker in another
-/// object before it hands it on must hand on that state: else a removal
-/// is read as an earlier life's and notifies no leave, and each whole read
-/// notifies a leave and a join of every worker. A replacement is read by
-/// its object alone: it notifies something only where its `old` is the
-/// object the follow was handed of the worker. A host that wraps each
-/// event anew so has every replacement notify nothing, and an id a
-/// replacement changes is notified only at the next whole read. A registry
-/// registers a new object at each registration: an object it removed and
-/// registers again is read as the life that was removed.
+/// - The engine's task calls all three: a call that blocks holds back the upkeep and the
+///   newest load snapshot.
+/// - [`InProcess::apply`] calls the last two on its caller's thread, under its `telling` lock:
+///   neither may call [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`].
+/// - A life is an object or its state ([`Worker::runtime_state`]): a wrapping host must hand
+///   that state on, else a removal notifies no leave and a whole read a leave and join of each.
+/// - A replacement notifies only where its `old` is the object the follow holds. A host that
+///   wraps each event anew so has none notify, and a changed id waits for the next whole read.
+/// - A registry registers a new object at each registration: one it removed and registers again
+///   is read as the life that was removed.
 pub trait Members: Send + Sync {
     /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
@@ -90,31 +82,23 @@ pub trait Members: Send + Sync {
     /// registry's own id of it.
     fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)>;
 
-    /// What the host says of `worker` beside its object: what it states
-    /// of the worker with each list that holds it
-    /// ([`LentList::facts`](crate::engine::LentList::facts)). The follow reads
-    /// the worker's id from it ([`FixedFacts::id_or`]), so the stages are
-    /// notified of a worker under the id its lists name it by. The default
-    /// says nothing: the id is the fingerprint of the worker's address. An
-    /// id the host's lists name that this states of no registered worker
-    /// is in no whole read's snapshot: the stages drop what they keep under
-    /// it, a ring or a bucket fences it for a while, and the records of
-    /// sent prefixes forget it.
+    /// What the host states of `worker` with each list that holds it
+    /// ([`LentList::facts`](crate::engine::LentList::facts)): its id ([`FixedFacts::id_or`]), by
+    /// default the fingerprint of its address. An id the lists name that this states of no
+    /// registered worker is in no whole read's snapshot: the stages drop what they keep under it.
     ///
-    /// Asked on the engine's task, some time after the registry's write: the
-    /// host may have replaced the object since. A host that keeps a worker's id
-    /// with its object answers of the object it is asked of, and the stages are
-    /// notified of each replacement under its own id. A host that keeps the id
-    /// by the worker's address answers of the worker now at that address. An id
-    /// that was current only between two replacements heard together is then
-    /// notified to no stage. So is an id stated of a worker and taken back
-    /// before the event of its registration or its removal. The follow knows a
-    /// host as one that states ids from the first ask this answers with one.
-    /// From then on every registration, replacement and removal owes a whole
-    /// read at the task's next upkeep, and its snapshot drops what requests
-    /// left under such an id ([`InProcess::set_registry`]). Before that first
-    /// answer, what requests left under an id taken back waits for the next
-    /// whole read.
+    /// # Invariants
+    ///
+    /// - Asked on the engine's task after the registry's write, the object maybe replaced since.
+    ///   A host that keeps the id with the object answers of it: each replacement under its id.
+    /// - A host that keeps the id by address answers of the worker now there: an id current only
+    ///   between two replacements heard together is notified to no stage.
+    /// - An id stated and taken back before the event of its worker's registration or removal is
+    ///   notified to no stage.
+    /// - From the first ask answered with an id, each membership event owes a whole read at the
+    ///   next upkeep: its snapshot drops what requests left under an id taken back.
+    /// - Before that first answer, what requests left under an id taken back waits for the next
+    ///   whole read.
     fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
         FixedFacts::default()
     }
@@ -174,12 +158,10 @@ impl fmt::Debug for Handed {
     }
 }
 
-/// The model ids of `held` that `worker` no longer answers to, in the
-/// order of `held`. One pass over its cards strikes each held id a card
-/// answers to, by its id or by an alias, and an id no card answers is lost. A
-/// worker that lists no card is asked for each id
-/// ([`Worker::supports_model`]): one that answers to every name keeps them
-/// all, and one built with an empty list keeps none.
+/// The model ids of `held` that `worker` no longer answers to, in the order of `held`: those no
+/// card answers to by its id or an alias. A worker that lists no card is asked for each id
+/// ([`Worker::supports_model`]): one that answers to every name keeps them all, and one built
+/// with an empty list keeps none.
 fn lost_models(held: &[String], worker: &dyn Worker) -> Vec<String> {
     let mut left: FxHashSet<&str> = held.iter().map(String::as_str).collect();
     let mut cards = false;
@@ -203,15 +185,11 @@ struct Held {
     id: WorkerId,
     object: Weak<dyn Worker>,
     state: Option<Weak<WorkerRuntime>>,
-    /// The model ids the object named when the follow took it, none
-    /// where its code panicked at the ask: a whole read that finds another
-    /// object of this life judges that one by them ([`lost_models`]). A
-    /// model the object's cards gained in place since is not among them,
-    /// and is not asked.
+    /// The model ids the object named when taken, none if its code panicked at the ask: what a
+    /// whole read judges another object of this life by ([`lost_models`]).
     models: Option<Vec<String>>,
-    /// The model the object stated as its own when the follow took it
-    /// ([`Worker::model_id`]), as the follow counts it ([`Follow::stated`]):
-    /// none where its code panicked at the ask.
+    /// The model the object stated as its own when taken ([`Worker::model_id`]), counted in
+    /// [`Follow::stated`]; none if its code panicked at the ask.
     first: Option<Box<str>>,
     /// What a telling of load reports reads of the worker: none where the
     /// spec has no stage that keeps them, and then nothing is read for it.
@@ -230,9 +208,8 @@ pub(super) struct Joined {
     pub(super) address: Box<str>,
     pub(super) role: Role,
     pub(super) dp_rank: u16,
-    /// How many ranks the worker object stands for ([`stated_ranks`]): a
-    /// report of several rows is told its named values where it lists
-    /// that many.
+    /// How many ranks the worker object stands for ([`stated_ranks`]): a report of several
+    /// rows is told its named values where it lists that many.
     pub(super) ranks: usize,
     /// The sample instant of the last report the stages were notified of
     /// for this record: none until its first.
@@ -307,47 +284,29 @@ pub(super) struct Follow {
     /// How many workers the follow holds under each id it notified: the
     /// current ids.
     under: FxHashMap<WorkerId, u32>,
-    /// How many held workers stated each model as their own
-    /// ([`Held::first`]). A list keeps its record of sent prefixes under
-    /// a model its first worker lists, its own or one after it by the id
-    /// of its card: a record under a model that is not here may be one no
-    /// list reads again, and the upkeep asks the registry of it
-    /// ([`InProcess::follow_registry`]).
+    /// How many held workers stated each model as their own ([`Held::first`]). A record of sent
+    /// prefixes under a model not here may be one no list reads: the upkeep asks the registry.
     stated: FxHashMap<Box<str>, u32>,
-    /// Whether the follow owes a whole read of the registry at the task's
-    /// next upkeep: at its start, after a channel closed, after an event
-    /// lost to a panic of the host's own code, and after a membership event
-    /// of a host that states ids.
+    /// A whole read is owed at the next upkeep: at the start, after a channel closed, after an
+    /// event lost to a host panic, and after a membership event of a host that states ids.
     unread: bool,
-    /// Whether the last upkeep owed a whole read and did not make it: the
-    /// host's own code panicked in the subscription or in the read. The
-    /// next upkeep says so ([`InProcess::follow_registry`]).
+    /// The last upkeep owed a whole read and did not make it: the host's code panicked in the
+    /// subscription or the read. The next upkeep says so ([`InProcess::follow_registry`]).
     late: bool,
-    /// Whether the host stated an id of a worker at any ask so far. Such a
-    /// host can state an id and take it back between the registry's write
-    /// and the follow's ask.
+    /// The host stated an id of a worker at some ask: it can state an id and take it back
+    /// between the registry's write and the follow's ask.
     stating: bool,
-    /// The models whose lists are owed a fill before their requests
-    /// ([`InProcess::set_lists`]): those the workers of the events heard
-    /// since the last fill serve. Empty under an engine handed no lists.
+    /// The models whose lists are owed a fill before their requests ([`InProcess::set_lists`]):
+    /// those served by the workers of events heard since the last fill; empty with no lists handed.
     owed: Vec<String>,
-    /// Whether every current list was owed a fill since the program
-    /// handed its lists: by a whole read, or by the upkeep that found them
-    /// handed. A program may hand its lists after the task's first poll.
+    /// Every current list was owed a fill since the program handed its lists (maybe after the
+    /// task's first poll): by a whole read, or by the upkeep that found them handed.
     filling: bool,
-    /// The workers the upkeep's last ask of the registry found listing a
-    /// record's model by a card, each with that model. A record no table
-    /// holds, under a model no worker states as its own, stays while that
-    /// worker lists the model: the upkeep asks that worker alone, so a card
-    /// it drops in place is read there ([`InProcess::follow_registry`]).
-    /// Emptied at each membership event and at a whole read, which may
-    /// take the worker out of the registry.
+    /// The workers the upkeep's last ask found listing a record's model by a card, with that
+    /// model. Emptied at each membership event and whole read, as the worker may have left.
     listing: Vec<(Box<str>, Weak<dyn Worker>)>,
-    /// The models workers lost under their ids, by a replacement, a
-    /// removal or another id, until the leaves and joins of the event or
-    /// the whole read at hand are notified ([`Self::left`]). The follow
-    /// keeps them, not the call: what a read found before a panic of the
-    /// host's code is answered after the next event or read.
+    /// The models workers lost under their ids, until [`Self::left`] answers them. Kept here so
+    /// what a read found before a host panic is answered after the next event or read.
     lost: Vec<Lost>,
 }
 
@@ -372,28 +331,18 @@ impl Follow {
         held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
     }
 
-    /// The models each id left, of those its workers lost
-    /// ([`Self::lost`]): one answer per id, in the ids' order, and the list
-    /// is emptied. An id serves a model while a worker held under it names
-    /// the model, so it left the lost models that no worker held under it
-    /// names, as the records are at the call: its caller asks once the
-    /// leaves and joins of an event or of a whole read are notified. The
-    /// worker that lost them is asked like any other, by its current
-    /// record: a loss kept from a read that did not end is not notified
-    /// once a later object of that worker names the model again. An id the
-    /// follow holds no worker under gets no answer: its leave notified the
-    /// stages of every model.
+    /// Empties [`Self::lost`] into the models each id left, one answer per id in the ids'
+    /// order: the lost models no worker held under the id names, as the records are at the
+    /// call. Its caller asks once the leaves and joins of an event or a whole read are notified.
+    /// An id the follow holds no worker under gets no answer: its leave notified every model.
     ///
-    /// A worker is judged by the model ids it named when the follow took
-    /// it ([`Held::models`]): the ids of its cards, or the model it states
-    /// where it lists none. One that answers to a model by an alias alone
-    /// is not seen to name it. One the follow keeps no models of (its code
-    /// panicked at the ask) names none. A worker of every role is asked.
+    /// # Invariants
     ///
-    /// The held workers are walked for an id that holds a worker beside the
-    /// one that lost the models, and for no other. An id of one worker asks
-    /// that worker's record alone, so a whole read over ids of one worker
-    /// each walks none.
+    /// - A worker names what it named when taken ([`Held::models`]): its cards' ids, or its own
+    ///   model where it lists none. An alias alone names nothing; no models kept names none.
+    /// - The worker that lost the models is asked by its current record: a loss kept from an
+    ///   unfinished read is not notified once a later object of it names the model again.
+    /// - A worker of every role is asked.
     fn left(&mut self) -> Vec<(WorkerId, Vec<String>)> {
         let mut rows = mem::take(&mut self.lost);
         // Groups the losses of an id's workers, in the order kept.
@@ -473,101 +422,46 @@ pub(super) async fn next(follow: Option<&mut Follow>) -> Result<WorkerEvent, Rec
 }
 
 impl InProcess {
-    /// Hands the engine its host's worker registry, once, at the host's
-    /// start. A later call is ignored.
+    /// Hands the engine its host's worker registry, once, at the host's start; a later call is
+    /// ignored. The engine keeps it for its own life and reads it only off a request's path.
     ///
-    /// The engine's task follows it ([`Self::run`]) and notifies the
-    /// spec's stages of a worker that joined or was removed, so the host
-    /// calls neither [`Self::joined`] nor [`Self::forget`]. The stages are
-    /// notified of a worker under the id the host states of it
-    /// ([`Members::facts_of`]), which is the id a list's records name it by:
+    /// The engine's task ([`Self::run`]) notifies the spec's stages of each join and removal,
+    /// so the host calls neither [`Self::joined`] nor [`Self::forget`]; the session table is
+    /// notified of nothing. A worker is notified under the id its host states of it
+    /// ([`Members::facts_of`]), the id a list's records name it by. `Registered` notifies a
+    /// join; `Removed` a leave of the id notified at the join; `StatusChanged` nothing. Of an
+    /// object the follow holds, `Replaced` notifies nothing where the id is unchanged and the
+    /// new object serves every model of the old, the models the id left where it no longer
+    /// serves one ([`Membership::Left`]), and a leave and a join where the id changed.
     ///
-    /// | The registry's event | The stages are notified of |
-    /// |---|---|
-    /// | `Registered` | a join |
-    /// | `Removed` | a leave, under the id notified at the worker's join. Where another worker is held under that id, no leave: the models the id left with this one |
-    /// | `Replaced` | nothing where the host states the notified id of the new object and that object serves every model of the old one: the worker stays, with what the stages keep for it. Where the new object no longer serves one of those models, the models its id left ([`Membership::Left`]): those no other worker held under the id names. Where the host states another id, a leave of the notified id and a join of the new one; where another worker is held under the notified id, no leave of it: the models it left with this one. Nothing of an object the follow does not hold |
-    /// | `StatusChanged` | nothing: a decision reads a worker's status on its object |
+    /// # Invariants
     ///
-    /// A worker removed and another registered at its address come as a
-    /// `Removed` and a `Registered`: a leave, then a join. The records of sent
-    /// prefixes forget the worker's id at a leave, at a join that no leave came
-    /// before, at a replacement that takes a model from the worker, at each
-    /// notification of a model its id left, and after a whole read where it is
-    /// no longer registered. A record under a model that no registered worker
-    /// states as its own ([`Worker::model_id`]) or lists by the id of a card is
-    /// dropped with its places at the task's upkeep, once no list's table holds
-    /// it. The session table is notified of nothing, as with the two calls.
-    ///
-    /// An id names one worker. A worker registered under an id that
-    /// another worker is held under is read as the id's next life: a leave
-    /// and a join of the id, and the earlier worker's removal then
-    /// notifies no leave. So is another worker registered under the
-    /// registry's own id of a held worker. A registry can report a
-    /// registration before the removal it follows, and a removal notifies
-    /// a leave only of the worker the follow holds. A worker is the one
-    /// held where it is the object held or keeps its state, which a
-    /// replacement inherits and a registration builds anew
-    /// ([`Worker::runtime_state`]).
-    ///
-    /// While the follow holds two workers under one id, the id serves the
-    /// models either named when the follow took it ([`worker_model_ids`]:
-    /// the ids of its cards, so one that answers to a model by an alias
-    /// alone names none). The stages are notified that a model left once
-    /// neither names it, after the leaves and joins of the registry's
-    /// event: at a replacement that takes it from one where the other
-    /// names no such model, and at the removal of the one that alone named
-    /// it, or at another id its host gives that one. The records of sent
-    /// prefixes forget the id at each such replacement all the same: what
-    /// the id was sent may be that worker's. They forget it at the event of
-    /// such a removal or of another id too, in every model's record: the
-    /// engine forgets an id at each notification of a model that left.
-    ///
-    /// The events are a broadcast, and a reader that falls behind loses the
-    /// oldest: the task then reads the registry whole and notifies what
-    /// changed, and last the current ids ([`Membership::Snapshot`]), so a stage
-    /// keeps nothing of a worker whose whole life the channel dropped. The
-    /// stages are notified there of a worker that keeps no state and was
-    /// replaced inside the dropped events as its next life. Of one that keeps
-    /// its state the read notifies the models the id left, judged by the models
-    /// the worker named when the follow took it. The task also reads whole at
-    /// its next upkeep after every registration, replacement and removal of a
-    /// host that states ids: such a host may have stated an id of a worker and
-    /// taken it back before the event, and the read drops what requests left
-    /// under it. It does the same after a channel closed, on another
-    /// subscription, once a second for as long as the host hands a closed one.
-    /// The engine keeps the registry for its own life, and reads it only off a
-    /// request's path.
+    /// - An id names one worker: another registered under a held id or a held worker's registry
+    ///   id is a next life, a leave and a join; the earlier one's removal then notifies no leave.
+    /// - While two workers are held under one id, the id left only models neither named when taken
+    ///   ([`worker_model_ids`]), and a leave of either is notified as those models instead.
+    /// - A subscription that falls behind loses the oldest events: the task reads the registry
+    ///   whole, notifies what changed, and last the current ids ([`Membership::Snapshot`]).
+    /// - Of a host that states ids, each registration, replacement and removal also owes a whole
+    ///   read at the next upkeep, which drops what requests left under an id taken back.
+    /// - After a channel closed, the task takes another subscription and reads whole, once a
+    ///   second for as long as the host hands a closed one.
     pub fn set_registry(&self, registry: Arc<dyn Members>) {
         // The first registry handed is kept.
         drop(self.members.0.set(registry));
     }
 
-    /// The follow's part of the task's upkeep. It starts the follow of the
-    /// registry the host handed, where the task follows none yet. It takes
-    /// a subscription where the follow holds none: at its start, and after
-    /// a channel closed. Then it reads the registry whole where the follow
-    /// owes a read: the subscription exists before the read, so a worker
-    /// that changes during the read is heard after it. A panic of the
-    /// host's own code in either step is held and counted
-    /// ([`Self::upkeep_faults`]), and the step is owed again at the next
-    /// upkeep. Then it pays the fills the follow owes ([`Self::fill_owed`]),
-    /// even with events still waiting: those a whole read owed, those of
-    /// events heard while another still waited on the subscription, and,
-    /// where the program handed its lists after the whole read, those of every
-    /// current list. Last, the records of sent prefixes that no list reads
-    /// again are dropped with their places. The follow's count names them:
-    /// a record no table holds, under a model none of its held workers
-    /// stated as its own ([`super::overlap::Affinity::unstated`]). The
-    /// count can fall short of the registry, by an event not heard yet, a
-    /// worker whose code panicked at its take or a model a worker lists
-    /// after its own, so the registry is asked where a record is named, and
-    /// only there: a record is dropped where no registered worker states
-    /// its model or lists it by the id of a card, and no table took it
-    /// during the ask ([`super::overlap::Affinity::let_go`]). A panic of
-    /// the host's own code in the ask is held and counted, and every record
-    /// stays. It answers whether the upkeep before this one owed a whole
-    /// read and did not make it.
+    /// The follow's part of the task's upkeep. It starts the follow of the handed registry,
+    /// takes a subscription where it holds none, then makes an owed whole read: the subscription
+    /// comes first, so a worker that changes during the read is heard after it. A panic of the
+    /// host's code in either step is held and counted ([`Self::upkeep_faults`]), and the step is
+    /// owed again at the next upkeep. Then it pays the owed fills ([`Self::fill_owed`]), even
+    /// with events still waiting. Last, a record of sent prefixes that no table holds, under a
+    /// model no held worker stated ([`super::overlap::Affinity::unstated`]), is dropped with its
+    /// places where no registered worker states its model or lists it by a card's id and no
+    /// table took it during the ask ([`super::overlap::Affinity::let_go`]). A panic of the
+    /// host's code in that ask is held and counted, and every record stays. It answers whether
+    /// the upkeep before this one owed a whole read and did not make it.
     pub(super) fn follow_registry(&self, members: &mut Option<Follow>) -> bool {
         let follow = match members {
             Some(follow) => follow,
@@ -603,13 +497,9 @@ impl InProcess {
             read = self.held(|| self.read_whole(follow)).is_some();
             follow.unread = !read;
         }
-        // Whether the upkeep before this one owed a whole read and did not
-        // make it: the load reports wait for this answer. A read the host
-        // fails again writes no record of a worker it read, as the host is
-        // asked of every worker before the first write. So the telling
-        // after it covers the workers whose record an event wrote since
-        // the snapshot at hand, and no other: a worker that joined, and a
-        // held one whose record a registration or a replacement wrote again.
+        // The load reports wait for this answer. A failed read writes no record of a worker it
+        // read (each is asked first), so the telling after it covers only workers an event wrote
+        // since the snapshot at hand: one that joined, or a held one written again.
         let again = follow.late;
         follow.late = follow.unread;
         // The program handed its lists since the follow last owed every
@@ -626,13 +516,9 @@ impl InProcess {
             .affinity
             .unstated(|model| follow.stated.contains_key(model));
         if !unstated.is_empty() {
-            // The worker the last ask found listing a record's model is
-            // asked first, alone, and the record stays while it lists the
-            // model. Then each registered worker is asked once, for its
-            // first model and for the id of each card it lists (a list keeps
-            // a model's record under the id of its first worker's card), and
-            // no further once every record named has a worker that lists
-            // its model.
+            // A worker the last ask found listing a record's model is asked first, alone: the
+            // record stays while it lists it. Then each registered worker is asked once, for its
+            // own model and each card's id, until every record named has a worker that lists it.
             let asked = self.held(|| {
                 follow.listing.retain(|(model, worker)| {
                     let named = |(named, _): &(Box<str>, u64)| named == model;
@@ -733,15 +619,11 @@ impl InProcess {
         }
     }
 
-    /// The lists of the models `worker` serves were published again: under an
-    /// engine handed its program's lists ([`Self::set_lists`]) they are owed a
-    /// fill before their requests. The worker's object names its models, by its
-    /// cards of this minute. It is asked after the stages are notified of the
-    /// event, and under a catch of its own: a panic of its code is held and
-    /// counted ([`Self::upkeep_faults`]) and costs that worker's fills alone,
-    /// so no stage loses a notification for a fill. An object the follow takes
-    /// is not asked here: [`Self::stands`] owes its lists by the one ask of its
-    /// record.
+    /// Under an engine handed its lists ([`Self::set_lists`]), owes a fill to the lists of the
+    /// models `worker` names now. The object is asked after the stages are notified of the
+    /// event, under its own catch: a panic of its code is held and counted
+    /// ([`Self::upkeep_faults`]) and costs that worker's fills alone. [`Self::stands`] owes the
+    /// lists of an object the follow takes.
     fn owes(&self, follow: &mut Follow, worker: &Arc<dyn Worker>) {
         if self.lists.get().is_none() {
             return;
@@ -751,20 +633,11 @@ impl InProcess {
         }
     }
 
-    /// Fills the cells the follow owes a fill. Each model owed is asked of
-    /// the program once
-    /// ([`ModelLists::lists_of`](crate::engine::in_process::lists::ModelLists::lists_of)),
-    /// and each list the program hands is asked its value under the
-    /// engine's spec ([`Self::members_of`]), which fills a cell that holds
-    /// none.
-    ///
-    /// Each list's fill runs under a catch of its own. A list refused for
-    /// its facts is held and counted ([`Self::upkeep_faults`]) and costs
-    /// its own fill alone: the refusal does not unwind into the program's
-    /// code, which goes on to its next list. Each model's ask runs under a
-    /// catch too: a panic of the program's own code costs the lists of
-    /// that model it had not handed, and no other model's. What the follow
-    /// notified stays as it was.
+    /// Asks the program once for each owed model's lists
+    /// ([`ModelLists::lists_of`](crate::engine::in_process::lists::ModelLists::lists_of)) and
+    /// each list for its value ([`Self::members_of`]), which fills a cell that holds none. A
+    /// list refused for its facts is held and counted ([`Self::upkeep_faults`]) and costs its
+    /// own fill alone; a panic of the program's code costs only that model's unhanded lists.
     fn fill_owed(&self, follow: &mut Follow) {
         if follow.owed.is_empty() {
             return;
@@ -817,15 +690,9 @@ impl InProcess {
                     let was = held.map(|held| held.id);
                     let id = follow.id_of(&new);
                     self.stands(follow, worker_id.clone(), &new, id, true);
-                    // A worker kept under its id that no longer serves one
-                    // of its models: the records forget the id, and the
-                    // models wait to be notified (`Self::took`). A changed
-                    // id was notified above: the old id's leave and the new
-                    // id's join, and where another worker is held under the
-                    // old id, the models this one named wait in the leave's
-                    // place. The objects are asked under a catch, and a
-                    // panic of their code is read as a lost model that no
-                    // notification can name.
+                    // Kept under its id: the models the new object no longer serves go to
+                    // `Self::took`, and a panic of the objects' code is a lost model no
+                    // notification can name. A changed id was notified by `Self::stands`.
                     let lost = || lost_models(&worker_model_ids(&old), new.as_ref());
                     if was == Some(id) {
                         let lost = self.held(lost);
@@ -860,33 +727,22 @@ impl InProcess {
         true
     }
 
-    /// The registry knows `worker` as `object`, and its host names it
-    /// `id`. Nothing is notified where the follow holds that worker under
-    /// that id, nor where the registry says `worker` replaces the object
-    /// held (`replaced`) and the id is unchanged. Else a join of `id`,
-    /// after a leave of the id the follow held under `object`: another
-    /// worker under a held registry id, with no event of a replacement, is
-    /// the worker's next life, heard before the earlier one's removal or
-    /// found by a whole read. Where another worker is held under `id`, this
-    /// one is the id's next life too: a leave of `id` comes before its
-    /// join, so the stages keep nothing of the earlier life. Where the host
-    /// names the worker another id and another worker is held under the
-    /// one it held, that id gets no leave: the models this worker named
-    /// wait to be notified ([`Self::unnamed`]).
+    /// The registry knows `worker` as `object`, and its host names it `id`. Nothing is notified
+    /// where the follow holds that worker under that id, nor where `replaced` and the id is
+    /// unchanged. Else `id` joins, after any id held under `object` is let go
+    /// ([`Self::unnamed`]: a leave, or its models wait while another worker is held under it).
     ///
-    /// A join that no leave came before starts with no sent prefixes all
-    /// the same: the records forget the id first, so the worker inherits
-    /// nothing of a life the channel dropped whole.
+    /// # Invariants
     ///
-    /// The worker's object names its models once, before the notification
-    /// and under a catch of its own: the follow keeps them for a later
-    /// whole read, and under an engine handed its program's lists the
-    /// lists of those models are owed a fill, as [`Self::owes`] owes them.
-    /// A panic of the object's code is held and counted
-    /// ([`Self::upkeep_faults`]) and costs the models kept and that
-    /// worker's fills alone. The model it states as its own is asked under
-    /// a catch of its own too: after a panic there the follow counts the
-    /// worker under no model.
+    /// - Another worker under a held `object` with no replacement event is that worker's next
+    ///   life, heard before the earlier one's removal or found by a whole read.
+    /// - Where another worker is held under `id`, this one is the id's next life too: a leave of
+    ///   `id` comes before its join, so the stages keep nothing of the earlier life.
+    /// - A join that no leave came before has the records forget the id first: the worker
+    ///   inherits no sent prefixes of a life the channel dropped whole.
+    /// - Its models are asked once, before the notification, under their own catch: kept for a
+    ///   whole read, and owed a fill under lists ([`Self::owes`]). A panic costs those alone.
+    /// - Its own model is asked under its own catch: after a panic it is counted under no model.
     fn stands(
         &self,
         follow: &mut Follow,
@@ -932,14 +788,11 @@ impl InProcess {
         self.came(id);
     }
 
-    /// The worker the registry knew as `object` is gone: a leave of the id
-    /// it was held under, and nothing where the follow held none. A removal
-    /// names the object it removed (`removed`): where the follow holds a
-    /// worker of another life under `object`, the removal is of an earlier
-    /// life, and notifies nothing. A whole read names none: what the follow
-    /// holds and the read no longer found is gone. Where another worker is
-    /// held under the id, no leave of it: the models this worker named
-    /// wait to be notified ([`Self::unnamed`]).
+    /// The worker the registry knew as `object` is gone: a leave of its held id, or while
+    /// another worker is held under that id, its models wait ([`Self::unnamed`]). Nothing where
+    /// the follow held none. A removal names the object it removed: where the follow holds
+    /// another life under `object`, the removal is of an earlier one and notifies nothing.
+    /// A whole read names none.
     fn gone(&self, follow: &mut Follow, object: &ObjectId, removed: Option<&Arc<dyn Worker>>) {
         let earlier = |held: &Held| removed.is_some_and(|removed| !held.is(removed));
         if follow.told.get(object).is_some_and(earlier) {
@@ -951,12 +804,10 @@ impl InProcess {
         }
     }
 
-    /// One worker fewer is held under `was`, one that named `named` when
-    /// the follow took it: a leave of the id, once the follow holds no
-    /// worker under it. While another is held under it, the id gets no
-    /// leave, and the models wait to be notified: the id left those that
-    /// no worker still held under it names ([`Self::names_left`]). Nothing
-    /// waits where the follow kept no models of the worker.
+    /// One worker fewer is held under `was`, one that named `named` when taken: a leave of the
+    /// id once no worker is held under it. While another is, no leave: the models wait, and the
+    /// id left those no worker still held under it names ([`Self::names_left`]). Nothing waits
+    /// where the follow kept no models of the worker.
     fn unnamed(&self, follow: &mut Follow, was: WorkerId, named: Option<Vec<String>>) {
         match follow.under.get_mut(&was) {
             Some(held) if *held > 1 => {
@@ -970,15 +821,11 @@ impl InProcess {
         }
     }
 
-    /// A worker held under `id`, which the registry knows as `own`, no longer
-    /// serves `lost`, by a replacement heard or found. The records of sent
-    /// prefixes are kept by id, and what the id was sent may be this worker's:
-    /// unless `lost` is an empty list they forget the id here, whatever another
-    /// worker under it names. The models wait to be notified
-    /// ([`Self::names_left`]). `lost` is none where the objects' code panicked
-    /// at the ask, or the follow kept no models of the worker: a lost model
-    /// that no notification can name, so the records forget the id and the
-    /// stages hear nothing.
+    /// A worker held under `id`, known to the registry as `own`, no longer serves `lost`, by a
+    /// replacement heard or found. Unless `lost` is an empty list the records of sent prefixes
+    /// forget `id`, whatever another worker under it names: what it was sent may be this one's.
+    /// The models wait for [`Self::names_left`]. `None` (a panic at the ask, or no models kept)
+    /// is a loss no notification can name: the records forget the id and the stages hear nothing.
     fn took(&self, follow: &mut Follow, id: WorkerId, own: ObjectId, lost: Option<Vec<String>>) {
         if lost.as_ref().is_none_or(|lost| !lost.is_empty()) {
             self.affinity.forget(id);
@@ -987,13 +834,11 @@ impl InProcess {
         follow.lost.extend(lost.map(|lost| (id, Some(own), lost)));
     }
 
-    /// Notifies the stages of the models each id left, one notification per id
-    /// ([`Membership::Left`]), by the follow's answer ([`Follow::left`]).
-    /// A registry event asks it once its leaves and joins are notified,
-    /// and a whole read before the current ids. So a worker is judged
-    /// against the records as the event or the read leaves them, in
-    /// whatever order a read visits the workers. A change of id notifies
-    /// the models the old id left after the new id's join.
+    /// Notifies the stages of the models each id left ([`Membership::Left`], one per id), as
+    /// [`Follow::left`] answers. An event calls it once its leaves and joins are notified, and
+    /// a whole read before the current ids, so a worker is judged against the records as the
+    /// event or the read leaves them, in whatever order a read visits the workers. A change of
+    /// id notifies the models the old id left after the new id's join.
     fn names_left(&self, follow: &mut Follow) {
         for (id, models) in follow.left() {
             self.tell(&Membership::Left {
@@ -1003,25 +848,21 @@ impl InProcess {
         }
     }
 
-    /// Reads the registry whole and notifies the stages of what the follow does
-    /// not hold as it is: each held worker no longer registered first, then
-    /// each registered worker. Last it notifies them of the current ids
-    /// ([`Membership::Snapshot`]): a worker whose whole life the channel
-    /// dropped is in neither list, and a stage drops there what requests left
-    /// under it. The records of sent prefixes forget every id that is not among
-    /// them ([`super::overlap::Affinity::keep`]). A worker found under a
-    /// registry id the follow holds is the worker held where it is the object
-    /// held or keeps its state, and the worker's next life otherwise: the
-    /// stages are notified of a worker that keeps no state and was replaced
-    /// inside the dropped events as a next life. Where one that keeps its state
-    /// was replaced there by an object that no longer serves a model of the
-    /// held object, the records of sent prefixes forget its id, and the stages
-    /// are notified of the models the id left ([`Self::names_left`]), before
-    /// the current ids. The models judged are those the held object named when
-    /// the follow took it: a model its cards gained in place since is not
-    /// judged, and one they dropped in place since is notified here, where the
-    /// replacement's own event would not notify it. The host is asked of every
-    /// worker before the first notification.
+    /// Reads the registry whole and notifies the stages of what the follow does not hold as it
+    /// is: held workers no longer registered first ([`Self::gone`]), then each registered one,
+    /// then the models ids left ([`Self::names_left`]), last the current ids
+    /// ([`Membership::Snapshot`]). The host is asked of every worker before the first of these.
+    ///
+    /// # Invariants
+    ///
+    /// - A worker under a held registry id is the one held where it is the object held or keeps
+    ///   its state, else its next life: so is one with no state replaced in dropped events.
+    /// - One that keeps its state, replaced by an object that no longer serves a model the held
+    ///   object named, has the records forget its id and the stages hear the models the id left.
+    /// - Only the models named when taken are judged: one gained in place since is not, and one
+    ///   dropped in place since is notified here, where the replacement's event would not.
+    /// - At the snapshot a stage drops what requests left under a worker the channel dropped
+    ///   whole, and the records forget every id not in it ([`super::overlap::Affinity::keep`]).
     fn read_whole(&self, follow: &mut Follow) {
         follow.listing.clear();
         let standing = follow.registry.standing().into_iter();
@@ -1037,12 +878,9 @@ impl InProcess {
             self.gone(follow, object, None);
         }
         for (object, (id, worker)) in stands {
-            // Another object of the life held, with no event of its
-            // replacement: the read found it before the event, or the event was
-            // dropped. It is asked for the models the worker was held with, and
-            // they go the way of the event's arm (`Self::took`): a panic is
-            // read as a lost model that no notification can name, and so is a
-            // worker the follow kept no models of.
+            // Another object of the held life with no replacement heard: judged by the models
+            // it was held with, through `Self::took` as in the event's arm. A panic, or no
+            // models kept, is a lost model no notification can name.
             let found = |was: &&Held| was.id == id && !was.holds(&worker) && was.is(&worker);
             if let Some(was) = follow.told.get(&object).filter(found) {
                 let asked = || Some(lost_models(was.models.as_ref()?, worker.as_ref()));

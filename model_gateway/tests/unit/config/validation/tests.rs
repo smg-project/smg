@@ -3259,7 +3259,8 @@ fn with_the_switch_on_each_listed_feature_is_refused() {
 /// `grpcs://`, in every list of workers a mode holds.
 #[test]
 fn with_the_switch_on_a_plaintext_worker_is_refused_at_start_up() {
-    ConfigValidator::validate_routing_shapes(&under_the_peer_tls_switch())
+    let config = under_the_peer_tls_switch();
+    ConfigValidator::validate_routing_shapes(&config, config.door_settings())
         .expect("a grpcs:// worker");
 
     for plain in [
@@ -3290,7 +3291,7 @@ fn with_the_switch_on_a_plaintext_worker_is_refused_at_start_up() {
         for mode in modes {
             let mut config = under_the_peer_tls_switch();
             config.mode = mode;
-            let text = ConfigValidator::validate_routing_shapes(&config)
+            let text = ConfigValidator::validate_routing_shapes(&config, config.door_settings())
                 .expect_err(plain)
                 .to_string();
             assert!(
@@ -3299,7 +3300,7 @@ fn with_the_switch_on_a_plaintext_worker_is_refused_at_start_up() {
             );
 
             config.require_peer_tls = false;
-            let off = ConfigValidator::validate_routing_shapes(&config);
+            let off = ConfigValidator::validate_routing_shapes(&config, config.door_settings());
             assert!(
                 off.as_ref()
                     .map_or_else(|error| !error.to_string().contains("no other"), |()| true),

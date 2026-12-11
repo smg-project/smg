@@ -1224,9 +1224,9 @@ class RouterArgs:
             type=float,
             default=RouterArgs.least_load_default_throughput,
             help=(
-                "Input throughput (tokens/s) for least_load prefill workers; fallback"
-                " output throughput for other workers when no candidate reports a live"
-                " rate."
+                "Throughput (tokens/s) used for least_load decode workers, and"
+                " fallback for prefill and regular workers when no candidate in"
+                " the pool reports a usable live rate."
                 " Shared across roles; separate prefill/decode values require"
                 " constructing RouterConfig programmatically in Rust."
             ),

@@ -22,14 +22,13 @@ On main: 24 sheets, 646 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 23 | 641 |
-| recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
-| replayed through the engine (`InProcess`) | **10**, and 31 lines of `prefix_hash` | **227** |
+| replayed and passing | 24 | 646 |
+| replayed through the engine (`InProcess`) | **11**, and 31 lines of `prefix_hash` | **232** |
 | replayed lines held to an answer of the crate's own, not classic's | | 8 |
 
 A replay of all twenty decision sheets through `InProcess` over worker objects is in work and not on main yet.
-On main ten sheets and 31 lines of `prefix_hash` replay through it.
-The ten are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines), `ruled_turns` (8 lines) and `ruled_pair_turns` (15 lines).
+On main eleven sheets and 31 lines of `prefix_hash` replay through it.
+The eleven are the four hard-demand sheets (`retry_wire`, `media_refs`, `context_window`, `constraint_decider`; 33 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines), `ruled_turns` (8 lines) and `ruled_pair_turns` (15 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that recorded a decision then.
 They are 397 of the 564 lines that point 1 below counts today, and the 11 of a rank sheet that has left with its rule.
@@ -40,7 +39,7 @@ Runs with one input left off the worker objects (the requests in flight, the loa
 
 Five things follow, and they are the first work of section 16.
 
-1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns`, `ruled_pair_turns` and 31 lines of `prefix_hash` (227 lines) go through the engine** in main's own tests.
+1. **Only the four hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns`, `ruled_pair_turns` and 31 lines of `prefix_hash` (232 lines) go through the engine** in main's own tests.
    The other replays of a decision sheet call the decision function over hand-built candidates.
 
    Twenty sheets (564 lines) record a decision, and each has to replay through `InProcess` over worker objects.

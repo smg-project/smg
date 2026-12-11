@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     time::{Duration, Instant},
 };
 
@@ -12,15 +13,16 @@ use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
+    select,
     task::JoinSet,
     time::{sleep, timeout},
 };
 
 use crate::{
     bed::{Bed, Load},
-    cell::{Cell, LoadRead, SendStep, Step, Until, REQUEST_NUMBER},
+    cell::{Cell, Condition, LoadRead, SendStep, Step, REQUEST_NUMBER},
     http,
-    metrics::{self, Sample},
+    metrics::{self, Metric, Sample},
 };
 
 /// The route of a send that names none.
@@ -145,6 +147,9 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
+    // The count of requests held before a held send, and the requests the
+    // send holds: the `until` behind it waits for that count to rise.
+    let mut held: Option<(f64, u64)> = None;
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
@@ -155,11 +160,15 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 // A read send to the gateway is held against no count, and
                 // reads none.
                 let to = send.to.as_deref();
-                let before = match (to, send.open) {
+                let before = match (to, send.open && !send.held) {
                     (None, false) => 0,
                     _ => counted(bed, client, to).await.with_context(at)?,
                 };
                 let sent = u64::from(send.count);
+                if send.held {
+                    let page = page_beside(&mut open, client, bed).await.with_context(at)?;
+                    held = Some((held_so_far(&page), sent));
+                }
                 if send.open {
                     for (number, request) in requests.into_iter().enumerate() {
                         open.spawn(held_open(send.name.clone(), number, request));
@@ -169,10 +178,16 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     // this script is on its way behind a step: a worker's
                     // count that is read later holds every request sent
                     // before it, and one that rises over a later step rises
-                    // by that step's own requests alone.
-                    until_counted(bed, client, &mut open, to, before + sent, sent)
-                        .await
-                        .with_context(at)?;
+                    // by that step's own requests alone. Held requests reach
+                    // a worker when the gateway lets them, so the cell reads
+                    // no worker's count behind them; the `until` behind their
+                    // step waits for the count of held requests to rise by
+                    // their number.
+                    if !send.held {
+                        until_counted(bed, client, &mut open, to, before + sent, sent)
+                            .await
+                            .with_context(at)?;
+                    }
                 } else {
                     let mut answers = if send.at_once {
                         together(requests).await
@@ -198,7 +213,26 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
-            Step::Until(until) => until_reads(until, bed, client).await.with_context(at)?,
+            Step::StateLoad(state) => {
+                let worker = bed.worker(&state.worker).with_context(at)?;
+                let load = Value::Object(state.load.clone());
+                bed.state_load(client, worker, &load)
+                    .await
+                    .with_context(at)?;
+            }
+            Step::Until(until) => match &until.condition {
+                Condition::GatewayReads(want) => {
+                    until_reads(want, until.within_ms, bed, client, &mut open)
+                        .await
+                        .with_context(at)?;
+                }
+                Condition::Metric(want) => {
+                    let rise = held.take();
+                    until_metric(want, until.within_ms, rise, bed, client, &mut open)
+                        .await
+                        .with_context(at)?;
+                }
+            },
         }
         bed.all_alive().with_context(at)?;
     }
@@ -208,7 +242,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         seen.received
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
-    seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+    seen.metrics = page_beside(&mut open, client, bed).await?;
     end_open(&mut open).await?;
     Ok(seen)
 }
@@ -482,7 +516,7 @@ async fn until_counted(
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
-            let count = counted(bed, client, to).await?;
+            let count = beside_open(open, counted(bed, client, to)).await??;
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
@@ -491,7 +525,7 @@ async fn until_counted(
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            sleep(POLL).await;
+            beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
@@ -684,22 +718,27 @@ fn served_by(answer: &Answer, send: &SendStep, bed: &Bed) -> Option<String> {
 
 /// Waits until the gateway's last read of a worker's load report is the
 /// one the step names.
-async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()> {
-    let want = &until.gateway_reads;
+async fn until_reads(
+    want: &LoadRead,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
     let worker = bed.worker(&want.worker)?.clone();
     let mut last = None;
-    let within = Duration::from_millis(until.within_ms);
+    let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     // The step's time bounds every read and every pause: a report read
     // after it does not end the wait.
     let reads = async {
         loop {
-            last = bed.load_read(client, &worker).await?;
+            last = beside_open(open, bed.load_read(client, &worker)).await??;
             if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            sleep(POLL).await;
+            beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(within, reads).await {
@@ -711,10 +750,99 @@ async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()
             );
             bail!(
                 "within {} ms the gateway did not read the report the step names of `{}`: it last read {last}",
-                until.within_ms,
+                within_ms,
                 want.worker
             )
         }
+    }
+}
+
+/// The count of requests ever held, over every admission and band: it
+/// rises once for each request at its hold, and never falls.
+const EVER_HELD: &str = "smg_policy_admission_requests_total";
+
+/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
+fn held_so_far(page: &[Sample]) -> f64 {
+    let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
+    metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
+}
+
+/// Drives `work` to its end while the open requests end beside it: one
+/// that failed ends the wait with its error, and one that ended well
+/// neither stops nor restarts `work`.
+async fn beside_open<T>(
+    open: &mut JoinSet<Result<()>>,
+    work: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        select! {
+            biased;
+            Some(ended) = open.join_next() => ended??,
+            done = &mut work => return Ok(done),
+        }
+    }
+}
+
+/// The gateway's metrics page, read beside the open requests.
+async fn page_beside(
+    open: &mut JoinSet<Result<()>>,
+    client: &Client,
+    bed: &Bed,
+) -> Result<Vec<Sample>> {
+    let page = beside_open(open, http::get_text(client, &bed.metrics)).await??;
+    Ok(metrics::parse(&page))
+}
+
+/// Waits until a series of the gateway's metrics page holds the value the
+/// step names. Behind a held send it first waits for [`EVER_HELD`] to rise
+/// by the send's requests from what it read before them (`rise`), and reads
+/// the series on later pages alone. An open request that has failed fails
+/// the step at once.
+async fn until_metric(
+    want: &Metric,
+    within_ms: u64,
+    mut rise: Option<(f64, u64)>,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let within = Duration::from_millis(within_ms);
+    let deadline = Instant::now() + within;
+    let mut last = None;
+    let reads = async {
+        loop {
+            let page = page_beside(open, client, bed).await?;
+            // A page renders the held gauge before the counts, so the page
+            // that first counts the requests held may show them in no queue
+            // yet: the condition is read on later pages alone.
+            if let Some((before, held)) = rise {
+                let now = held_so_far(&page);
+                if now >= before + held as f64 {
+                    rise = None;
+                    last = None;
+                    continue;
+                }
+                last = Some(format!(
+                    "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
+                     requests of the step before, and {now} now"
+                ));
+            } else {
+                last = metrics::series(want, &page, &|text| fill(text, None, bed));
+                if last.is_none() && Instant::now() < deadline {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
+        }
+    };
+    match timeout(within, reads).await {
+        Ok(read) => read,
+        Err(_) => bail!(
+            "within {within_ms} ms {}",
+            last.unwrap_or_else(|| "the series did not hold".to_string())
+        ),
     }
 }
 

@@ -1,0 +1,46 @@
+shows: Under a power-of-two-count-first profile each request goes to the one of two workers drawn with fewer requests in flight, and to the shorter wait between equal counts.
+
+workers:
+  # Answers each request after a minute: what it takes stays in flight
+  # for the cell's whole length.
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # `a` and `b` state they are overloaded, so the one request held open
+  # goes to `slow`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: slow, waiting: 0 }
+  - until:
+      gateway_reads: { worker: a, waiting: 8 }
+  - until:
+      gateway_reads: { worker: b, waiting: 8 }
+  - send: { as: hold, count: 1, open: true }
+  # Then `a` reports a short queue and `b` a long one, both under the
+  # thresholds. `slow` reports no queue, the shortest wait.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      gateway_reads: { worker: a, running: 0, waiting: 1 }
+  - until:
+      gateway_reads: { worker: b, running: 0, waiting: 2 }
+  - send: { as: draws, count: 600 }
+
+expect:
+  # `slow` loses every pair by its count, and `a` wins against `b` by its
+  # wait: 0, 400 and 200 of 600. The bounds lie over four standard
+  # deviations off. The fewest in flight alone splits `a` and `b` evenly,
+  # and `count-first` sends `b` none, as their counts tie.
+  - answers:
+      of: draws
+      status: 200
+      worker: { slow: 0, a: { min: 353 }, b: { min: 153 } }
+  - received: { slow: 1, a: { min: 353 }, b: { min: 153 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 601

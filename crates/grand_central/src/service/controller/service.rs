@@ -380,6 +380,7 @@ impl Shared {
             catalog,
             Arc::clone(&objects),
             place.is_shared().then(|| elector.fence()),
+            Arc::clone(&lag),
         ));
         // The open of a watch and each step of a standby's open watch ask
         // one reader whether this replica follows its leader in sync.

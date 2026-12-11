@@ -1,4 +1,4 @@
-use std::fs::Permissions;
+use std::{fs::Permissions, os::unix::fs::symlink};
 
 use super::*;
 
@@ -287,11 +287,11 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     let made = || fs::write(&path, "").unwrap();
     let opened = || File::open(&path).unwrap();
     made();
-    assert!(locked(opened(), &path, false).is_some());
+    assert!(locked(opened(), &path, false).unwrap().is_some());
     let early = opened();
     fs::remove_file(&path).unwrap();
     assert!(
-        locked(early, &path, false).is_none(),
+        locked(early, &path, false).unwrap().is_none(),
         "no file stands there"
     );
     made();
@@ -299,10 +299,10 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     fs::remove_file(&path).unwrap();
     made();
     assert!(
-        locked(early, &path, false).is_none(),
+        locked(early, &path, false).unwrap().is_none(),
         "another file stands there"
     );
-    assert!(locked(opened(), &path, false).is_some());
+    assert!(locked(opened(), &path, false).unwrap().is_some());
 }
 
 /// A build holds its folder alone from the folder's making until the side names it.
@@ -319,6 +319,81 @@ fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     assert!(refused().contains("is not whole"));
     drop(held);
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
+}
+
+/// A copy of the builder's descriptor, as a forked child holds until its exec, keeps no lock.
+#[test]
+fn a_builds_folder_is_a_side_once_its_builder_let_go_while_a_copy_of_its_descriptor_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stage, held) = staged(dir.path()).unwrap();
+    fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
+    let _copy = held.0.try_clone().unwrap();
+    drop(held);
+    assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
+}
+
+/// Each way a lock is taken lets it go when dropped, while a copy of its descriptor stands.
+#[test]
+fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
+    type Row = (&'static str, fn(&Path) -> (PathBuf, File));
+    let rows: [Row; 4] = [
+        ("a build's own folder, by its builder", |dir| {
+            let (stage, held) = staged(dir).unwrap();
+            (stage.join(HELD), held.0.try_clone().unwrap())
+        }),
+        ("a process's lock file", |dir| {
+            let path = dir.join("run.lock");
+            let held = lock(&path, "busy").unwrap();
+            (path, held.0.try_clone().unwrap())
+        }),
+        ("a named build, waited for", |dir| {
+            let path = dir.join(HELD);
+            fs::write(&path, "").unwrap();
+            let held = locked(File::open(&path).unwrap(), &path, true)
+                .unwrap()
+                .unwrap();
+            (path, held.0.try_clone().unwrap())
+        }),
+        ("a build's own folder, tried", |dir| {
+            let path = dir.join(HELD);
+            fs::write(&path, "").unwrap();
+            let held = locked(File::open(&path).unwrap(), &path, false)
+                .unwrap()
+                .unwrap();
+            (path, held.0.try_clone().unwrap())
+        }),
+    ];
+    for (row, take) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _copy) = take(dir.path());
+        let again = OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(again.try_lock().is_ok(), "{row}: the copy still holds it");
+    }
+}
+
+/// A build whose lock file cannot be opened says why, and is not taken for one replaced.
+#[test]
+fn a_build_whose_lock_file_cannot_be_opened_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = dir.path().join(BUILDS).join("0");
+    fs::create_dir_all(&build).unwrap();
+    symlink(HELD, build.join(HELD)).unwrap();
+    fs::write(dir.path().join(CURRENT), format!("{BUILDS}/0\n")).unwrap();
+    let error = format!("{:#}", Side::open("pr", dir.path()).unwrap_err());
+    assert!(
+        error.contains(HELD) && !error.contains("replaced"),
+        "{error}"
+    );
+}
+
+/// A lock that fails is the system's error, not a lock that another holds.
+#[test]
+fn a_lock_that_fails_returns_the_systems_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = File::create(dir.path().join(HELD)).unwrap();
+    let failed = TryLockError::Error(io::Error::from(ErrorKind::PermissionDenied));
+    let error = Held::taken(file, Err(failed)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 }
 
 /// A build whose name cannot be written leaves nothing of itself: the folder it made

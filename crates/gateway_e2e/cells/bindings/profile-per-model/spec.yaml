@@ -1,0 +1,20 @@
+# mock-model is spread over its workers in turn; code-model is placed by the
+# four scorers of the cache_aware preset.
+apiVersion: smg.policy/v1
+profiles:
+  spread:
+    pick: round-robin
+  cache:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick:
+      best: { sample: 16 }
+bindings:
+  - match: { model: mock-model }
+    profile: spread
+  - match: { model: code-model }
+    profile: cache

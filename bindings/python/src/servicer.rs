@@ -23,7 +23,8 @@ use std::{
 use bytes::Bytes;
 use engine_servicer::{
     sglang::encoder::{
-        EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality, EncoderServer,
+        compact_artifact_v2, EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality,
+        EncoderPayload, EncoderServer, ShmGuard,
     },
     BoxFuture, CallerRule, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest,
     EncodeFuture, EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq,
@@ -2360,6 +2361,53 @@ struct PyEncoderMemory {
     _memory: Arc<EncoderMemory>,
 }
 
+/// Owns a preprocessed warmup artifact's SHM guard and CPU reservation until released.
+#[pyclass(name = "PreparedWarmupImage")]
+struct PyPreparedWarmupImage {
+    artifact_v2_json: Option<String>,
+    inline_pixels: Option<Bytes>,
+    legacy_proto: Option<Bytes>,
+    embedding_tokens: u64,
+    shm_guard: Option<ShmGuard>,
+    memory: Option<Arc<EncoderMemory>>,
+}
+
+#[pymethods]
+impl PyPreparedWarmupImage {
+    /// Return the serialized compact v2 metadata envelope, or `None` for legacy artifacts or after release.
+    #[getter]
+    fn artifact_v2_json(&self) -> Option<&str> {
+        self.artifact_v2_json.as_deref()
+    }
+
+    /// Return inline pixel bytes when compact preprocessing did not stage through `/dev/shm`.
+    #[getter]
+    fn inline_pixels<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inline_pixels.as_deref().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Return serialized legacy protobuf bytes when preprocessing produced a legacy artifact.
+    #[getter]
+    fn legacy_proto<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.legacy_proto.as_deref().map(|b| PyBytes::new(py, b))
+    }
+
+    /// Return the estimated embedding token count produced by preprocessing.
+    #[getter]
+    fn embedding_tokens(&self) -> u64 {
+        self.embedding_tokens
+    }
+
+    /// Release SHM and CPU budget reservations immediately instead of waiting for GC.
+    fn release(&mut self) {
+        self.artifact_v2_json = None;
+        self.shm_guard = None;
+        self.memory = None;
+        self.inline_pixels = None;
+        self.legacy_proto = None;
+    }
+}
+
 /// Native encoder control shares the existing servicer runtime and Rust media pipeline.
 #[pyclass(name = "ManagedEncoderServer")]
 pub struct PyManagedEncoderServer {
@@ -2486,6 +2534,52 @@ impl PyManagedEncoderServer {
             EncoderServer::start(config, process)
                 .map(|server| Self { server })
                 .map_err(to_py_err)
+        })
+    }
+
+    /// Preprocess one image URL for startup warmup without admitting a request or caching.
+    fn prepare_warmup_image(
+        &self,
+        py: Python<'_>,
+        image_url: String,
+        timeout: f64,
+    ) -> PyResult<PyPreparedWarmupImage> {
+        let duration = Duration::try_from_secs_f64(timeout)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let (artifact, memory) = py
+            .detach(|| self.server.prepare_warmup_image(image_url, duration))
+            .map_err(|status| match status.code() {
+                tonic::Code::DeadlineExceeded => {
+                    PyTimeoutError::new_err(status.message().to_owned())
+                }
+                tonic::Code::InvalidArgument => PyValueError::new_err(status.message().to_owned()),
+                tonic::Code::ResourceExhausted => {
+                    PyMemoryError::new_err(status.message().to_owned())
+                }
+                _ => PyRuntimeError::new_err(status.message().to_owned()),
+            })?;
+        let (artifact_v2_json, inline_pixels, legacy_proto, shm_guard) = match artifact.payload {
+            EncoderPayload::Compact {
+                batches,
+                shm_name,
+                shm_nbytes,
+                shm_guard,
+                inline_pixels,
+            } => {
+                let meta = compact_artifact_v2(shm_name.as_deref(), shm_nbytes, &batches);
+                let json = serde_json::to_string(&meta)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                (Some(json), inline_pixels, None, shm_guard)
+            }
+            EncoderPayload::LegacyProto(bytes) => (None, None, Some(bytes), None),
+        };
+        Ok(PyPreparedWarmupImage {
+            artifact_v2_json,
+            inline_pixels,
+            legacy_proto,
+            embedding_tokens: artifact.embedding_tokens,
+            shm_guard,
+            memory: Some(memory),
         })
     }
 

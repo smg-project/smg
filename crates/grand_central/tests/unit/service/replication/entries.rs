@@ -32,6 +32,8 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("new", Read),
     ("journaled", Read),
     ("followed", Read),
+    // The terms this replica's own takes started: never a leader's.
+    ("led", Read),
     (
         "restore_from",
         Rebuilt("the journal starts again: a reader re-syncs from this store's own snapshot"),

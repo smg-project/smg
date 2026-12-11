@@ -4,12 +4,11 @@
 use std::sync::Arc;
 
 use openai_protocol::worker::RuntimeType;
-use tracing::warn;
 
 use super::State;
 use crate::{
     engine_link::{self, load_tokenizer_once, ConnectInputs, PeerWords},
-    kv_events::{self, EndpointLocality, HandshakeKvSources, KvEventRelay, RelayConfig},
+    kv_events::{self, EndpointLocality},
 };
 
 /// This wire's connect: the tokenizer is loaded first (string stops need
@@ -67,59 +66,14 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // address and topic at handshake. On same-host `ipc://`, keep the
             // boot relay untouched (it already lays out rank `r` on
             // `base_port + r`).
-            if locality != EndpointLocality::SameHost {
-                match kv_events::sources_from_engines(client.engines(), locality) {
-                    HandshakeKvSources::Ready { sources } => {
-                        let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
-                        state.shared.install_kv_relay(relay);
-                    }
-                    HandshakeKvSources::Unroutable => {
-                        state.shared.disable_kv_relay();
-                    }
-                    HandshakeKvSources::NoneReported => {
-                        if state.shared.kv_relay().is_none()
-                            && !state.model.kv_events_endpoint.is_empty()
-                        {
-                            if let Some(reason) = kv_events::fallback_refusal_reason(
-                                &state.model.kv_events_endpoint,
-                                &state.model.kv_events_replay_endpoint,
-                                locality,
-                                client.engine_count(),
-                            ) {
-                                warn!(
-                                    endpoint = %state.model.kv_events_endpoint,
-                                    replay_endpoint = %state.model.kv_events_replay_endpoint,
-                                    ranks = client.engine_count(),
-                                    reason,
-                                    "connected engines reported no kv_events_config at handshake; \
-                                     leaving KV-event relay disabled"
-                                );
-                                state.shared.disable_kv_relay();
-                            } else {
-                                warn!(
-                                    endpoint = %state.model.kv_events_endpoint,
-                                    ranks = client.engine_count(),
-                                    "connected engines reported no kv_events_config at handshake; \
-                                     falling back to port-offsetting kv_events_endpoint on a \
-                                     single host"
-                                );
-                                if let Some(relay) = KvEventRelay::for_publisher(
-                                    &state.model.kv_events_endpoint,
-                                    Some(&state.model.kv_events_replay_endpoint),
-                                    &state.model.kv_events_topic,
-                                    u32::try_from(client.engine_count()).unwrap_or(1),
-                                ) {
-                                    state.shared.install_kv_relay(relay);
-                                } else {
-                                    state.shared.disable_kv_relay();
-                                }
-                            }
-                        } else if state.shared.kv_relay().is_none() {
-                            state.shared.disable_kv_relay();
-                        }
-                    }
-                }
-            }
+            kv_events::install_handshake_relay(
+                &state.shared,
+                client,
+                locality,
+                &state.model.kv_events_endpoint,
+                &state.model.kv_events_replay_endpoint,
+                &state.model.kv_events_topic,
+            );
             Ok(())
         },
     )
