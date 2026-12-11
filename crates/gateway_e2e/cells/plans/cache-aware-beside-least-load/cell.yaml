@@ -1,4 +1,4 @@
-shows: Under a binding of the cache_aware preset's scorers the later turns of a conversation return to the worker of its first turn though another worker is less loaded, and a new conversation leaves a filled worker.
+shows: Under a binding of the cache_aware preset's scorers the later turns of a conversation return to the worker of its first turn though another worker is less loaded, and a new conversation leaves a filled worker. Another model's later turns follow load alone.
 
 workers:
   - name: a
@@ -7,6 +7,10 @@ workers:
     args: [--model, llama-chat]
   - name: c
     args: [--model, llama-chat]
+  - name: d
+    args: [--model, llama-base]
+  - name: e
+    args: [--model, llama-base]
 
 # Mock workers send no cache events, so `prefix-affinity` reads the
 # gateway's record of the prompts it sent. A request's head names its
@@ -110,8 +114,9 @@ script:
         messages: [*beta-head, *question, *answer, *second, *answer, *third]
 
   # `a` holds the alpha conversations and is filled: a long queue and most
-  # of its KV cache in use, under the overload thresholds. `b` and `c` are
-  # idle, so a new conversation, which no worker holds, goes to them.
+  # of its KV cache in use, under the overload thresholds. `kv-pressure` is
+  # off at its defaults, as the preset writes it, so a new conversation,
+  # which no worker holds, goes to the idle `b` and `c` by load alone.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 6, num_waiting_uncached_tokens: 200000, token_usage: 0.7 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
@@ -128,6 +133,34 @@ script:
           - { role: system, content: "You answer the questions of conversation gamma ${n}." }
           - *question
 
+  # The model llama-base is placed by load alone: its later turns leave
+  # the worker of their first turn once another worker is less loaded.
+  - state_load: { worker: e, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      gateway_reads: { worker: e, waiting: 4 }
+  - send:
+      as: delta-first
+      count: 3
+      body:
+        model: llama-base
+        max_tokens: 1
+        messages:
+          - &delta-head { role: system, content: "You answer the questions of conversation delta ${n}." }
+          - *question
+  - state_load: { worker: d, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: e, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      gateway_reads: { worker: d, waiting: 4 }
+  - until:
+      gateway_reads: { worker: e, running: 0, waiting: 0 }
+  - send:
+      as: delta-second
+      count: 3
+      body:
+        model: llama-base
+        max_tokens: 1
+        messages: [*delta-head, *question, *answer, *second]
+
 expect:
   - answers: { of: alpha-first, status: 200, worker: { a: 3 } }
   - answers: { of: beta-first, status: 200, worker: { b: 3 } }
@@ -137,13 +170,20 @@ expect:
   - answers: { of: alpha-third, status: 200, worker: { a: 3 } }
   - answers: { of: beta-third, status: 200, worker: { b: 3 } }
   - answers: { of: gamma-first, status: 200, worker: { a: 0 } }
-  - received: { a: 9 }
+  - answers: { of: delta-first, status: 200, worker: { d: 3 } }
+  # The `cache` profile would send them back to `d`.
+  - answers: { of: delta-second, status: 200, worker: { e: 3 } }
+  - received: { a: 9, d: 3, e: 3 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: cache }
       is: 22
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: load }
+      is: 6
   # No request to the gateway stays open, so it reads every body whole.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 22
+      is: 28
