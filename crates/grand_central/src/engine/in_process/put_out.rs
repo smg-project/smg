@@ -574,18 +574,17 @@ impl Drop for Preemptible {
 }
 
 impl InProcess {
-    /// Runs `placing`, one placing call of this engine on the calling thread,
-    /// for a host that takes the wait for its request being put out: the
-    /// call's answer, and that wait where the engine listed the request.
-    /// Calling through here is the host's consent: a request placed by any
-    /// other call is never put out. `placing` must make its call on the
-    /// thread that runs it. The wait is `None` for a request the call did not
-    /// place, and where no admission in force holds its band, no entry with
-    /// the right lies over its band, or no part of it stands booked; a host
-    /// that reads `None` owes no word of the first byte. A request its
-    /// controller's answer placed gets a wait of any band under a spec that
-    /// states the right. Under no such spec this is the plain call behind one
-    /// load ([`Self::can_preempt`]).
+    /// Runs `placing`, one placing call of this engine on the calling thread, for a host that takes
+    /// the wait for its request being put out: the call's answer, and that wait where the engine
+    /// listed the request. Calling through here is the host's consent: a request placed by any
+    /// other call is never put out. `placing` must make its call on the thread that runs it. The
+    /// wait is `None` for a request the call did not place, and where no admission in force holds
+    /// its band, no entry with the right lies over its band, or no part of it stands booked; a host
+    /// that reads `None` owes no word of the first byte. A request its controller's answer placed
+    /// gets a wait whatever its band, under a spec stating the right. Under no such spec this is
+    /// the plain call behind one load ([`Self::can_preempt`]), but handing the answer back beside
+    /// the wait still costs some fifty instructions a request (Callgrind): a host that asks
+    /// [`Self::can_preempt`] first and makes the plain call on `false` pays the load alone.
     #[inline]
     pub fn preemptible<'a>(
         &'static self,

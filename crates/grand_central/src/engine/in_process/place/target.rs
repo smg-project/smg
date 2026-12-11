@@ -106,11 +106,11 @@ fn for_encoders(unplaced: &Unplaced, call: &Call) -> bool {
     }
 }
 
-/// Whether the shed of an encode decision held to its pair's places was made for
-/// its encoders or over its lists whole, not for that pair; read behind that shed,
-/// ahead of anything else its thread asks ([`shed_over`]). A saturated shed is theirs
-/// by the decision's word; a side-less shed with no endpoint is the encode pass's (a
-/// pair's names its side): theirs, but under [`PLACES`] by that word, under [`ADMITS`] not.
+/// Whether the shed of an encode decision held to its pair's places was made for its encoders or
+/// over its lists whole, not for that pair; read behind that shed, ahead of anything else its
+/// thread asks ([`shed_over`]). A saturated shed is theirs by the decision's word; a side-less shed
+/// with no endpoint is the encode pass's (a pair's names its side): theirs, except the pair's own
+/// refusals, under [`PLACES`] without that word and under [`ADMITS`].
 fn encoders_shed(reason: ShedReason, emptied_by: &str, side: Option<PairSide>) -> bool {
     // The decision's own word of a shed it made over the encoders.
     let over_encoders = || shed_over() == Some(ShedOver::Encoders);
@@ -485,11 +485,11 @@ pub(in crate::engine::in_process) fn numbered_under(
     matches!(named, Ok(Some(_)))
 }
 
-/// The place of the binding whose match takes `request`, by the facts its making
-/// states (`Made::taker_whole`). No estimate is taken: a match on estimated
-/// uncached tokens reads the whole prompt. A request that names its worker takes
-/// none later either (`Made::held_blocks`), so its decision finds this binding;
-/// one that names none takes its one estimate, which may find another.
+/// The place of the binding whose match takes `request` (`Made::taker_whole`), with no estimate: a
+/// match on estimated uncached tokens reads the whole prompt. A request that names its worker takes
+/// none later either (`Made::held_blocks`), so its decision finds this binding; one that names none
+/// takes its estimate, which may find one that reads the number only where this one does
+/// (`check_estimated_targets`). Cold: only a request whose model no binding takes whole comes here.
 #[cold]
 #[inline(never)]
 fn taken(
@@ -836,11 +836,11 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         super::encode::unnamed(engine, request, lists, items, ruled_out, call)
     }
 
-    /// [`decode_alone`] for an encode request: each decision counts the number among
-    /// the lent decodes its encode pass admits, over its prefill pick's partners; under
-    /// a binding that lists labels it counts them whatever their labels, taking the one
-    /// reached only where it carries them. A miss: no pair the asks named can be sent
-    /// to, but behind an ask given up for an encoder alone, or [`decodes_refused`].
+    /// [`decode_alone`] for an encode request: each decision counts the number among the lent
+    /// decodes its encode pass admits, over its prefill pick's partners; under a binding that lists
+    /// labels it counts them whatever their labels, taking the one reached only where it carries
+    /// them. A miss: no pair the asks named can be sent to, unless an ask was given up for an
+    /// encoder alone ([`Call::past_encoder`]); or [`decodes_refused`].
     fn decode_alone(
         self,
         engine: Loaded<'static, '_>,
@@ -1185,13 +1185,13 @@ fn lifts_under(
 /// served decision. They are the sendable decodes at the decode side's places of
 /// `counted`; `admits` is the route's rule, as [`reached_pair`] takes it.
 ///
-/// `None` where no prefill opens the pair, so the number is not read: none read as
-/// [`reached_pair`] reads prefills partners one of these decodes, nor, where `lifts`
-/// (asked only then), does one over its thresholds alone. Then a pair with no sendable
-/// decode goes to the binding's rule for decodes all over their thresholds, and one
-/// whose prefills its vetoes refuse to a decision's default, pairing by load over the
-/// decodes at its places; a decision under a number still reaches that default where
-/// the fleet changed after this read, and then pairs among the lent decodes.
+/// `None` where no prefill opens the pair, so the number is not read: none read as [`reached_pair`]
+/// reads prefills partners one of these decodes, nor, where `lifts` (asked only then), does one
+/// over its thresholds alone. Then a pair with no sendable decode goes to the binding's rule for
+/// decodes all over their thresholds, and one whose prefills its vetoes refuse to a decision's
+/// default, pairing by load over the decodes at its places, which lent places would hide; a
+/// decision under a number still reaches that default where the fleet changed after this read, and
+/// then pairs among the lent decodes.
 pub(crate) fn opened(
     lists: &PairLists<'_>,
     [prefill_counted, decode_counted]: [SidePlaces<'_>; 2],
