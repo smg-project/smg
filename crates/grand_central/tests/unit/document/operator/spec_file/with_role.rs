@@ -218,7 +218,8 @@ async fn a_wake_short_of_a_poll_does_not_keep_the_directorys_watch() {
 /// A step that looks hands the start's document over ahead of keeping the
 /// directory's watch, which reads the file system. Here no watch stands,
 /// so the loop does not rest and no word of the role channel wakes it: the
-/// step a poll behind the take is the one that hands the document over.
+/// first step behind the take, a poll behind the last look, hands the
+/// document over.
 #[tokio::test(start_paused = true)]
 async fn a_step_that_looks_hands_over_the_starts_document_ahead_of_keeping_the_watch() {
     let mut elector = election();

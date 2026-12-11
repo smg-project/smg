@@ -860,11 +860,16 @@ impl Generations {
     /// and finds what it left, so a refusal is counted once.
     pub(crate) fn deferred_now(&self) {
         let _handing = self.handing.lock();
+        let lead = self.lead();
+        // The door would answer `Waits`: no copy of the bytes for that.
+        if lead.is_none() && self.standing().0 == 0 {
+            return;
+        }
         let Some((document, format)) = self.deferred.lock().clone() else {
             return;
         };
         let followed = |standing| (standing != 0).then_some(ApplyOutcome::Unchanged(standing));
-        match self.apply_where(self.lead(), document, format, false, followed) {
+        match self.apply_where(lead, document, format, false, followed) {
             // No term shows, or the lead ended under the pass: it waits on.
             Ok(ApplyOutcome::Waits(_)) => return,
             Ok(ApplyOutcome::Generation(_) | ApplyOutcome::Unchanged(_)) => {}
