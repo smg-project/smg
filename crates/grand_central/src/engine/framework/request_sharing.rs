@@ -22,37 +22,13 @@ use super::{
 use crate::engine::view::Phase;
 
 /// Which two of a document's bindings one request can be taken by
-/// ([`Self::share_at`]).
-///
-/// Two bindings take requests of one model at one phase where their
-/// patterns share a model, both cover the phase, and the earlier asks a
-/// fact of the request: a request it does not take goes on to the later.
-/// A binding ahead of the later that asks nothing, covers the phase and
-/// names every model of either takes each such request first: the two
-/// then share none there.
-///
-/// Three checks of a document ask it. A host keeps one table of a list's
-/// holders. So two bindings that share a request name there one profile
-/// that reads who holds a prompt, or two that are named alike
-/// ([`Self::second_holders`]). A host that reads holders by the profile
-/// keeps a table for each set of rows, and is told the sets
-/// ([`Self::rows_apart`]).
-///
-/// And a host asks what a pair's plan decides of a model alone, ahead of
-/// a request's facts. A decode decided after its prefill may state a
-/// request that another of the model's bindings takes, or none of them.
-/// So each two that share a request at a pair's phase, a plan of several
-/// sides among them ([`Self::share`]), state those words alike
-/// ([`Engine::first_taker`]).
-///
-/// And a host may read the sources of a request's key of its model alone.
-/// So each two that share a request at any phase, whatever their plans
-/// ([`Self::share_a_request`]), name one key under such a host.
-///
-/// Each check asks two bindings at a time and keeps no list of them. The
-/// binding that takes a binding's requests first is found once a binding
-/// and a phase and kept ([`Takers`]), so no two bindings read the
-/// bindings ahead of them again.
+/// ([`Self::share_at`]), for a document's checks that hold such two alike
+/// where a host reads a thing of a model alone: a list's holders
+/// ([`Self::second_holders`], [`Self::rows_apart`]), a pair's plan
+/// ([`Self::share`]), a request's key ([`Self::share_a_request`]) and a
+/// hash ring's places ([`Self::second_ring`]). Each check asks two
+/// bindings at a time; each binding's first taker at a phase is found
+/// once and kept ([`Takers`]).
 pub(crate) struct BesideAPair<'a> {
     bindings: &'a [Binding],
     /// What each binding asks of a request, place for place.
@@ -89,6 +65,12 @@ impl<'a> BesideAPair<'a> {
     /// Whether one request can be taken by the binding at `first` and by
     /// the one at `second`, a later place, where a plan of several sides
     /// stands among the two: at one of a pair's two phases.
+    ///
+    /// A host asks what a pair's plan decides of a model alone, ahead of a
+    /// request's facts, and a decode decided after its prefill may state a
+    /// request that another of the model's bindings takes, or none of them.
+    /// So two that share here state those words alike
+    /// ([`Engine::first_taker`]).
     pub(crate) fn share(&self, first: usize, second: usize) -> bool {
         let (earlier, later) = (&self.bindings[first], &self.bindings[second]);
         let pairs = |binding: &Binding| matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
@@ -158,7 +140,12 @@ impl<'a> BesideAPair<'a> {
     }
 
     /// Whether one request of `phase` can be taken by the binding at
-    /// `first` and by the one at `second`, a later place.
+    /// `first` and by the one at `second`, a later place: their patterns
+    /// share a model, both cover the phase, and the earlier asks a fact of
+    /// the request, so a request it does not take goes on to the later. A
+    /// binding ahead of the later that asks nothing, covers the phase and
+    /// names every model of either takes each such request first: the two
+    /// then share none there.
     pub(crate) fn share_at(&self, first: usize, second: usize, phase: Phase) -> bool {
         let (earlier, later) = (&self.bindings[first], &self.bindings[second]);
         self.asks(first)
@@ -198,34 +185,17 @@ impl<'a> BesideAPair<'a> {
         PHASES.iter().any(untaken)
     }
 
-    /// The later of two bindings whose profiles read who holds a prompt
-    /// by rows of their own for one model's requests: the first such pair
-    /// in the document's order, by the place of its later binding. `None`
-    /// where no two stand so. `named` holds, by a profile's place, what
-    /// the rows of each profile that reads holders are named by.
-    ///
-    /// A host keeps one table of a list's holders. The first of a model's
-    /// takers whose profile reads holders names it
-    /// ([`Engine::asked_holders`]): by its cap, its ruling, its reading of
-    /// the record and its test of a row. A request that another binding's
-    /// profile decides reads the same table. So two bindings that share a
-    /// request of a phase ([`Self::share_at`]) name there one such
-    /// profile, or two that are named alike ([`HoldersNamed`]), or the
-    /// validator refuses the document.
-    ///
-    /// A canary's profile counts for no model here. Two bindings share a
-    /// request only under a document that matches by a fact of the
-    /// request. The engine takes a canary there only where its profile
-    /// decides over the rows named for its own binding's profile
-    /// ([`Engine::decides_a_share`]), so it reads the table that profile
-    /// is named by.
-    ///
-    /// A profile that no binding names counts for no model either. A
-    /// request that names its profile ([`Engine::allow_override`]) is
-    /// decided under the document written with that name on its binding.
-    /// The validator asks that document this walk as it asks any: a name
-    /// that would stand a second such profile for its model is one the
-    /// binding cannot take.
+    /// The place of the first binding, in the document's order, that is the later of two
+    /// sharing a request of a phase ([`Self::share_at`]) whose profiles read who holds a
+    /// prompt by rows of their own, not named alike ([`HoldersNamed`]); `None` where none
+    /// is. `named` holds each holder-reading profile's naming, by the profile's place. A
+    /// host keeps one table of a list's holders, named by the first of a model's takers
+    /// whose profile reads holders ([`Engine::asked_holders`]) and read by a request
+    /// another binding's profile decides too, so the validator refuses a document where
+    /// two such stand. Not counted: a canary's profile, which the engine takes there only
+    /// over its binding's profile's rows ([`Engine::decides_a_share`]); a profile no
+    /// binding names, as a request naming one ([`Engine::allow_override`]) is walked with
+    /// that name on its binding, and a name that would stand a second such is refused.
     pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<usize> {
         (0..self.bindings.len()).find(|&second| {
             let later = |&phase: &Phase| self.later_at(named, second, phase).is_some();
@@ -260,8 +230,7 @@ impl<'a> BesideAPair<'a> {
     /// ([`Engine::rows_apart`]): zero for a profile that reads the table a
     /// list keeps by its model, and a set's number, from one, for each
     /// later profile of two that read rows of their own
-    /// ([`Self::later_at`]). Later profiles that are named alike share a
-    /// set.
+    /// ([`Self::later_at`]); later profiles named alike share a set.
     ///
     /// A profile left at zero reads the list's own table rightly. Each
     /// binding ahead of its own that shares a request with it names that
@@ -292,58 +261,27 @@ impl<'a> BesideAPair<'a> {
         sets
     }
 
-    /// The later, in the profiles' order, of two profiles that read a hash
-    /// ring by two rules for one model's requests: the first such profile,
-    /// by its place. `None` where no two stand so. `read` holds each
-    /// profile's word by its place ([`RingRead`]). `counted` holds, for
-    /// each binding, the profiles its requests can be decided or asked by
-    /// beside its canary's ([`CountedRings`]): its own and its shadow's, or
-    /// every profile where a request may name one
-    /// ([`Engine::allow_override`]). `canary` holds the places of each
-    /// binding's canary profiles.
-    ///
-    /// It is the rule of a host that states a request's places on a lent
-    /// ring by what it asks of the request's model alone
-    /// ([`Engine::asked_ring`]): the first profile that reads a ring among
-    /// the bindings the model's requests can take. A request that another
-    /// profile decides or asks is stated the same places there. So each
-    /// two profiles that one binding's requests reach, or two bindings'
-    /// that share a request ([`Self::share_a_request`]), read the ring
-    /// alike ([`RingRead::alike`]), or the validator refuses the later
-    /// one.
-    ///
-    /// Under a host whose requests state the deciding profile's places
-    /// the walk refuses nothing. Its answer is the word the engine is told
-    /// (`Engine::rings_by_request`): what makes a request then asks its
-    /// ring profile of the request's own binding.
-    ///
-    /// A binding's canary profile is not held against the binding's own
-    /// here. The canary's own check holds it to the place the binding's
-    /// profile states, by the canary's path ([`Engine::decides_a_share`]).
-    /// It is held against what another binding's requests reach.
-    ///
-    /// A profile that no binding reaches counts for no model. The
-    /// validator refuses a second such profile by its own rule, ahead of
-    /// this one.
-    ///
-    /// The walk asks two bindings at a time, as the checks above do, and
-    /// never two profiles over the bindings. What a binding's requests
-    /// reach is read down to the first two words among it
-    /// ([`TwoWords`]), and a binding that lets a request name its profile
-    /// reads the document's own two, found once. Two bindings are asked
-    /// whether they share a request once at the most: where their words
-    /// differ, and the later of the two profiles would stand ahead of the
-    /// one found so far.
+    /// The first profile, by place, that is the later of two reading a hash ring by two
+    /// rules ([`RingRead::alike`]) where one binding's requests reach both, its canary's
+    /// aside, or two bindings' that share a request ([`Self::share_a_request`]) do;
+    /// `None` where none is. `read` holds each profile's word, `counted` what each
+    /// binding's requests reach ([`CountedRings`]), `canary` each binding's canary
+    /// profiles' places. A host that states a request's places on a lent ring by its
+    /// model alone ([`Engine::asked_ring`]) has the validator refuse that profile; under
+    /// a host that states the deciding profile's places the walk refuses nothing and
+    /// the engine is told the answer (`Engine::rings_by_request`). A canary is not
+    /// held against its own binding's profiles ([`Engine::decides_a_share`] holds
+    /// it), only against another binding's reach. A profile no binding reaches
+    /// counts for no model: the validator refuses a second such by its own rule first.
     pub(crate) fn second_ring(
         &self,
         read: &[Option<RingRead>],
         counted: &[CountedRings],
         canary: &[Vec<u16>],
     ) -> Option<u16> {
-        // Each profile that reads a ring, in the profiles' order, with its
-        // word as a number: the place of the first profile that reads the
-        // ring alike, and its own place where none ahead does. `firsts`
-        // holds the document's words, each once.
+        // Each profile that reads a ring, in the profiles' order, with its word as
+        // a number: the place of the first profile that reads the ring alike, its
+        // own where none ahead does. `firsts` holds the document's words, each once.
         let mut firsts: Vec<(u16, &RingRead)> = Vec::new();
         let mut ring: Vec<(u16, u16)> = Vec::new();
         for (at, word) in read.iter().enumerate() {
@@ -529,15 +467,10 @@ impl HoldersNamed {
 /// of the engine's build: by a request's heads cut under one rule, the
 /// engine's own word of it ([`HeadPlaces`]), or by the routing value's own
 /// text ([`Scorer::places_by_key_text`](super::Scorer::places_by_key_text)).
-///
-/// A request states its places on the ring once, where it is made. Under
-/// a host that states them by what is asked of the request's model alone,
-/// the profiles one model's requests can be decided or asked by read the
-/// ring alike ([`Self::alike`]), or the validator refuses the later of
-/// two ([`BesideAPair::second_ring`]). Under a host whose requests state
-/// the deciding profile's places two such profiles stand, and the engine
-/// is told of them (`Engine::rings_by_request`). Two profiles on the
-/// sides of one binding read alike under that host too.
+/// A request states its places on the ring once, where it is made, so under a host that
+/// states them by the request's model alone, the profiles one model's requests reach read
+/// the ring alike ([`Self::alike`], [`BesideAPair::second_ring`]). Two profiles on the
+/// sides of one binding read alike under either host.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingRead {
     /// Every scorer of the profile that reads a ring places by heads cut
@@ -588,20 +521,12 @@ pub(crate) enum CountedRings {
 }
 
 /// Which two of a document's bindings each take requests of one model
-/// ([`Self::share`]), whatever their plans, and each at a phase of its
-/// own.
-///
-/// A binding takes a request of a model it names at a phase it covers,
-/// unless a binding ahead of it asks nothing, covers the phase and names
-/// that model: such a binding takes each of those requests first. Two
-/// bindings share a model's requests where their patterns share a model
-/// and each takes a request of such a model. A binding ahead is counted
-/// where it names every model of one of the two, as [`BesideAPair`] counts
-/// it ([`Takers`]).
-///
+/// ([`Self::share`]), whatever their plans, each at a phase of its own:
+/// their patterns share a model and each takes a request at a phase it
+/// covers, where no binding ahead of it that asks nothing, covers the phase
+/// and names every model of one of the two takes it first ([`Takers`]).
 /// An admission keeps one order for each model, so a document's check
-/// holds the bindings that share a model's requests to state an
-/// admission's words alike. The check asks two bindings at a time.
+/// holds such two to state an admission's words alike, two at a time.
 pub(crate) struct OfOneModel<'a> {
     bindings: &'a [Binding],
     /// The binding that takes each binding's requests first.
