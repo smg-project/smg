@@ -104,7 +104,10 @@ fn an_audit_runs_the_standing_document_with_the_audited_profile_as_a_shadow() {
     {
         let on_file = |generation| {
             let read = started.retained(generation).expect("on file");
-            read().expect("its file").audit
+            let Ok(Stored::Read(document)) = read() else {
+                panic!("generation {generation} is read")
+            };
+            document.audit
         };
         assert_eq!([on_file(1), on_file(2), on_file(3)], [false, true, false]);
     }

@@ -253,7 +253,7 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
 }
 
 /// A tenant of two rings that a push joins takes the lower of its two
-/// places, whichever of its tickets moves first.
+/// places, whichever order the push lists its tickets in.
 #[test]
 fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
     const JOINED: i32 = 100;
@@ -261,13 +261,64 @@ fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
     for (band, id, tenant) in [(BAND, 1, A), (BAND, 2, B), (LOWER, 3, A), (LOWER, 4, B)] {
         rings.file(band, id, tenant);
     }
-    for (from, id) in [(LOWER, 3), (BAND, 2), (BAND, 1), (LOWER, 4)] {
-        rings.moved(from, id, JOINED);
-    }
+    let moves = [(LOWER, 3), (BAND, 2), (BAND, 1), (LOWER, 4)];
+    rings.moved(moves.map(|(from, id)| (from, id, JOINED)).to_vec());
     assert_eq!(ring(&rings, JOINED), [(A, 1), (B, 2)]);
     let held = [A, B].map(|tenant| held_by(&rings, JOINED, tenant));
     assert_eq!(held, [2, 2]);
     assert!(ring(&rings, BAND).is_empty() && ring(&rings, LOWER).is_empty());
+}
+
+/// A push that moves a tenant's tickets in any order leaves its line in
+/// ticket order, the tickets it held in the joined ring among them.
+#[test]
+fn a_push_leaves_a_tenants_line_in_ticket_order() {
+    let mut rings = rings_of(&[(1, A), (2, B), (4, A), (5, A), (9, A)]);
+    for id in [3, 6, 8] {
+        rings.file(LOWER, id, A);
+    }
+    rings.moved([9, 1, 5, 4].map(|id| (BAND, id, LOWER)).to_vec());
+    for id in [1, 3, 4, 5, 6, 8, 9] {
+        assert_eq!(ring(&rings, LOWER), [(A, id)]);
+        turn(&mut rings, LOWER, id, A);
+    }
+    assert!(ring(&rings, LOWER).is_empty());
+    assert_eq!(ring(&rings, BAND), [(B, 2)]);
+}
+
+/// A line that files a batch holds its tickets in number order, in the
+/// buffer it had; a line left with one ticket keeps no buffer.
+#[test]
+fn a_line_files_a_batch_in_number_order_in_its_own_buffer() {
+    let cases: [(&[u64], &[u64], &[u64]); 5] = [
+        (&[5], &[], &[5]),
+        (&[5], &[7], &[5, 7]),
+        (&[5], &[2], &[2, 5]),
+        (&[5, 8], &[1, 3], &[1, 3, 5, 8]),
+        (&[5, 8, 9], &[2, 6, 12], &[2, 5, 6, 8, 9, 12]),
+    ];
+    for (held, filed, expected) in cases {
+        let mut rest = Vec::<u64>::with_capacity(64);
+        rest.extend(&held[1..]);
+        let start = rest.as_ptr().addr();
+        let buffer = start..start + rest.capacity() * size_of::<u64>();
+        let mut line = Line {
+            tenant: A,
+            first: held[0],
+            rest: VecDeque::from(rest),
+        };
+        line.file_all(filed);
+        let tickets: Vec<u64> = std::iter::once(line.first)
+            .chain(line.rest.iter().copied())
+            .collect();
+        assert_eq!(tickets, expected, "{held:?} filing {filed:?}");
+        if expected.len() == 1 {
+            assert_eq!(line.rest.capacity(), 0, "{held:?} filing {filed:?}");
+        } else {
+            let head = line.rest.as_slices().0.as_ptr().addr();
+            assert!(buffer.contains(&head), "{held:?} filing {filed:?}");
+        }
+    }
 }
 
 /// Drawn queue priorities over 0 to 7, the lowest first; 7 is one where `all`.
@@ -329,13 +380,15 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
         for at in (1..waiting.len()).rev() {
             waiting.swap(at, draw.below(at + 1));
         }
+        let mut moves = Vec::new();
         for &(stated, id, _) in &waiting {
             match queue_of(&after, stated) {
-                Some(to) if to != held(stated) => rings.moved(held(stated), id, to),
+                Some(to) if to != held(stated) => moves.push((held(stated), id, to)),
                 Some(_) => {}
                 None => rings.leave(held(stated), id),
             }
         }
+        rings.moved(moves);
 
         let landed = waiting.iter().filter_map(|&(stated, id, tenant)| {
             Some((queue_of(&after, stated)?, held(stated), id, tenant))

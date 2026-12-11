@@ -102,6 +102,9 @@ pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 /// stands, and its spec file would not stand as the generation it runs: another
 /// digest, or another `generation` line.
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
+/// Generations on file above the one the controller runs: ones its start
+/// refused, until a write runs above them. 0 without a spec store.
+pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
@@ -245,6 +248,7 @@ struct SpecSeries {
     applied: Counter,
     rejected: Counter,
     file_differs: Gauge,
+    store_refused: Gauge,
 }
 
 /// What the load monitor's polls did, how often an overload verdict of a
@@ -601,6 +605,11 @@ impl Metrics {
                 None,
                 "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_STORE_REFUSED),
+                None,
+                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
+            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -616,6 +625,9 @@ impl Metrics {
                 file_differs: self
                     .recorder
                     .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
+                store_refused: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
                 generations,
             }
         });
@@ -656,6 +668,8 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
             let differs = spec.generations.file_differs(sample.synced);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
+            spec.store_refused
+                .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);

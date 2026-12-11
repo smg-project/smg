@@ -1,0 +1,41 @@
+shows: A burst_s under 60 refuses a burst sooner than the default, with 429 policy_rate_limit_exceeded and a Retry-After of the next request's refill.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: short-within, count: 2, headers: { x-smg-tenant-id: short } }
+  - send: { as: short-over, headers: { x-smg-tenant-id: short } }
+  - send: { as: minute, count: 3 }
+
+expect:
+  - answers:
+      of: short-within
+      status: 200
+  # 12 a minute frees one request each 5 seconds.
+  - answers:
+      of: short-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 3, max: 5 }
+  - answers:
+      of: minute
+      status: 200
+  - received: { a: 5 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: short, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: short, result: refused, amount: requests }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: minute, result: passed }
+      is: 3
