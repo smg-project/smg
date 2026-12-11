@@ -9,7 +9,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use mock_worker::config::SchedulerWire;
+use mock_worker::config::{ApiKey, SchedulerWire};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
@@ -25,13 +25,28 @@ pub(crate) async fn mock_engine(model_id: &str) -> (String, JoinHandle<()>) {
 
 /// A mock engine as [`mock_engine`] makes it, on the gRPC wire the test
 /// names.
+pub(crate) async fn mock_engine_on_wire(
+    model_id: &str,
+    wire: SchedulerWire,
+) -> (String, JoinHandle<()>) {
+    serve_mock_engine(model_id, wire, None).await
+}
+
+/// A mock engine as [`mock_engine`] makes it, whose every gRPC call must
+/// carry `key` as `authorization: Bearer KEY`.
+pub(crate) async fn mock_engine_asking(model_id: &str, key: &str) -> (String, JoinHandle<()>) {
+    let key = ApiKey(key.to_owned());
+    serve_mock_engine(model_id, SchedulerWire::default(), Some(key)).await
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; server task is explicitly aborted"
 )]
-pub(crate) async fn mock_engine_on_wire(
+async fn serve_mock_engine(
     model_id: &str,
     wire: SchedulerWire,
+    grpc_api_key: Option<ApiKey>,
 ) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -55,6 +70,7 @@ pub(crate) async fn mock_engine_on_wire(
         output_tokens: 0,
         realistic: false,
         engine: mock_worker::engine::EngineParams::default(),
+        grpc_api_key,
         ..mock_worker::config::Config::default()
     });
     // A port an earlier test's engine served on keeps that engine's
