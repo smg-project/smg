@@ -5773,8 +5773,9 @@ fn order_joined<const AGAIN: bool>(
 /// lands on either sends the pass's first draw to kept place 1, 3 or 5,
 /// and never to 0, 2 or 4. It is paid only between a list's answer that
 /// every row stands and the row's write, and each pick is still a kept
-/// row. A pair's side that picks of two is drawn so at every size
-/// (`run_side_drawn_written`), and pays it there. The trace
+/// row. A pair's side that picks of two draws so at every size
+/// (`run_side_drawn_written`); from [`DRAW_FROM`] rows it pays the skew
+/// only behind draws that give up. The trace
 /// keeps the request's seed, from which the whole decision replays.
 ///
 /// Out of line, so a decision that draws nothing keeps the engine's decision
@@ -6235,13 +6236,13 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
 
 /// One side of a pair asked by its draw: the
 /// fixed rows of its list, the buffer a record is written into, and the
-/// writer of one record, which says whether the pair's host admits the
+/// writer of one record, which stamps the pair's host's answer of the
 /// record's place.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
     &'a mut [Candidate],
-    &'a mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    &'a mut dyn FnMut(&Candidate, &mut Candidate),
 );
 
 /// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
@@ -6787,12 +6788,13 @@ fn pick_drawn_admitted(
 /// (`write`) and put to the profile's tests, then scored and ordered as
 /// [`run_drawn_written`] orders a single's.
 ///
-/// The whole pass decides a pair's side at every pool size, so the draw
-/// keeps the pass's rule at every size, as a single's does under
-/// [`DRAW_FROM`] rows alone: the request's seed is read as it came, so two
-/// rows that tie are ordered by it, and the first row a test refuses ends
-/// the draw. `None` where the draw names no pick: the caller decides the
-/// pair whole, by a stream nothing was drawn from.
+/// Where no row is refused, two rows that tie are ordered by the seed as
+/// it came, as the whole pass orders them. From [`DRAW_FROM`] rows a pick
+/// of two draws again past a refused row, as a single's draw does, and
+/// orders a tie by its stream past the draws. A side whose draw is its
+/// pass's would hand out fewer alternates behind a refused row, so a
+/// refused row leaves it no pick. `None` where the draw names no pick: the
+/// caller decides the pair whole, by a stream nothing was drawn from.
 ///
 /// The pick is made in `room`, which the caller lends, and answered where
 /// it stands there: the picker pushes its targets there and the trace is
@@ -6821,7 +6823,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
@@ -6840,26 +6842,22 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     buf.reserve_empty(fixed.len());
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let mut refused = false;
-    // The row a draw lands on, written at its place: the written record
-    // is the one the tests are asked about. Its writer asks the pair's
-    // host of that place, and a place the host refuses is kept by no test.
+    // The row a draw lands on, written at its place with its host's answer:
+    // the written record is the one the tests are asked about, as in the pass.
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
-            let admitted = write(fixed, row);
+            write(fixed, row);
             let row = &*row;
-            admitted
-                && match tests {
-                    Some(tests) => {
-                        tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
-                    }
-                    None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-                }
+            match tests {
+                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
+                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            }
         });
         refused |= !kept;
         kept
     };
     // The stream is the draw's own: the order below reads the seed of
-    // `facts`, which no draw moved.
+    // `facts` unless a row was refused.
     let mut draw = Draw::new(facts.seed);
     let picker = &*profile.picker;
     let drew = if ONE {
@@ -6877,13 +6875,24 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         buf.draw_first(picker, facts, pool, fixed, &mut ask, &mut draw)
     };
-    if !drew || refused {
+    if !drew || (PASS && refused) {
         return None;
     }
     if ONE {
         buf.keep_front(1);
     }
-    let band = buf.combine(profile, facts, rows);
+    // Behind a refused row the draws read the values the pass's order reads.
+    let resumed;
+    let order = if refused {
+        resumed = RequestFacts {
+            seed: draw.state(),
+            ..*facts
+        };
+        &resumed
+    } else {
+        facts
+    };
+    let band = buf.combine(profile, order, rows);
     *room = Decision::Pick(Pick {
         targets: Targets::new(),
         trace: Trace::default(),
@@ -6894,7 +6903,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     };
     profile.picker.order_drawn(
-        facts,
+        order,
         rows,
         &buf.kept,
         buf.scores(),
@@ -6913,6 +6922,12 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         trace_ordered(index, facts, pool, first)
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
+    };
+    // A draw that refused no row counts every row; one that refused counts none.
+    pick.trace.survivors = if refused {
+        Survivors::NOT_COUNTED
+    } else {
+        Survivors::counted(fixed.len() as u32)
     };
     Some(pick)
 }

@@ -1072,8 +1072,8 @@ pub struct PoolRecords {
     /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
     /// stands before it.
     ///
-    /// One writer: a pair's draw whose question of its host's admission
-    /// answers no ([`Self::decide_pair_drawn`]). It stores its request's
+    /// One writer: a pair's draws that give up behind a place its host's
+    /// admission refused ([`Self::decide_pair_drawn`]). It stores its request's
     /// instant and the window's length, a sum that saturates. One reader:
     /// the word a pair's decision asks ahead of the road to its draws,
     /// behind that word's other tests ([`Self::pair_drawn_now`]). So a
@@ -1385,7 +1385,7 @@ impl PoolRecords {
     /// published states, with a full count ([`Self::lost_under`]). It is
     /// the list's third kept answer of its workers' states, beside
     /// whether every one stands available ([`Self::stands`]) and the
-    /// window behind a refused draw ([`Self::pair_drawn_now`]).
+    /// window behind draws that gave up ([`Self::pair_drawn_now`]).
     ///
     /// What it keeps is a matter of speed alone: a whole decision stands
     /// behind every pick that reads it, reads every worker and places by
