@@ -817,7 +817,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A request that is put out before its first byte is put back, and waits again.
   It stands first among the waiting requests of its queue.
-  No ticket of that priority passes it, and it is not put out again.
+  No ticket of its queue passes it, and it is not put out again.
 
 - The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.

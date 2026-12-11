@@ -994,7 +994,7 @@ Decision 57 gave the block these three parts.
 
 - **A request put out ahead of its first byte is put back.**
   Its host's wait ends with a ticket, which stands first among the waiting requests of its queue.
-  No ticket of that priority passes it.
+  No ticket of its queue passes it.
   The host takes the ticket's turn and places the request again, and the client hears nothing of it.
 
 - The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
@@ -1016,7 +1016,8 @@ Decision 57 gave the block these three parts.
   Its word names every limit of tokens of the admission, also one in `count-only` that had no room and took nothing.
   A second run that used less than its size gives such a limit the difference back.
 
-- A request that states no size is charged the answer of its second run alone, as at any ticket's turn.
+- A request that states no size is charged the answer of one run alone.
+  That is its second run's, or its first run's where that run's good end stated a count ahead of the filing.
 
 - A single request's good end told ahead of that filing trues the charge up where it states a count.
   The second run then charges nothing more.
