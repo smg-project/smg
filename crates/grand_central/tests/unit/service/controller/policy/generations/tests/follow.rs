@@ -4,7 +4,10 @@
 
 use std::{
     cell::Cell,
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +24,7 @@ use crate::{
         },
         spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     },
+    engine::view::WorkerId,
     service::{
         controller::{
             replication::{
@@ -36,7 +40,7 @@ use crate::{
         replication::{Entry, Log},
     },
     stages::registry::StageRegistry,
-    store::{MemoryStore, Position},
+    store::{Journal, MembershipChange, MemoryStore, Position, WorkerRow, WorkerStatus},
 };
 
 #[test]
@@ -492,6 +496,99 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
     ));
     elector.release().expect("a release");
     assert!(differs(&door), "the file names 1 under another document");
+}
+
+/// A take lands while one comparison runs: the comparison keys its warning by the term it sampled.
+#[test]
+fn a_comparison_reads_the_term_it_led_once() {
+    let (_, leader) = generations();
+    yaml(&leader, RANDOM).expect("a valid document");
+    let journal = Arc::new(TakesAfterARead::default());
+    let store = Arc::new(MemoryStore::journaled(Arc::clone(&journal) as _));
+    let (lag, read) = Lag::new(Duration::from_secs(3_600));
+    let door = Generations {
+        lag: read,
+        ..Generations::validating(store, stock(), one_switch, Some(election().fence()))
+    };
+    followed(&door, &sent(&leader)).expect("above no generation");
+    door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    // A restore under term 1, voided by the term 2 this replica led since.
+    door.restored_without_generation(1);
+    journal.led.store(2, Ordering::Relaxed);
+    lag.applied(Instant::now());
+    let (said, _kept) = warnings();
+    let mut each = Vec::new();
+    for takes in [false, true, false] {
+        journal.takes.store(takes, Ordering::Relaxed);
+        let before = said();
+        door.compare_now();
+        each.push(said() - before);
+    }
+    assert_eq!(
+        each,
+        [1, 0, 1],
+        "once, not again inside the take, again behind it"
+    );
+}
+
+/// A journal that keeps nothing and whose led term rises right after one read.
+#[derive(Default)]
+struct TakesAfterARead {
+    led: AtomicU64,
+    takes: AtomicBool,
+}
+
+impl Journal for TakesAfterARead {
+    fn member(
+        &self,
+        _: Option<Position>,
+        _: Option<u64>,
+        _: u64,
+        _: MembershipChange,
+        _: Option<&WorkerRow>,
+        _: Option<&WorkerRow>,
+    ) -> bool {
+        true
+    }
+
+    fn status(
+        &self,
+        _: Option<Position>,
+        _: Option<u64>,
+        _: u64,
+        _: WorkerId,
+        _: WorkerStatus,
+        _: WorkerStatus,
+        _: Arc<[String]>,
+    ) -> bool {
+        true
+    }
+
+    fn generation(&self, _: Option<Position>, _: u64) {}
+
+    fn term_rose(&self, _: u64) {}
+
+    fn term_followed(&self, _: Position) {}
+
+    fn head(&self) -> Position {
+        Position::default()
+    }
+
+    fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        let led = self.led.load(Ordering::Relaxed);
+        if self.takes.swap(false, Ordering::Relaxed) {
+            self.led.store(led + 1, Ordering::Relaxed);
+        }
+        Some(led)
+    }
+
+    fn restart(&self, _: Position) -> bool {
+        true
+    }
 }
 
 /// Per state and event: the warnings the event writes, and what a scrape reads after it.

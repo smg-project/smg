@@ -213,9 +213,13 @@ impl MemoryStore {
         self.journal.as_ref().and_then(|journal| journal.followed())
     }
 
-    /// The highest term this store's take started in its journal ([`Journal::led`]).
+    /// The highest term this store's take started in its journal ([`Journal::led`]), `0` where
+    /// none is tracked: a restore's loss then stands.
     pub fn led(&self) -> u64 {
-        self.journal.as_ref().map_or(0, |journal| journal.led())
+        self.journal
+            .as_ref()
+            .and_then(|journal| journal.led())
+            .unwrap_or(0)
     }
 
     /// The tables replaced by `cut`, a leader's snapshot whole: what a

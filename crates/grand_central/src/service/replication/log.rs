@@ -1040,8 +1040,8 @@ impl Journal for Log {
         Log::followed(self)
     }
 
-    fn led(&self) -> u64 {
-        self.led.load(Ordering::Relaxed)
+    fn led(&self) -> Option<u64> {
+        Some(self.led.load(Ordering::Relaxed))
     }
 
     fn released(&self) {

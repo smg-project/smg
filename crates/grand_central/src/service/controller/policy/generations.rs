@@ -1019,9 +1019,9 @@ impl Generations {
         if !synced || self.file.lock().is_none() {
             return false;
         }
-        let mut differs = false;
+        let (mut differs, led) = (false, self.led());
         self.observing(|number, standing, base| {
-            differs = self.differing_file(number, standing, base).is_some();
+            differs = self.differing_file(number, standing, base, led).is_some();
         });
         differs
     }
@@ -1031,12 +1031,13 @@ impl Generations {
         number: u64,
         standing: Option<Digest>,
         base: Option<audit::Base>,
+        led: u64,
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
         // A cut under the term this replica led is no successor's either: silent.
         let lost = self.lost.load(Ordering::Relaxed);
-        let leaders = lost == 0 || lost < self.led();
+        let leaders = lost == 0 || lost < led;
         (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
@@ -1054,6 +1055,7 @@ impl Generations {
     /// Warns of a new difference while this replica follows in sync.
     /// The caller holds the lock of the bytes held.
     fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
+        let led = self.led();
         let synced = self
             .lag
             .read(Instant::now())
@@ -1062,8 +1064,8 @@ impl Generations {
             return;
         }
         let differing = self
-            .differing_file(number, standing, base)
-            .map(|(digest, line)| (digest, line, number, self.led()));
+            .differing_file(number, standing, base, led)
+            .map(|(digest, line)| (digest, line, number, led));
         let mut warned = self.warned.lock();
         let new = differing.filter(|differing| *warned != Some(*differing));
         let new = new.zip(standing);
