@@ -14,12 +14,12 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 
 use serde_json::{json, Map, Value};
 
-use crate::grammar::schema::NAMED_SCHEMAS;
+use crate::grammar::{json_len, schema::NAMED_SCHEMAS};
 
 /// How deep `$ref`s and combinators are followed within one value.
 const MAX_DEPTH: usize = 32;
@@ -223,7 +223,8 @@ impl<'a> Root<'a> {
     }
 
     fn target(self, reference: &str) -> Option<&'a Value> {
-        self.0.pointer(reference.strip_prefix('#')?)
+        let pointer = local_pointer(reference)?;
+        self.0.pointer(&pointer)
     }
 
     /// Every option of a value under `schema`.
@@ -863,27 +864,32 @@ fn percent_decode(s: &str) -> Option<Cow<'_, str>> {
     String::from_utf8(out).ok().map(Cow::Owned)
 }
 
-/// Resolves a local JSON Pointer fragment (without the leading `#`) according to `scope`:
-/// - At `Scope::Root` or `Scope::Param`, mirrors `Root::target` (raw JSON Pointer lookup on the
-///   tool `root`, without URI percent-decoding; keeping the target as its own parameter document
-///   when expanding a parameter).
-/// - At `Scope::Inside` (within an emitted JSON Schema leaf), percent-decodes URI fragments first
-///   (matching xgrammar's `json_schema_converter.cc`), resolves shadowed `$defs`/`definitions`
-///   within `doc`, and preserves `doc` across carried root definitions so sibling references
-///   inside carried definitions resolve against the emitted document.
+/// Extracts and URI-percent-decodes a local JSON Pointer fragment (`#` or `#/...`, RFC 6901 §6).
+fn local_pointer(reference: &str) -> Option<Cow<'_, str>> {
+    let fragment = reference.strip_prefix('#')?;
+    if !fragment.is_empty() && !fragment.starts_with('/') {
+        return None;
+    }
+    percent_decode(fragment)
+}
+
+/// Resolves a decoded local JSON Pointer according to `scope`:
+/// - At `Scope::Root` or `Scope::Param`, mirrors `Root::target` against the tool `root` (keeping
+///   the target as its own parameter document when expanding a parameter).
+/// - At `Scope::Inside` (within an emitted JSON Schema leaf), resolves shadowed
+///   `$defs`/`definitions` within `doc`, and preserves `doc` across carried root definitions so
+///   sibling references inside carried definitions resolve against the emitted document.
 fn resolve_ref<'a>(
     scope: Scope,
     doc: &'a Value,
     root: &'a Value,
-    fragment: &str,
+    pointer: &str,
 ) -> Option<(&'a Value, &'a Value)> {
     if scope != Scope::Inside {
-        let target = root.pointer(fragment)?;
+        let target = root.pointer(pointer)?;
         let target_doc = if scope == Scope::Param { target } else { root };
         return Some((target_doc, target));
     }
-    let decoded = percent_decode(fragment)?;
-    let pointer = decoded.as_ref();
     if pointer.is_empty() {
         return Some((doc, doc));
     }
@@ -901,100 +907,97 @@ fn resolve_ref<'a>(
     }
 }
 
-type KindMemo = HashMap<(*const Value, *const Map<String, Value>, Scope), Option<bool>>;
+type KindKey = (*const Value, *const Map<String, Value>, Scope, Kind);
+type KindMemo = HashMap<KindKey, Option<bool>>;
 
-/// Whether `map` rules out JSON values of `target` kind, memoized per `(doc, node, scope)` so
-/// both wide unions (e.g. 256+ branches) and shared/recursive `$defs` stay linear.
-///
-/// At `Scope::Param`, follows `Root::options_at`'s exact precedence (`$ref` -> `const` -> `enum`
-/// -> `anyOf`/`oneOf` -> single-element `allOf` -> `type`), so combinators or literals are never
-/// masked by a conflicting `type`.
-fn rules_out_kind(
-    map: &Map<String, Value>,
-    target: Kind,
-    scope: Scope,
-    doc: &Value,
-    root: &Value,
-) -> bool {
-    let mut memo = KindMemo::new();
-    rules_out_kind_memo(map, target, scope, doc, root, &mut memo)
+enum KindEval<'a> {
+    Known(bool),
+    /// Disjunction of clauses (node returns `true` if any clause succeeds); each clause is a
+    /// conjunction of `(doc, map)` children (clause succeeds if all children return `true`).
+    Clauses(Vec<Vec<(&'a Value, &'a Map<String, Value>)>>),
 }
 
-fn rules_out_kind_memo(
-    map: &Map<String, Value>,
-    target: Kind,
-    scope: Scope,
-    doc: &Value,
-    root: &Value,
-    memo: &mut KindMemo,
-) -> bool {
-    let key = (std::ptr::from_ref(doc), std::ptr::from_ref(map), scope);
-    if let Some(cached) = memo.get(&key) {
-        return cached.unwrap_or(false);
-    }
-    memo.insert(key, None);
-    let result = rules_out_kind_inner(map, target, scope, doc, root, memo);
-    memo.insert(key, Some(result));
-    result
+struct KindFrame<'a> {
+    key: KindKey,
+    clauses: Vec<Vec<(&'a Value, &'a Map<String, Value>)>>,
+    clause_idx: usize,
+    child_idx: usize,
 }
 
-fn rules_out_kind_inner(
-    map: &Map<String, Value>,
+fn classify_kind_node<'a>(
+    map: &'a Map<String, Value>,
     target: Kind,
     scope: Scope,
-    doc: &Value,
-    root: &Value,
-    memo: &mut KindMemo,
-) -> bool {
+    doc: &'a Value,
+    root: &'a Value,
+) -> KindEval<'a> {
     if scope == Scope::Param {
-        if let Some(fragment) = map
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| reference.strip_prefix('#'))
-        {
-            return resolve_ref(scope, doc, root, fragment).is_some_and(|(next_doc, resolved)| {
-                match resolved {
-                    Value::Bool(false) => true,
-                    Value::Object(next) => {
-                        rules_out_kind_memo(next, target, scope, next_doc, root, memo)
-                    }
-                    _ => false,
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+            return match local_pointer(reference)
+                .and_then(|pointer| resolve_ref(scope, doc, root, &pointer))
+            {
+                Some((_, Value::Bool(false))) => KindEval::Known(true),
+                Some((next_doc, Value::Object(next))) => {
+                    KindEval::Clauses(vec![vec![(next_doc, next)]])
                 }
-            });
+                _ => KindEval::Known(false),
+            };
         }
         if let Some(value) = map.get("const") {
-            return Kind::of(value) != target;
+            return KindEval::Known(Kind::of(value) != target);
         }
         if let Some(values) = map.get("enum").and_then(Value::as_array) {
-            return !values.iter().any(|value| Kind::of(value) == target);
+            return KindEval::Known(!values.iter().any(|value| Kind::of(value) == target));
         }
         if let Some(branches) = map
             .get("anyOf")
             .or_else(|| map.get("oneOf"))
             .and_then(Value::as_array)
         {
-            return !branches.is_empty()
-                && branches.iter().all(|branch| match branch {
-                    Value::Bool(false) => true,
-                    Value::Object(next) => {
-                        rules_out_kind_memo(next, target, scope, branch, root, memo)
-                    }
-                    _ => false,
-                });
+            if branches.is_empty() {
+                return KindEval::Known(false);
+            }
+            let mut children = Vec::new();
+            for branch in branches {
+                match branch {
+                    Value::Bool(false) => {}
+                    Value::Object(next) => children.push((branch, next)),
+                    _ => return KindEval::Known(false),
+                }
+            }
+            return if children.is_empty() {
+                KindEval::Known(true)
+            } else {
+                KindEval::Clauses(vec![children])
+            };
         }
         if let Some(all) = map.get("allOf").and_then(Value::as_array) {
             return match all.as_slice() {
-                [only] => match only {
-                    Value::Bool(false) => true,
-                    Value::Object(next) => {
-                        rules_out_kind_memo(next, target, scope, only, root, memo)
-                    }
-                    _ => false,
-                },
-                _ => false,
+                [Value::Bool(false)] => KindEval::Known(true),
+                [only @ Value::Object(next)] => KindEval::Clauses(vec![vec![(only, next)]]),
+                _ => KindEval::Known(false),
             };
         }
+        let rules_out = match map.get("type") {
+            Some(Value::String(name)) => Kind::parse(name).is_some_and(|kind| kind != target),
+            Some(Value::Array(names)) => {
+                !names.is_empty()
+                    && names.iter().all(|name| {
+                        name.as_str()
+                            .and_then(Kind::parse)
+                            .is_some_and(|kind| kind != target)
+                    })
+            }
+            Some(_) => false,
+            None if map.contains_key("properties") || map.contains_key("additionalProperties") => {
+                Kind::Object != target
+            }
+            None if map.contains_key("items") => Kind::Array != target,
+            None => false,
+        };
+        return KindEval::Known(rules_out);
     }
+
     let has_target_literal = map
         .get("const")
         .is_some_and(|value| Kind::of(value) == target)
@@ -1023,54 +1026,155 @@ fn rules_out_kind_inner(
         .and_then(Value::as_array)
         .is_some_and(|values| !values.iter().any(|value| Kind::of(value) == target));
     if type_rules_out || const_rules_out || enum_rules_out {
-        return true;
+        return KindEval::Known(true);
     }
-    if let Some(fragment) = map
+
+    let mut clauses: Vec<Vec<(&'a Value, &'a Map<String, Value>)>> = Vec::new();
+    if let Some(pointer) = map
         .get("$ref")
         .and_then(Value::as_str)
-        .and_then(|reference| reference.strip_prefix('#'))
+        .and_then(local_pointer)
     {
-        if resolve_ref(scope, doc, root, fragment).is_some_and(
-            |(next_doc, resolved)| match resolved {
-                Value::Bool(false) => true,
-                Value::Object(next) => {
-                    rules_out_kind_memo(next, target, scope, next_doc, root, memo)
-                }
-                _ => false,
-            },
-        ) {
-            return true;
+        if let Some((next_doc, resolved)) = resolve_ref(scope, doc, root, &pointer) {
+            match resolved {
+                Value::Bool(false) => return KindEval::Known(true),
+                Value::Object(next) => clauses.push(vec![(next_doc, next)]),
+                _ => {}
+            }
         }
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = map.get(key).and_then(Value::as_array) {
-            if !branches.is_empty()
-                && branches.iter().all(|branch| match branch {
-                    Value::Bool(false) => true,
-                    Value::Object(next) => {
-                        let next_doc = if scope == Scope::Param { branch } else { doc };
-                        rules_out_kind_memo(next, target, scope, next_doc, root, memo)
+            if !branches.is_empty() {
+                let mut children = Vec::new();
+                let mut possible = true;
+                for branch in branches {
+                    match branch {
+                        Value::Bool(false) => {}
+                        Value::Object(next) => children.push((doc, next)),
+                        _ => {
+                            possible = false;
+                            break;
+                        }
                     }
-                    _ => false,
-                })
-            {
-                return true;
+                }
+                if possible {
+                    if children.is_empty() {
+                        return KindEval::Known(true);
+                    }
+                    clauses.push(children);
+                }
             }
         }
     }
     if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
-        if branches.iter().any(|branch| match branch {
-            Value::Bool(false) => true,
-            Value::Object(next) => {
-                let next_doc = if scope == Scope::Param { branch } else { doc };
-                rules_out_kind_memo(next, target, scope, next_doc, root, memo)
+        for branch in branches {
+            match branch {
+                Value::Bool(false) => return KindEval::Known(true),
+                Value::Object(next) => clauses.push(vec![(doc, next)]),
+                _ => {}
             }
-            _ => false,
-        }) {
-            return true;
         }
     }
-    false
+    if clauses.is_empty() {
+        KindEval::Known(false)
+    } else {
+        KindEval::Clauses(clauses)
+    }
+}
+
+/// Whether `map` rules out JSON values of `target` kind, evaluated iteratively on an explicit heap
+/// stack and memoized across the entire [`has_uncompiled_pattern`] pass so long `$ref` chains
+/// cannot overflow the stack and shared unions or chains stay linear.
+///
+/// At `Scope::Param`, follows `Root::options_at`'s exact precedence (`$ref` -> `const` -> `enum`
+/// -> `anyOf`/`oneOf` -> single-element `allOf` -> `type` -> implicit `Object`/`Array`), so
+/// combinators, literals, or implicit object/array branches stay aligned with emission.
+fn rules_out_kind(
+    map: &Map<String, Value>,
+    target: Kind,
+    scope: Scope,
+    doc: &Value,
+    root: &Value,
+    memo: &mut KindMemo,
+) -> bool {
+    let root_key = (
+        std::ptr::from_ref(doc),
+        std::ptr::from_ref(map),
+        scope,
+        target,
+    );
+    if let Some(cached) = memo.get(&root_key) {
+        return cached.unwrap_or(false);
+    }
+    let mut frames: Vec<KindFrame<'_>> = Vec::new();
+    match classify_kind_node(map, target, scope, doc, root) {
+        KindEval::Known(result) => {
+            memo.insert(root_key, Some(result));
+            return result;
+        }
+        KindEval::Clauses(clauses) => {
+            memo.insert(root_key, None);
+            frames.push(KindFrame {
+                key: root_key,
+                clauses,
+                clause_idx: 0,
+                child_idx: 0,
+            });
+        }
+    }
+    let mut pending_result: Option<bool> = None;
+    while let Some(frame) = frames.last_mut() {
+        if let Some(child_ok) = pending_result.take() {
+            if child_ok {
+                frame.child_idx += 1;
+                if frame.child_idx == frame.clauses[frame.clause_idx].len() {
+                    let done_key = frame.key;
+                    frames.pop();
+                    memo.insert(done_key, Some(true));
+                    pending_result = Some(true);
+                    continue;
+                }
+            } else {
+                frame.clause_idx += 1;
+                frame.child_idx = 0;
+                if frame.clause_idx == frame.clauses.len() {
+                    let done_key = frame.key;
+                    frames.pop();
+                    memo.insert(done_key, Some(false));
+                    pending_result = Some(false);
+                    continue;
+                }
+            }
+        }
+        let (child_doc, child_map) = frame.clauses[frame.clause_idx][frame.child_idx];
+        let child_key = (
+            std::ptr::from_ref(child_doc),
+            std::ptr::from_ref(child_map),
+            scope,
+            target,
+        );
+        if let Some(cached) = memo.get(&child_key) {
+            pending_result = Some(cached.unwrap_or(false));
+            continue;
+        }
+        match classify_kind_node(child_map, target, scope, child_doc, root) {
+            KindEval::Known(result) => {
+                memo.insert(child_key, Some(result));
+                pending_result = Some(result);
+            }
+            KindEval::Clauses(clauses) => {
+                memo.insert(child_key, None);
+                frames.push(KindFrame {
+                    key: child_key,
+                    clauses,
+                    clause_idx: 0,
+                    child_idx: 0,
+                });
+            }
+        }
+    }
+    pending_result.unwrap_or(false)
 }
 
 /// Position of a node during [`has_uncompiled_pattern`]: at the tool's parameters schema (`Root`),
@@ -1088,12 +1192,13 @@ enum Scope {
 /// metadata) holds an uncompilable `pattern` that can apply to a string value.
 ///
 /// Visits each `(document, node, scope)` triple at most once, expands each dynamic definition
-/// group at most once, and caches `compiles(pattern)` per schema node so shared or recursive
-/// `$defs` stay linear.
+/// group at most once, caches `compiles(pattern)` per schema node, and shares one iterative
+/// [`KindMemo`] across all kind-exclusion checks so long chains and shared unions stay linear.
 pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
     let mut visited: HashSet<(*const Value, *const Value, Scope)> = HashSet::new();
     let mut expanded_groups: HashSet<(*const Value, *const Value, &'static str)> = HashSet::new();
     let mut pattern_ok: HashMap<*const Value, bool> = HashMap::new();
+    let mut kind_memo: KindMemo = HashMap::new();
     let mut stack: Vec<(&Value, &Value, Scope)> = vec![(root, root, Scope::Root)];
     while let Some((doc, node, scope)) = stack.pop() {
         let Value::Object(map) = node else {
@@ -1110,18 +1215,18 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                     let ok = *pattern_ok
                         .entry(std::ptr::from_ref(node))
                         .or_insert_with(|| compiles(pattern));
-                    if !ok && !rules_out_kind(map, Kind::String, scope, doc, root) {
+                    if !ok && !rules_out_kind(map, Kind::String, scope, doc, root, &mut kind_memo) {
                         return true;
                     }
                 }
             }
         }
-        if let Some(fragment) = map
+        if let Some(pointer) = map
             .get("$ref")
             .and_then(Value::as_str)
-            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(local_pointer)
         {
-            if let Some((target_doc, target)) = resolve_ref(scope, doc, root, fragment) {
+            if let Some((target_doc, target)) = resolve_ref(scope, doc, root, &pointer) {
                 stack.push((target_doc, target, scope));
             }
         }
@@ -1155,8 +1260,9 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                 // Definitions and `contentSchema` annotations are visited only when targeted by `$ref`.
                 "$defs" | "definitions" | "contentSchema" => {}
                 "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
-                    let excluded = *no_object
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, scope, doc, root));
+                    let excluded = *no_object.get_or_insert_with(|| {
+                        rules_out_kind(map, Kind::Object, scope, doc, root, &mut kind_memo)
+                    });
                     if !excluded {
                         if let Value::Object(named) = member {
                             let is_param_map = scope == Scope::Root && key == "properties";
@@ -1171,8 +1277,9 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                     }
                 }
                 "additionalProperties" | "unevaluatedProperties" | "propertyNames" => {
-                    let excluded = *no_object
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, scope, doc, root));
+                    let excluded = *no_object.get_or_insert_with(|| {
+                        rules_out_kind(map, Kind::Object, scope, doc, root, &mut kind_memo)
+                    });
                     if !excluded {
                         if scope == Scope::Root && key == "additionalProperties" {
                             stack.push((member, member, Scope::Param));
@@ -1182,8 +1289,9 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                     }
                 }
                 "items" | "additionalItems" | "unevaluatedItems" | "contains" => {
-                    let excluded = *no_array
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, scope, doc, root));
+                    let excluded = *no_array.get_or_insert_with(|| {
+                        rules_out_kind(map, Kind::Array, scope, doc, root, &mut kind_memo)
+                    });
                     if !excluded {
                         match member {
                             Value::Array(items) => {
@@ -1194,8 +1302,9 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                     }
                 }
                 "prefixItems" => {
-                    let excluded = *no_array
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, scope, doc, root));
+                    let excluded = *no_array.get_or_insert_with(|| {
+                        rules_out_kind(map, Kind::Array, scope, doc, root, &mut kind_memo)
+                    });
                     if !excluded {
                         if let Value::Array(items) = member {
                             stack.extend(items.iter().map(|sub| (doc, sub, Scope::Inside)));
@@ -1233,57 +1342,107 @@ const LITERAL_VALUES: [&str; 4] = ["const", "enum", "default", "examples"];
 /// or definitions named `default`/`const`/`enum`/`examples` are still cleaned without mutating
 /// declared literal values.
 ///
-/// If a local `$ref` points inside a literal-value keyword (such as `#/properties/raw/const`)
-/// whose target holds an empty or uncompilable `pattern`, the literal is preserved verbatim and
-/// the `$ref` is redirected to a cleaned copy stored under a fresh non-`$defs` key at the
-/// document root.
-pub(super) fn drop_uncompiled_patterns(schema: &mut Value) {
-    let mut literal_refs = Vec::new();
-    strip_patterns_in_place(schema, &mut literal_refs);
-    if literal_refs.is_empty() || !schema.is_object() {
-        return;
+/// Returns whether `schema` contains any local `$ref` entering a literal-value keyword, so the
+/// assembled document can redirect those references against its true root via
+/// [`redirect_literal_refs`].
+pub(super) fn strip_uncompiled_patterns(schema: &mut Value) -> bool {
+    let mut has_literal_ref = false;
+    strip_patterns_in_place(schema, None, &mut has_literal_ref);
+    has_literal_ref
+}
+
+/// Redirects local `$ref`s in an assembled parameter document that point inside literal-value
+/// keywords (`const`, `enum`, `default`, `examples`) whenever their resolved target contains an
+/// empty or uncompilable `pattern` (or nested literal-entering `$ref`).
+///
+/// Deduplicates by canonical decoded JSON Pointer (so percent-encoded variants and repeated
+/// references to clean targets never re-clone), reuses an already-cleaned ancestor copy for
+/// non-literal subpaths, and aborts before cloning if pre-strip copied bytes would exceed
+/// `max_copy_bytes` (returning `false` so bounded measurement can refuse the turn without memory
+/// amplification).
+pub(super) fn redirect_literal_refs(schema: &mut Value, max_copy_bytes: usize) -> bool {
+    if !schema.is_object() {
+        return true;
     }
+    let mut pending: BTreeSet<(usize, String)> = BTreeSet::new();
+    collect_literal_refs(schema, &mut pending);
+    if pending.is_empty() {
+        return true;
+    }
+    let mut outcomes: HashMap<String, Option<String>> = HashMap::new();
     let mut redirects: HashMap<String, String> = HashMap::new();
+    let mut dirty_cache: HashMap<*const Value, bool> = HashMap::new();
+    let mut copied_roots: HashMap<String, (String, usize)> = HashMap::new();
     let mut extra_copies: Vec<(String, Value)> = Vec::new();
+    let mut used_keys: HashSet<String> = HashSet::new();
     let mut next_id: usize = 0;
-    let mut queue = literal_refs;
-    while let Some(raw_ref) = queue.pop() {
-        let Some(fragment) = raw_ref.strip_prefix('#') else {
-            continue;
-        };
-        let Some(decoded) = percent_decode(fragment) else {
-            continue;
-        };
-        if redirects.contains_key(&raw_ref) {
+    let mut copied_bytes: usize = 0;
+
+    while let Some((_, decoded)) = pending.pop_first() {
+        if outcomes.contains_key(&decoded) {
             continue;
         }
         let Some(target) = schema.pointer(&decoded) else {
+            outcomes.insert(decoded, None);
             continue;
         };
-        let mut cleaned = target.clone();
-        let mut nested_refs = Vec::new();
-        strip_patterns_in_place(&mut cleaned, &mut nested_refs);
-        if cleaned == *target && nested_refs.is_empty() {
+        if !has_strip_target(target, &mut dirty_cache) {
+            outcomes.insert(decoded, None);
             continue;
         }
+        let mut reused = None;
+        for (idx, byte) in decoded.bytes().enumerate() {
+            if byte == b'/' && idx > 0 {
+                if let Some((ancestor_ref, copy_idx)) = copied_roots.get(&decoded[..idx]) {
+                    let suffix = &decoded[idx..];
+                    if ancestor_cleaned_subpath(&extra_copies[*copy_idx].1, suffix) {
+                        let encoded_suffix = suffix.replace('%', "%25");
+                        reused = Some(format!("{ancestor_ref}{encoded_suffix}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(new_ref) = reused {
+            redirects.insert(decoded.clone(), new_ref.clone());
+            outcomes.insert(decoded, Some(new_ref));
+            continue;
+        }
+        copied_bytes = copied_bytes.saturating_add(json_len(target));
+        if copied_bytes > max_copy_bytes {
+            return false;
+        }
+        let mut cleaned = target.clone();
+        let mut nested_refs = Vec::new();
+        let mut nested_has_literal = false;
+        strip_patterns_in_place(
+            &mut cleaned,
+            Some(&mut nested_refs),
+            &mut nested_has_literal,
+        );
         let Some(root_map) = schema.as_object() else {
-            return;
+            return true;
         };
         let key = loop {
             let candidate = format!("__symphony_cleaned_ref_{next_id}");
             next_id += 1;
-            if !root_map.contains_key(&candidate)
-                && !extra_copies.iter().any(|(used, _)| used == &candidate)
-            {
+            if !root_map.contains_key(&candidate) && used_keys.insert(candidate.clone()) {
                 break candidate;
             }
         };
-        redirects.insert(raw_ref, format!("#/{key}"));
+        let new_ref = format!("#/{key}");
+        copied_roots.insert(decoded.clone(), (new_ref.clone(), extra_copies.len()));
+        redirects.insert(decoded.clone(), new_ref.clone());
+        outcomes.insert(decoded, Some(new_ref));
         extra_copies.push((key, cleaned));
-        queue.extend(nested_refs);
+        for nested in nested_refs {
+            if !outcomes.contains_key(&nested) {
+                pending.insert((nested.len(), nested));
+            }
+        }
     }
     if redirects.is_empty() {
-        return;
+        return true;
     }
     rewrite_refs_in_place(schema, &redirects);
     for (_, copy) in &mut extra_copies {
@@ -1294,16 +1453,21 @@ pub(super) fn drop_uncompiled_patterns(schema: &mut Value) {
             root_map.insert(key, copy);
         }
     }
+    true
 }
 
-fn pointer_enters_literal_value(fragment: &str) -> bool {
-    let Some(decoded) = percent_decode(fragment) else {
+fn pointer_enters_literal_value(decoded_pointer: &str) -> bool {
+    let Some(rest) = decoded_pointer.strip_prefix('/') else {
         return false;
     };
     let mut prev_was_named_map = false;
-    for segment in decoded.strip_prefix('/').unwrap_or(&decoded).split('/') {
+    for segment in rest.split('/') {
+        if prev_was_named_map {
+            prev_was_named_map = false;
+            continue;
+        }
         let token = segment.replace("~1", "/").replace("~0", "~");
-        if !prev_was_named_map && LITERAL_VALUES.contains(&token.as_str()) {
+        if LITERAL_VALUES.contains(&token.as_str()) {
             return true;
         }
         prev_was_named_map = NAMED_SCHEMAS.contains(&token.as_str());
@@ -1311,7 +1475,141 @@ fn pointer_enters_literal_value(fragment: &str) -> bool {
     false
 }
 
-fn strip_patterns_in_place(schema: &mut Value, literal_refs: &mut Vec<String>) {
+/// Whether `strip_patterns_in_place` on `root` directly visited `root.pointer(suffix)` as a
+/// standalone schema position (so a cleaned copy of `root` already cleaned `suffix`).
+fn ancestor_cleaned_subpath(root: &Value, suffix: &str) -> bool {
+    let Some(rest) = suffix.strip_prefix('/') else {
+        return false;
+    };
+    let mut cur = root;
+    let mut in_named_map = false;
+    for segment in rest.split('/') {
+        let token = segment.replace("~1", "/").replace("~0", "~");
+        if in_named_map {
+            let Some(next) = cur.as_object().and_then(|map| map.get(&token)) else {
+                return false;
+            };
+            cur = next;
+            in_named_map = false;
+            continue;
+        }
+        match cur {
+            Value::Object(map) => {
+                if LITERAL_VALUES.contains(&token.as_str()) {
+                    return false;
+                }
+                let Some(next) = map.get(&token) else {
+                    return false;
+                };
+                in_named_map = NAMED_SCHEMAS.contains(&token.as_str());
+                cur = next;
+            }
+            Value::Array(items) => {
+                let Ok(idx) = token.parse::<usize>() else {
+                    return false;
+                };
+                let Some(next) = items.get(idx) else {
+                    return false;
+                };
+                cur = next;
+            }
+            _ => return false,
+        }
+    }
+    !in_named_map
+}
+
+fn has_strip_target(schema: &Value, cache: &mut HashMap<*const Value, bool>) -> bool {
+    let key = std::ptr::from_ref(schema);
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let dirty = match schema {
+        Value::Object(map) => {
+            if map
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_some_and(|pattern| pattern.is_empty() || !compiles(pattern))
+                || map
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(local_pointer)
+                    .is_some_and(|decoded| pointer_enters_literal_value(&decoded))
+            {
+                true
+            } else {
+                let mut found = false;
+                for (key, member) in map {
+                    if LITERAL_VALUES.contains(&key.as_str()) {
+                        continue;
+                    }
+                    if NAMED_SCHEMAS.contains(&key.as_str()) {
+                        if let Value::Object(named) = member {
+                            if named
+                                .values()
+                                .any(|subschema| has_strip_target(subschema, cache))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    } else if has_strip_target(member, cache) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+        }
+        Value::Array(members) => members.iter().any(|member| has_strip_target(member, cache)),
+        _ => false,
+    };
+    cache.insert(key, dirty);
+    dirty
+}
+
+fn collect_literal_refs(schema: &Value, out: &mut BTreeSet<(usize, String)>) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(decoded) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(local_pointer)
+            {
+                if pointer_enters_literal_value(&decoded) {
+                    let owned = decoded.into_owned();
+                    out.insert((owned.len(), owned));
+                }
+            }
+            for (key, member) in map {
+                if LITERAL_VALUES.contains(&key.as_str()) {
+                    continue;
+                }
+                if NAMED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Object(named) = member {
+                        for subschema in named.values() {
+                            collect_literal_refs(subschema, out);
+                        }
+                    }
+                } else {
+                    collect_literal_refs(member, out);
+                }
+            }
+        }
+        Value::Array(members) => {
+            for member in members {
+                collect_literal_refs(member, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_patterns_in_place(
+    schema: &mut Value,
+    mut literal_refs: Option<&mut Vec<String>>,
+    has_literal_ref: &mut bool,
+) {
     match schema {
         Value::Object(map) => {
             if map
@@ -1321,10 +1619,15 @@ fn strip_patterns_in_place(schema: &mut Value, literal_refs: &mut Vec<String>) {
             {
                 map.remove("pattern");
             }
-            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-                if let Some(fragment) = reference.strip_prefix('#') {
-                    if pointer_enters_literal_value(fragment) {
-                        literal_refs.push(reference.to_string());
+            if let Some(decoded) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(local_pointer)
+            {
+                if pointer_enters_literal_value(&decoded) {
+                    *has_literal_ref = true;
+                    if let Some(refs) = literal_refs.as_deref_mut() {
+                        refs.push(decoded.into_owned());
                     }
                 }
             }
@@ -1335,17 +1638,21 @@ fn strip_patterns_in_place(schema: &mut Value, literal_refs: &mut Vec<String>) {
                 if NAMED_SCHEMAS.contains(&key.as_str()) {
                     if let Value::Object(named) = member {
                         for subschema in named.values_mut() {
-                            strip_patterns_in_place(subschema, literal_refs);
+                            strip_patterns_in_place(
+                                subschema,
+                                literal_refs.as_deref_mut(),
+                                has_literal_ref,
+                            );
                         }
                     }
                 } else {
-                    strip_patterns_in_place(member, literal_refs);
+                    strip_patterns_in_place(member, literal_refs.as_deref_mut(), has_literal_ref);
                 }
             }
         }
         Value::Array(members) => {
             for member in members {
-                strip_patterns_in_place(member, literal_refs);
+                strip_patterns_in_place(member, literal_refs.as_deref_mut(), has_literal_ref);
             }
         }
         _ => {}
@@ -1356,8 +1663,10 @@ fn rewrite_refs_in_place(schema: &mut Value, redirects: &HashMap<String, String>
     match schema {
         Value::Object(map) => {
             if let Some(Value::String(reference)) = map.get_mut("$ref") {
-                if let Some(replacement) = redirects.get(reference.as_str()) {
-                    *reference = replacement.clone();
+                if let Some(decoded) = local_pointer(reference) {
+                    if let Some(replacement) = redirects.get(decoded.as_ref()) {
+                        *reference = replacement.clone();
+                    }
                 }
             }
             for (key, member) in map.iter_mut() {
@@ -1389,6 +1698,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn drop_uncompiled_patterns(schema: &mut Value) {
+        if strip_uncompiled_patterns(schema) {
+            redirect_literal_refs(schema, usize::MAX);
+        }
+    }
 
     fn kinds(schema: &Value) -> Vec<Kind> {
         Root(schema)
@@ -1687,5 +2002,85 @@ mod tests {
             }
         });
         assert!(has_uncompiled_pattern(&union_with_items));
+
+        // Percent-encoded variants of the same literal `$ref` share a single cleaned copy,
+        // nested non-literal subpaths reuse their ancestor's cleaned copy, already-clean literal
+        // targets create zero copies, properties named `properties` still detect `const`, and
+        // `max_copy_bytes` aborts before cloning past the budget.
+        let mut percent_variants = json!({
+            "type": "object",
+            "properties": {
+                "raw": {
+                    "const": {
+                        "nested": {"type": "string", "pattern": ""},
+                        "pad": "x".repeat(4096),
+                    }
+                },
+                "clean": {"const": {"type": "string", "minLength": 1}},
+                "properties": {"const": {"type": "string", "pattern": ""}},
+                "r1": {"$ref": "#/properties/raw/const"},
+                "r2": {"$ref": "#/%70roperties/raw/const"},
+                "r3": {"$ref": "#/p%72operties/raw/const"},
+                "r_nested": {"$ref": "#/properties/raw/const/nested"},
+                "c1": {"$ref": "#/properties/clean/const"},
+                "c2": {"$ref": "#/%70roperties/clean/const"},
+                "p_named": {"$ref": "#/properties/properties/const"},
+            }
+        });
+        drop_uncompiled_patterns(&mut percent_variants);
+        assert_eq!(
+            percent_variants["properties"]["r1"]["$ref"],
+            percent_variants["properties"]["r2"]["$ref"]
+        );
+        assert_eq!(
+            percent_variants["properties"]["r1"]["$ref"],
+            percent_variants["properties"]["r3"]["$ref"]
+        );
+        let raw_ref = percent_variants["properties"]["r1"]["$ref"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            percent_variants["properties"]["r_nested"]["$ref"],
+            format!("{raw_ref}/nested")
+        );
+        // Clean target is not copied or rewritten.
+        assert_eq!(
+            percent_variants["properties"]["c1"]["$ref"],
+            "#/properties/clean/const"
+        );
+        assert_eq!(
+            percent_variants["properties"]["c2"]["$ref"],
+            "#/%70roperties/clean/const"
+        );
+        // Property named `properties` had its `const` ref redirected to a cleaned copy while the
+        // literal `const` stayed verbatim.
+        let prop_ref = percent_variants["properties"]["p_named"]["$ref"]
+            .as_str()
+            .unwrap();
+        assert!(prop_ref.starts_with("#/__symphony_cleaned_ref_"));
+        assert_eq!(
+            percent_variants["properties"]["properties"]["const"]["pattern"],
+            ""
+        );
+        assert!(percent_variants[prop_ref.trim_start_matches("#/")]
+            .get("pattern")
+            .is_none());
+        // Exactly two cleaned copies: one for `raw.const` and one for `properties.const`.
+        assert!(percent_variants.get("__symphony_cleaned_ref_0").is_some());
+        assert!(percent_variants.get("__symphony_cleaned_ref_1").is_some());
+        assert!(percent_variants.get("__symphony_cleaned_ref_2").is_none());
+
+        // Copy budget stops `redirect_literal_refs` before cloning oversized targets.
+        let mut over_budget = json!({
+            "type": "object",
+            "properties": {
+                "raw": {"const": {"type": "string", "pattern": "", "pad": "x".repeat(4096)}},
+                "r": {"$ref": "#/properties/raw/const"},
+            }
+        });
+        assert!(strip_uncompiled_patterns(&mut over_budget));
+        assert!(!redirect_literal_refs(&mut over_budget, 128));
+        assert!(over_budget.get("__symphony_cleaned_ref_0").is_none());
     }
 }

@@ -121,22 +121,25 @@ impl Parts {
 }
 
 /// A part of a value's schema as it is written: without its annotations and the patterns
-/// xgrammar does not compile; its length; and the definitions it refers to.
+/// xgrammar does not compile; its length; the definitions it refers to; and whether it holds a
+/// local `$ref` entering a literal-value keyword (`const`, `enum`, `default`, `examples`).
 struct Part {
     schema: Value,
     len: usize,
     refs: Refs,
+    has_literal_ref: bool,
 }
 
 impl Part {
     fn of(schema: Value) -> Self {
         let mut schema = without_annotations(&schema);
-        values::drop_uncompiled_patterns(&mut schema);
+        let has_literal_ref = values::strip_uncompiled_patterns(&mut schema);
         let refs = Refs::of(&schema);
         Self {
             len: json_len(&schema),
             schema,
             refs,
+            has_literal_ref,
         }
     }
 }
@@ -333,7 +336,15 @@ impl<'a> Document<'a> {
         Self { own, carried }
     }
 
-    fn schema(&self) -> Value {
+    fn has_literal_ref(&self) -> bool {
+        self.own.has_literal_ref
+            || self.carried.iter().any(|(_, carried)| match carried {
+                Carried::Whole(part) => part.has_literal_ref,
+                Carried::Named(named) => named.iter().any(|(_, part)| part.has_literal_ref),
+            })
+    }
+
+    fn assemble(&self) -> Value {
         let mut schema = self.own.schema.clone();
         if let Some(map) = schema.as_object_mut() {
             for (key, carried) in &self.carried {
@@ -352,7 +363,15 @@ impl<'a> Document<'a> {
         schema
     }
 
-    fn len(&self) -> usize {
+    fn schema(&self) -> Value {
+        let mut schema = self.assemble();
+        if self.has_literal_ref() {
+            values::redirect_literal_refs(&mut schema, usize::MAX);
+        }
+        schema
+    }
+
+    fn base_len(&self) -> usize {
         let members = self.own.schema.as_object().map_or(0, Map::len);
         let mut len = self.own.len;
         for (added, (key, carried)) in self.carried.iter().enumerate() {
@@ -373,6 +392,18 @@ impl<'a> Document<'a> {
                 .saturating_add(group);
         }
         len
+    }
+
+    fn len_up_to(&self, stop: usize) -> usize {
+        let base = self.base_len();
+        if !self.has_literal_ref() || base > stop {
+            return base;
+        }
+        let mut schema = self.assemble();
+        if !values::redirect_literal_refs(&mut schema, stop) {
+            return usize::MAX;
+        }
+        json_len(&schema)
     }
 }
 
@@ -583,7 +614,8 @@ impl Build for Length {
                 VALUES_MEASURED.with(|measured| measured.set(measured.get() + 1));
                 let own = self.parts.own(json);
                 let definitions = self.parts.definitions(root);
-                let len = Document::of(&own, &definitions).len();
+                let budget = self.stop.saturating_sub(self.measured.get());
+                let len = Document::of(&own, &definitions).len_up_to(budget);
                 self.measured.set(self.measured.get().saturating_add(len));
                 *place.insert(len)
             }

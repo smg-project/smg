@@ -1124,6 +1124,8 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"s": {"type": "string", "then": {"pattern": "a^b"}}}, "required": ["s"]}),
         json!({"type": "object", "properties": {"s": {"type": "string", "contentSchema": {"type": "string", "pattern": "a^b"}}}, "required": ["s"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "pattern": "a^b", "anyOf": [{"properties": {"x": {"type": "integer"}}}]}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"a": {"type": "array", "pattern": "a^b", "anyOf": [{"items": {"type": "integer"}}]}}, "required": ["a"]}),
     ] {
         assert!(
             run(schema.clone(), true)
@@ -1204,6 +1206,204 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         "expected cleaned copy without lookahead: {non_strict_const_ref}"
     );
 
+    // Percent-encoded URI fragment `#/$defs/%41` designates `A` (RFC 6901 §6) consistently in both
+    // `Root::target` and `has_uncompiled_pattern`, so the integer parameter is accepted and emits
+    // the integer schema rather than resolving to the unrelated `"%41"` definition.
+    let percent_ref_ok = json!({
+        "type": "object",
+        "properties": {"v": {"$ref": "#/$defs/%41"}},
+        "required": ["v"],
+        "$defs": {
+            "A": {"type": "integer"},
+            "%41": {"type": "string", "pattern": "(?=x)x"},
+        }
+    });
+    let percent_ref_text = run(percent_ref_ok, true)
+        .expect("strict percent-decoded ref to integer")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        percent_ref_text.contains(r#""type":"integer""#),
+        "expected integer schema for #/$defs/%41: {percent_ref_text}"
+    );
+    assert!(
+        !percent_ref_text.contains("(?=x)x"),
+        "unrelated %41 definition leaked into #/$defs/%41 grammar: {percent_ref_text}"
+    );
+
+    // Carried `$defs.D` with `$ref: "#/properties/raw/const"` resolves against the assembled
+    // parameter document root rather than against `D` in isolation, so cleaning never leaves a
+    // dangling `#/__symphony_cleaned_ref_0` pointer, and `payload_len` matches the emitted text.
+    let carried_def_const_ref = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": ""}},
+                    "use_d": {"$ref": "#/$defs/D"},
+                }
+            }
+        },
+        "required": ["o"],
+        "$defs": {
+            "D": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": "(?=x)x"}},
+                    "other": {"$ref": "#/properties/raw/const"},
+                }
+            }
+        }
+    });
+    let carried_tool = tool("f", carried_def_const_ref.clone());
+    let carried_asked = output(
+        OutputPosition::Start,
+        std::slice::from_ref(&carried_tool),
+        OutputChoice::Auto,
+        None,
+    );
+    let spelling = format.output_spelling().unwrap();
+    let carried_text = spelling
+        .grammar(&carried_asked)
+        .expect("grammar")
+        .payload_text();
+    assert_eq!(
+        spelling.payload_len(&carried_asked),
+        Some(carried_text.len()),
+        "payload_len disagreed with redirected assembled document length"
+    );
+    assert!(
+        carried_text.contains(r#""__symphony_cleaned_ref_0":{"type":"string"}"#),
+        "expected root-level cleaned copy for carried $defs.D ref: {carried_text}"
+    );
+    assert!(
+        !carried_text.contains(r##""$ref":"#/properties/raw/const""##),
+        "carried $defs.D ref to outer raw.const was not redirected: {carried_text}"
+    );
+    let carried_only_in_def = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "use_d": {"$ref": "#/$defs/D"},
+                }
+            }
+        },
+        "required": ["o"],
+        "$defs": {
+            "D": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": ""}},
+                    "other": {"$ref": "#/properties/raw/const"},
+                }
+            }
+        }
+    });
+    let only_in_def_text = run(carried_only_in_def, false)
+        .expect("non-strict carried def without outer target")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        !only_in_def_text.contains("__symphony_cleaned_ref_"),
+        "must not create dangling root ref from carried $defs.D own properties: {only_in_def_text}"
+    );
+    let ref_into_carried_def_const = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "properties": {"const": {"type": "string", "pattern": ""}},
+                    "from_prop": {"$ref": "#/properties/properties/const"},
+                    "from_def": {"$ref": "#/$defs/D/properties/raw/const"},
+                }
+            }
+        },
+        "required": ["o"],
+        "$defs": {
+            "D": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": ""}},
+                }
+            }
+        }
+    });
+    let cross_def_text = run(ref_into_carried_def_const, true)
+        .expect("strict ref into properties.const and carried $defs.D const")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        !cross_def_text.contains(r##""$ref":"#/properties/properties/const""##),
+        "property named `properties` const ref was not redirected: {cross_def_text}"
+    );
+    assert!(
+        !cross_def_text.contains(r##""$ref":"#/$defs/D/properties/raw/const""##),
+        "ref into carried $defs.D const was not redirected: {cross_def_text}"
+    );
+    assert!(
+        cross_def_text.contains(r#""__symphony_cleaned_ref_0":{"type":"string"}"#)
+            && cross_def_text.contains(r#""__symphony_cleaned_ref_1":{"type":"string"}"#),
+        "expected root-level cleaned copies for both refs: {cross_def_text}"
+    );
+
+    // Wide numeric union (256+ branches) shared by many fields with inapplicable sibling
+    // `pattern`s stays linear via the shared memo, and a 30,000-link flat `$ref` chain does not
+    // overflow the stack during strict validation.
+    let shared_union_fields: Map<String, Value> = (0..128)
+        .map(|i| {
+            (
+                format!("n{i}"),
+                json!({"$ref": "#/$defs/NumUnion", "pattern": "a^b"}),
+            )
+        })
+        .collect();
+    let shared_union = json!({
+        "type": "object",
+        "properties": {
+            "o": {"type": "object", "properties": shared_union_fields}
+        },
+        "required": ["o"],
+        "$defs": {
+            "NumUnion": {
+                "anyOf": (0..256).map(|i| json!({"const": i})).collect::<Vec<_>>()
+            }
+        }
+    });
+    assert!(run(shared_union, true)
+        .expect("shared 256-branch numeric union should stay linear and pass")
+        .is_some());
+
+    let deep_defs: Map<String, Value> = (0..30_000)
+        .map(|k| {
+            let entry = if k + 1 < 30_000 {
+                json!({"$ref": format!("#/$defs/d{}", k + 1)})
+            } else {
+                json!({"type": "integer"})
+            };
+            (format!("d{k}"), entry)
+        })
+        .collect();
+    let deep_chain = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "x": {"$ref": "#/$defs/d0", "properties": {}, "pattern": "a^b"}
+                }
+            }
+        },
+        "required": ["o"],
+        "$defs": deep_defs,
+    });
+    assert!(run(deep_chain, true)
+        .expect("30,000-link $ref chain must not overflow the stack")
+        .is_some());
+
     // Wide numeric union (256+ branches) with sibling `pattern` stays enforceable, and a
     // `$dynamicRef` on an object parameter holding its own `$defs` does not check shadowed root
     // `$defs`.
@@ -1274,7 +1474,7 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"default": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["default"]}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/S", "$defs": {"S": {"type": "string"}}}}, "required": ["v"], "$defs": {"S": {"type": "string", "pattern": "(?=x)x"}}}),
-        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/%41"}}, "required": ["v"], "$defs": {"A": {"type": "integer"}, "%41": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/%2541"}}, "required": ["v"], "$defs": {"A": {"type": "integer"}, "%41": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/Mixed", "pattern": "a^b"}}, "required": ["v"], "$defs": {"Mixed": {"type": "integer", "anyOf": [{"type": "integer"}, {"type": "string"}]}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
