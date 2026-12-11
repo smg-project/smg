@@ -117,6 +117,17 @@ impl ByHandRun {
         self.wake.try_send(()).expect("room for one notice");
     }
 
+    /// Marks the next keep of the watch. The mark stands until a keep
+    /// takes it ([`ByHandRun::marked_at_keep`]).
+    pub(super) fn mark_at_keep(&self) {
+        self.told_at_keep.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the mark still stands: no keep of the watch came since.
+    pub(super) fn marked_at_keep(&self) -> bool {
+        self.told_at_keep.load(Ordering::SeqCst)
+    }
+
     pub(super) async fn end(mut self) {
         self.stop.send_replace(true);
         ended(&mut self.watching)

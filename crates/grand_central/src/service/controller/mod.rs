@@ -1244,9 +1244,6 @@ impl Controller {
             });
             reporters.push(reporter);
         }
-        // The spec file's watch hears the role too: taken here, ahead of
-        // the sender's move to its task.
-        let led = role.subscribe();
         let teller = tell_role(readiness.clone(), stop.subscribe(), doors, role);
         tasks.spawn(async move {
             teller.await;
@@ -1339,7 +1336,7 @@ impl Controller {
             Ok(())
         });
         if let Some(file) = spec_file {
-            let file_stop = stop.subscribe();
+            let (file_stop, led) = (stop.subscribe(), shared.role.clone());
             // A replica that follows applies its leader's generations from
             // the log: its own watch asks the door, and looks at the file
             // while its source writes there.

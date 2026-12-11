@@ -70,9 +70,10 @@
 //! look comes each poll, and the watch is tried again at each look.
 //!
 //! Under a shared lease a look also reads whether the replica leads, so
-//! the controller's role channel is a notice too (`WithRole`): a change
-//! of the term led wakes a look. While the start's document waits for a
-//! lead that opens within a poll, the watch does not rest.
+//! the controller's role channel is a notice too (`WithRole`): a term
+//! sent on it wakes a look, and so does each take the door counts. While
+//! the start's document waits for a lead that opens within a poll, the
+//! watch does not rest.
 //!
 //! Limit. An identity is the file system's word: an edit in place that keeps
 //! the file's size, made within the timestamp grain of the last look, is
@@ -136,6 +137,12 @@ pub(crate) trait Door: Send + Sync {
 
     /// The door's count of takes of its lead.
     fn takes(&self) -> u64;
+
+    /// That count as a channel, where the door counts any: each take is a
+    /// notice to the watch. `None` for a door that never takes.
+    fn taken(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
 
     /// Whether the file's document has stood on this replica since the
     /// file took it.
@@ -687,7 +694,8 @@ impl SpecFile {
         if self.door.lead() == Some(Leading::Alone) {
             return self.run_noticing(stop, look, notices).await;
         }
-        self.run_noticing(stop, look, WithRole::of(notices, led))
+        let taken = self.door.taken();
+        self.run_noticing(stop, look, WithRole::of(notices, led, taken))
             .await
     }
 
@@ -726,6 +734,15 @@ impl SpecFile {
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
             };
             let looking = tokio::task::spawn_blocking(move || {
+                // A step woken short of a poll hands over the start's
+                // document and looks at nothing. It leaves the notices and
+                // the watch to the next step that looks: keeping the watch
+                // reads the file system, and a mount that stalls must not
+                // hold back a document the replica has in memory.
+                if nap < POLL {
+                    let at_rest = self.woken(nap, &mut look);
+                    return (self, look, notices, at_rest);
+                }
                 // The notices so far go first: they tell nothing that this
                 // step does not read. One that comes from here on stays, so
                 // the word of a watch that is lost under this step wakes the
@@ -818,39 +835,73 @@ impl Notices for () {
 }
 
 /// The notices of a controller's watch under a shared lease: its
-/// directory's, and its role channel's. A change of the term led is a
-/// notice too. The look behind it reads again a file that was only shown
-/// to the door while the replica followed, and the start's document is
-/// handed over where it waited for this lead.
+/// directory's, its role channel's, and its door's takes. A term on the
+/// role channel is a notice. The look behind it reads again a file that
+/// was only shown to the door while the replica followed, and the start's
+/// document is handed over where it waited for this lead.
+///
+/// A take is a notice of its own ([`Door::taken`]). The elector stamps its
+/// fence ahead of the step that counts the take, so the role channel can
+/// name the term, and a look can read the count, before the take is
+/// counted. The count's own change then wakes the look that reads the file
+/// as a start does.
 #[cfg(feature = "controller")]
 struct WithRole<N> {
     notices: N,
     /// The term this replica leads, as its controller sends it.
     led: watch::Receiver<Option<u64>>,
-    /// The term on the channel at the last step.
+    /// The term on the channel at the last look.
     seen: Option<u64>,
+    /// The door's count of takes, where it counts any.
+    taken: Option<watch::Receiver<u64>>,
 }
 
 #[cfg(feature = "controller")]
 impl<N> WithRole<N> {
-    fn of(notices: N, mut led: watch::Receiver<Option<u64>>) -> Self {
+    fn of(
+        notices: N,
+        mut led: watch::Receiver<Option<u64>>,
+        taken: Option<watch::Receiver<u64>>,
+    ) -> Self {
         let seen = *led.borrow_and_update();
-        Self { notices, led, seen }
+        Self {
+            notices,
+            led,
+            seen,
+            taken,
+        }
     }
 }
 
-/// Waits until `led` holds another term than `seen`. A controller sends
-/// `None` again at every step while it follows, so a send is not a change.
-/// A closed channel never resolves.
+/// Waits for a send on `led` that a look must follow. Any term is one. A
+/// controller sends a term only when it changes, so a term on the channel
+/// means a lead opened since the last look. That holds when it is the
+/// term seen last: the lead closed and opened again in between, by a
+/// renewal that came late and one in time, and the channel kept only its
+/// last value. `None` is one only after a term. A controller sends `None`
+/// again at every step while it follows, and that wakes no look. A closed
+/// channel never resolves.
 #[cfg(feature = "controller")]
 async fn turned(led: &mut watch::Receiver<Option<u64>>, seen: Option<u64>) {
     loop {
         if led.changed().await.is_err() {
             return std::future::pending().await;
         }
-        if *led.borrow_and_update() != seen {
+        if led.borrow_and_update().is_some() || seen.is_some() {
             return;
         }
+    }
+}
+
+/// Waits for the next take the door counts. Never resolves for a door that
+/// counts none, or whose channel closed.
+#[cfg(feature = "controller")]
+async fn counted(taken: Option<&mut watch::Receiver<u64>>) {
+    let Some(taken) = taken else {
+        return std::future::pending().await;
+    };
+    if taken.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -866,14 +917,18 @@ impl<N: Notices> Notices for WithRole<N> {
         tokio::select! {
             () = self.notices.noticed() => {}
             () = turned(&mut self.led, self.seen) => {}
+            () = counted(self.taken.as_mut()) => {}
         }
     }
 
-    /// The look that follows reads the lead itself, so the term so far is
-    /// taken as seen.
+    /// The look that follows reads the lead and the count of takes itself,
+    /// so both are taken as seen so far.
     fn clear(&mut self) {
         self.notices.clear();
         self.seen = *self.led.borrow_and_update();
+        if let Some(taken) = &mut self.taken {
+            taken.borrow_and_update();
+        }
     }
 }
 

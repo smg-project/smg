@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -232,8 +232,9 @@ pub(crate) struct Generations {
     fence: Option<Arc<Fence>>,
     /// The takes this replica made ([`Generations::at_take`]): behind one
     /// the file's watch reads its file as a start does, while the file's
-    /// document has not stood here since the file took it.
-    takes: AtomicU64,
+    /// document has not stood here since the file took it. The count is a
+    /// channel: a take wakes that watch ([`Generations::taken`]).
+    takes: watch::Sender<u64>,
     /// What became of the document the source handed last
     /// ([`Generations::source_stood`]). A replica that follows writes it
     /// under the lock of `held`, which a generation enters under: the
@@ -404,7 +405,7 @@ impl Generations {
             deferred: Mutex::new(None),
             file_sourced: AtomicBool::new(false),
             fence,
-            takes: AtomicU64::new(0),
+            takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
             entered: watch::Sender::new(0),
@@ -824,7 +825,7 @@ impl Generations {
     /// The start's deferred document goes through the source's entry here
     /// ([`Generations::deferred_now`]).
     pub(crate) fn at_take(&self) {
-        self.takes.fetch_add(1, Ordering::Relaxed);
+        self.takes.send_modify(|takes| *takes += 1);
         self.deferred_now();
     }
 
@@ -891,7 +892,14 @@ impl Generations {
     /// document has not stood on this replica since the file took it
     /// ([`Generations::source_stood`]).
     pub(crate) fn takes(&self) -> u64 {
-        self.takes.load(Ordering::Relaxed)
+        *self.takes.borrow()
+    }
+
+    /// The count of takes as a channel, for the file's watch: it changes at
+    /// each take, so a look that read the count ahead of a take is followed
+    /// by one that reads it behind.
+    pub(crate) fn taken(&self) -> watch::Receiver<u64> {
+        self.takes.subscribe()
     }
 
     /// Whether the document the source handed last stood on this replica
@@ -1137,6 +1145,10 @@ impl Door for Generations {
 
     fn takes(&self) -> u64 {
         Self::takes(self)
+    }
+
+    fn taken(&self) -> Option<watch::Receiver<u64>> {
+        Some(Self::taken(self))
     }
 
     fn source_stood(&self) -> bool {
