@@ -2497,15 +2497,15 @@ fn auto_turns_accept_plain_answers_across_region_closes_without_tool_calls() {
         let forced = kimi_k3
             .grammar_for(&tools, options(true, reasoning_open, start))
             .expect("forced kimi_k3 grammar");
-        let answer_only = "<|close|>think<|sep|><|open|>response<|sep|>SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
-        let direct_response = "SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        let answer_only = "<|close|>think<|sep|><|open|>response<|sep|>First line.\nSecond line: SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        let direct_response = "First line.\nSecond line: SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
         assert!(
             accepts(&auto, answer_only),
-            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept closed think+response"
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept multiline closed think+response"
         );
         assert!(
             accepts(&auto, direct_response),
-            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept closed response"
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept multiline closed response"
         );
         assert!(
             !accepts(&forced, answer_only),
@@ -2545,11 +2545,11 @@ fn auto_turns_accept_plain_answers_across_region_closes_without_tool_calls() {
             let forced = format
                 .grammar_for(&tools, options(true, reasoning_open, start))
                 .expect("forced grammar");
-            let plain_after_think = "I thought about it.</think>It is sunny.";
+            let plain_after_think = "I thought about it.</think>First line.\nSecond line.";
             let close_only = "Done.</think>";
             assert!(
                 accepts(&auto, plain_after_think),
-                "{name} auto ({reasoning_open}, {start:?}) must accept plain answer after </think>"
+                "{name} auto ({reasoning_open}, {start:?}) must accept multiline plain answer after </think>"
             );
             assert!(
                 accepts(&auto, close_only),
@@ -2567,4 +2567,64 @@ fn auto_turns_accept_plain_answers_across_region_closes_without_tool_calls() {
             }
         }
     }
+
+    // Multi-row path through a framing newline (`reasoning --"</think>"--> after_think --"\n"-->
+    // outside --"<calls>"--> calls`) must still trigger only on `<calls>` in auto mode so
+    // multiline prose like `"one\ntwo"` is accepted without forcing a tool call block.
+    let multi_row = Format::new("multi_row_close")
+        .terminal("think_open", "<think>")
+        .terminal("think_close", "</think>")
+        .terminal("gap", "\n")
+        .terminal("calls_open", "<calls>")
+        .terminal("calls_close", "</calls>")
+        .terminal("call_open", "<tool_call>")
+        .terminal("call_close", "</tool_call>")
+        .state("outside", Emits::Content)
+        .state("reasoning", Emits::Reasoning)
+        .state("after_think", Emits::Content)
+        .state("calls", Emits::Wrapper)
+        .state("call", Emits::Arguments)
+        .transition("outside", "think_open", "reasoning")
+        .transition("reasoning", "think_close", "after_think")
+        .transition("after_think", "gap", "outside")
+        .transition("outside", "calls_open", "calls")
+        .transition("calls", "call_open", "call")
+        .transition("call", "call_close", "calls")
+        .transition("calls", "calls_close", "outside")
+        .framing("after_think")
+        .framing("outside")
+        .calls(CallSyntax::NamedArguments {
+            marker: "<|sep|>",
+            between_calls: "",
+        });
+    multi_row.validate().expect("valid multi-row format");
+    let multi_auto = multi_row
+        .grammar_for(&tools, options(false, false, GrammarStart::Unknown))
+        .expect("multi-row auto grammar");
+    let multi_forced = multi_row
+        .grammar_for(&tools, options(true, false, GrammarStart::Unknown))
+        .expect("multi-row forced grammar");
+    assert_eq!(
+        multi_forced.payload()["format"]["triggers"],
+        json!(["<calls>", "</think>", "\n"])
+    );
+    assert_eq!(
+        multi_auto.payload()["format"]["triggers"],
+        json!(["<calls>"])
+    );
+    assert!(
+        accepts(&multi_auto, "one\ntwo"),
+        "multi-row auto grammar must accept multiline plain prose"
+    );
+    assert!(
+        accepts(&multi_auto, "Thinking.</think>\none\ntwo"),
+        "multi-row auto grammar must accept multiline prose after </think>\\n"
+    );
+    assert!(
+        accepts(
+            &multi_auto,
+            "Thinking.</think>\n<calls><tool_call>get_weather<|sep|>{\"city\": \"Paris\"}</tool_call></calls>"
+        ),
+        "multi-row auto grammar must still accept tool calls after </think>\\n"
+    );
 }

@@ -558,13 +558,14 @@ impl WayIn<'_> {
 /// the model in no thought or answer, so a close written behind it closes nothing and is read
 /// as text beside the calls.
 ///
-/// When `!count.at_least_one` (`tool_choice: auto`), free text before the block already admits
-/// closing markers (`way.close`, such as `</think>`, `<|close|>think<|sep|>`, or
-/// `<|close|>response<|sep|>`). Leaving a region close in `triggers` would hijack the end of a
-/// thought or plain-text answer and force a tool-call block instead of letting the turn stop
-/// cleanly, so strip `way.close` and deduplicate tags by `begin` whenever no call is required.
+/// Where no call is owed (`!count.at_least_one`), free text before the block already admits any
+/// region's close (`way.close`) and framing rows ahead of the block's opener, so only the terminal
+/// that enters the block (`way.rows.last()`) begins and triggers each tag, deduplicated by `begin`
+/// and trigger. Keeping `way.close` or an intermediate framing row in `triggers` would leave it
+/// outside free text and force a block when a turn closes a thought, closes an answer, or writes
+/// that framing text.
 fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'_>) -> Grammar {
-    let tag = |way: &WayIn<'_>| Tag::new(way.begin(), content.clone(), close);
+    let tag = |begin: String| Tag::new(begin, content.clone(), close);
     let push_trigger = |triggers: &mut Vec<String>, trigger: &str| {
         if !triggers.iter().any(|known| known == trigger) {
             triggers.push(trigger.to_string());
@@ -599,24 +600,21 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
             };
             Grammar::Sequence(vec![
                 Grammar::Optional(Box::new(close)),
-                count.triggered(triggers, vec![tag(way)]),
+                count.triggered(triggers, vec![tag(way.begin())]),
             ])
         }
         _ => {
             let mut tags: Vec<Tag> = Vec::with_capacity(ways_in.len());
             let mut triggers: Vec<String> = Vec::new();
             for way in ways_in {
-                let stripped = (!count.at_least_one && way.close.is_some() && !way.rows.is_empty())
-                    .then(|| WayIn {
-                        close: None,
-                        rows: way.rows.clone(),
-                    });
-                let way = stripped.as_ref().unwrap_or(way);
-                let built = tag(way);
-                if !tags.iter().any(|known| known.begin == built.begin) {
-                    tags.push(built);
+                let (begin, trigger) = match (count.at_least_one, way.rows.last()) {
+                    (false, Some(&enter)) => (enter.to_string(), enter),
+                    _ => (way.begin(), way.trigger()),
+                };
+                if !tags.iter().any(|known| known.begin == begin) {
+                    tags.push(tag(begin));
                 }
-                push_trigger(&mut triggers, way.trigger());
+                push_trigger(&mut triggers, trigger);
             }
             count.triggered(triggers, tags)
         }
@@ -1903,11 +1901,11 @@ impl Format {
     }
 
     /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
-    /// those of a call the request owes on a prompt that left the thought open, where the
+    /// Those of a call the request owes on a prompt that left the thought open, where the
     /// engine runs the grammar from the first token ([`Self::after_the_closed_thought`]) or does
     /// not say where it starts it ([`Self::after_the_thought`]). None on any other request (a
-    /// turn that owes no call strips `way.close` from its triggers in `block_of`), nor for a table
-    /// without a thought or one whose thought closes only into the block.
+    /// turn that owes no call leaves only the row entering the block in `block_of`), nor for a
+    /// table without a thought or one whose thought closes only into the block.
     fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
         let led = options.at_least_one
             && options.reasoning_open
@@ -2495,6 +2493,15 @@ mod tests {
             value!(["<calls>", "</think>"])
         );
         assert_eq!(begins(&as_xtml), ["<calls>", "</think>"]);
+        let auto_xtml = into_the_block(CallSyntax::Attributed(AttributedTags::XTML))
+            .grammar(&tools, false, false)
+            .expect("an auto grammar")
+            .payload();
+        assert_eq!(
+            auto_xtml["format"]["triggers"],
+            value!(["<calls>", "</think>"])
+        );
+        assert_eq!(begins(&auto_xtml), ["<calls>", "</think>"]);
     }
 
     #[test]
@@ -6401,14 +6408,20 @@ mod tests {
                     triggered(&["<open>"], &["<open>"], false, stop_after_first),
                 ),
                 (
-                    "close with its own intermediate row preserves distinct row path",
+                    "multi-row close path starts the tag at the terminal entering the block",
                     vec![
                         way(None, &["<open>"]),
                         way(Some("</think>"), &["\n", "<open>"]),
+                        way(None, &["\n", "<open>"]),
                     ],
+                    triggered(&["<open>"], &["<open>"], false, stop_after_first),
+                ),
+                (
+                    "direct close-into-block row without a prefix close is kept as the block opener",
+                    vec![way(None, &["<open>"]), way(None, &["</think>"])],
                     triggered(
-                        &["<open>", "\n"],
-                        &["<open>", "\n<open>"],
+                        &["<open>", "</think>"],
+                        &["<open>", "</think>"],
                         false,
                         stop_after_first,
                     ),

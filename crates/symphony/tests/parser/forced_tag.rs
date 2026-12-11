@@ -366,16 +366,50 @@ fn auto_tool_choice_triggers_exclude_region_closing_markers_across_all_tables() 
                     .get("triggers")
                     .and_then(|v| v.as_array())
                     .expect("triggered_tags.triggers array");
-                for trigger in triggers.iter().filter_map(|v| v.as_str()) {
-                    assert!(
-                        !matches!(
-                            trigger,
-                            "</think>" | "</thought>" | "<|close|>think<|sep|>" | "<|close|>response<|sep|>"
-                        ) && !trigger.starts_with("<|close|>")
-                            && !trigger.starts_with("</"),
-                        "{} ({configuration}): auto triggered_tags kept closing trigger {trigger:?}: {payload}",
-                        table.name()
-                    );
+                let trigger_strs: Vec<&str> = triggers
+                    .iter()
+                    .map(|v| v.as_str().expect("string trigger"))
+                    .collect();
+                match table.name() {
+                    "kimi_k3" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<|open|>tools<|sep|>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    "deepseek_v3" | "deepseek_v3.1" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<｜tool▁calls▁begin｜>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    "kimi_k2" | "kimi" => {
+                        assert_eq!(
+                            trigger_strs,
+                            ["<|tool_calls_section_begin|>"],
+                            "{}: {payload}",
+                            table.name()
+                        );
+                    }
+                    // Registry tables in `Table::ALL` all use explicit call/block openers rather
+                    // than closing markers (`</...>`, `<|close|>...`, `◁/...▷`, `<|end|>`,
+                    // `[/...]`) or whitespace-only framing rows as triggers.
+                    _ => {
+                        for trigger in trigger_strs {
+                            assert!(
+                                !trigger.trim().is_empty()
+                                    && !trigger.starts_with("</")
+                                    && !trigger.starts_with("<|close|>")
+                                    && !matches!(trigger, "◁/think▷" | "<|end|>" | "[/THINK]"),
+                                "{} ({configuration}): auto triggered_tags kept unexpected trigger {trigger:?}: {payload}",
+                                table.name()
+                            );
+                        }
+                    }
                 }
                 checked += 1;
             }
