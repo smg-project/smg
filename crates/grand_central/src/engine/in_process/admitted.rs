@@ -920,10 +920,10 @@ pub(super) fn charge_owed(
 }
 
 /// The shed of a request that a limit in `enforce` refuses: the reason of a flow limit under the
-/// limits' name, with what `no_room` says of the refusal: its retry hint, the seconds until every
-/// limit that refused has room and zero where no retry helps, and the first amount that had no
-/// room. It names no side, and no host may hold the request. Its trace bears the request's `seed`
-/// and the `generation` in force.
+/// limits' name, with what `no_room` says of the refusal: its retry hint (the seconds until every
+/// limit that refused has room, zero where no retry helps) and the first amount that had no room.
+/// It names no side, and no host may hold the request. Its trace bears the request's `seed` and
+/// the `generation` in force.
 fn limited(no_room: NoRoom, seed: u64, generation: u64) -> Decision {
     Decision::Shed(Shed {
         reason: ShedReason::FlowLimit,

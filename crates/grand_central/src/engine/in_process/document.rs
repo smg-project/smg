@@ -1017,7 +1017,7 @@ impl InProcess {
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
     /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before; a list first asked then reads that in its load limits till the next telling.
+    /// the one before; a list first asked then reads that in its load limits till another is told.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
