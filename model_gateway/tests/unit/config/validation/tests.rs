@@ -2970,6 +2970,56 @@ fn under_the_peer_tls_switch() -> RouterConfig {
     config
 }
 
+/// The listener's peer rules stand on files: its certificate, its key and
+/// the client CA certificates by their paths, and a name. Rules set beside
+/// less are refused, with the switch on or off: the listener would
+/// otherwise run under its other TLS settings, with no name and no serial
+/// checked. A configuration holds the three as loaded bytes with no path
+/// when a host hands them over itself.
+#[test]
+fn listener_peer_rules_without_the_files_they_stand_on_are_refused() {
+    let complete = || {
+        let mut config = under_the_peer_tls_switch();
+        config.require_peer_tls = false;
+        config
+    };
+    ConfigValidator::validate_server_tls(&complete()).expect("rules with their files");
+
+    type Change = fn(&mut RouterConfig);
+    let lacking: [(&str, Change); 4] = [
+        ("no path of the certificate", |config| {
+            config.server_cert_path = None;
+        }),
+        ("no path of the key", |config| config.server_key_path = None),
+        ("no path of a client CA certificate", |config| {
+            if let Some(client_tls) = config.server_client_tls.as_deref_mut() {
+                client_tls.ca_paths.clear();
+                client_tls.ca_certs.clear();
+            }
+        }),
+        ("no name", |config| {
+            if let Some(rules) = config.server_peer_rules.as_deref_mut() {
+                rules.names.clear();
+            }
+        }),
+    ];
+    for (case, change) in lacking {
+        let mut config = complete();
+        change(&mut config);
+        let text = ConfigValidator::validate_server_tls(&config)
+            .expect_err(case)
+            .to_string();
+        assert!(
+            text.contains("the peer rules of the HTTPS listener's clients need"),
+            "{case}: {text}"
+        );
+
+        // Without rules the same listener is an ordinary one.
+        config.server_peer_rules = None;
+        ConfigValidator::validate_server_tls(&config).expect(case);
+    }
+}
+
 /// The switch's check of `config` in a process whose environment holds
 /// `variables` and no other.
 fn peer_tls_switch_check(config: &RouterConfig, variables: &[(&str, &str)]) -> ConfigResult<()> {
@@ -3055,7 +3105,7 @@ fn with_the_switch_on_a_configuration_needs_the_tls_settings_of_both_ends() {
 fn with_the_switch_on_each_listed_feature_is_refused() {
     type Change = fn(&mut RouterConfig);
     let nothing: Change = |_| {};
-    let by_a_flag: [(Change, &str); 10] = [
+    let by_a_flag: [(Change, &str); 12] = [
         (
             |config| {
                 config.mode = RoutingMode::OpenAI {
@@ -3117,7 +3167,23 @@ fn with_the_switch_on_each_listed_feature_is_refused() {
             |config| config.rdma_listen_ip = Some("10.0.0.1".to_string()),
             "the RDMA lane (--rdma-listen-ip)",
         ),
+        (
+            |config| config.grand_central_address = Some("controller:7443".to_string()),
+            "a controller's worker list (--grand-central-address)",
+        ),
+        (
+            |config| config.rl.enabled = true,
+            "the RL proxy (--enable-rl)",
+        ),
     ];
+    #[cfg(feature = "gateway-api")]
+    let by_a_flag = {
+        let gateway_api: (Change, &str) = (
+            |config| config.gateway_api.enabled = true,
+            "the Gateway API listeners (--gateway-api)",
+        );
+        by_a_flag.into_iter().chain([gateway_api])
+    };
     let by_a_variable = [
         (
             ("SMG_MM_TENSOR_TRANSPORT", "shm"),

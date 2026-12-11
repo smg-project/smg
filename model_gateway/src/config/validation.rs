@@ -652,6 +652,20 @@ impl ConfigValidator {
                 });
             }
         }
+        // The listener's peer rules are read from files and watched there:
+        // the certificate, the key and the client CA certificates by their
+        // paths, and a name to hold a client to. Rules set beside less
+        // would leave the listener under its other TLS settings, with no
+        // name and no serial checked.
+        if config.server_peer_rules.is_some() && config.listener_peer_tls().is_none() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "the peer rules of the HTTPS listener's clients need the listener's \
+                         certificate, its key and the client CA certificates as file paths \
+                         (--tls-cert-path, --tls-key-path, --tls-client-ca-paths) and a name \
+                         (--tls-client-peer-names)"
+                    .to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -2135,7 +2149,11 @@ impl ConfigValidator {
     /// rules: an external provider, MCP servers, a history backend that
     /// stores what it is given outside the gateway, a media transport other
     /// than inline (shared memory, the RDMA lane), and the cache-trace
-    /// response header as a process setting. A feature set by an
+    /// response header as a process setting. Then three that take or send
+    /// request text by a way of their own: a controller's worker list
+    /// (its workers pass no worker URL door), the Gateway API listeners
+    /// (they take requests beside the HTTPS listener), and the RL proxy
+    /// (it calls a worker's control address over HTTP). A feature set by an
     /// environment variable is refused as one set by a flag is: `env` reads
     /// the process's variables. The mesh is refused where its settings are
     /// read, beside the flags. A plaintext worker is refused by the worker
@@ -2177,6 +2195,10 @@ impl ConfigValidator {
         let switched_on =
             |name: &str| set(name).is_some_and(|value| !matches!(value.as_str(), "0" | "false"));
         let other_transport = |name: &str| set(name).is_some_and(|value| value != "inline");
+        #[cfg(feature = "gateway-api")]
+        let gateway_api = config.gateway_api.enabled;
+        #[cfg(not(feature = "gateway-api"))]
+        let gateway_api = false;
         let carried_outside = [
             (
                 matches!(
@@ -2230,6 +2252,12 @@ impl ConfigValidator {
                 env("SMG_CACHE_TRACE_HEADER").as_deref() == Some("1"),
                 "the cache-trace response header (SMG_CACHE_TRACE_HEADER)",
             ),
+            (
+                config.grand_central_address.is_some(),
+                "a controller's worker list (--grand-central-address)",
+            ),
+            (gateway_api, "the Gateway API listeners (--gateway-api)"),
+            (config.rl.enabled, "the RL proxy (--enable-rl)"),
         ];
         match carried_outside.iter().find(|(set, _)| *set) {
             Some((_, feature)) => refuse(format!(

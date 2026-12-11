@@ -1964,7 +1964,7 @@ struct IntegrationArgs {
     /// HTTPS listener under the peer rules: TLS 1.3 alone, a certificate
     /// from every client, and a client that passes no more loses its
     /// connection
-    #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
     tls_client_peer_names: Vec<String>,
 
     /// File of certificate serial numbers, one per line in lowercase
@@ -2003,8 +2003,10 @@ struct IntegrationArgs {
     /// grpcs:// workers and no other, sends no cache-trace header, and
     /// refuses to start with a feature that carries request text outside
     /// these connections: the mesh, an external provider, MCP servers, a
-    /// history backend other than memory or none, and a media transport
-    /// other than inline
+    /// history backend other than memory or none, a media transport other
+    /// than inline, a controller's worker list (--grand-central-address),
+    /// the Gateway API listeners (--gateway-api) and the RL proxy
+    /// (--enable-rl)
     #[arg(long, default_value_t = false, help_heading = "TLS/mTLS Security")]
     require_peer_tls: bool,
 
@@ -2013,7 +2015,7 @@ struct IntegrationArgs {
     /// with `{model}` (the worker's model at that place). Several per flag,
     /// and the flag repeats. With --client-cert-path, --client-key-path and
     /// --ca-cert-paths it turns on grpcs:// workers
-    #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
     worker_peer_names: Vec<String>,
 
     /// File of certificate serial numbers, one per line in lowercase
@@ -3542,6 +3544,27 @@ mod tests {
             .to_router_config(vec![], vec![])
             .expect_err("a name that is no rule");
         assert!(err.to_string().contains("worker_peer_names"), "{err}");
+    }
+
+    /// A peer-names flag with no name is refused where the line is read.
+    /// It would set no rule, and the listener or the worker dial would run
+    /// without the name check its flag asks for.
+    #[test]
+    fn a_peer_names_flag_with_no_name_is_refused() {
+        use clap::error::ErrorKind;
+
+        for flag in ["--tls-client-peer-names", "--worker-peer-names"] {
+            for line in [vec!["smg", flag], vec!["smg", flag, "--port", "31000"]] {
+                let refusal = Cli::try_parse_from(&line).expect_err("a flag with no name");
+                assert_eq!(
+                    refusal.kind(),
+                    ErrorKind::InvalidValue,
+                    "{line:?}: {refusal}"
+                );
+            }
+            let named = Cli::try_parse_from(["smg", flag, "spiffe://example/a", "spiffe://b/*"]);
+            assert!(named.is_ok(), "{flag}: {:?}", named.err());
+        }
     }
 
     /// The rules of the HTTPS listener's clients reach the config beside
