@@ -1,4 +1,4 @@
-shows: A key whose worker holds its cap of requests in flight is placed again, so its next request goes to another worker.
+shows: A key whose worker holds its cap of requests in flight is placed again by its profile, so its next request takes round-robin's next turn, where under the default cap it would follow the pin.
 
 workers:
   # Slow engines: a request stays open for the cell's whole length.
@@ -21,6 +21,10 @@ script:
 
 expect:
   - received: { a: 1, b: 1 }
+  # The session table holds the key.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
   # Open requests turn the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total

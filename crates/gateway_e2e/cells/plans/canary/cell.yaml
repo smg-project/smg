@@ -1,7 +1,8 @@
-shows: A canary by a header decides the requests that carry the header's value, and the binding's own profile decides every other request.
+shows: A canary by a header places the requests that carry the header's value, and the binding's own profile places every other request.
 
 workers:
   - name: a
+  - name: b
 
 script:
   # Counts of 2, 4 and 8: a canary that took the wrong requests would move
@@ -18,9 +19,19 @@ script:
   - send: { as: bare, count: 8 }
 
 expect:
-  - answers: { of: canary, status: 200 }
-  - answers: { of: other-value, status: 200 }
-  - answers: { of: bare, status: 200 }
+  # Round robin splits the canary; passthrough keeps the rest on one worker.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 1, b: 1 }
+  - answers:
+      of: other-value
+      status: 200
+      one_worker: true
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
   # The gateway counts each request under the profile that decided it.
   - metric:
       name: smg_worker_selection_total

@@ -1,23 +1,24 @@
-shows: A shadow profile decides beside every live decision and is only counted, so the live profile alone places the requests.
+shows: A shadow profile decides beside every live decision and is only counted, so the live profile alone places the requests and no worker receives one of the shadow's.
 
 workers:
   - name: a
   - name: b
 
 script:
-  # One after the other, so the shadow's turns alternate.
+  # One after the other, so the live turns alternate.
   - send: { as: turns, count: 10 }
 
 expect:
   - answers:
       of: turns
       status: 200
-      one_worker: true
+      worker: { a: 5, b: 5 }
+  - received: { a: 5, b: 5 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: live }
       is: 10
-  # The shadow's turns meet the live worker every second request.
+  # The shadow's one worker meets the live turn every second request.
   - metric:
       name: smg_policy_shadow_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
