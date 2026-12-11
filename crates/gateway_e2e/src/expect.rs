@@ -110,13 +110,14 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
     }
 }
 
-/// The first answer, counted from 1, that breaks the turns. In turn means:
-/// in request order, each worker that serves serves once before any serves
-/// twice, and each later round repeats the first round's order. An answer
-/// that names no worker breaks it.
+/// The first answer, counted from 1, that breaks the turns, in request
+/// order. With n the number of distinct workers the answers name: the first
+/// n answers each name a different worker; every later answer names the
+/// worker of the answer n before it; an answer that names no worker breaks
+/// the turns at its own place.
 fn out_of_turn(got: &[Answer]) -> Option<usize> {
     let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
-    let round = tally(workers.iter().copied()).len();
+    let round = tally(workers.iter().flatten()).len();
     let mut served = BTreeSet::new();
     for (at, worker) in workers.iter().enumerate() {
         let breaks = match worker {
