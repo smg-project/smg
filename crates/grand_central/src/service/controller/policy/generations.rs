@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -263,12 +263,12 @@ pub(crate) struct Generations {
     unfollowed: Mutex<Option<Unfollowable>>,
     /// The digest and own line of the source's last document, as [`file_of`] keeps it.
     file: Mutex<Option<(Digest, u64)>>,
-    /// The file and the generation's number its difference was last warned of.
-    warned: Mutex<Option<((Digest, u64), u64)>>,
+    /// The file, the generation's number and the term this replica led last, at the last warning.
+    warned: Mutex<Option<(Digest, u64, u64, u64)>>,
     /// The standby's lag: whether this replica follows its leader in sync, read at each comparison.
     lag: Arc<Lag>,
-    /// Whether the generation this replica runs is its leader line's.
-    runs_leaders: AtomicBool,
+    /// The cut's term of a restore that stated no generation, `0` once a leader's document lands.
+    lost: AtomicU64,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -438,7 +438,7 @@ impl Generations {
             file: Mutex::new(None),
             warned: Mutex::new(None),
             lag,
-            runs_leaders: AtomicBool::new(true),
+            lost: AtomicU64::new(0),
             entered: watch::Sender::new(0),
         }
     }
@@ -859,7 +859,6 @@ impl Generations {
     /// The start's deferred document goes through the source's entry here
     /// ([`Generations::deferred_now`]).
     pub(crate) fn at_take(&self) {
-        self.runs_leaders_generation(true);
         self.takes.send_modify(|takes| *takes += 1);
         self.deferred_now();
     }
@@ -1015,7 +1014,7 @@ impl Generations {
         });
     }
 
-    /// Whether a replica whose standby is `synced` holds a file that would not stand.
+    /// Whether a synced replica that runs its leader line's generation holds a file that differs.
     pub(crate) fn file_differs(&self, synced: bool) -> bool {
         if !synced || self.file.lock().is_none() {
             return false;
@@ -1035,7 +1034,9 @@ impl Generations {
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
-        let leaders = self.runs_leaders.load(Ordering::Relaxed);
+        // A cut under the term this replica led is no successor's either: silent.
+        let lost = self.lost.load(Ordering::Relaxed);
+        let leaders = lost == 0 || lost < self.led();
         (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
@@ -1044,16 +1045,14 @@ impl Generations {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
-    /// Lost at a restore that states no generation; established, with a comparison, by a leader's
-    /// document or confirmed bytes landing here and by this replica's take.
-    pub(crate) fn runs_leaders_generation(&self, runs: bool) {
-        let ran = self.runs_leaders.swap(runs, Ordering::Relaxed);
-        if runs && !ran {
-            self.compare_now();
-        }
+    /// A restore under `term` that stated no generation: what runs is not known to be the
+    /// leader's until a leader's document lands or this replica leads a later term.
+    pub(crate) fn restored_without_generation(&self, term: u64) {
+        self.lost.store(term, Ordering::Relaxed);
     }
 
-    /// Warns of a new difference while this replica follows in sync. The caller holds the lock of the bytes held.
+    /// Warns of a new difference while this replica follows in sync.
+    /// The caller holds the lock of the bytes held.
     fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
         let synced = self
             .lag
@@ -1064,11 +1063,11 @@ impl Generations {
         }
         let differing = self
             .differing_file(number, standing, base)
-            .map(|file| (file, number));
+            .map(|(digest, line)| (digest, line, number, self.led()));
         let mut warned = self.warned.lock();
         let new = differing.filter(|differing| *warned != Some(*differing));
-        if let (Some(((file_digest, file_generation), _)), Some(standing_digest)) = (new, standing)
-        {
+        let new = new.zip(standing);
+        if let Some(((file_digest, file_generation, _, _), standing_digest)) = new {
             warn!(
                 generation = number,
                 file_generation,
@@ -1364,8 +1363,8 @@ impl Following<'_> {
             }
             (None, None) => Ok(()),
         };
-        if landed.is_ok() && establishes {
-            door.runs_leaders_generation(true);
+        if landed.is_ok() && establishes && door.lost.swap(0, Ordering::Relaxed) != 0 {
+            door.compare_now();
         }
         landed
     }

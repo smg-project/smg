@@ -175,15 +175,25 @@ impl Follower {
             (Some(told), Some(generations)) => Some(generations.following(told)?),
             _ => None,
         };
+        let term = cut.at.term;
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
         }
         match (following, &self.generations) {
             (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.runs_leaders_generation(false),
+            (None, Some(generations)) => generations.restored_without_generation(term),
             (None, None) => {}
         }
         Ok(true)
+    }
+
+    /// A frame left this replica at its leader's head at `now`: a starting sync compares the file.
+    pub(crate) fn at_head(&self, lag: &LagWriter, now: Instant) {
+        if lag.applied(now) {
+            self.generations
+                .iter()
+                .for_each(|generations| generations.compare_now());
+        }
     }
 
     /// One batch applied at `now`: each event at its position under the
@@ -1123,8 +1133,8 @@ impl Standby {
             // and a head stated at its number is another event's.
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
-            if at_head && self.lag.applied(now) {
-                self.shared.generations.compare_now();
+            if at_head {
+                self.follower.at_head(&self.lag, now);
             }
         }
     }

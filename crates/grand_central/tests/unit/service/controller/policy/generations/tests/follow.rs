@@ -26,17 +26,17 @@ use crate::{
             replication::{
                 election::LeasePlace,
                 journaled,
-                standby::{Follower, Lag, LagWriter},
+                standby::{Follower, Halt, Lag, LagWriter},
             },
             wire,
             workers::{worker_objects::WorkerObjects, worker_wire},
         },
-        elector::Elector,
-        proto,
-        replication::Log,
+        elector::{Elector, TickOutcome},
+        proto::{self, replication_event::Event as Sent},
+        replication::{Entry, Log},
     },
     stages::registry::StageRegistry,
-    store::MemoryStore,
+    store::{MemoryStore, Position},
 };
 
 #[test]
@@ -497,14 +497,8 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
 /// Per state and event: the warnings the event writes, and what a scrape reads after it.
 #[test]
 fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
-    use Event::{
-        Confirmed, DocumentLands, FileChanged, FileRefused, NumberOnly, Restore, Scrape,
-        SyncGained, SyncLost, TermChanged,
-    };
-    use State::{
-        Leads, LedThenSynced, NotSynced, RestoredTookReleased, RestoredWithoutGeneration, Synced,
-        TermJustChanged,
-    };
+    use Event::*;
+    use State::*;
 
     let (no, warns, reads) = (Some((0, 0)), Some((1, 1)), Some((0, 1)));
     let events = [
@@ -512,40 +506,39 @@ fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
         FileRefused,
         TermChanged,
         Restore,
+        RestoreStating,
+        RestoreConfirming,
         SyncGained,
         SyncLost,
         DocumentLands,
         NumberOnly,
         Confirmed,
+        Refused,
+        Take,
+        Release,
         Scrape,
     ];
+    let n = None;
+    #[rustfmt::skip]
     let table = [
-        (Leads, [no, no, no, None, None, no, None, None, None, no]),
-        (NotSynced, [no, no, no, no, warns, no, no, no, no, no]),
-        (
-            Synced,
-            [warns, no, no, no, reads, no, warns, reads, reads, reads],
-        ),
-        (
-            LedThenSynced,
-            [warns, no, no, no, reads, no, warns, reads, reads, reads],
-        ),
-        (
-            RestoredWithoutGeneration,
-            [no, no, no, None, no, no, warns, no, warns, no],
-        ),
-        (
-            RestoredTookReleased,
-            [warns, no, no, None, reads, no, warns, reads, reads, reads],
-        ),
-        (TermJustChanged, [no, no, no, no, reads, no, no, no, no, no]),
+        (Leads, [no, no, no, n, n, n, n, no, n, n, n, no, n, no, no]),
+        (NotSynced, [no, no, no, no, no, no, warns, no, no, no, no, no, no, no, no]),
+        (Synced, [warns, no, no, no, warns, reads, reads, no, warns, reads, reads, reads, no, reads, reads]),
+        (LedThenSynced, [warns, no, no, no, warns, reads, reads, no, warns, reads, reads, reads, no, reads, reads]),
+        (RestoredWithoutGeneration, [no, no, no, no, warns, warns, no, no, warns, no, warns, no, no, no, no]),
+        (RestoredTookReleased, [warns, no, no, no, warns, reads, reads, no, warns, reads, reads, reads, no, reads, reads]),
+        (TermJustChanged, [no, no, no, no, no, no, reads, no, no, no, no, no, no, no, no]),
+        (RestoredThenNewerLeader, [no, no, no, no, warns, warns, no, no, warns, no, warns, no, no, no, no]),
+        (RestoredInTakeWindow, [warns, no, no, no, warns, reads, reads, no, warns, reads, reads, reads, no, reads, reads]),
+        (RestoredTakeRejected, [no, no, no, no, warns, warns, no, no, warns, no, warns, no, no, no, no]),
+        (WarnedThenLed, [no, no, no, no, no, no, warns, no, no, no, no, no, no, no, no]),
     ];
     let mut wrong = Vec::new();
     for (state, cells) in table {
         for (event, expected) in events.into_iter().zip(cells) {
             let Some(expected) = expected else { continue };
             let (said, _kept) = warnings();
-            let standby = Standby::in_state(state);
+            let mut standby = Standby::in_state(state);
             let before = said();
             standby.event(event);
             let read = (said() - before, standby.scrape());
@@ -559,9 +552,8 @@ fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
-    /// Its fence stamped by a take the door is not yet told of.
     Leads,
     NotSynced,
     /// Synced, running the generation its leader sent.
@@ -573,6 +565,14 @@ enum State {
     RestoredTookReleased,
     /// Synced, then its standby's loop forgot the sync at a new term.
     TermJustChanged,
+    /// Restored with no generation, then a newer leader's term start followed by its place alone.
+    RestoredThenNewerLeader,
+    /// A restore with no generation lands between a take's stamp and its rise in the store.
+    RestoredInTakeWindow,
+    /// Restored with no generation, then took a term the store had followed already.
+    RestoredTakeRejected,
+    /// Warned of its file, then led and released, not synced yet.
+    WarnedThenLed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -581,21 +581,31 @@ enum Event {
     /// The file changed to a document that does not parse.
     FileRefused,
     TermChanged,
+    /// A newer leader's snapshot that states no generation.
     Restore,
+    /// A newer leader's snapshot that states its new document.
+    RestoreStating,
+    /// A newer leader's snapshot that states the generation this replica runs.
+    RestoreConfirming,
     SyncGained,
     SyncLost,
     /// The leader applies another document, and its event lands here with it.
     DocumentLands,
-    /// An event of a generation's number alone, as a leader sends one it no longer holds.
+    /// A newer leader's start, with its generation's number alone.
     NumberOnly,
-    /// The leader's standing generation sent again: the same number and bytes.
+    /// A newer leader's start, with the generation this replica runs.
     Confirmed,
+    /// An event the door refuses.
+    Refused,
+    Take,
+    Release,
     Scrape,
 }
 
 /// A standby whose file holds `LEAST_LOAD`, beside a leader that runs `RANDOM`.
 struct Standby {
     elector: Elector,
+    store: Arc<MemoryStore>,
     leader: (Arc<MemoryStore>, Arc<Log>, Generations),
     door: Arc<Generations>,
     follower: Follower,
@@ -604,6 +614,72 @@ struct Standby {
 
 impl Standby {
     fn in_state(state: State) -> Self {
+        use State::*;
+        let mut standby = Self::new();
+        let restored = [
+            RestoredWithoutGeneration,
+            RestoredTookReleased,
+            RestoredThenNewerLeader,
+            RestoredTakeRejected,
+        ]
+        .contains(&state);
+        if restored || state == LedThenSynced {
+            standby.take();
+            yaml(&standby.door, RANDOM).expect("its own generation");
+            standby.event(Event::Release);
+        } else {
+            standby.stream(false).expect("the leader's log");
+        }
+        standby
+            .door
+            .shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+        if restored {
+            standby.successor();
+            standby.restore(None);
+        }
+        match state {
+            RestoredTookReleased => {
+                standby.take();
+                standby.event(Event::Release);
+            }
+            RestoredThenNewerLeader => {
+                standby.successor();
+                let place = standby.follower.place();
+                let mut entries = Vec::new();
+                standby.leader.1.read(place, 1, &mut entries).expect("held");
+                standby.send(&entries, true).expect("a term's start");
+            }
+            RestoredInTakeWindow => {
+                let term = standby.stamp(true);
+                standby.restore(None);
+                standby.store.set_term(term);
+                standby.event(Event::Release);
+            }
+            RestoredTakeRejected => {
+                let term = standby.stamp(false);
+                standby.store.set_term(term);
+                standby.event(Event::Release);
+            }
+            WarnedThenLed => {
+                standby.event(Event::SyncGained);
+                standby.event(Event::FileChanged);
+                standby.take();
+                standby.event(Event::Release);
+            }
+            _ => {}
+        }
+        if ![NotSynced, WarnedThenLed].contains(&state) {
+            standby.event(Event::SyncGained);
+        }
+        match state {
+            TermJustChanged => standby.event(Event::TermChanged),
+            Leads => standby.take(),
+            _ => {}
+        }
+        standby
+    }
+
+    fn new() -> Self {
         let mut elector = election();
         let (store, log, _) = journaled(&LeasePlace::File("shared".into()), 1);
         let lag = Lag::new(Duration::from_secs(3_600));
@@ -617,55 +693,25 @@ impl Standby {
             lag: Arc::clone(&lag.1),
             ..door
         });
+        let hooked = Arc::clone(&door);
+        elector.at_take(move || hooked.at_take());
         let objects = WorkerObjects::new(Arc::clone(&store)).holder();
-        let follower = Follower::new(store, log, objects).through(Arc::clone(&door));
+        let follower = Follower::new(Arc::clone(&store), log, objects).through(Arc::clone(&door));
         let (leader_store, leader_log, _) = journaled(&LeasePlace::File("shared".into()), 1);
         leader_store.set_term(1);
         let leader = Generations::new(Arc::clone(&leader_store), stock());
         yaml(&leader, RANDOM).expect("a valid document");
-        let restored = matches!(
-            state,
-            State::RestoredWithoutGeneration | State::RestoredTookReleased
-        );
-        if restored || matches!(state, State::LedThenSynced) {
-            elector.tick(Instant::now()).expect("a take");
-            yaml(&door, RANDOM).expect("its own generation");
-            elector.release().expect("a release");
-        } else {
-            followed(&door, &sent(&leader)).expect("above no generation");
-        }
-        door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
-        let mut standby = Self {
+        Self {
             elector,
+            store,
             leader: (leader_store, leader_log, leader),
             door,
             follower,
             lag,
-        };
-        if restored {
-            standby.event(Event::Restore);
         }
-        if matches!(state, State::RestoredTookReleased) {
-            standby.elector.tick(Instant::now()).expect("a take");
-            standby.door.at_take();
-            standby.lag.0.forget();
-            standby.elector.release().expect("a release");
-        }
-        if !matches!(state, State::NotSynced) {
-            standby.event(Event::SyncGained);
-        }
-        match state {
-            State::TermJustChanged => standby.event(Event::TermChanged),
-            State::Leads => {
-                standby.elector.tick(Instant::now()).expect("a take");
-                standby.lag.0.forget();
-            }
-            _ => {}
-        }
-        standby
     }
 
-    fn event(&self, event: Event) {
+    fn event(&mut self, event: Event) {
         let file = |file: &[u8]| self.door.shown(Some(file), Format::Yaml);
         match event {
             Event::FileChanged => file(&with_line(LEAST_LOAD, 9)),
@@ -673,27 +719,116 @@ impl Standby {
             // The standby's loop forgets its sync at a new term.
             Event::TermChanged | Event::SyncLost => self.lag.0.forget(),
             Event::Restore => {
-                let restored = self.follower.restore(self.leader.0.checkpoint(), None);
-                assert_eq!(restored, Ok(true));
+                self.successor();
+                self.restore(None);
             }
-            // As the standby's stream does at a frame at the head.
-            Event::SyncGained => {
-                if self.lag.0.applied(Instant::now()) {
-                    self.door.compare_now();
-                }
+            Event::RestoreStating => {
+                yaml(&self.leader.2, switched(Some(false), Some(false))).expect("a valid document");
+                self.successor();
+                self.restore(Some(&sent(&self.leader.2)));
             }
+            Event::RestoreConfirming => {
+                self.successor();
+                self.restore(Some(&sent(&self.leader.2)));
+            }
+            Event::SyncGained => self.follower.at_head(&self.lag.0, Instant::now()),
             Event::DocumentLands => {
                 yaml(&self.leader.2, switched(Some(false), Some(false))).expect("a valid document");
-                followed(&self.door, &sent(&self.leader.2)).expect("above its own");
+                self.stream(false).expect("above its own");
             }
-            Event::NumberOnly => {
-                followed(&self.door, &worker_wire::generation_told(1)).expect("no document");
+            Event::NumberOnly | Event::Confirmed => {
+                self.successor();
+                let bare = matches!(event, Event::NumberOnly);
+                self.stream(bare).expect("the generation it runs");
             }
-            Event::Confirmed => {
-                followed(&self.door, &sent(&self.leader.2)).expect("the same bytes");
+            Event::Refused => {
+                let refused = self.door.following(&proto::GenerationEvent::default());
+                assert!(refused.is_err(), "no number");
+            }
+            Event::Take => self.take(),
+            Event::Release => {
+                if self.elector.release().expect("a release") {
+                    self.lag.0.forget();
+                }
             }
             Event::Scrape => {}
         }
+    }
+
+    /// A take as the election reports one: above every term the lease said, then the store's rise.
+    fn take(&mut self) {
+        let term = self.stamp(true);
+        self.store.set_term(term);
+        self.lag.0.forget();
+    }
+
+    /// The elector's take, above the leader's term where `above`: its stamp and the door's step.
+    fn stamp(&mut self, above: bool) -> u64 {
+        let now = Instant::now();
+        if above {
+            let said = Some(self.leader.1.term());
+            self.elector.step_down(said, now).expect("a term said");
+        }
+        match self.elector.tick(now) {
+            Ok(TickOutcome::Acquired { term }) => term,
+            other => panic!("no take: {other:?}"),
+        }
+    }
+
+    /// The leader's store takes a term above every one this standby's elector holds.
+    fn successor(&self) {
+        let term = self.elector.fence().term().max(self.leader.1.term()) + 1;
+        self.leader.0.set_term(term);
+    }
+
+    fn restore(&self, told: Option<&proto::GenerationEvent>) {
+        let cut = self.leader.0.checkpoint();
+        let at = cut.at;
+        let restored = self.follower.restore(cut, told);
+        assert_eq!(restored, Ok(true), "a cut at {at:?}");
+    }
+
+    /// The leader's log past this standby's place, as its stream sends it; a snapshot that states
+    /// the leader's generation where the log holds no such place.
+    fn stream(&self, bare: bool) -> Result<(), Halt> {
+        let place = match self.follower.place() {
+            nothing if nothing == Position::default() => {
+                self.leader.1.first().expect("every write is retained")
+            }
+            place => place,
+        };
+        let mut entries = Vec::new();
+        if self.leader.1.read(place, 64, &mut entries).is_err() {
+            self.successor();
+            self.restore(Some(&sent(&self.leader.2)));
+            return Ok(());
+        }
+        self.send(&entries, bare)
+    }
+
+    /// `entries` applied a batch each; a generation's event carries the document the leader holds
+    /// under its number, unless `bare`.
+    fn send(&self, entries: &[Entry], bare: bool) -> Result<(), Halt> {
+        let held = self.leader.2.standing_sent().filter(|_| !bare);
+        let number = |told: &proto::GenerationEvent| told.status.as_ref().map(|s| s.generation);
+        for entry in entries {
+            let mut event = worker_wire::replication(entry);
+            if let Some(Sent::Generation(told)) = &mut event.event {
+                if let Some(held) = held.clone().filter(|held| number(held) == number(told)) {
+                    *told = held;
+                }
+            }
+            let batch = proto::ReplicationBatch {
+                first_seq: entry.at.seq,
+                term: entry.at.term,
+                events: vec![event],
+                resync_required: false,
+                snapshot: None,
+                head_seq: entry.at.seq,
+            };
+            self.follower.apply(&batch, Instant::now())?;
+        }
+        Ok(())
     }
 
     /// A scrape's read: whether the file differs, under the sync the sample reads.

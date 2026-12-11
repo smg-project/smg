@@ -213,6 +213,11 @@ impl MemoryStore {
         self.journal.as_ref().and_then(|journal| journal.followed())
     }
 
+    /// The highest term this store's take started in its journal ([`Journal::led`]).
+    pub fn led(&self) -> u64 {
+        self.journal.as_ref().map_or(0, |journal| journal.led())
+    }
+
     /// The tables replaced by `cut`, a leader's snapshot whole: what a
     /// standby starts from, and starts from again when the leader's log no
     /// longer holds its place. Every row the store held leaves

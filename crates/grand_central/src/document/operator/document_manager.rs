@@ -1421,6 +1421,12 @@ impl DocumentManager {
         self.store.snapshot().spec().generation()
     }
 
+    /// The highest term this replica led ([`MemoryStore::led`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn led(&self) -> u64 {
+        self.store.led()
+    }
+
     /// The standing generation's document for `wanted` (`0`: the standing generation):
     /// the source's bytes with the number, the digest and the format beside
     /// them.

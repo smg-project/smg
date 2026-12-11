@@ -98,8 +98,9 @@ pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// kept. A document that is the standing one counts as neither. Rendered
 /// with [`SPEC_GENERATION`].
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
-/// `1` while this replica's standby is synced and its spec file would not stand
-/// as the generation it runs: another digest, or another `generation` line.
+/// `1` while this replica's standby is synced, no restore that stated no generation
+/// stands, and its spec file would not stand as the generation it runs: another
+/// digest, or another `generation` line.
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
@@ -598,7 +599,7 @@ impl Metrics {
             self.recorder.describe_gauge(
                 KeyName::from_const_str(SPEC_FILE_DIFFERS),
                 None,
-                "1 while this replica's standby is synced and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
+                "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
