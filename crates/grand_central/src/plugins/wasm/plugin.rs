@@ -246,7 +246,7 @@ pub struct Stats {
     /// fell back, the breaker counted a budget hit.
     pub budget_gone: u64,
     /// Opens, calls and cold `init`s the decision's remainder ended short of the plugin's own bound
-    /// (no call, out of fuel, or clamped): the stage fell back; the breaker counted nothing.
+    /// (no call, a fuel or clock run-out, or clamped): the stage fell back, the breaker untouched.
     pub budget_spent: u64,
     /// Calls whose answer broke a validity rule.
     pub invalid: u64,

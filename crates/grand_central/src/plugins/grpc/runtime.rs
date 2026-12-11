@@ -64,7 +64,7 @@ pub(crate) const PROMISE_MICROS: u64 = 4_000;
 pub(crate) const RECONNECT_PAUSE: Duration = Duration::from_millis(100);
 
 /// How long an `Observe` call stands before its end shows the plugin was up and starts an outage
-/// and a streak anew ([`Said`]): outages it does not split are one line, one a stand and a pause.
+/// and a streak anew ([`Said`]), which bounds the lines to one a stand and a pause at worst.
 const STAND: Duration = Duration::from_secs(60);
 
 /// The most bytes of the plugin's own words an error or a log line carries: an ack's reason and
