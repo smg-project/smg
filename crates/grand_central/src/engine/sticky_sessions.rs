@@ -40,7 +40,7 @@ pub struct SessionRule {
 
 /// The sides of a pair a sessions rule covers (its `sides` in a spec). The rule touches no pin of
 /// a side it does not cover, unless a binding built in code leaves that side's placement to the
-/// rule: a debug build stops there, a release build places that side by the rule.
+/// rule: a debug build stops at engine build, a release build places that side by the rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionSides {
