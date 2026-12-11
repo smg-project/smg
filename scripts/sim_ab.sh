@@ -118,37 +118,52 @@ stop_pids() {
 }
 
 # A listener already on one of these ports would answer in place of this run's.
+# Only a refused connection counts as free; a connection not made in 1 s is busy.
 refuse_busy_ports() {
-  local port
-  for port in "$@"; do
-    if : 2>/dev/null 3<>"/dev/tcp/127.0.0.1/$port"; then
-      echo "port $port is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
-      exit 1
-    fi
-  done
+  local busy
+  busy=$(python3 -I -c '
+import socket, sys
+for port in sys.argv[1:]:
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=1).close()
+    except ConnectionRefusedError:
+        continue
+    except OSError:
+        pass
+    print(port)
+    break
+' "$@")
+  if [[ -n "$busy" ]]; then
+    echo "port $busy is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+    exit 1
+  fi
 }
 
-require_running() {
-  local pid="$1" log="$2"
-  if ! is_running "$pid"; then
-    echo "a process this run started has exited; see $log" >&2
+# Exit if a child this run started (the mock, the gateway) is no longer running.
+require_children() {
+  if [[ -n "$MOCK_PID" ]] && ! is_running "$MOCK_PID"; then
+    echo "the mock workers exited; see $MOCK_LOG" >&2
+    exit 1
+  fi
+  if [[ -n "$GW_PID" ]] && ! is_running "$GW_PID"; then
+    echo "the gateway exited; see $GW_LOG" >&2
     exit 1
   fi
 }
 
 wait_for_gateway() {
-  local log="$1" ready="" deadline=$((SECONDS + 60))
+  local ready="" deadline=$((SECONDS + 60))
   while ((SECONDS < deadline)); do
     if curl -sf --max-time 2 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
-    require_running "$GW_PID" "$log"
+    require_children
     if [[ -n "$ready" ]]; then return 0; fi
     sleep 1
   done
-  echo "the gateway did not answer /health in 60 s; see $log" >&2
+  echo "the gateway did not answer /health in 60 s; see $GW_LOG" >&2
   exit 1
 }
 
-GW_PID=""; MOCK_PID=""; FAILED=""
+GW_PID=""; MOCK_PID=""; GW_LOG=""; MOCK_LOG=""; FAILED=""
 cleanup() {
   # A second signal must not cut the teardown short.
   trap '' INT TERM HUP
@@ -164,6 +179,7 @@ refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
 LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-sim.XXXXXX")
 RESULTS="$LOGDIR/results"
 mkdir "$RESULTS"
+MOCK_LOG="$LOGDIR/mock.log"
 echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
 
 start_fleet() {
@@ -178,10 +194,10 @@ start_fleet() {
   else
     args+=(--http-base-port "$HTTP_BASE" --http-count "$WORKERS")
   fi
-  "$MOCK" "${args[@]}" >"$LOGDIR/mock.log" 2>&1 &
+  "$MOCK" "${args[@]}" >"$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
   sleep 2
-  require_running "$MOCK_PID" "$LOGDIR/mock.log"
+  require_children
 }
 
 register_workers() {
@@ -209,10 +225,11 @@ run_policy() {
   # NOTE: tokenizer autoload stays ENABLED in grpc mode — the sim needs real
   # tokenization for token-aware routing. (scale_test.sh disables it because it
   # only measures registration/routing cost, not generation.)
-  "$SMG" "${gw_args[@]}" >"$LOGDIR/gateway-$policy.log" 2>&1 &
+  GW_LOG="$LOGDIR/gateway-$policy.log"
+  "$SMG" "${gw_args[@]}" >"$GW_LOG" 2>&1 &
   GW_PID=$!
 
-  wait_for_gateway "$LOGDIR/gateway-$policy.log"
+  wait_for_gateway
   register_workers
 
   # Give workers time to reach Ready (and, in grpc mode, the tokenizer to load).
@@ -234,8 +251,7 @@ run_policy() {
     --rps "$RPS" --duration "$DURATION" --output-tokens "$OUTPUT_TOKENS" \
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
     --label "$policy" --json "$RESULTS/$policy.json" || FAILED="$FAILED $policy"
-  require_running "$GW_PID" "$LOGDIR/gateway-$policy.log"
-  require_running "$MOCK_PID" "$LOGDIR/mock.log"
+  require_children
 
   stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
   sleep 2

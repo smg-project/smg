@@ -19,6 +19,7 @@ import argparse
 import json
 import random
 import statistics
+import sys
 import threading
 import time
 import urllib.error
@@ -214,6 +215,8 @@ def main() -> None:
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
+    if not ok:
+        sys.exit("no request succeeded")
 
 
 if __name__ == "__main__":
