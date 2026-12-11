@@ -2883,9 +2883,10 @@ fn test_validate_grpcs_worker_url_is_taken_with_every_part_of_the_dial() {
         client_cert_path: Some("client.pem".to_string()),
         client_key_path: Some("client-key.pem".to_string()),
         ca_certs: vec![WorkerTlsCaSource::new("ca.pem", b"ca")],
-        peer_names: vec!["spiffe://example/engine/{model}".to_string()],
-        deny_list_path: None,
-        allow_list_path: None,
+        peer_rules: PeerRules {
+            names: vec!["spiffe://example/engine/{model}".to_string()],
+            ..PeerRules::default()
+        },
     };
     let with = |dial: Option<WorkerTlsSourcePaths>| {
         let mut config = RouterConfig::new(
@@ -2919,7 +2920,7 @@ fn test_validate_grpcs_worker_url_is_taken_with_every_part_of_the_dial() {
             ..dial.clone()
         }),
         Some(WorkerTlsSourcePaths {
-            peer_names: Vec::new(),
+            peer_rules: PeerRules::default(),
             ..dial
         }),
     ];
@@ -2950,9 +2951,10 @@ fn under_the_peer_tls_switch() -> RouterConfig {
         client_cert_path: Some("client.pem".to_string()),
         client_key_path: Some("client-key.pem".to_string()),
         ca_certs: vec![WorkerTlsCaSource::new("ca.pem", b"ca")],
-        peer_names: vec!["spiffe://example/engine/{model}".to_string()],
-        deny_list_path: None,
-        allow_list_path: None,
+        peer_rules: PeerRules {
+            names: vec!["spiffe://example/engine/{model}".to_string()],
+            ..PeerRules::default()
+        },
     }));
     config.server_cert_path = Some("server.pem".into());
     config.server_key_path = Some("server-key.pem".to_string());
@@ -2961,10 +2963,9 @@ fn under_the_peer_tls_switch() -> RouterConfig {
         ca_certs: vec![b"ca".to_vec()],
         auth_mode: None,
     }));
-    config.server_peer_rules = Some(Box::new(ServerPeerRules {
+    config.server_peer_rules = Some(Box::new(PeerRules {
         names: vec!["spiffe://example/gateway".to_string()],
-        deny_list_path: None,
-        allow_list_path: None,
+        ..PeerRules::default()
     }));
     config
 }
@@ -2998,7 +2999,7 @@ fn with_the_switch_on_a_configuration_needs_the_tls_settings_of_both_ends() {
             "no names of the workers",
             |config| {
                 if let Some(dial) = config.worker_tls_source_paths.as_deref_mut() {
-                    dial.peer_names.clear();
+                    dial.peer_rules.names.clear();
                 }
             },
             "--worker-peer-names",

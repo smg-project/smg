@@ -1633,7 +1633,7 @@ fn peer_rule_config(pair: &Pair, names: &[&str]) -> RouterConfig {
             ca_certs: vec![pair.authority.root_pem.clone().into_bytes()],
             auth_mode: None,
         })),
-        server_peer_rules: Some(Box::new(crate::config::ServerPeerRules {
+        server_peer_rules: Some(Box::new(crate::config::PeerRules {
             names: names.iter().map(|name| (*name).to_string()).collect(),
             deny_list_path: files.deny_list.as_deref().map(path),
             allow_list_path: files.allow_list.as_deref().map(path),

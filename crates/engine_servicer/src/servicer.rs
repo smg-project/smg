@@ -51,6 +51,15 @@ pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     }
 }
 
+/// Sets TCP_NODELAY on a connection the gRPC listener accepted. tonic sets
+/// it only on listeners it owns; on ours Nagle would coalesce per-token
+/// frames into bursts whenever a connection is lightly loaded.
+pub(crate) fn set_nodelay(stream: &tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+    }
+}
+
 /// The proto integers a handshake figure is read into, each with the value
 /// it saturates at.
 pub(crate) trait ProtoInt: Copy + Default + PartialEq + TryFrom<u64> {
@@ -601,14 +610,9 @@ impl Server {
                             .add_routes(routes)
                             .add_service(HealthServer::new(health))
                             .serve_with_incoming_shutdown(
-                                // tonic sets TCP_NODELAY only on listeners it owns; on
-                                // this one Nagle would coalesce per-token frames into
-                                // bursts whenever a connection is lightly loaded.
                                 TcpListenerStream::new(listener).map(|conn| {
                                     if let Ok(stream) = &conn {
-                                        if let Err(error) = stream.set_nodelay(true) {
-                                            warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                        }
+                                        set_nodelay(stream);
                                     }
                                     conn
                                 }),

@@ -38,6 +38,7 @@ use futures::{
     future::{self, Either, Ready},
     Stream, StreamExt,
 };
+use smg_grpc_client::ALPN_H2;
 use smg_peer_tls::{
     refusal_of, Acceptor, Live, NameRule, Names, Peer, PeerTlsFiles, PeerTrust, Refusal, Watch,
 };
@@ -56,7 +57,7 @@ use tonic::{
 use tower_layer::Layer;
 use tracing::{debug, warn};
 
-use crate::ServicerError;
+use crate::{servicer::set_nodelay, ServicerError};
 
 /// How long a connection has to finish its TLS handshake, unless
 /// [`ServicerTls::handshake_timeout`] says otherwise.
@@ -65,9 +66,6 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many TLS handshakes run at once, unless
 /// [`ServicerTls::max_handshakes`] says otherwise.
 pub const DEFAULT_MAX_HANDSHAKES: usize = 256;
-
-/// The one protocol the listener agrees on: gRPC is HTTP/2.
-const ALPN_H2: &[u8] = b"h2";
 
 /// What the clients of one name may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,11 +256,7 @@ impl Accept {
             }
         };
         let from = tcp.peer_addr().ok();
-        // tonic sets TCP_NODELAY only on listeners it owns; on this one
-        // Nagle would coalesce per-token frames into bursts.
-        if let Err(error) = tcp.set_nodelay(true) {
-            warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-        }
+        set_nodelay(&tcp);
         let (stream, live) = match timeout(self.handshake_timeout, self.acceptor.accept(tcp)).await
         {
             Ok(Ok(accepted)) => accepted,

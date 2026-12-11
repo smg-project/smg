@@ -255,12 +255,7 @@ where
             tls: None,
             refused: Mutex::new(None),
             models: Mutex::new(None),
-            live: Mutex::new(Some(Connection {
-                requests,
-                end,
-                peer: None,
-                standing: None,
-            })),
+            live: Mutex::new(Some(Connection { requests, end })),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
         }),

@@ -4,7 +4,7 @@
 //! test's own: with the gateway's `grpcs://` routing tests.
 
 use super::WorkerPeerRules;
-use crate::config::{RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths};
+use crate::config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths};
 
 /// A configuration whose three TLS files are under `directory`, with
 /// `names` as the names of its workers.
@@ -15,9 +15,10 @@ fn config_with(directory: &std::path::Path, names: &[&str]) -> RouterConfig {
             client_cert_path: Some(path("client.pem")),
             client_key_path: Some(path("client-key.pem")),
             ca_certs: vec![WorkerTlsCaSource::new(path("ca.pem"), b"ca")],
-            peer_names: names.iter().map(|name| (*name).to_string()).collect(),
-            deny_list_path: None,
-            allow_list_path: None,
+            peer_rules: PeerRules {
+                names: names.iter().map(|name| (*name).to_string()).collect(),
+                ..PeerRules::default()
+            },
         })),
         ..RouterConfig::default()
     }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use openai_protocol::worker::WorkerStatus;
 use smg_grpc_client::{require_tls, set_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
-use smg_worker::identity::url_door::{set_door_settings, DoorSettings};
+use smg_worker::identity::url_door::set_door_settings;
 use tracing::{info, warn};
 
 use crate::{config::RouterConfig, routers::common::snapshot::WorkerRegistry};
@@ -65,10 +65,7 @@ impl WorkerPeerRules {
         // on, and under `--require-peer-tls` no other: the door refuses the
         // rest, and the dial refuses a plain engine that came past it. A
         // second statement of the same settings changes nothing.
-        let _ = set_door_settings(DoorSettings {
-            grpcs: true,
-            tls_only: config.require_peer_tls,
-        });
+        let _ = set_door_settings(config.door_settings());
         if config.require_peer_tls {
             require_tls();
         }
@@ -86,11 +83,6 @@ impl WorkerPeerRules {
         }))
     }
 
-    /// The rules as they were last read.
-    pub fn trust(&self) -> &PeerTrust {
-        &self.trust
-    }
-
     /// Has the workers of `registry` follow these rules ([`follow`]).
     pub fn follow(&self, registry: &Arc<WorkerRegistry>) {
         follow(&self.trust, registry);
@@ -99,7 +91,7 @@ impl WorkerPeerRules {
 
 /// Has the workers of `registry` follow `trust`: from here on, each read of
 /// the files that changes the rules takes out of service the ready workers
-/// it refuses ([`demote_refused`]), before that read returns. The registry
+/// it refuses, before that read returns. The registry
 /// is held weakly: one that is gone is followed no more.
 pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
     let registry = Arc::downgrade(registry);
@@ -113,14 +105,13 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// Takes out of service every ready worker of `registry` whose certificate
 /// the gateway refuses as things stand (`Worker::peer_refusal`): its status
 /// goes to not ready, the status of a worker whose probes fail, so routing
-/// leaves it out and its probes go on. Returns how many it took out.
+/// leaves it out and its probes go on.
 ///
 /// A worker that holds no connection when the rules change has shown no
 /// certificate to judge. It is refused at its next dial, and leaves the
 /// choice as a worker that is down does: by its probes, or by its circuit
 /// breaker.
-pub fn demote_refused(registry: &WorkerRegistry) -> usize {
-    let mut demoted = 0;
+fn demote_refused(registry: &WorkerRegistry) {
     for (id, worker) in registry.get_all_with_ids() {
         if worker.status() != WorkerStatus::Ready {
             continue;
@@ -139,10 +130,8 @@ pub fn demote_refused(registry: &WorkerRegistry) -> usize {
                 "the worker's certificate no longer passes the rules of grpcs:// workers: \
                  it is out of service until a health probe's handshake passes"
             );
-            demoted += 1;
         }
     }
-    demoted
 }
 
 #[cfg(test)]

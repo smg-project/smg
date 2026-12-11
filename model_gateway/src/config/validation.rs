@@ -451,13 +451,7 @@ impl ConfigValidator {
     /// The shapes of the routing part: the mode, the bounds, the policy, the
     /// routing-key headers and the cache boundaries. A start's first checks.
     fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
-        // A `grpcs://` worker is taken where the configuration holds what
-        // dials it.
-        let door = DoorSettings {
-            grpcs: config.worker_peer_tls().is_some(),
-            tls_only: config.require_peer_tls,
-        };
-        Self::validate_mode(&config.mode, door)?;
+        Self::validate_mode(&config.mode, config.door_settings())?;
         if config.is_sglang_epd()
             && (config.enable_igw
                 || config.connection_mode != ConnectionMode::Grpc

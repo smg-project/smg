@@ -2033,10 +2033,14 @@ pub(crate) fn no_available_workers_because(
     message: impl Into<String>,
     reason: impl Into<String>,
 ) -> Response {
-    let mut response = error::service_unavailable(NO_AVAILABLE_WORKERS_CODE, message.into());
-    response
-        .extensions_mut()
-        .insert(RefusalReason(reason.into()));
+    paced_pool_refusal(NO_AVAILABLE_WORKERS_CODE, message.into(), reason.into())
+}
+
+/// A pool's 503 under `code`: terminal for the retry layer and paced by
+/// the pool's `Retry-After`, with `reason` on the line.
+fn paced_pool_refusal(code: &'static str, message: String, reason: String) -> Response {
+    let mut response = error::service_unavailable(code, message);
+    response.extensions_mut().insert(RefusalReason(reason));
     mark_non_retryable(&mut response);
     response.headers_mut().insert(
         RETRY_AFTER,
@@ -2055,14 +2059,7 @@ pub(crate) fn no_available_workers_because(
 /// `Retry-After`, as the pool's other 503 is.
 pub(crate) fn no_trusted_workers(model_id: &str) -> Response {
     let message = format!("No trusted workers for model '{model_id}'");
-    let mut response = error::service_unavailable(NO_TRUSTED_WORKERS_CODE, message.clone());
-    response.extensions_mut().insert(RefusalReason(message));
-    mark_non_retryable(&mut response);
-    response.headers_mut().insert(
-        RETRY_AFTER,
-        HeaderValue::from(NO_AVAILABLE_WORKERS_RETRY_AFTER_SECS),
-    );
-    response
+    paced_pool_refusal(NO_TRUSTED_WORKERS_CODE, message.clone(), message)
 }
 
 /// The 503 for a model whose registered workers include none that processes

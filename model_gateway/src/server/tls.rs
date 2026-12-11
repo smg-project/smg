@@ -650,22 +650,20 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     // long as it lives: a change of the files checks its
                     // client again, and a client that passes no more loses
                     // the connection at once, with what it has in flight.
-                    let live = match &peer_rules {
-                        Some(rules) => {
-                            let (_, session) = stream.get_ref().get_ref().get_ref();
-                            match rules.list(session.peer_certificates().unwrap_or_default()) {
-                                Ok(live) => Some(live),
-                                Err(refusal) => {
-                                    warn!(
-                                        %remote_addr,
-                                        reason = refusal.code(),
-                                        "a client that no longer passes is refused"
-                                    );
-                                    return;
-                                }
-                            }
+                    let listed = peer_rules.as_ref().map(|rules| {
+                        let (_, session) = stream.get_ref().get_ref().get_ref();
+                        rules.list(session.peer_certificates().unwrap_or_default())
+                    });
+                    let live = match listed.transpose() {
+                        Ok(live) => live,
+                        Err(refusal) => {
+                            warn!(
+                                %remote_addr,
+                                reason = refusal.code(),
+                                "a client that no longer passes is refused"
+                            );
+                            return;
                         }
-                        None => None,
                     };
                     let refused = async {
                         match &live {

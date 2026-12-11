@@ -63,7 +63,7 @@ impl Rule {
         let (uri_name, model) = self
             .names
             .admit(facts.uri_names)
-            .map_err(|()| Refusal::WrongName)?;
+            .ok_or(Refusal::WrongName)?;
         Ok(Peer {
             serial: facts.serial,
             uri_name,

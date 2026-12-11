@@ -127,26 +127,22 @@ impl Names {
     }
 
     /// The one URI name of a certificate and the model it holds, when the
-    /// certificate's names pass. `Err` when they do not.
-    pub(crate) fn admit(
-        &self,
-        uri_names: Vec<String>,
-    ) -> Result<(Option<String>, Option<String>), ()> {
+    /// certificate's names pass. `None` when they do not.
+    pub(crate) fn admit(&self, uri_names: Vec<String>) -> Option<(Option<String>, Option<String>)> {
         let mut uri_names = uri_names.into_iter();
         let one = match (uri_names.next(), uri_names.next()) {
             (Some(name), None) => Some(name),
             _ => None,
         };
         match (self, one) {
-            (Self::Any, one) => Ok((one, None)),
-            (Self::OneOf(_), None) => Err(()),
+            (Self::Any, one) => Some((one, None)),
+            (Self::OneOf(_), None) => None,
             (Self::OneOf(rules), Some(name)) => {
                 let model = rules
                     .iter()
-                    .find_map(|rule| rule.admits(&name))
-                    .ok_or(())?
+                    .find_map(|rule| rule.admits(&name))?
                     .map(str::to_owned);
-                Ok((Some(name), model))
+                Some((Some(name), model))
             }
         }
     }

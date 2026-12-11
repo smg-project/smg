@@ -98,23 +98,23 @@ fn names_ask_for_exactly_one_uri_name_that_passes_a_rule() {
     let one = |name: &str| vec![name.to_owned()];
     assert_eq!(
         names.admit(one("spiffe://example/router")),
-        Ok((Some("spiffe://example/router".to_owned()), None))
+        Some((Some("spiffe://example/router".to_owned()), None))
     );
     assert_eq!(
         names.admit(one("spiffe://example/engine/m")),
-        Ok((
+        Some((
             Some("spiffe://example/engine/m".to_owned()),
             Some("m".to_owned())
         ))
     );
-    assert_eq!(names.admit(one("spiffe://example/gateway")), Err(()));
-    assert_eq!(names.admit(Vec::new()), Err(()));
+    assert_eq!(names.admit(one("spiffe://example/gateway")), None);
+    assert_eq!(names.admit(Vec::new()), None);
     assert_eq!(
         names.admit(vec![
             "spiffe://example/router".to_owned(),
             "spiffe://example/gateway".to_owned()
         ]),
-        Err(()),
+        None,
         "a certificate with two names has no one name to hold to a rule"
     );
 }
@@ -124,11 +124,11 @@ fn an_empty_list_of_names_admits_nobody_and_any_admits_all() {
     let nobody = Names::OneOf(Vec::new());
     assert_eq!(
         nobody.admit(vec!["spiffe://example/router".to_owned()]),
-        Err(())
+        None
     );
-    assert_eq!(Names::Any.admit(Vec::new()), Ok((None, None)));
+    assert_eq!(Names::Any.admit(Vec::new()), Some((None, None)));
     assert_eq!(
         Names::Any.admit(vec!["spiffe://example/router".to_owned()]),
-        Ok((Some("spiffe://example/router".to_owned()), None))
+        Some((Some("spiffe://example/router".to_owned()), None))
     );
 }

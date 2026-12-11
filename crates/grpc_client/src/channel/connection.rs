@@ -34,7 +34,7 @@ use tokio::{
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, peer_refused_status, BoxError};
+use super::{keep_alive_timeout_status, peer_refused_status, BoxError, ALPN_H2};
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
 /// interval is bounded from below by the engines' gRPC servers, not by how
@@ -109,11 +109,6 @@ pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
-    /// The peer as its certificate names it, on a connection under TLS.
-    pub(super) peer: Option<Arc<Peer>>,
-    /// Whether that peer still passes the rules, as their last reload left
-    /// it: read by the calls, ahead of the connection's task.
-    pub(super) standing: Option<Standing>,
 }
 
 impl Connection {
@@ -123,10 +118,7 @@ impl Connection {
     /// starts on the connection, whether or not the connection's task has
     /// dropped it yet.
     pub(super) fn refused(&self) -> Option<Refusal> {
-        self.standing
-            .as_ref()
-            .and_then(Standing::refusal)
-            .or_else(|| self.end.refused())
+        self.end.standing.as_ref().and_then(Standing::refusal)
     }
 }
 
@@ -140,6 +132,11 @@ pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
     /// Why this side closed the connection for its peer, once it has.
     refused: OnceLock<Refusal>,
+    /// The peer as its certificate names it, on a connection under TLS.
+    pub(super) peer: Option<Arc<Peer>>,
+    /// Whether that peer still passes the rules, as their last reload left
+    /// it: read by the calls, ahead of the connection's task.
+    standing: Option<Standing>,
 }
 
 impl End {
@@ -335,11 +332,6 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
-/// The protocol a TLS handshake has to agree on: HTTP/2 names itself over
-/// TLS, and an engine that agreed on nothing, or on another protocol, would
-/// read the connection's first bytes as something else.
-const ALPN_H2: &[u8] = b"h2";
-
 /// A connection to `origin`, dialled under `connect_timeout`: the TCP
 /// connect, with `tls` the TLS handshake under the same timeout (it waits
 /// for the peer, so a peer that takes the connection and says nothing costs
@@ -452,10 +444,12 @@ where
     let pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
-    let end = Arc::new(End::default());
+    let end = Arc::new(End {
+        peer: live.as_ref().map(|live| Arc::new(live.peer().clone())),
+        standing: live.as_ref().map(Live::standing),
+        ..End::default()
+    });
     let ended = Arc::clone(&end);
-    let named = live.as_ref().map(|live| Arc::new(live.peer().clone()));
-    let standing = live.as_ref().map(Live::standing);
     #[expect(
         clippy::disallowed_methods,
         reason = "the connection's task lives as long as the connection, not as long as a request"
@@ -473,12 +467,7 @@ where
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
     });
-    Ok(Connection {
-        requests,
-        end,
-        peer: named,
-        standing,
-    })
+    Ok(Connection { requests, end })
 }
 
 /// `driven`, a connection's task, to its end, or to the moment the peer of

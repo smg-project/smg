@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::{
     sync::mpsc,
     task::{spawn_blocking, JoinHandle},
@@ -77,7 +77,18 @@ impl PeerTrust {
 /// A watcher of every directory that holds a file of `trust`, which sends
 /// on `wake` at each event. `None` when the platform gives no watcher.
 fn watch_directories(trust: &PeerTrust, wake: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
-    let watcher = notify::recommended_watcher(move |_event| {
+    let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        // Reads change nothing, and the reload's own reads are among them:
+        // waking on those would read the files again and again.
+        if matches!(
+            event,
+            Ok(Event {
+                kind: EventKind::Access(_),
+                ..
+            })
+        ) {
+            return;
+        }
         // A full channel already holds a wake.
         let _ = wake.try_send(());
     });

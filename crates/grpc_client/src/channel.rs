@@ -208,10 +208,15 @@ pub async fn connect_channel_with_tls(
     Ok(channel)
 }
 
+/// The protocol a gRPC handshake under TLS has to agree on: HTTP/2 names
+/// itself over TLS, and a peer that agreed on nothing, or on another
+/// protocol, would read the connection's first bytes as something else.
+pub const ALPN_H2: &[u8] = b"h2";
+
 /// The protocols a TLS dial of this channel offers: HTTP/2 alone. A
 /// [`Connector`] for [`set_tls_dial`] or [`connect_channel_with_tls`] is
 /// built with these, and a handshake that agrees on no `h2` fails the dial.
-pub const TLS_ALPN: &[&[u8]] = &[b"h2"];
+pub const TLS_ALPN: &[&[u8]] = &[ALPN_H2];
 
 /// The process's dial for `https://` and `grpcs://` endpoints.
 static TLS_DIAL: OnceLock<Connector> = OnceLock::new();
@@ -334,7 +339,7 @@ pub fn peer_refusal(status: &tonic::Status) -> Option<Refusal> {
 /// no longer passes the rules: `UNAVAILABLE` with the reason in its words
 /// and as its source (see [`peer_refusal`]).
 #[must_use]
-pub fn peer_refused_status(refusal: Refusal) -> tonic::Status {
+pub(crate) fn peer_refused_status(refusal: Refusal) -> tonic::Status {
     let mut status = tonic::Status::unavailable(refusal.to_string());
     status.set_source(Arc::new(refusal));
     status
@@ -448,7 +453,9 @@ impl Channel {
     /// dial's rules read one. `None` for a plain endpoint, and while the
     /// channel holds no connection (before its first dial).
     pub fn tls_peer(&self) -> Option<Arc<Peer>> {
-        self.shared.live().and_then(|connection| connection.peer)
+        self.shared
+            .live()
+            .and_then(|connection| connection.end.peer.clone())
     }
 
     /// Why this side refuses the worker by its certificate, as things
@@ -463,6 +470,8 @@ impl Channel {
     /// the channel passes again, and a dial runs under a call: the caller
     /// that keeps a refused worker out of its choice still probes it.
     pub fn tls_refusal(&self) -> Option<Refusal> {
+        // A plain channel has no peer to refuse: no lock for it.
+        self.shared.tls.as_ref()?;
         let closed_for = self
             .shared
             .live
@@ -602,7 +611,7 @@ impl Shared {
     /// the channel is bound to models and that is none of them
     /// ([`Channel::bind_models`]).
     fn other_model<'a>(&self, connection: &'a Connection) -> Option<&'a str> {
-        let named = connection.peer.as_ref()?.model.as_deref()?;
+        let named = connection.end.peer.as_ref()?.model.as_deref()?;
         let bound = self
             .models
             .lock()
@@ -671,15 +680,15 @@ impl Shared {
                 None => Ok(connection),
                 Some(model) => Err(DialFailure::other_model(&peer_of(&self.origin), model).into()),
             });
-        if self.tls.is_some() {
-            let refusal = match &dialled {
-                Ok(_) => Some(None),
-                Err(error) => DialFailure::of(error.as_ref())
-                    .and_then(DialFailure::refusal)
-                    .map(Some),
-            };
-            if let Some(refusal) = refusal {
-                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = refusal;
+        // Only a TLS dial refuses a peer, so a plain one leaves `None` here.
+        match &dialled {
+            Ok(_) => *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = None,
+            Err(error) => {
+                if let Some(refusal) =
+                    DialFailure::of(error.as_ref()).and_then(DialFailure::refusal)
+                {
+                    *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
+                }
             }
         }
         let connection = dialled?;
