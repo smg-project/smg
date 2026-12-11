@@ -4,13 +4,19 @@
 //! rate limit's budget while the count of gateways holds, when one dies,
 //! when one joins and when they read different reports.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::Instant,
+};
 
 use serde_json::json;
 use smg_worker::identity::basic::Worker;
 
 use super::{
-    ended::{reported_each, swept},
+    ended::reported_each,
     limits::among_hosts,
     load_limits_of, pool, request,
     shared::{auto, count, passing, staffed},
@@ -18,7 +24,7 @@ use super::{
 use crate::{
     engine::{
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
-        PlaceRequest, Ticket, Turn, Unplaced,
+        DecisionEngine, PlaceRequest, Ticket, Turn, Unplaced,
     },
     tracking::{lease::Side, Placement},
 };
@@ -36,7 +42,7 @@ fn fleet(gateways: usize, hosts: u32) -> Vec<Gateway> {
         let engine = auto();
         let (workers, members) = staffed(engine);
         engine.set_hosts(count(hosts));
-        swept(engine);
+        engine.sweep(Instant::now());
         Gateway {
             engine,
             workers,
@@ -63,24 +69,26 @@ fn in_flight(flying: &[Vec<Placement<'_>>]) -> usize {
     flying.iter().map(Vec::len).sum()
 }
 
-/// Each gateway's requests until one is held, in the order of `gateways`.
-fn each_passing<'a>(gateways: &'a [Gateway]) -> Vec<Vec<Placement<'a>>> {
-    let passes = |gateway: &'a Gateway| passing(gateway.engine, &gateway.members);
-    gateways.iter().map(passes).collect()
+/// Each gateway's requests until one is held, at most one past `most`, in the order of `gateways`.
+fn each_passing(gateways: &[Gateway], most: usize) -> Vec<Vec<Placement<'_>>> {
+    gateways
+        .iter()
+        .map(|gateway| passing(gateway.engine, &gateway.members, most))
+        .collect()
 }
 
 /// Four gateways at four hosts on one report: 7 each, at most C + N = 28, then a full room.
 #[test]
 fn a_fleet_at_its_count_holds_the_room_and_one_request_a_gateway() {
     let gateways = fleet(4, 4);
-    let flying = each_passing(&gateways);
+    let flying = each_passing(&gateways, 7);
     let passed: Vec<_> = flying.iter().map(Vec::len).collect();
     assert_eq!(passed, [7, 7, 7, 7], "a quarter of 24 and one more: C + N");
     the_fleets_report(&gateways, &flying);
     for gateway in &gateways {
         assert_eq!(load_limits_of(gateway.engine), [(28.0, 24.0, 2)]);
-        swept(gateway.engine);
-        assert_eq!(passing(gateway.engine, &gateway.members).len(), 0);
+        gateway.engine.sweep(Instant::now());
+        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
@@ -88,7 +96,7 @@ fn a_fleet_at_its_count_holds_the_room_and_one_request_a_gateway() {
 #[tokio::test]
 async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
     let gateways = fleet(4, 4);
-    let mut flying = each_passing(&gateways);
+    let mut flying = each_passing(&gateways, 7);
     let first = &gateways[0];
     let place = |ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -102,33 +110,43 @@ async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("the part is used up: {waits:?}");
     };
+    let mut turn = pin!(first.engine.turn(ticket));
+    let mut idle = Context::from_waker(Waker::noop());
     let left = &gateways[..3];
     for gateway in left {
         gateway.engine.set_hosts(count(3));
     }
     the_fleets_report(left, &flying);
     for gateway in left {
-        swept(gateway.engine);
+        gateway.engine.sweep(Instant::now());
     }
     let waiting = first.engine.tickets.waiting();
     let waiting = waiting.iter().map(|(_, tickets)| *tickets).sum::<u32>();
     assert_eq!(waiting, 1, "the room is full: the ticket waits");
     for gateway in &left[1..] {
-        assert_eq!(passing(gateway.engine, &gateway.members).len(), 0);
+        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
     }
     // The requests of the three end. Those of the fourth run on.
     for placed in &mut flying[..3] {
         placed.clear();
     }
+    assert!(
+        turn.as_mut().poll(&mut idle).is_pending(),
+        "no turn ahead of the report"
+    );
     the_fleets_report(left, &flying);
-    let turn = tokio::time::timeout(Duration::from_secs(5), first.engine.turn(ticket));
-    let turn = turn.await.expect("the report wakes the ticket");
-    assert_eq!(turn, Turn::Now, "a third of 17");
+    let turn = turn.as_mut().poll(&mut idle);
+    assert_eq!(
+        turn,
+        Poll::Ready(Turn::Now),
+        "the report turns it: a third of 17"
+    );
     let mut turned = place(Some(ticket)).expect("its turn came");
     turned.sent(Side::Single);
     flying[0].push(turned);
     for (at, gateway) in left.iter().enumerate() {
-        flying[at].extend(passing(gateway.engine, &gateway.members));
+        let most = 6 - flying[at].len();
+        flying[at].extend(passing(gateway.engine, &gateway.members, most));
         assert_eq!(flying[at].len(), 6, "a third of 17, and one more");
     }
     assert_eq!(
@@ -142,16 +160,16 @@ async fn the_gateways_left_when_one_dies_take_its_part_behind_the_reports() {
 #[test]
 fn a_dead_gateways_sends_that_no_report_states_overfill_the_room() {
     let gateways = fleet(4, 4);
-    let mut flying = each_passing(&gateways);
+    let mut flying = each_passing(&gateways, 7);
     for (at, gateway) in gateways[..3].iter().enumerate() {
         gateway.engine.set_hosts(count(3));
-        swept(gateway.engine);
+        gateway.engine.sweep(Instant::now());
         assert_eq!(
             load_limits_of(gateway.engine),
             [(7.0, 24.0, 2)],
             "its own 7"
         );
-        let more = passing(gateway.engine, &gateway.members);
+        let more = passing(gateway.engine, &gateway.members, 2);
         assert_eq!(more.len(), 2, "a third of 24 and one more, 7 out");
         flying[at].extend(more);
     }
@@ -163,7 +181,7 @@ fn a_dead_gateways_sends_that_no_report_states_overfill_the_room() {
     the_fleets_report(&gateways[..3], &flying);
     for gateway in &gateways[..3] {
         assert_eq!(load_limits_of(gateway.engine), [(34.0, 24.0, 2)]);
-        assert_eq!(passing(gateway.engine, &gateway.members).len(), 0);
+        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
@@ -171,17 +189,17 @@ fn a_dead_gateways_sends_that_no_report_states_overfill_the_room() {
 #[test]
 fn gateways_that_read_different_reports_overfill_the_room() {
     let gateways = fleet(2, 2);
-    let mut flying = vec![passing(gateways[0].engine, &gateways[0].members)];
+    let mut flying = vec![passing(gateways[0].engine, &gateways[0].members, 13)];
     assert_eq!(flying[0].len(), 13, "a half of 24 and one more");
     // The first reads a report of its own 13. The second's timer has not fired.
     the_fleets_report(&gateways[..1], &flying);
-    flying.push(passing(gateways[1].engine, &gateways[1].members));
+    flying.push(passing(gateways[1].engine, &gateways[1].members, 13));
     assert_eq!(
         flying[1].len(),
         13,
         "a half of 24 and one more, on the report of 0"
     );
-    let more = passing(gateways[0].engine, &gateways[0].members);
+    let more = passing(gateways[0].engine, &gateways[0].members, 6);
     assert_eq!(more.len(), 6, "a half of the 11 left and one more");
     flying[0].extend(more);
     assert_eq!(
@@ -191,16 +209,16 @@ fn gateways_that_read_different_reports_overfill_the_room() {
     );
     the_fleets_report(&gateways, &flying);
     for gateway in &gateways {
-        assert_eq!(passing(gateway.engine, &gateway.members).len(), 0);
+        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
     }
 }
 
-/// A fourth joins while three read three: 9, 9, 9 and 7, C + R/N + N = 34, until the turn.
+/// A fourth joins while three read three: 9, 9, 9 and 7, C + C/N + N = 34, until the turn.
 #[test]
 fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
     let mut gateways = fleet(3, 3);
     gateways.extend(fleet(1, 4));
-    let mut flying = each_passing(&gateways);
+    let mut flying = each_passing(&gateways, 9);
     let passed: Vec<_> = flying.iter().map(Vec::len).collect();
     assert_eq!(
         passed,
@@ -212,13 +230,13 @@ fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
         gateway.engine.set_hosts(count(4));
     }
     for gateway in &gateways {
-        swept(gateway.engine);
+        gateway.engine.sweep(Instant::now());
         assert_eq!(
             load_limits_of(gateway.engine),
             [(34.0, 24.0, 2)],
             "none taken back"
         );
-        assert_eq!(passing(gateway.engine, &gateway.members).len(), 0);
+        assert_eq!(passing(gateway.engine, &gateway.members, 0).len(), 0);
     }
     // Once the overfill drains and a fresh report is read, C + N holds.
     for placed in &mut flying {
@@ -226,7 +244,7 @@ fn a_gateway_that_joins_overfills_the_room_by_its_part_until_the_count_turns() {
     }
     the_fleets_report(&gateways, &flying);
     for (at, gateway) in gateways.iter().enumerate() {
-        flying[at].extend(passing(gateway.engine, &gateway.members));
+        flying[at].extend(passing(gateway.engine, &gateway.members, 7));
         assert_eq!(flying[at].len(), 7, "a quarter of 24, and one more");
     }
 }
@@ -239,7 +257,7 @@ fn budgeted(hosts: u32) -> (&'static InProcess, PublishedList) {
     let limits = json!([{ "by": "admission", "requests_per_minute": 12, "mode": "enforce" }]);
     let engine = among_hosts(limits);
     engine.set_hosts(count(hosts));
-    swept(engine);
+    engine.sweep(Instant::now());
     (engine, PublishedList::new(pool(2)))
 }
 
@@ -271,18 +289,23 @@ fn the_gateways_left_when_one_dies_take_its_part_of_a_rate_limit_at_the_upkeep()
         );
     }
     for (engine, members) in &gateways[..3] {
+        engine.set_hosts(count(3));
         assert_eq!(
             charged(engine, members, PAST_THE_AMOUNT),
             0,
-            "ahead of the turn"
+            "ahead of the upkeep"
         );
-        engine.set_hosts(count(3));
-        swept(engine);
+        engine.sweep(Instant::now());
         let more = charged(engine, members, PAST_THE_AMOUNT);
         assert_eq!(more, 1, "a third of 12 with 3 spent: 15 in the minute");
     }
-    let (fifth, members) = budgeted(5);
-    let passed = charged(fifth, &members, PAST_THE_AMOUNT);
+}
+
+/// Twelve a minute at five hosts is 2.4 a host: the part passes two whole requests.
+#[test]
+fn a_rate_limits_part_under_a_count_is_its_whole_requests() {
+    let (engine, members) = budgeted(5);
+    let passed = charged(engine, &members, PAST_THE_AMOUNT);
     assert_eq!(passed, 2, "12 over 5 is 2.4: two whole requests");
 }
 
@@ -305,7 +328,7 @@ fn a_gateway_that_joins_a_rate_limit_shrinks_the_parts_at_the_upkeep() {
     }
     for (engine, _) in &old {
         engine.set_hosts(count(4));
-        swept(engine);
+        engine.sweep(Instant::now());
     }
     for (engine, members) in &old[..2] {
         let more = charged(engine, members, PAST_THE_AMOUNT);
