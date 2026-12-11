@@ -1,52 +1,28 @@
-//! The term's counter in blocks: how a lease's id names its file with no
-//! split of the counter.
+//! The term's counter in blocks: how a lease's id names its file.
 //!
-//! An id is its term over a counter of 32 bits (`Leases::mint`). A file
-//! claims the counter a block at a time, [`BLOCKS`] blocks a term of 2^20
-//! ids each, and mints from the block it holds under its own turn. One
-//! table of a byte a block names each block's file, so a frame finds its
-//! lease's file by one byte. A file's bits in every id would spend a
-//! term's ids as many times sooner as there are files, on a fleet of one
-//! model as well. A block is small beside the counter: each file holds
-//! one, so the most files a host names, 256, take a sixteenth of the
-//! counter at their first ids and leave the term its span.
+//! An id is its term over a 32-bit counter (`Leases::mint`), cut into
+//! [`BLOCKS`] blocks of 2^20 ids. A file claims one block at a time and
+//! mints from it under its own turn; one byte a block names its file. File
+//! bits in every id would spend a term's ids as many times sooner as there
+//! are files, even on one model; 256 files, a host's most, take 1/16 of it.
 //!
-//! A claim is made under the claiming file's turn, one claim at a time:
-//! the block's byte is written, then the term's block count steps past
-//! it. So a count that covers a block finds its byte written, and what
-//! asks whether an id's file is settled reads the count first
-//! ([`Blocks::settled`]). The blocks are claimed in their order: one file
-//! mints the counter from 1 on, as it did before the blocks, and three
-//! quarters of the counter, the term's mark, is the claim of block 3,072.
-//! The claim past the last block fails: the term is spent.
-//!
-//! An id's file never changes while its lease can be on file. A rise of
-//! the term starts the blocks again under the new term and keeps the table
-//! it leaves while a lease of that term is on file ([`Blocks::rise`]): at
-//! a rise the kept tables are at most the terms that hold a lease on
-//! file, and a table whose last lease ended goes at the next rise. So an
-//! id names its file by one rule ([`Blocks::file_of`]): an id of the
-//! leading term by the leading table, an id of a kept term by that term's
-//! table, any other id by its block modulo the files.
-//!
-//! A term past 31 bits leads no table ([`Blocks::rise`]): the mint serves
-//! no id under it, and the blocks stay as the last term below it left
-//! them. So a gateway's own id, whose upper half reads as such a term,
-//! names its block's file whatever term the store reaches. From then on
-//! no block is claimed and no term leads the blocks anew: every id names
-//! for good the file it reads.
-//!
-//! The law covers the ids this replica mints and the ids of terms that
-//! led. An id of the leading term that some other door filed stands in a
-//! block no file here claimed: it goes by that block's cleared byte, and
-//! the claim of the block would name it another file. A gateway's replay
-//! brings ids of older terms, and ids of the leading term where a
-//! controller that runs alone leads its term again. Where the files are
-//! several, a served controller's restore claims the blocks up to such an
-//! id's, each for the file its number names (`Blocks::claim_to`): the id
-//! names that file for good, and the files mint past it. With one file
-//! nothing can tell, and the door that files a lease holds the law once
-//! the files are several.
+//! - Blocks are claimed in order, one at a time: the byte is written, then
+//!   the count steps past it, so a count that covers a block finds its byte
+//!   written ([`Blocks::settled`] reads the count first). Block 3,072 is
+//!   the term's mark; the claim past the last block fails: the term is spent.
+//! - An id this replica minted, or of a term that led, keeps its file while
+//!   its lease can be on file: a rise starts the blocks again and keeps a
+//!   term's table until a rise finds no lease of that term on file
+//!   ([`Blocks::rise`], [`Blocks::file_of`]).
+//! - No table leads a term past 31 bits: a gateway's own id names its
+//!   block's file whatever the store's term. Once the store's term is past
+//!   31 bits, no block is claimed and every id names for good its file.
+//! - An id of the leading term another door filed (a gateway's replay, where
+//!   a lone controller leads its term again) sits in a block no file here
+//!   claimed and goes by its cleared byte; the block's claim would name it
+//!   another file. With one file nothing can tell; with several, the door
+//!   that files a lease keeps its file fixed: a controller's restore claims
+//!   the blocks up to such an id's (`Blocks::claim_to`).
 
 use std::{
     cmp,
@@ -85,9 +61,8 @@ const MARK: u16 = 3 << (u32::BITS - BLOCK_BITS - 2);
 /// lease on file.
 #[derive(Debug)]
 pub(super) struct Blocks {
-    /// The leading term over the blocks claimed under it, [`KEPT`] between
-    /// the two. One word, written under the claims' lock: a claim counts
-    /// under no term but the leading.
+    /// The leading term over the blocks claimed under it, [`KEPT`] between;
+    /// written under `claims`: a claim counts under no term but the leading.
     claimed: AtomicU64,
     /// Each block's file under the leading term, written by the block's
     /// claim and cleared by a rise, in place.
@@ -97,10 +72,8 @@ pub(super) struct Blocks {
     /// Held by a claim from its block's byte to the count's step, and by a
     /// rise: one claim at a time, and none beside a rise.
     claims: Mutex<()>,
-    /// Whether the store's term is past 31 bits: set by a rise, under the
-    /// claims' lock, and never cleared. From then on no block is claimed
-    /// and no term leads the blocks anew, so every id names for good the
-    /// file it reads.
+    /// Whether the store's term is past 31 bits: set by a rise under `claims`,
+    /// never cleared; then no block is claimed and no term leads the blocks anew.
     past: AtomicBool,
 }
 
@@ -173,19 +146,16 @@ impl Blocks {
 
     /// Claims each block of `term`'s counter that no file claimed, up to
     /// `lease`'s, for the file its number names among `files`, and answers
-    /// the file `lease` names from there. Where the files are several, a
-    /// served controller's restore asks it of an id another run minted
-    /// under the term this one leads again (`MemoryStore::remember`),
-    /// under a file's turn, as a claim is made. Each block's byte is
-    /// written before the count steps past them all, so the id names its
-    /// file for good and the files claim past it: this run mints no id of
-    /// those blocks.
+    /// the file `lease` then names. Asked where the files are several, under
+    /// a file's turn, of an id another run minted under the term this one
+    /// leads again (`MemoryStore::remember`). Every byte is written before the
+    /// count steps past them all, so the id names its file for good and the
+    /// files claim past it: this run mints no id of those blocks.
     ///
-    /// `None`, and nothing claimed, for an id of another term than `term`,
-    /// where `term` does not lead the blocks or the store's term is past
-    /// 31 bits, and for an id at or past the term's mark ([`MARK`]): the
-    /// files' next block then opens at the mark at the latest, and a
-    /// leader meets its mark there as it does under any run.
+    /// `None`, and nothing claimed, for an id of a term other than `term`,
+    /// where `term` does not lead the blocks or the store's term is past 31
+    /// bits, and for an id at or past [`MARK`]: the next block then opens at
+    /// the mark at the latest, so a leader still meets its mark.
     #[cfg(any(test, feature = "controller"))]
     pub(super) fn claim_to(&self, term: u64, lease: LeaseId, files: usize) -> Option<usize> {
         let block = Self::block_of(lease);
@@ -209,21 +179,18 @@ impl Blocks {
         Some(Self::among(named.load(Ordering::Acquire).into(), files))
     }
 
-    /// The term rose to `term`, under every file's turn; `on_file` are the
-    /// ids of the leases on file, and of those a file remembers behind
-    /// their deadline's end, which a dispatch can file again
-    /// (`Leases::filed_again`). The blocks start again under `term`. The
-    /// table the leaving term wrote is kept where a lease of that term is
-    /// on file, and a kept table whose term holds none is dropped. The
-    /// kept tables are told first, then the word, and the bytes are
-    /// cleared last: a read that meets the rise finds the leaving term's
-    /// table among the kept ([`Self::file_of`]).
+    /// The term rose to `term`, under every file's turn. `on_file` are the
+    /// ids of the leases on file and of those a file remembers past their
+    /// deadline, which a dispatch can file again (`Leases::filed_again`).
+    /// The blocks start again under `term`; the leaving term's table is
+    /// kept where a lease of that term is on file, and a kept table whose
+    /// term holds none is dropped. The kept tables are stored first, then
+    /// the word, and the bytes are cleared last: a read that meets the rise
+    /// finds the leaving term's table among the kept ([`Self::file_of`]).
     ///
-    /// A term past 31 bits leads no table, and the blocks stay as they
-    /// stand for good: the mint serves no id under it, and an id whose
-    /// upper half reads as that term, a gateway's own, goes on naming its
-    /// block's file. No block is claimed from then on and no term leads
-    /// the blocks anew, so every id's file is settled ([`Self::settled`]).
+    /// A term past 31 bits only sets `past`: the blocks stay as they stand
+    /// for good, no block is claimed and no term leads them anew, so every
+    /// id's file is settled ([`Self::settled`]).
     pub(super) fn rise(&self, term: u64, on_file: impl Iterator<Item = LeaseId>) {
         let _one = self.claims.lock();
         if term >= 1 << 31 {
@@ -305,22 +272,16 @@ impl Blocks {
         Self::among(named.map_or(block, |named| u16::from(*named)), files)
     }
 
-    /// The file `lease` names for good among `files` of them: the one it
-    /// names for as long as a lease can be on file under it. `None` where
-    /// its file is not settled. An id of the leading term is settled from
-    /// a block a file claimed: the count is read first and the block's
-    /// byte behind it, the other way round from a claim's writes, so a
-    /// block the count covers reads its own file's byte. An id of a term
-    /// below the leading one is settled wherever it reads its file: no
-    /// claim and no rise writes either anew while its lease is on file.
-    /// An id of the leading term from a block no file claimed is not,
-    /// since the block's claim names its file anew, and neither is an id
-    /// of a term that can still lead: until the store's term is past 31
-    /// bits, when no claim and no rise follows and both are settled where
-    /// they read their file. An id of a term past 31 bits names its
-    /// block's file, as no table leads such a term, and with one file
-    /// every id names it: both are settled. Asked under a file's turn,
-    /// which no rise passes.
+    /// The file `lease` names for good among `files`: the one it names for
+    /// as long as a lease can be on file under it; `None` where that is not
+    /// settled. Asked under a file's turn, which no rise passes. Settled:
+    /// with one file; an id of a term past 31 bits (its block's file); an
+    /// id of a term below the leading one, wherever it reads (no claim or
+    /// rise rewrites that while its lease is on file); an id of the leading
+    /// term in a claimed block (the count is read before the byte, the
+    /// reverse of a claim's writes). Not settled until the store's term is
+    /// past 31 bits: an id of the leading term in a block no file claimed
+    /// (the claim names its file anew), or of a term that can still lead.
     pub(super) fn settled(&self, lease: LeaseId, files: usize) -> Option<usize> {
         let (term, block) = (Self::term_of(lease), Self::block_of(lease));
         if files <= 1 {
