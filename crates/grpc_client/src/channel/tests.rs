@@ -46,6 +46,25 @@ fn an_endpoint_without_an_http_origin_is_refused_before_any_dial() {
     assert!(Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).is_ok());
 }
 
+/// A call's future is allocated for every request, and it holds whatever
+/// the call may await. The dial is the largest of those by far (the TCP
+/// connect, the TLS handshake, the HTTP/2 preface), and a call dials only
+/// when it finds no live connection. So the dial is held apart, and the
+/// future of a call stays small.
+#[test]
+fn the_future_of_a_call_does_not_hold_the_dial() {
+    let mut channel =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("a channel");
+    let call = channel.call(request(
+        "/smg.test.Blast/Stream",
+        tonic::body::Body::empty(),
+    ));
+    // About 600 bytes as this is written, and more than 6,000 with the
+    // dial inline.
+    let size = size_of_val(&*call);
+    assert!(size <= 1024, "{size} bytes");
+}
+
 /// No test of this program sets the process's TLS dial, so a TLS endpoint
 /// meets none here. It is refused before any dial, in words that say what
 /// is missing, and the refusal names the peer as host and port, never the

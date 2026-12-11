@@ -630,7 +630,10 @@ impl Shared {
                 return Ok(live);
             }
         }
-        let mut connection = self.connected().await?;
+        // Boxed: the dial is by far the largest thing a call may await,
+        // and a call comes here only when it found no connection. Held
+        // inline, its size would be allocated for every request.
+        let mut connection = Box::pin(self.connected()).await?;
         poll_fn(|cx| connection.requests.poll_ready(cx))
             .await
             .map_err(|e| connection.end.failure(e))?;
