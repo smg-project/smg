@@ -31,18 +31,14 @@ use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
 
-/// The cell a program keeps beside each worker list it publishes: empty at
-/// publication, then one value per applied document that asked the list, of
-/// any engine. A value is never freed or moved while its list stands (a
-/// decision keeps the one it read); nothing else bounds them, so a host that
-/// applies often publishes its lists again after an apply.
-/// The first ask under a document pays the fill, which grows with the list
-/// ([`InProcess::set_lists`] can move it off requests); a later ask is one
-/// compare, plus one for each value made before its own.
+/// A worker list's cache, empty when the list is published.
 ///
-/// Under `follower`, the second field holds the places of a list of more
-/// than twenty-one workers, made at its first lookup: a map of under forty
-/// bytes a worker.
+/// - One value per applied spec under which any engine reads the list. Values stay in place for
+///   ongoing decisions while the list lives. A host that applies often republishes to bound them.
+/// - The first read per spec pays for a fill that grows with the list. [`InProcess::set_lists`]
+///   can move it off the request path. Later reads compare spec numbers up to the match.
+/// - With `follower`, the second field maps worker object addresses to first positions.
+///   Built on first lookup only for lists over 21 workers, it uses under 40 bytes per worker.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
@@ -148,10 +144,9 @@ impl ListCell {
         workers.iter().position(|held| Arc::ptr_eq(held, worker))
     }
 
-    /// [`Self::place_of`] for a list too long to walk, by its [`Places`],
-    /// which the first ask makes once while concurrent asks wait. A debug
-    /// build checks the places are of `workers`. Out of line so a short
-    /// list's walk is inlined alone.
+    /// [`Self::place_of`] for longer lists. The first lookup builds [`Places`] once while
+    /// concurrent lookups wait. A debug assertion checks that the map belongs to `workers`.
+    /// Kept out of line so only the walk for short lists is inlined.
     #[inline(never)]
     fn looked_up(
         &self,
@@ -246,10 +241,9 @@ pub struct LentList<'a> {
     ///
     /// # Panics
     ///
-    /// - Where the value is made, in every build, if the count differs from the list's; the
-    ///   cell stays empty, so every later ask of the list lent so panics again.
-    /// - In a debug build, where the value is made, unless the list states an id
-    ///   ([`FixedFacts::id`]) for every worker or none, no id twice; release builds do not check.
+    /// - A count mismatch panics on every fill attempt in every build. No new value is cached.
+    /// - Set [`FixedFacts::id`] for all workers across all lists or none, with no repeats per
+    ///   list. Debug assertions catch partial or duplicate ids only within the list being filled.
     /// - [`InProcess::pick`] and a pair's or an encode request's own `decide` pass the panic to
     ///   their caller; the engine's entries answer `DecisionRefused::Faulted` and count it.
     /// - The engine's task holds and counts it ([`InProcess::upkeep_faults`]).
@@ -398,19 +392,20 @@ impl PublishedList {
 /// and an implementation lends them from there: nothing is copied for the
 /// engine.
 pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
-    /// Hands `hand` each list of `model`'s workers published so far (the shared list and each
-    /// derived from it), each lent for one call; nothing for a model with no worker. A list built
-    /// later is filled at its first ask. The engine's task calls this off the path of a request
-    /// ([`InProcess::set_lists`]); no decision does.
+    /// Lend each published list for `model` to `hand` for one call ([`InProcess::set_lists`]).
+    ///
+    /// The engine's `hand` never panics. It catches and counts fill panics. If `lists_of` panics,
+    /// the task continues, skipping only this model's remaining lists. Stages are still notified.
     ///
     /// # Invariants
     ///
-    /// - Call `hand` under no guard of the registry: it reads each worker of a list it fills.
-    /// - `hand` does not panic: a list it refuses is held and counted on the engine's side.
-    /// - Do not wait here: the task's loop hears no event and keeps no newer load snapshot
-    ///   meanwhile.
-    /// - The task can ask before the program records a membership change, and a cell keeps its
-    ///   facts: a program making facts from that record hands nothing of the model until it stands.
+    /// - Include the shared list and all derived lists built so far. Pass none if `model` has
+    ///   no workers. A list built later is filled on first use.
+    /// - Hold no registry guard while calling `hand`. It reads each worker of a list it fills.
+    /// - Do not wait here. Only the engine's task calls this, off the request path. Waiting
+    ///   blocks event handling and updates to the load snapshot.
+    /// - The task may ask before you record a membership change. If facts depend on that record,
+    ///   pass no lists for the model until it is ready. A filled cell keeps those facts.
     fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>));
 }
 
@@ -427,18 +422,18 @@ impl HandedLists {
 }
 
 impl InProcess {
-    /// Hands the engine its program's worker lists; a later call is ignored.
-    /// With a registry handed too ([`Self::set_registry`]), the engine's task
-    /// ([`Self::run`], which also says how a panic in a fill is held) fills
-    /// empty cells off the request path: after a registration, replacement or
-    /// removal, the lists of each model the event's worker serves; after a
-    /// whole read of the registry, those of every current worker's models.
-    /// Lists current at the call are filled within one upkeep. These are left
-    /// to their first request: one asked before the task asks, the older of
-    /// one published again before it asks, one published with no registry
-    /// event, one of a model the event's worker does not state or no worker
-    /// serves, one built after the ask. Each value made counts as a pool made,
-    /// so a stage keyed by that count (the hash ring) relearns it at its next keyed request.
+    /// Registers the program's worker lists once. Later calls are ignored.
+    ///
+    /// Only with a registry ([`Self::set_registry`]) can the task ([`Self::run`]) fill cells
+    /// ahead of requests. Within one upkeep of the call it fills the lists [`ModelLists::lists_of`]
+    /// supplies for registered workers' models. A full registry read covers all such models.
+    /// Registration and removal cover the worker's models. Replacement covers both workers' models.
+    ///
+    /// A request fills its list if it gets there first. The task can miss a list published
+    /// without an event, replaced before it asks or built later, or a model the event's worker
+    /// omits or no worker serves. A later pass can still fill a list it finds.
+    /// Each value made counts as a new pool, so a stage keyed by that count (the hash ring)
+    /// relearns the pool at its next keyed request.
     pub fn set_lists(&self, lists: Arc<dyn ModelLists>) {
         // The first hand-over stands.
         drop(self.lists.0.set(lists));
