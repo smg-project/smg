@@ -491,6 +491,40 @@ class ShardTableTests(unittest.TestCase):
         self.assertIn("inside this checkout", refused.stderr)
         self.assertFalse(inside.exists())
 
+    def test_the_example_controllers_script_refuses_any_taken_folder_before_it_writes(self):
+        own = REPO / "examples" / "grand-central" / "own-repository.sh"
+        # (arguments after <directory>, the folders already there, how each is there)
+        cases = (
+            ((), ("own",), "dir"),
+            ((), ("own",), "dangling link"),
+            (("--snapshot",), ("own",), "dir"),
+            (("--snapshot",), ("own-source",), "dir"),
+            (("--snapshot",), ("own", "own-source"), "dir"),
+            (("--snapshot",), ("own",), "dangling link"),
+            (("--snapshot",), ("own-source",), "dangling link"),
+        )
+        for args, taken, kind in cases:
+            with self.subTest(args=args, taken=taken, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                parent = Path(tmp).resolve()
+                written = [parent / "own"] + ([parent / "own-source"] if args else [])
+                for name in taken:
+                    if kind == "dir":
+                        (parent / name).mkdir()
+                    else:
+                        (parent / name).symlink_to(parent / "nowhere")
+                refused = subprocess.run(
+                    ["bash", str(own), str(parent / "own"), *args], capture_output=True, text=True
+                )
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertEqual(
+                    refused.stderr.strip(),
+                    f"own-repository.sh: {parent / taken[0]} exists; this run writes "
+                    f"{' '.join(map(str, written))}, so choose a directory where none of them exists",
+                )
+                for folder in written:
+                    if folder.name not in taken:
+                        self.assertFalse(folder.exists(), folder)
+
     def test_every_shard_has_a_filter_and_setup_flags_the_workflow_knows(self):
         filters = path_filters()
         workflow = WORKFLOW.read_text()
