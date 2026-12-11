@@ -50,9 +50,9 @@ use crate::{
 /// How the `cache_aware` policy is composed: its filters, its scorers and its
 /// picker.
 pub(crate) fn profile() -> ProfileSpec {
-    // Ranks: each stage scores 0, 0.5 or 1, so a stage outweighs everything after it. The
-    // slice and the diversion over everything when due, the holder tiers over the load, the
-    // fleet gate configuring both.
+    // The weights are ranks: each stage scores 0, 0.5 or 1, so a stage outweighs everything
+    // after it. The slice and the diversion over everything when due, the holder tiers over
+    // the load, the fleet gate configuring both.
     ProfileSpec {
         filter: standard_filters(),
         score: vec![
@@ -1294,7 +1294,7 @@ impl Scorer for KvPressure {
 /// more in flight), each thin worker at most once a window while it has anything in flight. The
 /// worker taken scores `1.0`, every other `0.0`; otherwise every row alike. A fleet with no
 /// warming worker returns before any counter moves. It warms where the classic policy does: a
-/// request with token ids over a model whose index holds a block (`score_with`; `ruled` differs).
+/// request with token ids (`score_with`) over a model whose index holds a block, but see `ruled`.
 #[derive(Debug)]
 pub struct WarmupSlice {
     secs_micros: u64,
