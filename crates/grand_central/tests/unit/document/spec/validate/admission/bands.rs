@@ -146,26 +146,36 @@ fn a_priority_that_two_queues_state_is_refused_at_the_later_queue() {
     assert!(apart.validate().is_ok());
 }
 
-/// A queue that states no priority is refused beside another queue, and
-/// taken alone.
+/// One queue at most leaves `priority` out: the top queue with no ceiling,
+/// over the highest stated priority. Two such queues are refused.
 #[test]
-fn a_queue_that_states_no_priority_is_its_schedulers_one_queue() {
+fn a_queue_that_states_no_priority_is_the_open_top() {
     let every = queue_of_every_priority();
-    let behind = queues(json!([queue(-1), every.clone()]));
+    let open = queues(json!([queue(-1), every.clone(), queue(100)]));
+    assert!(open.validate().is_ok());
+    let held = listed(&open);
+    assert_eq!(bands_of(&held, &held[1]), (101, i32::MAX));
+    assert_eq!(bands_of(&held, &held[2]), (0, 100));
+    let twice = queues(json!([every.clone(), queue(-1), every.clone()]));
+    let path = "admissions.held.scheduler.queues[2].priority";
+    assert_eq!(refused_field(&twice), bad(path, "unset"));
+    assert!(refusal(&twice).to_string().contains("one queue at most"));
+    let beside_max = queues(json!([queue(i32::MAX), every.clone()]));
     let path = "admissions.held.scheduler.queues[1].priority";
-    assert_eq!(refused_field(&behind), bad(path, "unset"));
-    let ahead = queues(json!([every.clone(), queue(-1)]));
-    let path = "admissions.held.scheduler.queues[0].priority";
-    assert_eq!(refused_field(&ahead), bad(path, "unset"));
-    let words = refusal(&ahead).to_string();
-    assert!(words.contains("its scheduler's one queue"), "{words}");
+    assert_eq!(refused_field(&beside_max), bad(path, "unset"));
     assert!(queues(json!([every])).validate().is_ok());
 }
 
-/// A range of priorities is the reader's refusal, which names one value.
+/// A range of priorities is the reader's refusal, which names the form
+/// that replaces it: its `max`, or no `priority` for a range with none.
 #[test]
 fn a_range_of_priorities_is_the_readers_refusal() {
-    for range in [json!({ "max": -1 }), json!({ "min": 0, "max": 9 })] {
+    let ranges = [
+        (json!({ "max": -1 }), "`priority: -1`"),
+        (json!({ "min": 0, "max": 9 }), "`priority: 9`"),
+        (json!({ "min": 0 }), "leaves `priority` out"),
+    ];
+    for (range, named) in ranges {
         let queue = json!({ "priority": range, "size": 1, "timeout_ms": 1000 });
         let written = json!({
             "apiVersion": "smg.policy/v1",
@@ -174,7 +184,10 @@ fn a_range_of_priorities_is_the_readers_refusal() {
         });
         let refused = serde_json::from_value::<PolicySpec>(written).expect_err("a range");
         let words = refused.to_string();
-        assert!(words.contains("`priority: -1`, and no range"), "{words}");
+        assert!(
+            words.contains(named) && words.contains("no range"),
+            "{words}"
+        );
     }
 }
 

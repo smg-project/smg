@@ -44,8 +44,11 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         queue_order,
         reserved_share: 0.0,
     });
+    let tops = entries.iter().map(|&((_, top), _)| top);
     let pool = Pool {
-        entries: BandEntries::of(listed).putting_out(rights.iter().copied()),
+        entries: BandEntries::of(listed)
+            .over(tops)
+            .putting_out(rights.iter().copied()),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -518,7 +521,11 @@ fn a_starved_turn_keeps_its_tenants_place() {
 /// first ticket that does not fit holds a lower band's ring back.
 #[test]
 fn no_lower_band_goes_where_no_tenant_of_the_first_band_fits() {
-    let spec = ordered(&[((-50, -50), QueueOrder::TenantFair)]);
+    let mut spec = ordered(&[((-50, -50), QueueOrder::TenantFair)]);
+    // The lower band is a queue of its own, which gives no entry.
+    spec.0
+        .values_mut()
+        .for_each(|pool| pool.entries = pool.entries.over([-50, BAND]));
     let (tickets, now) = (Tickets::default(), Instant::now());
     let higher = Asked {
         part: LARGE,
@@ -962,7 +969,44 @@ fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_pla
     assert_eq!(turns, [a1, b1, a2, b2]);
 }
 
-/// A push that merges, splits, renumbers or removes queues turns each ticket once.
+/// A ticket whose turn came by its arrival stays in its tenant's line until
+/// a pass drops it. A push drops it ahead of its moves, so a join under the
+/// upper queue's priority and one under a new priority give the same turns.
+#[test]
+fn a_push_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
+    const UPPER: i32 = BAND + 50;
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    for under in [UPPER, UPPER + 10] {
+        let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+        let upper = Asked {
+            band: UPPER,
+            ..of_tenant(1, A)
+        };
+        let [a_up, b_low, a_low] = filed(
+            &tickets,
+            &spec,
+            now,
+            [upper, of_tenant(2, B), of_tenant(3, A)],
+        );
+        spec.pool().unlisted.set(true);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, a_up), Some(Wait::Now), "by its arrival");
+        let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
+        tickets.pushing().applied(&joined, now);
+        let (mut waiting, mut turns) = (vec![b_low, a_low], Vec::new());
+        while let Some(id) = next_turn(&tickets, &joined, &waiting, now) {
+            waiting.retain(|waits| *waits != id);
+            turns.push(id);
+        }
+        assert_eq!(turns, [b_low, a_low], "joined under {under}");
+    }
+}
+
+/// A push that merges, splits, renumbers or removes queues turns each ticket
+/// once. A removed top queue's tickets take their turns at the push.
 #[test]
 fn a_push_that_moves_queues_gives_each_waiting_ticket_one_turn() {
     const TF: QueueOrder = QueueOrder::TenantFair;
@@ -976,14 +1020,14 @@ fn a_push_that_moves_queues_gives_each_waiting_ticket_one_turn() {
     ];
     let removed = |entries: &[((i32, i32), QueueOrder)]| {
         let mut spec = ordered(entries);
-        spec.0.values_mut().for_each(|pool| pool.floor = mid);
+        spec.0.values_mut().for_each(|pool| pool.top = mid);
         spec
     };
     let pushes = [
         (ordered(&three), ordered(&one)),
         (ordered(&one), ordered(&three)),
         (ordered(&three), ordered(&renumbered)),
-        (ordered(&three), removed(&three[1..])),
+        (ordered(&three), removed(&three[..2])),
     ];
     for (case, (before, after)) in pushes.into_iter().enumerate() {
         let (tickets, now) = (Tickets::default(), Instant::now());
@@ -1006,6 +1050,8 @@ fn a_push_that_moves_queues_gives_each_waiting_ticket_one_turn() {
             .copied()
             .filter(|&id| stands(&tickets, id) == Some(Wait::Now))
             .collect();
+        let released = if case == 3 { &ids[6..] } else { &[] };
+        assert_eq!(turns, released, "case {case}: the turns at the push");
         for &id in &turns {
             tickets.give_up(id, &after, now);
         }

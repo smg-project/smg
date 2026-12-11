@@ -134,8 +134,9 @@ The engine reads no header for it.
 - Such a queue never holds a request that states no band.
   A caller's mark can put its own request into the hold, and nothing more.
 
-- A queue that takes priority 0 holds unmarked requests too, as a lone queue with no `priority` does.
+- A queue that takes priority 0 holds unmarked requests too, as a top queue with no `priority` does.
   A caller can leave the hold by stating a priority above the highest queue priority, if its host allows it.
+  A top queue with no `priority` holds those priorities too.
   A spec's `tenants` bounds that band by tenant too: [A scheduler by band](#a-scheduler-by-band).
 
 Two places for the class were weighed:
@@ -1789,8 +1790,8 @@ Log lines come at an edge, and none at a request:
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
 | Held requests fill a gateway. | Each takes a connection, memory and a permit. A gateway keeps them under its concurrency bound: its start checks the caps' sum, and under a controller it counts them. |
-| A queue states no `priority`. | It must stand alone. It takes every priority, including 0 for unmarked requests. A lone queue with `priority: -1` holds only the sheddable bands. |
-| Work that nobody marked floods the pool. | An unmarked request has priority 0. The hold takes it if the highest queue priority is at least 0 or the lone queue states none. |
+| A queue states no `priority`. | It is the top queue, and one queue at most leaves it out. It takes every priority above the others; alone, every priority. A lone queue with `priority: -1` holds only the sheddable bands. |
+| Work that nobody marked floods the pool. | An unmarked request has priority 0. The hold takes it if the highest queue priority is at least 0 or the top queue states none. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |

@@ -110,7 +110,7 @@ pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) 
 static ROOMS: AtomicU64 = AtomicU64::new(0);
 
 /// A room a case writes: one load limit that counts requests, with `free` of
-/// them left, held for the bands from `floor` up to -1. It keeps the ends
+/// them left, held for the bands from `floor` up to `top`. It keeps the ends
 /// counted on it, in order, with each request's band, its ticket's end
 /// and its wait.
 #[derive(Debug)]
@@ -138,6 +138,7 @@ struct Pool {
     unlisted: Cell<bool>,
     waits: Cell<bool>,
     floor: i32,
+    top: i32,
     terms: Terms,
     /// What the entries of the admission's `bands` say: none, but in the
     /// cases of a band's own words. A band books under the room that the
@@ -175,6 +176,7 @@ impl Pool {
             unlisted: Cell::new(false),
             waits: Cell::new(false),
             floor: i32::MIN,
+            top: -1,
             terms: TERMS,
             entries: BandEntries::NONE,
             number: ROOMS.fetch_add(1, Ordering::Relaxed) + 1,
@@ -210,7 +212,7 @@ impl Pool {
 
 impl Room for Pool {
     fn holds(&self, band: i32) -> bool {
-        (self.floor..0).contains(&band)
+        (self.floor..=self.top).contains(&band)
     }
 
     fn book(&self, part: Part, _: u8, band: i32) -> bool {

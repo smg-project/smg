@@ -667,6 +667,7 @@ scheduler:
 
 A queue takes its own priority and every number under it, down to the next queue.
 A request whose number is over the highest queue never waits.
+A top queue that leaves `priority` out holds every number above the others, so every request may wait.
 
 | The request's priority | Its queue |
 |---|---|

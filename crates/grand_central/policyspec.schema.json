@@ -1885,7 +1885,7 @@
       "type": "object",
       "properties": {
         "priority": {
-          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, the queue takes every priority, and is its\nscheduler's one queue.",
+          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority.",
           "type": [
             "integer",
             "null"

@@ -1888,8 +1888,8 @@ pub struct AdmissionQueue {
     /// scheduler states. The queue holds that priority and every number
     /// under it, down to the next queue: a number that is no queue's own
     /// goes to the queue above it, and a number over the highest queue is
-    /// never held. Left out, the queue takes every priority, and is its
-    /// scheduler's one queue.
+    /// never held. Left out, on one queue at most, the queue is the top one
+    /// and holds every number above the others: alone, every priority.
     #[serde(
         default,
         deserialize_with = "one_priority",
@@ -1941,6 +1941,10 @@ pub struct AdmissionQueue {
 /// What a queue's `priority` takes, as its read says where it refuses.
 const ONE_PRIORITY: &str = "one priority, as `priority: -1`, and no range: a queue holds its priority and every number under it, down to the next queue";
 
+/// What a queue holds, and how a top queue with no ceiling is written.
+const HOLDS: &str = "a queue holds its priority and every number under it, down to the next queue";
+const OPEN_TOP: &str = "a top queue with no ceiling leaves `priority` out, and holds every number above the other queues";
+
 /// Reads a queue's `priority`: one whole number, or none.
 fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
     struct OnePriority;
@@ -1972,6 +1976,20 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
 
         fn visit_some<D: Deserializer<'de>>(self, written: D) -> Result<Self::Value, D::Error> {
             written.deserialize_any(self)
+        }
+
+        // A range of the old layout: the refusal names the form that replaces it.
+        fn visit_map<A: MapAccess<'de>>(self, mut range: A) -> Result<Self::Value, A::Error> {
+            let mut max = None;
+            while let Some((end, value)) = range.next_entry::<String, i64>()? {
+                if end == "max" {
+                    max = Some(value);
+                }
+            }
+            Err(de::Error::custom(match max {
+                Some(max) => format!("one priority, as `priority: {max}`, and no range: {HOLDS}"),
+                None => format!("one priority and no range: {OPEN_TOP}"),
+            }))
         }
     }
 

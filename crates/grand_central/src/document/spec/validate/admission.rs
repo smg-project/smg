@@ -106,9 +106,9 @@ const QUEUES_LISTED: &str = "a list of 1 to 8 queues: this build holds eight at 
 /// What a queue's priority is held to: no earlier queue states it.
 const SHARED_PRIORITY: &str = "a priority that no earlier queue states";
 
-/// What a queue of no priority is held to: it stands alone.
-const NO_PRIORITY_BESIDE_A_QUEUE: &str =
-    "a priority: a queue that states none takes every priority, and is its scheduler's one queue";
+/// What a queue of no priority is held to: no other queue leaves it out.
+const NO_PRIORITY_TWICE: &str =
+    "a priority: one queue at most leaves it out, the top one, which holds every number above the others";
 
 /// What a scheduler that writes no cap is held to: its queues' sizes sum
 /// to a cap that one host keeps.
@@ -537,13 +537,16 @@ fn check_hold(
 
 /// The bands that `queue` holds among `queues`, both inclusive: its own
 /// priority and every number under it, down to the next queue. A queue of
-/// no `priority` holds every band.
+/// no `priority` holds every band above the other queues.
 pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i32, i32) {
+    let stated = queues.iter().filter_map(|other| other.priority);
     let Some(own) = queue.priority else {
-        return (i32::MIN, i32::MAX);
+        return (
+            stated.max().map_or(i32::MIN, |top| top.saturating_add(1)),
+            i32::MAX,
+        );
     };
     // The next queue: the highest priority under the queue's own.
-    let stated = queues.iter().filter_map(|other| other.priority);
     let next = stated.filter(|&other| other < own).max();
     (next.map_or(i32::MIN, |next| next.saturating_add(1)), own)
 }
@@ -577,8 +580,15 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
                     return Err(at.bad("priority", own, SHARED_PRIORITY));
                 }
             }
-            None if listed > 1 => {
-                return Err(at.bad("priority", UNSET, NO_PRIORITY_BESIDE_A_QUEUE));
+            None if queues
+                .iter()
+                .take(index)
+                .any(|other| other.priority.is_none()) =>
+            {
+                return Err(at.bad("priority", UNSET, NO_PRIORITY_TWICE));
+            }
+            None if queues.iter().any(|other| other.priority == Some(i32::MAX)) => {
+                return Err(at.bad("priority", UNSET, "a priority: a queue states 2147483647"));
             }
             None => {}
         }

@@ -66,7 +66,7 @@ bindings:
 | `mode` | `enforce` | Holds requests; `count-only`, the default, only checks and counts. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
 | `queues` | one queue | The scheduler lists one to eight queues. |
-| a queue's `priority` | -1 | Here the queue holds every priority below 0. A lone queue that leaves it out takes every priority. |
+| a queue's `priority` | -1 | Here the queue holds every priority below 0. A top queue that leaves it out takes every priority above the others. |
 | a queue's `size` | 500 | The most requests the queue holds at once, from 1 to 65535. |
 | a queue's `timeout_ms` | 60000 | The longest a request waits in the queue, from 1 to 3599999 milliseconds. |
 
@@ -214,7 +214,8 @@ The lowest queue holds every number below its own.
 
 A lone queue with `priority: -1` holds every band below 0, including `bulk`, and never a request with no class.
 A queue that takes priority 0 holds unmarked requests too.
-A queue that leaves `priority` out takes every band, so it is its scheduler's one queue.
+A queue that leaves `priority` out is the top queue: it takes every band above the other queues, and every band where it stands alone.
+One queue at most leaves it out.
 A request whose band no queue takes is never held.
 
 A scheduler lists one to eight queues, each with its own `size` and `timeout_ms` for its cap and longest wait.

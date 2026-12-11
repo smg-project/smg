@@ -1726,6 +1726,7 @@ impl InProcess {
         // filed under this document's queues ahead of the push would stand
         // beside the old queues' tickets. Its rooms hear first that tickets
         // wait, so no request passes them ([`Pushing::tells`]).
+        // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
         self.document.store(next);

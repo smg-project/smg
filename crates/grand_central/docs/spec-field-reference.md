@@ -219,7 +219,7 @@ Every other load limit refuses it.
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the scheduler holds requests, or only judges and counts. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
-| `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits. |
+| `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits, unless the top queue leaves `priority` out. |
 | `refusal` | map | See [below](#refusal) | Status 429 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
 
 ### `admissions.<name>.scheduler.queues[]`
@@ -235,7 +235,8 @@ Every other load limit refuses it.
 | `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
 
 A request whose band no queue takes is never held.
-A queue that states no `priority` takes every band, so it is its scheduler's one queue.
+A queue that states no `priority` is the top queue: it takes every band above the other queues.
+One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`

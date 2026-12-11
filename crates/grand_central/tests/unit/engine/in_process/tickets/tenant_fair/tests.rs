@@ -290,10 +290,13 @@ fn tenants_of(rings: &Rings, band: i32) -> Vec<u64> {
 
 /// A push that merges, splits, renumbers or removes queues keeps each
 /// ticket once and shifts a tenant's turn by one round at most: one line a
-/// tenant, and tenants from one ring keep their order. 300 seeded layouts.
+/// tenant, and a tenant keeps its lead over every tenant it stood ahead of
+/// in a ring that tenant came from alone. Tenants of two rings and lines a
+/// turn by arrival left stand in the 300 seeded layouts.
 #[test]
 fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
     let mut draw = crate::Draw::new(11_578);
+    let (mut of_two, mut by_arrival) = (0, 0);
     for layout in 0..300 {
         let (before, after) = (tops(&mut draw, true), tops(&mut draw, false));
         let held = |stated| queue_of(&before, stated).expect("every number is held");
@@ -303,12 +306,25 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
             let (stated, tenant) = (draw.below(8) as i32, draw.below(6) as u64);
             rings.file(held(stated), id, tenant);
             waiting.push((stated, id, tenant));
-            let band = held(waiting[draw.below(waiting.len())].0);
-            if let Some(&(tenant, first)) = ring(&rings, band).first().filter(|_| id % 3 == 0) {
+            let at = draw.below(waiting.len());
+            let band = held(waiting[at].0);
+            if id % 5 == 0 {
+                // A turn by arrival tells the rings nothing: its line goes stale.
+                waiting.remove(at);
+                by_arrival += 1;
+            } else if let Some(&(tenant, first)) =
+                ring(&rings, band).first().filter(|_| id % 3 == 0)
+            {
                 turn(&mut rings, band, first, tenant);
                 waiting.retain(|&(_, id, _)| id != first);
             }
         }
+        // The push drops the stale tickets ahead of its moves ([`Order::keep_lined`]).
+        rings.keep(|band, id| {
+            waiting
+                .iter()
+                .any(|&(stated, at, _)| at == id && held(stated) == band)
+        });
         let stood: Vec<Vec<u64>> = before.iter().map(|&top| tenants_of(&rings, top)).collect();
         for at in (1..waiting.len()).rev() {
             waiting.swap(at, draw.below(at + 1));
@@ -345,20 +361,33 @@ fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
                 tenants.len(),
                 "layout {layout}: two lines of one tenant"
             );
-            let from = |tenant| {
-                let mut from = landed.iter().filter(|l| l.0 == to && l.3 == tenant);
-                let first = from.next()?.1;
-                from.all(|l| l.1 == first).then_some(first)
+            let from = |tenant: u64| {
+                let from = landed.iter().filter(|l| l.0 == to && l.3 == tenant);
+                let mut rings: Vec<i32> = from.map(|l| l.1).collect();
+                rings.sort_unstable();
+                rings.dedup();
+                rings
             };
+            of_two += tenants
+                .iter()
+                .filter(|&&tenant| from(tenant).len() > 1)
+                .count();
+            let rank = |list: &[u64], tenant| list.iter().position(|&t| t == tenant);
             for (at, &top) in before.iter().enumerate() {
-                let alone = |tenant: &u64| from(*tenant) == Some(top);
-                let now: Vec<u64> = tenants.iter().copied().filter(alone).collect();
-                let then: Vec<u64> = stood[at].iter().copied().filter(alone).collect();
-                assert_eq!(
-                    now, then,
-                    "layout {layout}: the order of {top}'s tenants in {to}"
-                );
+                for &first in &tenants {
+                    for &later in tenants.iter().filter(|&&later| from(later) == [top]) {
+                        let stood = (rank(&stood[at], first), rank(&stood[at], later));
+                        let ahead = matches!(stood, (Some(first), Some(later)) if first < later);
+                        if from(first).contains(&top) && ahead {
+                            assert!(
+                                rank(&tenants, first) < rank(&tenants, later),
+                                "layout {layout}: {first} fell behind {later} in {to}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
+    assert!(of_two > 0 && by_arrival > 0, "{of_two} {by_arrival}");
 }

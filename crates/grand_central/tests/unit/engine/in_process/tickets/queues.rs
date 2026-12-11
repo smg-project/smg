@@ -18,7 +18,7 @@ fn queue(bands: (i32, i32)) -> BandTerms {
 
 fn queued(queues: &[BandTerms]) -> Spec {
     let pool = Pool {
-        entries: BandEntries::of(queues.iter().copied()),
+        entries: BandEntries::of(queues.iter().copied()).over(queues.iter().map(|q| q.bands.1)),
         ..Pool::with_room(0)
     };
     Spec::default().with(ADMISSION, MODEL, pool)

@@ -2662,6 +2662,15 @@ impl Tickets {
     /// whose end was counted, keep their state. `file` is held by the caller ([`Self::pushing`]).
     fn applied(file: &mut File, rooms: &impl Rooms, now: Instant) {
         file.under = file.under.max(rooms.number());
+        // A moved ticket reads its tenant's place in the ring it joins: the rings drop the
+        // tickets that wait no more ahead of the moves.
+        for order in file
+            .held
+            .values_mut()
+            .flat_map(|held| held.orders.values_mut())
+        {
+            order.keep_lined();
+        }
         for (&id, ticket) in &mut file.tickets {
             if ticket.stands == Stands::Closed {
                 continue;
@@ -2679,6 +2688,7 @@ impl Tickets {
                 if queue != ticket.band && ticket.stands == Stands::Waiting {
                     let held = file.held.get_mut(&*ticket.admission);
                     let order = held.and_then(|held| held.orders.get_mut(&*ticket.model));
+                    debug_assert!(order.is_some(), "a waiting ticket's order stands");
                     if let Some(order) = order {
                         order.refiled(&(Reverse(ticket.band), id), ticket, queue);
                     }

@@ -214,7 +214,7 @@ impl Order {
 
     /// The rings drop every ticket that waits no more: one that the
     /// arrivals hold no more.
-    fn keep_lined(&mut self) {
+    pub(super) fn keep_lined(&mut self) {
         let arrivals = &self.arrivals;
         if let Some(rings) = self.tenants.as_deref_mut() {
             rings.keep(|band, id| arrivals.contains(&(Reverse(band), id)));
@@ -375,9 +375,8 @@ impl Order {
     /// until the push files by size again ([`Self::sized_again`]). Its
     /// tenant's line moves with it ([`Rings::moved`]).
     pub(super) fn refiled(&mut self, key: &Key, ticket: &Ticket, band: i32) {
-        if !self.arrivals.remove(key) {
-            return;
-        }
+        let stood = self.arrivals.remove(key);
+        debug_assert!(stood, "a waiting ticket stands in its order");
         Self::left(key, Some(ticket));
         if let Some(by_size) = self.by_size.as_deref_mut() {
             by_size.taken_out(key.0, key.1, Some(ticket));

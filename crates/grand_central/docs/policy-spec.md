@@ -693,11 +693,13 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Seven words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them and an eighth outside an admission, the `capacity` of a `has-room` rule.
 
-- A queue holds its own priority and every number between it and the next lower queue's priority.
-  The lowest queue holds every number below its own, and no queue holds a number above the highest queue's priority.
+- A queue holds its priority and every number down to the next lower queue's priority.
+  The lowest queue holds every number below its own.
+  One queue may leave `priority` out: the top queue, holding every number above the others.
   A request whose band no queue takes is never held.
 
 - A request above the highest queue is placed at once, even at a full load limit, and takes no ticket.
+  To hold every request, leave `priority` out on the top queue.
   A rate limit still counts it, and may refuse it with 429.
 
 - To hold only the bands under 0, as the old layout did by default, write `priority: -1` on the queue.

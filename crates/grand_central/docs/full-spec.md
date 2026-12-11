@@ -196,9 +196,10 @@ admissions:                        # at most 16
         status: 503                # the answer's status
         headers: {}                # headers added to the answer; Retry-After is computed
       queues:                      # required; 1 to 8; the queue of the higher priority goes first
-        - priority:                # one priority value, and no two queues share one; unset = every priority, in an only queue
+        - priority:                # one priority value, and no two queues share one; unset = the top queue, one at most
                                    # a queue takes its priority and every number under it, down to the next queue;
-                                   # a request whose number is over the highest queue never waits
+                                   # a request whose number is over the highest queue never waits;
+                                   # the unset top queue holds every number above the others
           size:                    # required; the most requests held in the queue at one time
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;

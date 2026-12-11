@@ -171,21 +171,18 @@ fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     assert_eq!(built, counted);
 }
 
-/// A table told of no whole list knows only its entries' queues; told of
-/// the whole list, it finds a number's queue among the queues' priorities.
+/// A table of no queues, as a room's default, reads each band as a queue of
+/// its own; told of the whole list, it finds a number's queue among them.
 #[test]
-fn a_table_told_of_no_whole_list_keeps_an_unnamed_band_as_a_queue_of_its_own() {
+fn a_table_of_no_queues_keeps_each_band_as_a_queue_of_its_own() {
     let entries = BandEntries::of([entry((-10, -1), 4, 500)]);
-    assert_eq!(entries.queue_of(-10), -1);
-    assert_eq!(entries.queue_of(-1), -1);
     assert_eq!(entries.queue_of(-11), -11);
-    assert_eq!(entries.queue_of(0), 0);
     assert_eq!(BandEntries::NONE.queue_of(7), 7);
-    assert!(!entries.plain(), "told of no whole list");
-    assert!(!BandEntries::NONE.plain(), "no queue");
+    assert!(!entries.plain() && !BandEntries::NONE.plain(), "no queue");
 
     let told = entries.over([5, -1]);
     assert_eq!(told.queue_of(0), 5);
+    assert_eq!(told.queue_of(-10), -1);
     assert_eq!(told.queue_of(-11), -1);
     assert!(!told.plain(), "two queues");
     assert!(
@@ -227,6 +224,12 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     assert_eq!(bands, (i32::MIN, i32::MAX));
     assert_eq!(built.entries.queue_of(i32::MIN), i32::MAX);
     assert_eq!(built.entries.queue_of(i32::MAX), i32::MAX);
+    let queues = json!([{ "size": 8, "timeout_ms": 1000 }, { "priority": 0, "size": 8, "timeout_ms": 1000 }]);
+    let open = json!({ "retry_after_s": { "min": 1, "max": 5 }, "queues": queues });
+    let (bands, built) = hold_of(&scheduler(open), 1.0);
+    assert_eq!(bands, (i32::MIN, i32::MAX), "the open top holds 200");
+    assert_eq!(built.entries.queue_of(200), i32::MAX);
+    assert_eq!(built.entries.queue_of(0), 0);
 }
 
 /// A scheduler of eight queues is held whole.
