@@ -65,6 +65,46 @@ fn a_system_whose_status_file_has_no_memory_lines_is_refused_by_name() {
     memory_readable(&missing).unwrap();
 }
 
+/// Linux cuts a process name at 15 bytes, which may split a character in two.
+#[test]
+fn a_status_whose_name_is_cut_inside_a_character_is_read_for_its_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let status = scratch.path().join("status");
+    let cut_name = &"αβγδεζηθ".as_bytes()[..15];
+    let text = STATUS.replace("Name:\tin_process\n", "");
+    fs::write(
+        &status,
+        [b"Name:\t", cut_name, b"\n", text.as_bytes()].concat(),
+    )
+    .unwrap();
+    let mut memory = Memory::default();
+    memory.take(&read_status(&status).unwrap());
+    assert_eq!((memory.rss_kb, memory.samples), (9_100, 1));
+    memory_readable(&status).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_of_a_program_whose_name_is_cut_inside_a_character_gives_its_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    // The kernel names a process by its file, so a script under this name has a cut name.
+    let program = scratch.path().join("αβγδεζηθ");
+    // A child writes it, so no fork of another test holds it open to write ("Text file busy").
+    let written = Command::new("/bin/sh")
+        .args(shell(
+            r#"printf '#!/bin/sh\nsleep 0.2; echo cell=shell\n' > "$0" && chmod 755 "$0""#,
+        ))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let ran = plain(&program, &[], None, &scratch.path().join("run")).unwrap();
+    assert!(ran.memory.samples > 0, "{:?}", ran.memory);
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),

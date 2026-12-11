@@ -10,7 +10,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -157,10 +157,17 @@ impl Memory {
     }
 }
 
+/// A `/proc/<pid>/status` as text, its bytes that are not UTF-8 replaced: the kernel cuts
+/// a process name at 15 bytes, which may split a character.
+fn read_status(path: &Path) -> io::Result<String> {
+    Ok(String::from_utf8(fs::read(path)?)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
 /// Whether a run's memory can be read here, by a read of `status` (this process's
 /// `/proc/self/status`) as a run's is read.
 pub fn memory_readable(status: &Path) -> Result<()> {
-    let text = fs::read_to_string(status).with_context(|| {
+    let text = read_status(status).with_context(|| {
         format!(
             "a run's memory is read from /proc/<pid>/status, which only Linux has: cannot read {}",
             status.display()
@@ -275,7 +282,7 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
     let status_file = PathBuf::from(format!("/proc/{}/status", child.id()));
     let mut memory = Memory::default();
     let status = loop {
-        if let Ok(text) = fs::read_to_string(&status_file) {
+        if let Ok(text) = read_status(&status_file) {
             memory.take(&text);
         }
         if let Some(status) = child.try_wait().context("waiting for the program")? {
