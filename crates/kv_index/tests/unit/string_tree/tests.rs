@@ -1663,6 +1663,222 @@ fn test_iter_entries_preserves_utf8_paths() {
     assert_eq!(paths, vec!["", "你好", "你好世界", "你好朋友"]);
 }
 
+#[test]
+fn test_iter_entries_reconstructs_full_path_after_mid_walk_split() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w0");
+    tree.insert_text("hello", "w1");
+
+    let mut iter = tree.iter_entries();
+    let first = iter.next().expect("root entry");
+    assert_eq!(first.0, "");
+    let second = iter.next().expect("alpha entry");
+    assert_eq!(second.0, "alpha");
+
+    // Split `hello` (`hel` -> `lo`) while queued on the root frame.
+    tree.insert_text("help", "w2");
+
+    let remaining: Vec<(String, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == "hello" && ts == &["w1"]),
+        "resumed walk must emit full 'hello' path after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == "lo"),
+        "resumed walk must never emit contracted edge suffix 'lo', got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_truncates_shared_path_across_splits_and_deep_chains() {
+    let tree = Tree::new();
+    tree.insert_text("aaabbb", "w0");
+    tree.insert_text("aaabbbccc", "w1");
+    tree.insert_text("aaabbbddd", "w2");
+    tree.insert_text("aaazzz", "w3");
+
+    let mut iter = tree.iter_entries();
+    for (path, _) in iter.by_ref() {
+        if path == "aaabbbccc" {
+            break;
+        }
+    }
+
+    // Split both an ancestor frame and the queued sibling.
+    tree.insert_text("aa", "w4");
+    tree.insert_text("aaabbbdde", "w5");
+
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert!(
+        remaining.iter().any(|p| p == "aaabbbddd"),
+        "resumed walk must rebuild full 'aaabbbddd' path after split, got: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|p| p == "aaazzz"),
+        "resumed walk must truncate path back to 'aaa' before sibling 'zzz', got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|p| p == "d" || p == "zzz"),
+        "resumed walk must never emit contracted edge suffixes, got: {remaining:?}"
+    );
+
+    // A deep chain retains only one shared path buffer (`O(path_len)`), not
+    // per-frame prefix copies.
+    let deep = Tree::new();
+    let depth = 200;
+    let full = "ab".repeat(depth);
+    for step in (1..=depth).rev() {
+        deep.insert_text(&full[..step * 2], "w0");
+    }
+    let mut deep_iter = deep.iter_entries();
+    let mut count = 0;
+    for (path, _) in deep_iter.by_ref() {
+        count += 1;
+        if path.len() == full.len() {
+            break;
+        }
+    }
+    assert_eq!(count, depth + 1, "expected root plus {depth} depth nodes");
+    assert_eq!(
+        deep_iter.stack.len(),
+        depth,
+        "all {depth} parent frames should still be stacked at the leaf"
+    );
+    assert_eq!(
+        deep_iter.path.len(),
+        full.len(),
+        "single shared buffer should hold only the leaf path length"
+    );
+    assert!(
+        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, std::vec::IntoIter<NodeRef>)>(),
+        "EntryFrame must store only a prefix length, not an owned String"
+    );
+}
+
+#[test]
+fn iter_entries_skips_detached_and_replaced_queued_children() {
+    let tree = Tree::new();
+    tree.insert_text("hello", "w0");
+    tree.insert_text("help", "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_hello = false;
+    for (path, _) in iter.by_ref() {
+        if path == "hello" {
+            saw_hello = true;
+            break;
+        }
+    }
+    assert!(saw_hello, "iterator must reach 'hello' first");
+
+    // Purge `w1` so `p` is detached while `iter` still queues old `p`, then
+    // insert a replacement node under `'p'` for `w2`.
+    tree.remove_tenant_all(&intern_tenant("w1"));
+    tree.insert_text("help", "w2");
+
+    let remaining: Vec<(String, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip detached/replaced queued child 'p', got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_releases_root_when_exhausted_while_active_iter_outlives_tree() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w0");
+
+    let root_weak = Arc::downgrade(&tree.root);
+    let mut active = tree.iter_entries();
+    assert!(active.next().is_some(), "yield root entry while active");
+
+    let mut exhausted = tree.iter_entries();
+    while exhausted.next().is_some() {}
+    assert!(exhausted.root.is_none());
+    assert!(exhausted.stack.is_empty());
+
+    drop(tree);
+    assert!(
+        root_weak.upgrade().is_some(),
+        "active iterator must keep tree root alive until exhausted"
+    );
+
+    drop(active);
+    assert!(
+        root_weak.upgrade().is_none(),
+        "once active iterators are dropped or exhausted, tree root must drop"
+    );
+}
+
+#[test]
+fn entries_iter_skips_subtrees_detached_by_clear() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w1");
+    tree.insert_text("beta", "w1");
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root entry").0, "");
+    assert_eq!(iter.next().expect("first child").0, "alpha");
+
+    tree.clear();
+    assert!(
+        iter.next().is_none(),
+        "paused iterator must skip children detached by clear()"
+    );
+
+    // Pause on a deep interior frame (`gamma/` -> `gamma/left/`) and clear.
+    tree.insert_text("gamma/left/a", "w1");
+    tree.insert_text("gamma/left/b", "w1");
+    tree.insert_text("gamma/right", "w1");
+    let mut deep_iter = tree.iter_entries();
+    assert_eq!(deep_iter.next().expect("root").0, "");
+    assert_eq!(deep_iter.next().expect("prefix 1").0, "gamma/");
+    assert_eq!(deep_iter.next().expect("prefix 2").0, "gamma/left/");
+    assert_eq!(deep_iter.next().expect("first deep leaf").0, "gamma/left/a");
+    tree.clear();
+    assert!(
+        deep_iter.next().is_none(),
+        "paused deep iterator must skip descendants detached by clear()"
+    );
+}
+
+#[test]
+fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
+    for _ in 0..32 {
+        let tree = Tree::new();
+        tree.insert_text("alpha", "w1");
+        let cleared = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(2);
+
+        let yielded = thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                tree.clear();
+                cleared.store(true, Ordering::Release);
+            });
+            let handle = scope.spawn(|| {
+                start.wait();
+                let iter = tree.iter_entries();
+                while !cleared.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                iter.collect::<Vec<_>>()
+            });
+            handle.join().unwrap()
+        });
+
+        assert!(
+            yielded.is_empty(),
+            "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+        );
+    }
+}
+
 /// Run the same op sequence two ways — `match_prefix_with_counts` +
 /// `insert_text` (legacy pair) vs the fused `match_and_insert` — and assert
 /// the match counts and resulting per-tenant char counts agree. Timestamps
@@ -3049,4 +3265,49 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
 
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
+}
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = Tree::new();
+    let text = "hello prefix path";
+    let hash = crate::hash_node_path(text);
+    assert!(tree.entry_by_hash(0).is_none());
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_text_with_hash(text, "http://w1:8000", hash);
+    // Split the hashed leaf; read-path reconstruction still resolves `"hello prefix path"`.
+    tree.insert_text("hello other path", "http://w2:8000");
+
+    let (found_text, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_text, text);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+
+    // A tentative map entry whose node now carries another hash is rejected.
+    let node = tree
+        .hashed
+        .get(&hash)
+        .and_then(|e| e.value().upgrade())
+        .expect("live hashed node");
+    let tentative = hash.wrapping_add(2);
+    tree.hashed.insert(tentative, Arc::downgrade(&node));
+    assert!(
+        tree.entry_by_hash(tentative).is_none(),
+        "entry_by_hash must reject tentative map entries whose node carries a different hash"
+    );
+    tree.hashed.remove(&tentative);
+
+    // Detached nodes must return None even while an Arc still keeps `node` and
+    // its stale `parent` link alive.
+    tree.remove_tenant_all(&intern_tenant("http://w1:8000"));
+    assert!(tree.entry_by_hash(hash).is_none());
+    assert!(tree.path_of(&node).is_none());
+
+    // Clearing the tree invalidates any live hashed lookup too.
+    tree.insert_text_with_hash("cleared path", "http://w3:8000", 77);
+    assert!(tree.entry_by_hash(77).is_some());
+    tree.clear();
+    assert!(tree.entry_by_hash(77).is_none());
 }
