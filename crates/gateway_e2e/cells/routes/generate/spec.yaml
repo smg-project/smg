@@ -1,0 +1,16 @@
+# Round-robin over every worker, behind an enforced budget of 8 requests a
+# minute for the whole admission: 8 pass, then one more every 7.5 seconds.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 8
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    admission: rpm

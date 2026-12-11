@@ -1,0 +1,70 @@
+shows: On the native generate route, streamed and not, the gateway places requests in turn and refuses those over an enforced rate limit with 429.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send:
+      as: plain
+      count: 4
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: streamed
+      count: 4
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 }, stream: true }
+  - send:
+      as: plain-over
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: streamed-over
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 }, stream: true }
+
+expect:
+  - answers:
+      of: plain
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      headers:
+        content-type: "application/json"
+  - answers:
+      of: streamed
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      headers:
+        content-type: "text/event-stream"
+  # The ninth request comes well within 7.5 seconds of the first, so the
+  # hint is that wait less the time gone, rounded up.
+  - answers:
+      of: plain-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 3, max: 8 }
+  - answers:
+      of: streamed-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 3, max: 8 }
+  - received: { a: 4, b: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 8
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 8
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 4
