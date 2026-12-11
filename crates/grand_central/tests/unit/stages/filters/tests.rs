@@ -4,6 +4,8 @@ use crate::{
     stages::scorers::tests::{candidate, kept},
 };
 
+mod busy_checks;
+
 /// The five filters of `filters.rs` a set names, by bit: what the cases of the
 /// folded test walk, here and in the engine's.
 pub(crate) fn filters_of(set: u8) -> Vec<Box<dyn Filter>> {
