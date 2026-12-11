@@ -88,12 +88,31 @@ mkdir -p "$LOGDIR" "$RESULTS"
 rm -f "$RESULTS"/*.json
 echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
 
+# Ask the given ids to stop (TERM), wait up to 5 s, then KILL what is left.
+stop_pids() {
+  local pid live="" left=""
+  for pid in "$@"; do
+    if [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null; then live="$live $pid"; fi
+  done
+  for _ in $(seq 1 25); do
+    left=""
+    for pid in $live; do
+      if kill -0 "$pid" 2>/dev/null; then left="$left $pid"; fi
+    done
+    live="$left"
+    if [[ -z "$live" ]]; then break; fi
+    sleep 0.2
+  done
+  for pid in $live; do kill -KILL "$pid" 2>/dev/null || true; done
+  return 0
+}
+
 GW_PID=""; MOCK_PID=""
 cleanup() {
-  [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null || true
-  [[ -n "$GW_PID" ]] && kill "$GW_PID" 2>/dev/null || true
+  stop_pids "$MOCK_PID" "$GW_PID"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 start_fleet() {
   # Fresh fleet per policy → a clean prefix cache (no cross-policy carryover).
@@ -130,10 +149,6 @@ register_workers() {
 run_policy() {
   local policy="$1"
   echo "==> policy: $policy"
-  pkill -9 -x mock-worker 2>/dev/null || true
-  pkill -9 -x smg 2>/dev/null || true
-  sleep 2
-
   start_fleet
 
   local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$policy")
@@ -169,8 +184,7 @@ run_policy() {
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
     --label "$policy" --json "$RESULTS/$policy.json" || true
 
-  kill "$GW_PID" 2>/dev/null || true; GW_PID=""
-  kill "$MOCK_PID" 2>/dev/null || true; MOCK_PID=""
+  stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
   sleep 2
 }
 

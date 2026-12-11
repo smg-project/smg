@@ -50,17 +50,31 @@ fi
 # Thousands of mock ports + gateway connections need plenty of file descriptors.
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
-# Kill leftovers from prior runs so mock ports are free to bind.
-pkill -9 -x mock-worker 2>/dev/null || true
-pkill -9 -x smg 2>/dev/null || true
-sleep 2
+# Ask the given ids to stop (TERM), wait up to 5 s, then KILL what is left.
+stop_pids() {
+  local pid live="" left=""
+  for pid in "$@"; do
+    if [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null; then live="$live $pid"; fi
+  done
+  for _ in $(seq 1 25); do
+    left=""
+    for pid in $live; do
+      if kill -0 "$pid" 2>/dev/null; then left="$left $pid"; fi
+    done
+    live="$left"
+    if [[ -z "$live" ]]; then break; fi
+    sleep 0.2
+  done
+  for pid in $live; do kill -KILL "$pid" 2>/dev/null || true; done
+  return 0
+}
 
 GW_PID=""; MOCK_PID=""
 cleanup() {
-  [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null || true
-  [[ -n "$GW_PID" ]] && kill "$GW_PID" 2>/dev/null || true
+  stop_pids "$MOCK_PID" "$GW_PID"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 # Pin the target dir so `cargo build` and binary resolution always agree. The
 # environment may otherwise redirect the target dir to a hash that is not stable
