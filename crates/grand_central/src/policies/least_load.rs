@@ -284,11 +284,11 @@ impl LeastLoad {
         }
     }
 
-    /// Costs each reporting row that states a rate, marks each row without a
-    /// report, and writes what it met into `walked`. A non-decode reporting row
-    /// that states no rate waits for the kept rows' mean rate: its slot keeps
-    /// its owed work ([`Self::owed_work`]) and the walk lists its place. `SUMS`
-    /// means the rows handed are the kept rows, so the walk sums their rates.
+    /// Costs each reporting row: a decode row at `default_throughput`, any
+    /// other at the rate it states; one stating none waits for the kept rows'
+    /// mean rate, its slot holding its owed work ([`Self::owed_work`]) and its
+    /// place listed. Marks each row without a report; writes what it met into
+    /// `walked`. `SUMS`: the rows are the kept rows; the walk sums their rates.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -318,9 +318,9 @@ impl LeastLoad {
                         u64::from(sent.requests),
                     );
                     let owed = self.owed_work(report, work);
-                    // A decode worker's live throughput scales with its batch
-                    // (`num_running_reqs`): draining at `default_throughput`
-                    // avoids positive-feedback routing onto the busiest one.
+                    // A decode rate grows with the batch, so draining at it
+                    // would route more onto the busiest worker. Done here so
+                    // `LoadRow.live_rate` stays as reported for plugins.
                     if c.role == Role::Decode {
                         self.wait_of(report, owed, self.default_throughput)
                     } else if report.live_rate > 0 {
@@ -362,9 +362,9 @@ impl LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        // One load of the tally, read once ahead of the walk; no writer waits on it. No
-        // allocation. A non-decode row that states no rate is costed after the walk, once the mean
-        // rate is known, and a row without a report after the peer baseline.
+        // One load of the tally, read once ahead of the walk; no writer
+        // waits on it. No allocation. Rows that wait for the mean rate or the
+        // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
