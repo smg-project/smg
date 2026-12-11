@@ -766,7 +766,9 @@ fn video_fetch_config(
 pub const MIN_SAMPLE_FPS: f64 = 0.2;
 /// Highest sampling rate MiniMax-M3 accepts for a video clip.
 pub const MAX_SAMPLE_FPS: f64 = 5.0;
-/// Smallest per-frame long-side cap MiniMax-M3 accepts.
+/// Lower bound of the per-frame long-side cap range MiniMax-M3 accepts. The cap
+/// must also be a multiple of `VIDEO_LONG_SIDE_FACTOR`, so the smallest accepted
+/// value is 168.
 pub const MIN_VIDEO_LONG_SIDE: u32 = 150;
 /// Largest per-frame long-side cap MiniMax-M3 accepts.
 pub const MAX_VIDEO_LONG_SIDE: u32 = 3584;
