@@ -317,7 +317,8 @@ Each old word of a load limit is refused at its path, and the refusal names the 
 
 The new form cannot say two things that the list form took.
 A multiplier at or under 0 is refused.
-A headroom or a reopen mark that is not a whole percent is refused: write the nearest whole one.
+A headroom or a reopen mark that is not a whole percent is refused: write the nearest whole one in its field's bounds.
+So `headroom: 0.999` is written `headroom_percent: 99`, and `reopen: 0.001` is written `reopen_at_percent: 1`.
 
 ## `tenants.<id>`
 
