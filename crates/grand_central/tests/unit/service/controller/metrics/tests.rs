@@ -667,15 +667,16 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     };
 
     let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
-    let rendered = |metrics: &Metrics| {
+    let scraped = |metrics: &Metrics, state: State| {
         let rendered = metrics.render(
-            || State::Follower,
+            || state,
             &LoadTotals::default(),
             &DecideStats::default(),
             StoreStats::default,
         );
         line(&rendered, SPEC_FILE_DIFFERS, "")
     };
+    let rendered = |metrics: &Metrics| scraped(metrics, State::Follower);
     let elector = election();
     let standby = Arc::new(Generations::validating(
         Arc::new(MemoryStore::new()),
@@ -704,6 +705,11 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
     follow(RANDOM);
     assert_eq!(rendered(&metrics), read(1));
+    assert_eq!(
+        scraped(&metrics, State::Leader),
+        read(0),
+        "a scrape that sampled a leader"
+    );
     follow(LEAST_LOAD);
     assert_eq!(rendered(&metrics), read(0));
 }

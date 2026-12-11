@@ -99,7 +99,7 @@ pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// with [`SPEC_GENERATION`].
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 /// `1` while this replica follows and its spec file would not stand as the
-/// generation it follows: another digest, or another `generation` line.
+/// generation its leader sent: another digest, or another `generation` line.
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
@@ -598,7 +598,7 @@ impl Metrics {
             self.recorder.describe_gauge(
                 KeyName::from_const_str(SPEC_FILE_DIFFERS),
                 None,
-                "1 while this standby's spec file would not stand as the generation it follows (another digest or generation line), 0 otherwise and on a leader".into(),
+                "1 while this standby's spec file would not stand as the generation its leader sent (another digest or generation line), 0 otherwise and on a leader".into(),
             );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
@@ -653,7 +653,8 @@ impl Metrics {
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
-            let differs = spec.generations.file_differs();
+            let follows = matches!(sample.state, State::Follower | State::Syncing);
+            let differs = spec.generations.file_differs(follows);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
         }
         self.observe_decides(decides);

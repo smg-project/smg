@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -251,6 +251,8 @@ pub(crate) struct Generations {
     file: Mutex<Option<(Digest, u64)>>,
     /// The file and the generation's number its difference was last warned of.
     warned: Mutex<Option<((Digest, u64), u64)>>,
+    /// The last generation replication entered or matched: the one a file is compared with.
+    followed: AtomicU64,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -418,6 +420,7 @@ impl Generations {
             unfollowed: Mutex::new(None),
             file: Mutex::new(None),
             warned: Mutex::new(None),
+            followed: AtomicU64::new(0),
             entered: watch::Sender::new(0),
         }
     }
@@ -954,7 +957,7 @@ impl Generations {
     /// document that does not parse and one the pass refuses count as a
     /// document that never stood, and the take tells them: equal digests
     /// say nothing of a document that was not validated. A replica that
-    /// follows warns of a file that runs and differs. A leader's look that could read
+    /// follows warns of a file that differs from its leader's. A leader's look that could read
     /// no file says so here as well, behind its own telling of it.
     ///
     /// The document is compared with the standing generation under the
@@ -967,15 +970,24 @@ impl Generations {
     /// the audit's base did.
     ///
     /// A file that does not run leaves one debug line here, at each state
-    /// of the file: no count and no warning, which are the take's.
+    /// of the file: no count, which is the take's.
     pub(crate) fn shown(&self, document: Option<&[u8]>, format: Format) {
-        let passed = document.and_then(|document| {
+        let checked = document.map(|document| {
             self.pass(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
                     debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
                 })
-                .ok()
         });
+        let file = match &checked {
+            Some(Ok(passed)) => Some((passed.digest, passed.line)),
+            Some(Err(SpecRejected::ChangedUnderItsLine {
+                generation,
+                offered,
+                ..
+            })) => Some((*offered, *generation)),
+            _ => None,
+        };
+        let passed = checked.and_then(Result::ok);
         self.observing(|number, standing, base| {
             let stands =
                 |handed| standing.is_some_and(|digest| stood(handed, (number, digest), base));
@@ -985,14 +997,16 @@ impl Generations {
                 Some(Checked { digest, line, .. }) => Handed::Unstood { digest, line },
                 None => Handed::Undigested,
             };
-            *self.file.lock() = passed
-                .as_ref()
-                .map(|checked| (checked.digest, checked.line));
+            *self.file.lock() = file;
             self.compare_file(number, standing, base);
         });
     }
 
-    pub(crate) fn file_differs(&self) -> bool {
+    /// Whether a replica that `follows` holds a file that would not stand as its leader's.
+    pub(crate) fn file_differs(&self, follows: bool) -> bool {
+        if !follows || self.followed.load(Ordering::Relaxed) == 0 || self.file.lock().is_none() {
+            return false;
+        }
         let mut differs = false;
         self.observing(|number, standing, base| {
             differs = self.differing_file(number, standing, base).is_some();
@@ -1008,13 +1022,17 @@ impl Generations {
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
-        (self.lead().is_none() && !stood(file, (number, standing), base)).then_some(file)
+        let followed = number == self.followed.load(Ordering::Relaxed);
+        (followed && !stood(file, (number, standing), base)).then_some(file)
     }
 
     /// Warns of a new difference. The caller holds the lock of the bytes held.
     fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
         let differing = self
-            .differing_file(number, standing, base)
+            .lead()
+            .is_none()
+            .then(|| self.differing_file(number, standing, base))
+            .flatten()
             .map(|file| (file, number));
         let mut warned = self.warned.lock();
         let new = differing.filter(|differing| *warned != Some(*differing));
@@ -1141,6 +1159,7 @@ impl Generations {
             // The held bytes of the standing generation, compared as bytes.
             let same = number == standing && self.holds_bytes(standing, format, &push.document);
             if same {
+                self.followed.store(standing, Ordering::Relaxed);
                 return Ok(following(turn, None));
             }
             warn!(
@@ -1291,7 +1310,10 @@ impl Following<'_> {
                 // An audit's generation enters with its base: a file that
                 // holds the base stood.
                 let base = kept.audit;
-                let stands = |generation, digest| door.stands(generation, digest, base);
+                let stands = |generation, digest| {
+                    door.followed.store(generation, Ordering::Relaxed);
+                    door.stands(generation, digest, base);
+                };
                 turn.enter(at, next, kept, stands).map_err(|stale| {
                     warn!(
                         generation = number,
