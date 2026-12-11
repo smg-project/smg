@@ -23,6 +23,7 @@ use rustc_hash::FxBuildHasher;
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
+use self::overload_edge::EdgeHeld;
 use crate::{
     connection::engine::EngineConnector,
     health::circuit_breaker::CircuitState,
@@ -750,7 +751,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // `model_overloaded` shard, so it stays outside.
         let model_ids = worker_model_ids(worker);
         let counts = {
-            let edge = self.overload_transitions.lock();
+            let edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
             }
@@ -766,7 +767,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// flag already read so. `worker` must be the current handle.
     fn apply_overload_edge(
         &self,
-        _edge: &parking_lot::MutexGuard<'_, ()>,
+        _edge: &EdgeHeld<'_>,
         worker: &Arc<dyn Worker>,
         overloaded: bool,
         model_ids: Vec<String>,
@@ -784,48 +785,6 @@ impl<G: Generation> WorkerRegistry<G> {
             })
             .collect();
         Some(counts)
-    }
-
-    /// Lower `leaving`'s flag and run `leave` under one hold of the edge
-    /// lock. `leave` takes it out of `workers` through
-    /// [`Self::write_worker_entry`], which asks for that hold: a verdict for
-    /// `leaving` lands before the flag is lowered, or after the write on a
-    /// stale handle.
-    fn leave_with_flag_lowered<R>(
-        &self,
-        leaving: Option<&Arc<dyn Worker>>,
-        leave: impl FnOnce(&parking_lot::MutexGuard<'_, ()>) -> R,
-    ) -> R {
-        let model_ids = leaving.map(worker_model_ids).unwrap_or_default();
-        let edge = self.overload_transitions.lock();
-        let lowered =
-            leaving.and_then(|worker| self.apply_overload_edge(&edge, worker, false, model_ids));
-        let left = leave(&edge);
-        drop(edge);
-        self.forget_emptied_overload_counts(lowered);
-        left
-    }
-
-    /// Put `entering` in `worker_id`'s entry, or take the entry out where
-    /// `entering` is `None`, answering the worker the entry held.
-    fn write_worker_entry(
-        &self,
-        _edge: &parking_lot::MutexGuard<'_, ()>,
-        worker_id: &WorkerId,
-        entering: Option<Arc<dyn Worker>>,
-    ) -> Option<Arc<dyn Worker>> {
-        // The membership-order read guard keeps the rebuild scan from
-        // interleaving with this write.
-        let _order = self.global_membership_order.read();
-        let wrote = entering.is_some();
-        let left = match entering {
-            Some(worker) => self.workers.insert(worker_id.clone(), worker),
-            None => self.workers.remove(worker_id).map(|(_, worker)| worker),
-        };
-        if wrote || left.is_some() {
-            self.bump_global_routing_epoch();
-        }
-        left
     }
 
     /// Drop the count of each model an edge left at zero, after the edge
@@ -1769,7 +1728,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // and before the swap: the replacement inherits the shared runtime,
         // and a flag carried onto a possibly different model set would leak
         // its counter. The next poll re-derives the verdict for the URL.
-        self.leave_with_flag_lowered(Some(&old_worker), |edge| {
+        let entering = Some(Arc::clone(&new_worker));
+        self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
@@ -1798,7 +1758,6 @@ impl<G: Generation> WorkerRegistry<G> {
             if clear_drain && new_worker.status() == WorkerStatus::Draining {
                 new_worker.set_status(WorkerStatus::Pending);
             }
-            self.write_worker_entry(edge, worker_id, Some(Arc::clone(&new_worker)));
         });
 
         // The old instance stays alive in the handles that hold it (a load
@@ -2514,11 +2473,10 @@ impl<G: Generation> WorkerRegistry<G> {
             .workers
             .get(worker_id)
             .map(|entry| Arc::clone(entry.value()));
-        let removed = self.leave_with_flag_lowered(leaving.as_ref(), |edge| {
+        let removed = self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
             if let Some(worker) = &leaving {
                 Self::demote_before_removal(worker);
             }
-            self.write_worker_entry(edge, worker_id, None)
         });
         if let Some(worker) = removed {
             // Retire the URL's series while the URL still maps to this id: a
@@ -3769,6 +3727,70 @@ pub struct WorkerRegistryStats {
     pub circuit_breaker_open: usize,
     /// Number of workers with circuit breaker in HalfOpen state (testing recovery)
     pub circuit_breaker_half_open: usize,
+}
+
+/// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
+/// under the hold of the overload edge lock that lowered its flag.
+mod overload_edge {
+    use std::sync::Arc;
+
+    use super::{worker_model_ids, Generation, Worker, WorkerId, WorkerRegistry};
+
+    /// A hold of the overload edge lock, and of no other lock.
+    pub(super) struct EdgeHeld<'a> {
+        _hold: parking_lot::MutexGuard<'a, ()>,
+    }
+
+    impl<G: Generation> WorkerRegistry<G> {
+        pub(super) fn hold_overload_edge(&self) -> EdgeHeld<'_> {
+            EdgeHeld {
+                _hold: self.overload_transitions.lock(),
+            }
+        }
+
+        /// Lower `leaving`'s flag, run `prepare`, then put `entering` in
+        /// `worker_id`'s entry, or take the entry out where it is `None`, all
+        /// under one hold. Answers the worker the entry held. A verdict for
+        /// `leaving` lands before the flag is lowered, or after the write on
+        /// a stale handle.
+        pub(super) fn leave_with_flag_lowered(
+            &self,
+            worker_id: &WorkerId,
+            leaving: Option<&Arc<dyn Worker>>,
+            entering: Option<Arc<dyn Worker>>,
+            prepare: impl FnOnce(),
+        ) -> Option<Arc<dyn Worker>> {
+            let model_ids = leaving.map(worker_model_ids).unwrap_or_default();
+            let edge = self.hold_overload_edge();
+            let lowered = leaving
+                .and_then(|worker| self.apply_overload_edge(&edge, worker, false, model_ids));
+            prepare();
+            let left = self.write_worker_entry(&edge, worker_id, entering);
+            drop(edge);
+            self.forget_emptied_overload_counts(lowered);
+            left
+        }
+
+        fn write_worker_entry(
+            &self,
+            _edge: &EdgeHeld<'_>,
+            worker_id: &WorkerId,
+            entering: Option<Arc<dyn Worker>>,
+        ) -> Option<Arc<dyn Worker>> {
+            // The membership-order read guard keeps the rebuild scan from
+            // interleaving with this write.
+            let _order = self.global_membership_order.read();
+            let wrote = entering.is_some();
+            let left = match entering {
+                Some(worker) => self.workers.insert(worker_id.clone(), worker),
+                None => self.workers.remove(worker_id).map(|(_, worker)| worker),
+            };
+            if wrote || left.is_some() {
+                self.bump_global_routing_epoch();
+            }
+            left
+        }
+    }
 }
 
 #[cfg(test)]

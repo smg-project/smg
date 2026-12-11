@@ -101,6 +101,7 @@ fn a_verdict_lands_before_a_worker_leaves_or_not_at_all() {
 
         let row = format!("{leaving:?}, verdict {arrives:?}");
         assert_eq!(took, takes, "{row}");
+        assert!(!worker.is_overloaded(), "{row}");
         assert!(!replacement.is_overloaded(), "{row}");
         assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");
         assert_eq!(registry.overloaded_worker_count("new"), 0, "{row}");
@@ -108,20 +109,32 @@ fn a_verdict_lands_before_a_worker_leaves_or_not_at_all() {
 }
 
 #[test]
-fn the_edge_lock_is_held_while_a_worker_leaves_the_map() {
-    let registry = WorkerRegistry::new();
-    let worker = ready_worker("http://127.0.0.1:9711", "m");
-    let id = registry.register(Arc::clone(&worker)).expect("registers");
-    assert!(registry.set_worker_overloaded(&worker, true));
+fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
+    for (port, replaced) in (9711..).zip([true, false]) {
+        let registry = WorkerRegistry::new();
+        let url = format!("http://127.0.0.1:{port}");
+        let worker = ready_worker(&url, "old");
+        let id = registry.register(Arc::clone(&worker)).expect("registers");
+        let replacement = ready_worker(&url, "new");
+        let entering = replaced.then(|| Arc::clone(&replacement));
+        assert!(registry.set_worker_overloaded(&worker, true));
 
-    let (left, held) = registry.leave_with_flag_lowered(Some(&worker), |edge| {
-        let left = registry.write_worker_entry(edge, &id, None);
-        (left, registry.overload_transitions.try_lock().is_none())
-    });
+        let mut seen_in_prepare = None;
+        let left = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
+            seen_in_prepare = Some((
+                registry.overload_transitions.try_lock().is_none(),
+                worker.is_overloaded(),
+            ));
+        });
 
-    assert!(held);
-    assert!(left.is_some_and(|left| Arc::ptr_eq(&left, &worker)));
-    assert!(!registry.is_current_handle(&worker));
-    assert!(!worker.is_overloaded());
-    assert_eq!(registry.overloaded_worker_count("m"), 0);
+        let row = format!("replaced: {replaced}");
+        assert_eq!(seen_in_prepare, Some((true, false)), "{row}");
+        assert!(
+            left.is_some_and(|left| Arc::ptr_eq(&left, &worker)),
+            "{row}"
+        );
+        assert!(!registry.is_current_handle(&worker), "{row}");
+        assert_eq!(registry.is_current_handle(&replacement), replaced, "{row}");
+        assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");
+    }
 }
