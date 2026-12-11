@@ -640,6 +640,10 @@ fn idle_rank_heartbeat_only(old: &WorkerLoadResponse, new: &WorkerLoadResponse) 
         || new.loads.len() < old.loads.len()
         || !new.ranks_are_dp_ranks()
         || !old.ranks_are_dp_ranks()
+        || !old
+            .loads
+            .iter()
+            .all(|or| new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
     {
         return false;
     }
@@ -650,7 +654,7 @@ fn idle_rank_heartbeat_only(old: &WorkerLoadResponse, new: &WorkerLoadResponse) 
             || nr.num_waiting_reqs > 0
             || nr.num_waiting_uncached_tokens > 0;
         match old.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
-            Some(or) if nr.sampled_at == or.sampled_at => {
+            Some(or) if nr.sampled_at.is_some() && nr.sampled_at == or.sampled_at => {
                 kept_older = true;
             }
             Some(or) => {
@@ -1111,6 +1115,79 @@ mod tests {
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(10)),
             "a fresh sample on a serving rank must refresh local_at_sample"
+        );
+
+        // Retracting an old rank ([0, 1] -> [1, 2]) must refresh local_at_sample
+        // even when rank 1 keeps its timestamp and rank 2 arrives idle.
+        for _ in 0..10 {
+            worker.decrement_load();
+        }
+        let t3 = t2 + std::time::Duration::from_millis(100);
+        let retracted_rank0 = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t3),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t1),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t3),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), retracted_rank0)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(0)),
+            "retracting an old rank must refresh local_at_sample instead of keeping the stale baseline"
+        );
+
+        // Pure polled snapshots omit per-rank sampled_at (None); adding a newly
+        // idle rank must NOT treat None == None as an unchanged rank.
+        let poll1 = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                sampled_at: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), poll1)]);
+        for _ in 0..5 {
+            worker.increment_load();
+        }
+        let poll2 = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    sampled_at: None,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    sampled_at: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), poll2)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(5)),
+            "polled rows with sampled_at: None must always refresh local_at_sample"
         );
     }
 
