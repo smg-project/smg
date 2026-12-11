@@ -38,15 +38,15 @@ pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u6
 /// [`super::decide`] for a request whose binding names a shadow profile:
 /// the live decision, then the shadow's outcome. `shadow` is the binding's
 /// position and rows word ([`Engine::shadow_for`]) and its [`Lends`].
-///
 /// Every worker's record is written once, for both decisions; a live draw
 /// over it gives the pick a short write gives. A standing veto is written in
 /// where a profile shows its rows to a plugin ([`super::vetoes::written`]).
 /// The shadow is [`ShadowKind::Skipped`] under [`SHADOW_FLOOR`] of budget
 /// left, under [`ShadowRows::Own`] or [`ShadowRows::Apart`], or declined for
 /// its frames ([`ShadowKind::of`]). A panic in its run, a lender's included,
-/// is caught: the live decision stands and the buffers are kept, the keeping
-/// entry forgetting old session readings. Both share the live best-rows word.
+/// is caught: the live decision stands; the buffers are kept, as each entry
+/// writes the scratch it reads and the keeping entry first forgets the kept
+/// session reading. The shadow reads the live decision's best-rows word.
 pub(crate) fn decide(
     engine: &Engine,
     pool: &PoolRecords,
