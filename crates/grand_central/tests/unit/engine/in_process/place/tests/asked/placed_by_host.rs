@@ -71,7 +71,9 @@ async fn not_asked_counts_a_request_the_call_asks_of_no_controller() {
     assert!(!page(host).contains(FAMILY), "a refusal counts nothing");
     let asked = host.ask(&request).await;
     assert!(asked.unavailable().is_none(), "the call's own rule");
-    assert!(asked.place(&request).expect("a pair").decode.is_some());
+    let placed = asked.place(&request).expect("a pair");
+    assert_eq!(by_host(host, "not-asked"), 0, "a selection counts nothing");
+    assert!(sent(placed).decode.is_some());
     assert_eq!(by_host(host, "not-asked"), 1, "a pair counts once");
     assert!(written(host, &["not-asked"]));
 }
@@ -85,7 +87,7 @@ async fn no_session_counts_a_request_whose_link_holds_none() {
     let host = Host::new(2, &peer);
     peer.end_session().await;
     let asked = host.ask(&host.request()).await;
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(by_host(&host, "no-session"), 1);
     assert!(written(&host, &["no-session"]));
 }
@@ -99,7 +101,7 @@ async fn late_counts_an_ask_with_no_answer_in_its_wait() {
     let late = timeout(PATIENCE, host.ask(&host.request()));
     let asked = late.await.expect("the wait ends the ask");
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(by_host(&host, "late"), 1);
     assert!(written(&host, &["late"]));
 }
@@ -150,7 +152,7 @@ async fn busy_counts_a_request_its_controller_leaves_to_its_host() {
         busy(BusyReason::Unspecified, 0),
     ] {
         let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
-        assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+        assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     }
     assert_eq!(by_host(&host, "busy"), 2);
     assert!(written(&host, &["busy"]));
@@ -170,14 +172,14 @@ async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     };
     let asked = host.ask(&other).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
-    assert!(host.decided_itself(&asked.place(&other).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&other).expect("a placement"))));
     assert_eq!(by_host(&host, "no-credit"), 1);
     assert!(written(&host, &["no-credit"]));
 }
 
 /// A pair whose prefills are all full counts nothing while it waits for a
-/// slot. The engine's own call at the slot counts it, under the reason its
-/// host states from the first ask.
+/// slot. The request sent from the slot counts, under the reason its host
+/// states from the first ask.
 #[tokio::test(start_paused = true)]
 async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
     let mut peer = Peer::new(1);
@@ -199,13 +201,18 @@ async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
         without_controller: why,
         ..PairHost::request(ID, pair.lists(&Open))
     };
-    assert!(pair.host.engine.place(&at_the_slot).is_ok());
-    assert_eq!(by_host(&pair.host, "late"), 1, "placed at the slot");
+    sent(
+        pair.host
+            .engine
+            .place(&at_the_slot)
+            .expect("placed at the slot"),
+    );
+    assert_eq!(by_host(&pair.host, "late"), 1, "sent from the slot");
 }
 
 /// A request its host asks of the engine again behind a miss counts under
-/// the miss's reason, in the engine's own call; one that states none counts
-/// nothing.
+/// the miss's reason where it is sent, and not at its selection; one that
+/// states none counts nothing.
 #[tokio::test(start_paused = true)]
 async fn the_engines_own_call_counts_the_miss_its_request_states() {
     let mut peer = Peer::new(1);
@@ -217,7 +224,9 @@ async fn the_engines_own_call_counts_the_miss_its_request_states() {
         without_controller: Some(ByHost::NoSession),
         ..host.request()
     };
-    assert!(host.engine.place(&again).is_ok());
+    let placed = host.engine.place(&again).expect("a placement");
+    assert!(!page(&host).contains(FAMILY), "a selection counts nothing");
+    sent(placed);
     assert_eq!(by_host(&host, "no-session"), 1);
     assert!(written(&host, &["no-session"]));
 }
@@ -232,7 +241,7 @@ async fn in_flight_counts_an_ask_under_an_id_still_out() {
     drop(late.await.expect("the wait ends the ask"));
     let asked = host.ask(&host.request()).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::InFlight)));
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(by_host(&host, "in-flight"), 1);
     assert!(written(&host, &["in-flight"]));
 }
@@ -246,7 +255,7 @@ async fn unsent_counts_an_ask_that_could_not_leave() {
     let unread = Answer::Decision(proto::Decision::default());
     let (_, asked) = host.asked(&mut peer, &host.request(), unread).await;
     assert!(matches!(asked.unavailable(), Some(Unavailable::Unsent(_))));
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(by_host(&host, "unsent"), 1);
     assert!(written(&host, &["unsent"]));
 }
@@ -261,14 +270,14 @@ async fn past_deadline_counts_an_answer_held_past_its_lease() {
     let host = Host::new(2, &peer);
     let late = spanning(pick_of(&[host.rows[1]]), 0);
     let (_, asked) = host.asked(&mut peer, &host.request(), late).await;
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(by_host(&host, "past-deadline"), 1);
 
     let pair = PairHost::of(paired(), 2, 0, &peer);
     let stated = PairHost::request("\u{2}", pair.lists(&Open));
     let late = spanning(pairs_of(&[pair.rows(1)]), 0);
     let (_, asked) = pair.host.asked(&mut peer, &stated, late).await;
-    assert!(asked.place(&stated).expect("a pair").decode.is_some());
+    assert!(sent(asked.place(&stated).expect("a pair")).decode.is_some());
     assert_eq!(
         by_host(&pair.host, "past-deadline"),
         1,
@@ -286,7 +295,7 @@ async fn no_target_held_counts_an_answer_none_of_whose_targets_holds() {
     let (_, asked) = host
         .asked(&mut peer, &host.request(), pick_of(&[WorkerId(999)]))
         .await;
-    assert!(host.decided_itself(&asked.place(&host.request()).expect("a placement")));
+    assert!(host.decided_itself(&sent(asked.place(&host.request()).expect("a placement"))));
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     assert_eq!(by_host(&host, "no-target-held"), 1);
     assert!(written(&host, &["no-target-held"]));

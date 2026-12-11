@@ -99,7 +99,7 @@ pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
 #[cfg(feature = "follower")]
-pub use in_process::ByHost;
+pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,

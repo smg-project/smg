@@ -224,8 +224,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let first = acquire_prefill(
         Some(&admission),
@@ -700,8 +700,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let admitted = || {
         acquire_prefill(

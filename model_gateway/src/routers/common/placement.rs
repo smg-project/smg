@@ -32,7 +32,7 @@ use rand::RngExt;
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::tracking::{
-    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+    CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
 use smg_grand_central::{
     engine::{
@@ -1084,6 +1084,9 @@ fn placed_of<const COUNTED: bool>(
     count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
+    // The count of a placement made in its controller's stead goes with the
+    // answer, and is made where the request is sent.
+    let owed = placement.without_controller();
     // A placement is moved whole only where the engine is owed the request's
     // events and keeps its side: of every other the worker is taken in place.
     if !placement.owes_events() {
@@ -1092,7 +1095,7 @@ fn placed_of<const COUNTED: bool>(
                 worker,
                 routing_key,
                 ..
-            }) => Ok(Placed::by_engine(worker, None, routing_key)),
+            }) => Ok(Placed::by_engine(worker, None, routing_key).counting(owed)),
             // Answered above, with its report: this arm only completes the match.
             Err(unplaced) => Err(SingleMiss::of(&unplaced)),
         };
@@ -1107,7 +1110,7 @@ fn placed_of<const COUNTED: bool>(
     match answer {
         Ok(placement) => {
             let side = Box::write(boxed, placement.kept().sides().0);
-            Ok(Placed::by_engine(worker, Some(side), key))
+            Ok(Placed::by_engine(worker, Some(side), key).counting(owed))
         }
         // Answered above too.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),

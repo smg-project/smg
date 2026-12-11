@@ -90,7 +90,10 @@ use crate::{
 };
 #[cfg(feature = "follower")]
 use crate::{
-    engine::{decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp},
+    engine::{
+        decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp,
+        WithoutController,
+    },
     service::client::{wire, Link},
     worker_host::Objects,
 };
@@ -973,6 +976,11 @@ pub struct Placement<'a> {
     /// table), and a pair's too where its request states a later decode.
     /// It holds no guard for an answer of which nothing is owed.
     pub(super) held: Held,
+    /// The count owed where its host placed the request in its
+    /// controller's stead, made once where the request is sent
+    /// ([`Self::without_controller`]). `None` for every other placement.
+    #[cfg(feature = "follower")]
+    pub(crate) without_controller: Option<WithoutController>,
 }
 
 impl Placement<'_> {
@@ -995,6 +1003,8 @@ impl Placement<'_> {
             overlap: Overlap::NONE,
             named: None,
             held: Held(None),
+            #[cfg(feature = "follower")]
+            without_controller: None,
         }
     }
 
@@ -1128,6 +1138,8 @@ impl Placement<'_> {
             overlap,
             named: None,
             held,
+            #[cfg(feature = "follower")]
+            without_controller: None,
         })
     }
 
@@ -1176,6 +1188,7 @@ impl Placement<'_> {
             overlap: Overlap::NONE,
             named: None,
             held,
+            without_controller: None,
         })
     }
 
@@ -1330,7 +1343,21 @@ impl Placement<'_> {
             overlap: self.overlap,
             named: self.named,
             held: self.held,
+            #[cfg(feature = "follower")]
+            without_controller: self.without_controller,
         }
+    }
+
+    /// The count owed where the host's own engine placed the request in
+    /// its controller's stead ([`WithoutController`]): an answer made of
+    /// this placement ([`Placed::counting`](super::Placed::counting))
+    /// makes it once, where its request is sent. `None` for every other
+    /// placement.
+    #[cfg(feature = "follower")]
+    #[must_use]
+    #[inline]
+    pub fn without_controller(&self) -> Option<WithoutController> {
+        self.without_controller
     }
 
     /// The id of the worker the request goes to, for the workers a next

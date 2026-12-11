@@ -67,7 +67,7 @@ pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
 #[cfg(feature = "follower")]
-pub use series::ByHost;
+pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
 #[cfg(feature = "follower")]

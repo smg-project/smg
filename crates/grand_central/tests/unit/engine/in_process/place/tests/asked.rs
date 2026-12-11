@@ -279,6 +279,15 @@ fn silent(peer: &mut Peer) -> bool {
     poll(pin!(peer.reports.next())).is_pending()
 }
 
+/// `placement`, with its request sent: the count a placement made in its
+/// controller's stead owes is made here ([`Placed::counting`]).
+fn sent(placement: Placement<'_>) -> Placement<'_> {
+    let owed = placement.without_controller();
+    let answer = Placed::from(Arc::clone(&placement.worker)).counting(owed);
+    drop(answer.guard(None));
+    placement
+}
+
 /// The release of the answer's lease under `reason`.
 fn released(reason: Reason) -> Frame {
     Frame::Released(proto::Released {

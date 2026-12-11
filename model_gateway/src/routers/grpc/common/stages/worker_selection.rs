@@ -1787,8 +1787,8 @@ impl WorkerSelectionStage {
             // answer owes its send goes with that load. The dispatch makes
             // the decode's guard from its answer.
             |(prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((prefill, decode, runtime), unsent, count)
             },
         )
         .await;
@@ -1950,8 +1950,8 @@ impl WorkerSelectionStage {
             // with its load, and the dispatch makes the decode's guard from
             // its answer.
             |(assignments, prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((assignments, prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((assignments, prefill, decode, runtime), unsent, count)
             },
         )
         .await
@@ -5310,10 +5310,11 @@ mod tests {
     use openai_protocol::{
         generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
     };
+    use smg_grand_central::service::worker_follower::LinkKeeper;
     use smg_grpc_client::vllm_proto as vllm;
     use smg_worker::{
         identity::basic::{ConnectionMode, WorkerLoadGuard, MOONCAKE_CONNECTOR, NIXL_CONNECTOR},
-        test_support::no_health_check,
+        test_support::{no_health_check, RefusedAddress},
     };
 
     use super::*;
@@ -12854,23 +12855,108 @@ mod tests {
     /// lines' filter places the request and carries the first one's reason.
     #[tokio::test]
     async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() {
-        use smg_grand_central::{
-            service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
-            store::MemoryStore,
-            worker_host::Objects,
-        };
-        use smg_worker::test_support::RefusedAddress;
-
         let model = "epd-two-runtimes-unanswered";
         let stage = doubted_pair_stage(model, true, true);
+        let (keeper, _unserved) = under_no_session(&stage);
+        let placed = asked_and_placed(&stage, model).await;
+        let (_, prefill, _, _) = placed.unwrap_or_else(|_| panic!("the second ask places it"));
+        let _sent = prefill.guard(None);
+        let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 1";
+        let page = page_of(&stage);
+        assert!(page.lines().any(|line| line == row), "{page}");
+        keeper.stop().await;
+    }
+
+    /// An encode request that no encoder of the engine's spec takes is
+    /// refused, and counts nothing: both asks for its items miss, and the
+    /// pair the classic lines then select alone is let go unsent.
+    #[tokio::test]
+    async fn a_refused_encode_request_counts_nothing_under_no_session() {
+        let model = "epd-no-encoder-kept";
+        let fleet = [
+            (9720, WorkerType::Encode, "ECCPUConnector", "one", true),
+            (9721, WorkerType::Prefill, "ECCPUConnector", "one", true),
+            (9722, WorkerType::Decode, "ECCPUConnector", "one", true),
+        ];
+        let stage = WorkerSelectionStage::new(
+            hints_fleet(model, &fleet),
+            Arc::new(policies_keeping_no_encoder()),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let (keeper, _unserved) = under_no_session(&stage);
+        let refused = asked_and_placed(&stage, model).await;
+        assert!(refused.is_err(), "no encoder takes the item");
+        let page = page_of(&stage);
+        assert!(
+            !page.contains("smg_policy_placed_without_controller_total"),
+            "{page}"
+        );
+        keeper.stop().await;
+    }
+
+    /// A single request its gateway placed in its controller's stead
+    /// counts where its guard is made: an answer dropped unsent counts
+    /// nothing, and one that is sent counts once.
+    #[tokio::test]
+    async fn a_single_requests_answer_dropped_unsent_counts_nothing() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let (stage, policies) = stage_and_policies("test-model", 1);
+        let document = PolicySpec::preset("round_robin").expect("a stock preset");
+        engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
+        let (keeper, _unserved) = under_no_session(&stage);
+        drop(single_placed(&stage).await);
+        let family = "smg_policy_placed_without_controller_total";
+        let page = page_of(&stage);
+        assert!(!page.contains(family), "{page}");
+        let sent = single_placed(&stage).await;
+        drop((sent.guard(None), sent.guard(None)));
+        let row = format!("{family}{{reason=\"no-session\"}} 1");
+        let page = page_of(&stage);
+        assert!(page.lines().any(|line| line == row), "{page}");
+        keeper.stop().await;
+    }
+
+    /// One generate request through the stage: the worker it selects.
+    async fn single_placed(stage: &WorkerSelectionStage) -> Placed {
+        let mut ctx = prepared_ctx(Arc::clone(&stage.worker_registry), None);
+        stage.execute(&mut ctx).await.expect("a worker");
+        match ctx.state.workers.take() {
+            Some(WorkerSelection::Single { worker }) => worker,
+            _ => panic!("a single selection"),
+        }
+    }
+
+    /// The stage's gateway under a controller whose address nothing
+    /// listens at: each ask comes back with no session.
+    fn under_no_session(stage: &WorkerSelectionStage) -> (LinkKeeper, RefusedAddress) {
+        use smg_grand_central::{
+            service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
+            worker_host::Objects,
+        };
+
         let unserved = RefusedAddress::reserve();
         let address = unserved.addr().to_string();
         let settings = WorkerFollowerSettings::of(address, None, "gateway".to_owned());
         let objects = Arc::new(Objects::new(Arc::clone(&stage.worker_registry)));
         let store = Arc::new(MemoryStore::new());
         let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+        stage
+            .policy_registry
+            .set_controller(keeper.under_controller(objects));
+        (keeper, unserved)
+    }
+
+    /// One image's encode request, asked of the stage's controller and
+    /// placed by what the ask holds.
+    async fn asked_and_placed(
+        stage: &WorkerSelectionStage,
+        model: &str,
+    ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let policies = &stage.policy_registry;
-        policies.set_controller(keeper.under_controller(objects));
         let decider = placement::OwnPlacer(policies.engine()).decider(policies);
         let placement::Decider::Controller(asking) = &decider else {
             panic!("the gateway is under a controller");
@@ -12879,7 +12965,7 @@ mod tests {
         let inputs = PlacementInputs::default();
         let ask = stage.ask_encode(asking, model, inputs, &items, demand, pictured(1));
         let answer = ask.expect("the request is asked").await;
-        let placed = stage.placed_encode_prefill_decode_workers(
+        stage.placed_encode_prefill_decode_workers(
             model,
             inputs,
             &items,
@@ -12887,16 +12973,61 @@ mod tests {
             None,
             || pictured(1),
             Some(answer),
-        );
-        assert!(placed.is_ok(), "the second ask places the request");
+        )
+    }
+
+    /// The page of the stage's engine.
+    fn page_of(stage: &WorkerSelectionStage) -> String {
         let mut page = String::new();
+        let engine = stage.policy_registry.engine().expect("an engine");
+        engine.render_series(&mut page);
+        page
+    }
+
+    /// The registry of a gateway whose engine's encode profile keeps no
+    /// encoder: a filter of a host's own build keeps nobody.
+    fn policies_keeping_no_encoder() -> PolicyRegistry {
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{Candidate, Constraints, Filter, RequestFacts},
+            stages::StageRegistry,
+        };
+
+        use crate::{
+            config::types::RoutingKeyOverrideConfig, routers::common::placement::tests::engine_on,
+        };
+
+        /// A filter that keeps nobody.
+        #[derive(Debug)]
+        struct KeepsNone;
+
+        impl Filter for KeepsNone {
+            fn name(&self) -> &'static str {
+                "keeps_none"
+            }
+
+            fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+                false
+            }
+        }
+
+        let mut stages = StageRegistry::builtin();
+        let added = stages.filter("keeps_none", || Box::new(KeepsNone));
+        assert!(added.is_ok(), "the name is free");
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        let mut document = document.expect("the three sides' presets");
+        let encode = document.profiles.get_mut("encode");
+        encode
+            .expect("the encode side's profile")
+            .filter
+            .push("keeps_none".into());
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec.expect("the stages hold the filter"));
         policies
-            .engine()
-            .expect("an engine")
-            .render_series(&mut page);
-        let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 1";
-        assert!(page.lines().any(|line| line == row), "{page}");
-        keeper.stop().await;
     }
 
     /// Where the second pair's decode stands and its prefill is doubted,
@@ -21638,8 +21769,8 @@ mod tests {
             Some("key"),
             |pair: &PlacedPair| &pair.prefill,
             |pair: PlacedPair| {
-                let (prefill, unsent) = pair.prefill.unsent();
-                ((prefill, pair.decode), unsent)
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
             },
         );
         let workers = WorkerSelection::Disaggregated {

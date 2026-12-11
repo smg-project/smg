@@ -3135,8 +3135,8 @@ impl PDRouter {
                 // The prefill's worker goes on behind its load, and what its
                 // answer owes its send goes with that load.
                 |(prefill, decode)| {
-                    let (prefill, unsent) = prefill.unsent();
-                    ((prefill, decode), unsent)
+                    let (prefill, unsent, count) = prefill.unsent();
+                    ((prefill, decode), unsent, count)
                 },
             )
             .await;

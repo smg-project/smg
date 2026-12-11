@@ -13,6 +13,8 @@ use crate::engine::{
     framework::{render_hosts, render_spec},
     Engine,
 };
+#[cfg(feature = "follower")]
+use crate::{service::client::DecisionUnavailable, tracking::Placement};
 
 /// The documents an engine was handed, by what became of each: the two
 /// counts of `smg_policy_spec_apply_total`. The engine's own, for its
@@ -81,6 +83,19 @@ impl ByHost {
         Self::NoTargetHeld,
     ];
 
+    /// The reason of `cause`; `None` is the asked call's own rule not to ask.
+    pub(crate) fn of(cause: Option<&DecisionUnavailable>) -> Self {
+        match cause {
+            None => Self::NotAsked,
+            Some(DecisionUnavailable::Ended) => Self::NoSession,
+            Some(DecisionUnavailable::Late) => Self::Late,
+            Some(DecisionUnavailable::Busy(_)) => Self::Busy,
+            Some(DecisionUnavailable::NoCredit) => Self::NoCredit,
+            Some(DecisionUnavailable::InFlight) => Self::InFlight,
+            Some(DecisionUnavailable::Unsent(_)) => Self::Unsent,
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::NotAsked => "not-asked",
@@ -110,20 +125,26 @@ pub(super) struct PlacedByHost {
     no_target_held: AtomicU64,
 }
 
+/// The count a placement its host made in its controller's stead owes:
+/// made once, where the placement's request is sent
+/// ([`Placed::guard`](crate::tracking::Placed::guard)). A placement dropped
+/// unsent counts nothing.
+#[cfg(feature = "follower")]
+#[derive(Clone, Copy, Debug)]
+pub struct WithoutController(&'static AtomicU64);
+
+#[cfg(feature = "follower")]
+impl WithoutController {
+    pub(crate) fn count(self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(feature = "follower")]
 const _: () = assert!(size_of::<PlacedByHost>() == ByHost::ALL.len() * size_of::<AtomicU64>());
 
 #[cfg(feature = "follower")]
 impl PlacedByHost {
-    /// Counts a placement; a miss, a wait for a prefill slot among them,
-    /// counts nothing.
-    #[inline(always)]
-    pub(super) fn count<T>(&self, why: ByHost, answer: &Result<T, Unplaced>) {
-        if answer.is_ok() {
-            self.of(why).fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     fn of(&self, why: ByHost) -> &AtomicU64 {
         match why {
             ByHost::NotAsked => &self.not_asked,
@@ -145,16 +166,33 @@ impl PlacedByHost {
 
 #[cfg(feature = "follower")]
 impl InProcess {
-    /// Counts `placed` under [`PlaceRequest::without_controller`].
+    /// Marks `placed` under [`PlaceRequest::without_controller`].
     #[inline(always)]
-    pub(super) fn count_without_controller<T>(
-        &self,
+    pub(super) fn mark_without_controller<'a>(
+        &'static self,
         request: &PlaceRequest<'_>,
-        placed: &Result<T, Unplaced>,
-    ) {
-        if let Some(why) = request.without_controller {
-            self.placed_by_host.count(why, placed);
+        placed: Result<Placement<'a>, Unplaced>,
+    ) -> Result<Placement<'a>, Unplaced> {
+        match request.without_controller {
+            Some(why) => self.marked(why, placed),
+            None => placed,
         }
+    }
+
+    /// `answer`, where it places the request, marked to count under `why`
+    /// once its request is sent ([`WithoutController`]): a selection by
+    /// itself counts nothing.
+    #[inline(always)]
+    pub(super) fn marked<'a>(
+        &'static self,
+        why: ByHost,
+        mut answer: Result<Placement<'a>, Unplaced>,
+    ) -> Result<Placement<'a>, Unplaced> {
+        if let Ok(placement) = &mut answer {
+            let count = self.placed_by_host.of(why);
+            placement.without_controller = Some(WithoutController(count));
+        }
+        answer
     }
 }
 

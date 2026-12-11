@@ -592,9 +592,9 @@ fn pair_selection<'a>(
 /// to [`acquire_prefill`]: the prefill's worker and the decode's answer
 /// as the route keeps them, and what the prefill's answer owes its
 /// send.
-fn handed_on(pair: PlacedPair) -> ((Arc<dyn Worker>, Placed), Option<Unsent>) {
-    let (prefill, unsent) = pair.prefill.unsent();
-    ((prefill, pair.decode), unsent)
+fn handed_on(pair: PlacedPair) -> ((Arc<dyn Worker>, Placed), Option<Unsent>, CountAtSend) {
+    let (prefill, unsent, count) = pair.prefill.unsent();
+    ((prefill, pair.decode), unsent, count)
 }
 
 /// A pair acquired as a pair route acquires it, under the route's key

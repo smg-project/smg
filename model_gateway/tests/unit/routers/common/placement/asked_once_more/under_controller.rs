@@ -15,7 +15,7 @@ use smg_worker::test_support::RefusedAddress;
 
 use super::*;
 use crate::routers::common::prefill_admission::{
-    acquire_prefill, PrefillAcquireError, PrefillAdmissionRejection, PrefillAhead,
+    acquire_prefill, hold_unbounded, PrefillAcquireError, PrefillAdmissionRejection, PrefillAhead,
 };
 
 /// A pair that its controller did not answer is asked of the gateway's own
@@ -79,6 +79,7 @@ async fn a_pair_its_controller_did_not_answer_is_asked_once_more() {
     };
     assert_eq!(pair.prefill.url(), FIRST);
     assert_eq!(sheds(&policies), 0, "a placed call counts no shed");
+    let _sent = pair.prefill.guard(None);
     assert_eq!(
         placed_with_no_session(&policies),
         1,
@@ -159,9 +160,36 @@ async fn admitted(
                 asked.take(),
             )
         },
-        |pair| (pair, None),
+        |pair| (pair, None, CountAtSend::default()),
     );
     selected.await
+}
+
+/// A pair its gateway placed in its controller's stead, whose answer keeps
+/// no side and names no routing value, reads as a classic pair ahead of its
+/// send: a batch's sub-requests make their own refusals, as at a gateway
+/// that counts nothing. The count is made where the prefill goes out.
+#[tokio::test]
+async fn a_counted_pair_that_keeps_no_side_asks_no_refusal_ahead_of_its_send() {
+    let (registry, policies) = under_keeps(Stands::Open, Some(0), false);
+    let registry = Arc::new(registry);
+    let (keeper, _unserved) = with_no_session(&registry, &policies);
+    let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
+    let admitted = admitted(&registry, &policies, &admission).await;
+    let (pair, slot) = admitted.unwrap_or_else(|_| panic!("the pair is admitted"));
+    drop(slot);
+    assert!(!pair.prefill.tells_end(), "the pair keeps no side");
+    let handed_on = |pair: PlacedPair| {
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
+    };
+    let (_, ahead) = hold_unbounded(pair, None, |pair| &pair.prefill, handed_on);
+    let asked = ahead.ahead_of_its_send(|| Err("the batch is refused whole"));
+    assert_eq!(asked, Ok(()), "each sub-request refuses itself");
+    assert_eq!(placed_with_no_session(&policies), 0, "not sent yet");
+    drop(ahead.sent());
+    assert_eq!(placed_with_no_session(&policies), 1, "counted at the send");
+    keeper.stop().await;
 }
 
 /// A pair that a full prefill queue refuses is placed by nobody, so it
@@ -197,6 +225,7 @@ async fn a_pair_that_waits_in_the_prefill_queue_counts_once_when_placed() {
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let first = admitted(&registry, &policies, &admission).await;
     let held = first.unwrap_or_else(|_| panic!("the first pair is admitted"));
+    let first_sent = held.0.prefill.guard(None);
     assert_eq!(placed_with_no_session(&policies), 1, "the first pair");
 
     let waiting = admitted(&registry, &policies, &admission);
@@ -207,9 +236,82 @@ async fn a_pair_that_waits_in_the_prefill_queue_counts_once_when_placed() {
         1,
         "a wait counts nothing"
     );
-    drop(held);
+    drop((first_sent, held));
     let second = waiting.await;
-    assert!(second.is_ok(), "the slot takes the pair that waited");
+    let (pair, _ahead) = second.unwrap_or_else(|_| panic!("the slot takes the pair that waited"));
+    let _sent = pair.prefill.guard(None);
     assert_eq!(placed_with_no_session(&policies), 2, "placed at the head");
+    keeper.stop().await;
+}
+
+/// A pair that loses the last prefill slot between its selection and the
+/// admission's reservation is selected again at the queue's head, and
+/// counts once, when it is sent. A request outside the queue takes the
+/// slot behind the first selection, and lets it go while the pair waits.
+#[tokio::test]
+async fn a_pair_that_loses_its_prefill_slot_and_is_placed_at_the_head_counts_once() {
+    let (registry, policies) = under_keeps(Stands::Open, Some(0), false);
+    let registry = Arc::new(registry);
+    let (keeper, _unserved) = with_no_session(&registry, &policies);
+    let first = registry.get_by_url(FIRST).expect("registered");
+    let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
+    let Decider::Controller(under) = OwnPlacer(policies.engine()).decider(&policies) else {
+        panic!("the gateway is under a controller");
+    };
+    let pairs = pairs_of(&registry, &policies);
+    let no_items = None::<NoEncode>;
+    let inputs = PlacementInputs::default();
+    let ask = under.ask_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        inputs,
+        Stated::nothing(),
+        no_items,
+    );
+    let mut asked = Some(ask.expect("the index pairs the fleet").await);
+    let (mut ran, mut runs) = (Default::default(), 0);
+    let taker = Arc::clone(&first);
+    let waiting = acquire_prefill(
+        Some(&admission),
+        None,
+        |pair: &PlacedPair| &pair.prefill,
+        |capacity| {
+            let inputs = PlacementInputs::default().at_run(&mut ran);
+            let stated = Stated::nothing;
+            let placed = select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                capacity,
+                inputs,
+                stated,
+                asked.take(),
+            );
+            runs += 1;
+            if runs == 1 {
+                // Another request takes the slot ahead of the reservation.
+                taker.increment_load();
+            }
+            placed
+        },
+        |pair| (pair, None, CountAtSend::default()),
+    );
+    tokio::pin!(waiting);
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "it lost the slot"
+    );
+    first.decrement_load();
+    admission.notify_capacity_changed();
+    let (pair, _ahead) = waiting
+        .await
+        .unwrap_or_else(|_| panic!("placed at the head"));
+    let _sent = pair.prefill.guard(None);
+    assert_eq!(placed_with_no_session(&policies), 1, "a pair counts once");
     keeper.stop().await;
 }

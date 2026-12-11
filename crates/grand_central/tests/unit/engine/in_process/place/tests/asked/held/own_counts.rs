@@ -421,7 +421,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
-    let first = asked.place(&again).expect("the host's engine decides");
+    let first = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&first));
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     let turned = Counted {
@@ -657,7 +657,7 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
     let asked = unasked.await;
     let why = asked.by_host().expect("no answer").label();
-    let first = asked.place(&again).expect("the host's engine decides");
+    let first = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&first));
     assert_eq!(without(why), 1, "a ticket given up, placed by the host");
     assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
@@ -687,7 +687,7 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     let again = stating(kept_by(asked.place(&again)));
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
-    let third = asked.place(&again).expect("the host's engine decides");
+    let third = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&third));
     let word = given_up(TICKET + 3, Reason::Abandoned);
     assert_eq!(report(&mut peer).await, word);

@@ -725,10 +725,10 @@ The engine writes it with the admissions' families, under any spec.
 
 A gateway under a controller counts each request that its own engine placed in the controller's stead.
 
-- `smg_policy_placed_without_controller_total{reason}` counts such a request once, and a pair once for its two sides.
-  It counts when the gateway's own engine places the request, under the reason the controller's answer did not place it.
+- `smg_policy_placed_without_controller_total{reason}` counts such a request once, when the gateway sends it to its worker, and a pair once, when its prefill is sent.
+  A selection that is never sent counts nothing, so a refused, queued or dropped selection adds nothing.
 
-- A selection that places nothing counts nothing.
+- The reason is why the controller's answer did not place the request.
   A later selection of the same request, such as the one at the head of the prefill queue, carries the first one's reason.
 
 - `reason` has nine values:
@@ -746,7 +746,7 @@ A gateway under a controller counts each request that its own engine placed in t
   A pair whose picked prefill has no free slot at the gateway gives the pick up, and the gateway places the pair itself.
   So it rises with prefill queueing.
 
-- A pair whose prefills are all full counts when it is placed at the head of the prefill queue.
+- A pair whose prefills are all full counts when it is sent from the head of the prefill queue.
   A pair that the queue refuses, or that times out in it, counts nothing.
 
 - A request that the controller placed, or that was refused, counts nothing.
@@ -758,4 +758,4 @@ A gateway under a controller counts each request that its own engine placed in t
   A gateway that asks no controller, and a classic gateway, never write it.
 
 - A retried request asks its controller again at each attempt, on HTTP and gRPC routes alike.
-  So each attempt that the gateway places by itself counts again.
+  So each attempt that the gateway places by itself and sends counts again.
