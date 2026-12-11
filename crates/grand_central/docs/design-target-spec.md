@@ -48,7 +48,7 @@ A request passes four steps, and each step can end it:
     |
  3. scheduler ....... every worker is at a limit ...... waits, if its priority has a queue
     |                 the queue is full, or the wait
-    |                 ran out ......................... refused, 503
+    |                 ran out ......................... refused, 429
  4. profile
       filter ........ every worker is overloaded ...... refused, 503, or sent anyway
       score
@@ -569,7 +569,7 @@ The filter has three keys:
 |---|---|---|
 | `limits` | The filter's own limits, each written as a load limit is, with no `reopen_at_percent`. | None |
 | `refuse_when_all_overloaded` | Whether the filter refuses where every worker is overloaded. | `false` |
-| `refusal` | The status and the headers of that refusal: [The refusal](#the-refusal). | Status 429 |
+| `refusal` | The status and the headers of that refusal: [The refusal](#the-refusal). | Status 503 |
 
 **What it replaces.**
 Today four places ask whether a worker is too busy: three filters, and a binding's `overload` block.
@@ -845,7 +845,7 @@ Three places refuse a request, and each may write this block:
 | The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 429 |
 | The filter `has-capacity` | Every worker is overloaded, under `refuse_when_all_overloaded: true`. | 503 |
 
-A rate limit's refusal and the scheduler's say that the caller may try again later.
+A rate limit's refusal and the scheduler's say that the request met a limit: the caller sent too much, or marked the request as one that may wait.
 The filter's says that the workers cannot take the request now.
 
 The block has two keys: `status`, and `headers`, which are added to the answer.

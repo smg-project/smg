@@ -66,8 +66,8 @@ impl RefusalSpec {
     /// caller sent too much.
     pub(crate) const RATE_LIMIT_STATUS: u16 = 429;
 
-    /// The status of a scheduler's refusal whose block states none: as for
-    /// a rate limit, the caller may try again later.
+    /// The status of a scheduler's refusal whose block states none: the
+    /// caller marked the request as one that may wait, so it met a limit.
     #[cfg_attr(
         all(not(test), not(feature = "in-process")),
         expect(
