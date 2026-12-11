@@ -261,12 +261,15 @@ def main(argv: list[str]) -> int:
             print("run: --main names this checkout; give a checkout of main", file=sys.stderr)
             return 2
         checkouts = {"main": args.main.resolve(), "here": REPO}
-        differ = [
-            source
-            for source in SOURCES
-            if not (args.main / source).is_file()
-            or (args.main / source).read_bytes() != (REPO / source).read_bytes()
-        ]
+        try:
+            differ = [
+                source
+                for source in SOURCES
+                if (args.main / source).read_bytes() != (REPO / source).read_bytes()
+            ]
+        except OSError as err:
+            print(f"run: a bench file cannot be compared: {err}", file=sys.stderr)
+            return 2
         if differ:
             print(
                 f"run: main's checkout holds other bench files ({', '.join(differ)}), and a "
