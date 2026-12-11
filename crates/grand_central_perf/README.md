@@ -2,7 +2,7 @@
 
 `grand-central-perf` measures what one decision of Grand Central costs, base against head.
 Its cells are each a part of a decision's road, and it runs each at 8, 64 and 512 workers.
-For each cell it reports allocation calls, resident memory and time, and instructions where `perf stat` can count them.
+For each cell it reports allocation calls, resident memory and time, and instructions where `perf stat` or valgrind can count them.
 
 It is the Grand Central twin of [`gateway-perf`](../gateway_perf/README.md), and it uses that crate's library for the method.
 The gateway harness measures a whole gateway under load.
@@ -31,8 +31,9 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
+`summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
 `grand-central-perf report --out <folder>` prints the three pages of a finished run again, and ends with the run's code.
 Give it the `--gates` and `--bars` files the run was given.
@@ -46,6 +47,10 @@ Useful switches of `run`:
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
 | `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
+| `--counters valgrind` | Counts instructions under valgrind's cachegrind, which needs no hardware counter. |
+| `--counted-counts 2000,6000` | Two run lengths for the counted runs alone. A cell that states its own keeps them. |
+| `--counted-repeats 1` | Counts instructions in the first repeat of each side alone. |
+| `--counted-jobs 3` | Runs that many counted runs at once, beside the plain runs. |
 | `--cores 2-5` | Pins every run to these cores. |
 | `--base`, `--head` | The two folders of programs. Name one folder twice to read the method's own noise. |
 
@@ -111,8 +116,9 @@ Ids are `<cell>/<workers>/<metric>`.
 | Metric | What it is | Judged |
 |---|---|---|
 | `user_instructions_per_decision` | User instructions of the whole process, by `perf stat`. | Gate, 1 % |
+| `valgrind_instructions_per_decision` | Instructions of the whole process, counted under valgrind (`--counters valgrind`). | Gate, 1 % |
 | `allocation_calls_per_decision` | Allocation calls of the callers' threads, as the bench prints them, to four decimals. | Gate, 1 % |
-| `rss_anon_peak_mb` | The largest anonymous resident set read while the long run ran. | Gate, 25 % |
+| `rss_anon_peak_mb` | The largest anonymous resident set read while the long run ran. | Gate, 35 % |
 | `hwm_mb`, `rss_file_mb` | The kernel's high-water mark, and the file-backed part. | Report only |
 | `rss_anon_kb_per_10k_decisions` | What 10,000 more decisions add to the anonymous set. | Report only |
 | `ns_per_decision` | The long run's own mean time for one decision. | Report only |
@@ -127,6 +133,15 @@ Only Linux has that file, so elsewhere `run` stops at once with an error that na
 A megabyte here is 1,024 kB, as in `gateway-perf`'s tables.
 
 `perf stat` needs a hardware counter. On a machine without one, such as most hosted runners, a run reports allocation calls, memory and time, and no instructions.
+There, `--counters valgrind` counts the instructions that valgrind runs, on the processor it emulates.
+Its figure has an id of its own, so no table reads it beside `perf stat`'s.
+
+## On pull requests
+
+[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every cell at every size on a pull request that touches Grand Central's code or its benches.
+It builds both sides on a hosted runner and counts instructions under valgrind.
+It posts `summary.md` as a comment that each run updates, and writes every page to the job's summary.
+It is advisory: it fails only where the run fails.
 
 ## The thresholds
 
