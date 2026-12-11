@@ -298,8 +298,10 @@ fn a_line_files_a_batch_in_number_order_in_its_own_buffer() {
         (&[5, 8, 9], &[2, 6, 12], &[2, 5, 6, 8, 9, 12]),
     ];
     for (held, filed, expected) in cases {
-        let mut rest = VecDeque::with_capacity(64);
+        let mut rest = VecDeque::<u64>::with_capacity(64);
         rest.extend(&held[1..]);
+        let start = rest.as_slices().0.as_ptr().addr();
+        let buffer = start..start + rest.capacity() * size_of::<u64>();
         let mut line = Line {
             tenant: A,
             first: held[0],
@@ -310,12 +312,12 @@ fn a_line_files_a_batch_in_number_order_in_its_own_buffer() {
             .chain(line.rest.iter().copied())
             .collect();
         assert_eq!(tickets, expected, "{held:?} filing {filed:?}");
-        let kept = if expected.len() == 1 { 0 } else { 64 };
-        assert_eq!(
-            line.rest.capacity().min(64),
-            kept,
-            "{held:?} filing {filed:?}"
-        );
+        if expected.len() == 1 {
+            assert_eq!(line.rest.capacity(), 0, "{held:?} filing {filed:?}");
+        } else {
+            let head = line.rest.as_slices().0.as_ptr().addr();
+            assert!(buffer.contains(&head), "{held:?} filing {filed:?}");
+        }
     }
 }
 
