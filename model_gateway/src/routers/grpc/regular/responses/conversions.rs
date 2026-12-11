@@ -596,8 +596,8 @@ fn chat_request(
         parallel_tool_calls: req.parallel_tool_calls,
         // The output text holds logprobs where `include` names them, and
         // `top_logprobs` alone attaches none, as the public API reads them.
-        // A streamed answer's events have no member for them, so a streamed
-        // request does not ask the engine for them.
+        // This gateway's streamed events do not carry logprobs yet, so a
+        // streamed request does not ask the engine for them.
         logprobs: !is_streaming
             && req
                 .include
@@ -1016,7 +1016,7 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
         content: vec![ResponseContentPart::OutputText {
             text: content.clone(),
             annotations: vec![],
-            logprobs: choice.logprobs.as_ref().and_then(output_text_logprobs),
+            logprobs: output_text_logprobs(choice),
         }],
         status: if matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) {
             "in_progress"
@@ -1030,9 +1030,20 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
 
 /// A choice's logprobs in the form the Responses API gives an output text:
 /// the list of token entries itself, where the chat form holds that list in
-/// an object beside `refusal`.
-fn output_text_logprobs(logprobs: &ChatLogProbs) -> Option<ChatLogProbs> {
-    match logprobs {
+/// an object beside `refusal`. The engine scores every generated token, so
+/// none is attached to a turn that also reasoned or called a tool, whose
+/// list would not spell the text.
+fn output_text_logprobs(choice: &ChatChoice) -> Option<ChatLogProbs> {
+    let message = &choice.message;
+    let reasoned = message
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|r| !r.is_empty());
+    let called = message.tool_calls.as_deref().is_some_and(|c| !c.is_empty());
+    if reasoned || called {
+        return None;
+    }
+    match choice.logprobs.as_ref()? {
         ChatLogProbs::Detailed { content, .. } => {
             let entries = serde_json::to_value(content.as_ref()?).ok()?;
             Some(ChatLogProbs::Raw(entries))

@@ -549,12 +549,12 @@ fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
     };
     assert!(
         !responses_to_chat(&streamed).unwrap().logprobs,
-        "a streamed answer's events have no member for them"
+        "a streamed request does not ask for them"
     );
 }
 
-#[test]
-fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
+/// The wire output of a one-token answer scored with one alternative.
+fn scored_answer_output(reasoning_content: Option<&str>) -> serde_json::Value {
     let logprobs: ChatLogProbs = serde_json::from_value(serde_json::json!({
         "content": [{
             "token": "Hi",
@@ -573,7 +573,7 @@ fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
                 refusal: None,
                 annotations: Vec::new(),
                 tool_calls: None,
-                reasoning_content: None,
+                reasoning_content: reasoning_content.map(str::to_string),
             },
             logprobs: Some(logprobs),
             finish_reason: Some("stop".to_string()),
@@ -590,8 +590,13 @@ fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
         Some("resp_logprobs".to_string()),
     )
     .expect("chat response should convert");
-    let wire = serde_json::to_value(response).expect("response should serialize");
-    let logprobs = &wire["output"][0]["content"][0]["logprobs"];
+    serde_json::to_value(response).expect("response should serialize")["output"].take()
+}
+
+#[test]
+fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
+    let output = scored_answer_output(None);
+    let logprobs = &output[0]["content"][0]["logprobs"];
     assert_eq!(
         logprobs.as_array().map(Vec::len),
         Some(1),
@@ -602,6 +607,18 @@ fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
     assert_eq!(logprobs[0]["bytes"], serde_json::json!([72, 105]));
     assert_eq!(logprobs[0]["top_logprobs"][0]["token"], "Hey");
     assert_eq!(logprobs[0]["top_logprobs"][0]["logprob"], -1.5);
+}
+
+#[test]
+fn a_turn_that_reasoned_attaches_no_logprobs_to_its_output_text() {
+    let output = scored_answer_output(Some("plan"));
+    assert_eq!(output[0]["type"], "reasoning");
+    let text = &output[1]["content"][0];
+    assert_eq!(text["text"], "Hi");
+    assert!(
+        text.get("logprobs").is_none(),
+        "the reasoning's tokens would stand in the text's list: {text}"
+    );
 }
 
 #[test]
