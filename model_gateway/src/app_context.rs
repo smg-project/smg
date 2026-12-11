@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    middleware::{AuthConfig, TokenBucket},
+    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -531,6 +531,14 @@ fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
 /// A policy spec in force with its checked form, as a start's check leaves it.
 type SpecInForce = (PolicySpec, AppliedSpec);
 
+/// What a start's check of its spec hands on: the spec in force, the table
+/// it was checked over, and the priority scheduler's caps as it read them.
+type SpecChecked = (
+    Option<SpecInForce>,
+    Option<StageRegistry>,
+    Option<SchedulerSettings>,
+);
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -890,7 +898,7 @@ impl AppContextBuilder {
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
         // checked here.
-        let (policy, policy_stages) = Self::spec_checked(&router_config, policy_stages)?;
+        let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
@@ -903,8 +911,14 @@ impl AppContextBuilder {
         let under_controller = router_config.grand_central_address.is_some();
         let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
-            (true, false) if supplied => (Some(Self::respec(&router_config, None)), policy_stages),
-            (true, false) => (Some(Self::respec(&router_config, policy_stages)), None),
+            (true, false) if supplied => (
+                Some(Self::respec(&router_config, None, caps.clone())),
+                policy_stages,
+            ),
+            (true, false) => (
+                Some(Self::respec(&router_config, policy_stages, caps.clone())),
+                None,
+            ),
             (_, true) => (None, policy_stages),
             (false, false) => (None, None),
         };
@@ -937,7 +951,7 @@ impl AppContextBuilder {
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
             .with_engine(policy, respec, under_controller)?
-            .with_worker_follower(&router_config, pushed_stages)?
+            .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -1250,6 +1264,7 @@ impl AppContextBuilder {
     fn policy_in_force(
         config: &RouterConfig,
         stages: Option<&StageRegistry>,
+        caps: Option<&SchedulerSettings>,
     ) -> Result<Option<(PolicySpec, AppliedSpec)>, String> {
         if !config.grand_central {
             return Ok(None);
@@ -1269,7 +1284,7 @@ impl AppContextBuilder {
         let stock = config.stage_table(None);
         let stages = stages.unwrap_or(&stock);
         let document = config
-            .policy_document_in_force_over(stages)
+            .policy_document_in_force_over(stages, caps)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
@@ -1314,7 +1329,8 @@ impl AppContextBuilder {
     /// table is made the gateway's first, with this gateway's own words
     /// (`RouterConfig::stage_table`): it lends its ring, states a request's
     /// caller and says what a caller can be. The table comes back for the
-    /// maker of later specs, or for the watch of the spec's file.
+    /// maker of later specs, or for the watch of the spec's file, with the
+    /// priority scheduler's caps, read here once (`RouterConfig::scheduler_caps`).
     ///
     /// A start runs this first, and `--check-policy-spec` runs it alone: a
     /// spec passes that switch exactly where a start takes it. An edit of a
@@ -1323,10 +1339,11 @@ impl AppContextBuilder {
     pub(crate) fn spec_checked(
         config: &RouterConfig,
         stages: Option<StageRegistry>,
-    ) -> Result<(Option<SpecInForce>, Option<StageRegistry>), String> {
+    ) -> Result<SpecChecked, String> {
         let stages = stages.map(|own| config.stage_table(Some(own)));
-        let policy = Self::policy_in_force(config, stages.as_ref())?;
-        Ok((policy, stages))
+        let caps = config.grand_central.then(|| config.scheduler_caps()).flatten();
+        let policy = Self::policy_in_force(config, stages.as_ref(), caps.as_ref())?;
+        Ok((policy, stages, caps))
     }
 
     /// Starts Grand Central over `policy`, where the configuration runs
@@ -1381,17 +1398,20 @@ impl AppContextBuilder {
     /// (`RouterConfig::hosted_policy_with_caps`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
     /// stock one where it was handed none, as `RouterConfig::stage_table`
-    /// makes either.
+    /// makes either, and `caps`, the priority scheduler's caps the start
+    /// read: a label's spec lifts no tenant's cap the start's held.
     ///
     /// The registry is handed it with the engine and puts each spec it makes
     /// in force on that engine. It hands the spec's document with the
     /// checked spec: the trees the engine is lent are sized by that
     /// document.
-    fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
+    fn respec(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> crate::policies::Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
-        // Read once, here: a later spec holds these caps and reads no file.
-        let caps = config.scheduler_caps();
         Box::new(move |labels, generation| {
             config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
         })
@@ -1511,13 +1531,14 @@ impl AppContextBuilder {
         mut self,
         config: &RouterConfig,
         stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
     ) -> Result<Self, String> {
         // Held ahead of the address's own read: a root given with no
         // address is one of the refusals.
         ConfigValidator::validate_grand_central_address(config)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
-            return Ok(self.with_spec_watch(config, stages));
+            return Ok(self.with_spec_watch(config, stages, caps));
         };
         {
             use smg_grand_central::{
@@ -1629,7 +1650,12 @@ impl AppContextBuilder {
     /// routing settings' document), or where no engine stands: with the
     /// option off no watch runs. Under a controller's address this step is
     /// not reached: the controller's pushes are the later specs there.
-    fn with_spec_watch(mut self, config: &RouterConfig, stages: Option<StageRegistry>) -> Self {
+    fn with_spec_watch(
+        mut self,
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> Self {
         let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
             return self;
         };
@@ -1645,7 +1671,7 @@ impl AppContextBuilder {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
-            let checked = Self::policy_in_force(&edited, stages.as_ref())?;
+            let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
             if edited.overload_words_in_force().protection != protection
                 || edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
@@ -1687,8 +1713,9 @@ impl AppContextBuilder {
         registry: &Arc<WorkerRegistry>,
         monitor: &WorkerMonitor,
     ) -> Result<(), String> {
-        if let Some((document, spec)) = Self::policy_in_force(config, stages)? {
-            let respec = stages.is_none().then(|| Self::respec(config, None));
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, stages, caps.as_ref())? {
+            let respec = stages.is_none().then(|| Self::respec(config, None, caps));
             let later = respec.is_some();
             let data = WorkerData::of(
                 Arc::clone(registry) as Arc<dyn Members>,
@@ -1718,13 +1745,14 @@ impl AppContextBuilder {
         registry: &Arc<WorkerRegistry>,
         loads: Option<LoadReceiver>,
     ) -> Result<(), String> {
-        if let Some((document, spec)) = Self::policy_in_force(config, None)? {
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, None, caps.as_ref())? {
             let data = WorkerData::of(
                 Arc::clone(registry) as Arc<dyn Members>,
                 loads,
                 Self::engine_caches(&document, &spec, None, policies, registry, true),
             );
-            let respec = Some(Self::respec(config, None));
+            let respec = Some(Self::respec(config, None, caps));
             Self::start_engine(spec, data, policies, registry, respec)?;
         }
         Ok(())
@@ -2929,7 +2957,7 @@ mod tests {
         let mut entries = document.index.values();
         assert!(entries.any(|entry| entry.kind == IndexKind::Hash));
         ConfigValidator::validate_policy_document(&hashed).expect("the start's check takes it");
-        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None);
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
         let off = RouterConfig {
             grand_central: false,
             ..hashed.clone()
@@ -3039,7 +3067,7 @@ mod tests {
         let document = hashed
             .policy_document_in_force()
             .expect("the settings' document");
-        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None);
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
         let off = RouterConfig {
             grand_central: false,
             ..hashed.clone()
@@ -3657,6 +3685,11 @@ mod spec_file_watch_tests;
 #[cfg(test)]
 #[path = "../tests/unit/app_context/scheduler_beside_a_waiting_pair.rs"]
 mod scheduler_beside_a_waiting_pair;
+
+// The cases of the priority scheduler's caps, read once at the start.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_caps.rs"]
+mod scheduler_caps;
 
 // The cases of per-InferencePool BackendTLSPolicy lookup and mTLS registration.
 #[cfg(test)]

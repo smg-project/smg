@@ -140,27 +140,39 @@ impl RouterConfig {
     /// refuse it. A supplied spec states its own caps and takes none of
     /// these.
     ///
-    /// The scheduler's settings are read here, wherever a spec is built.
-    /// Where they cannot be read the spec takes no cap, and one line says
-    /// so.
+    /// The scheduler's settings are read here, once for the spec.
     fn capped(&self, document: PolicySpec) -> PolicySpec {
-        match settings_from_config(self) {
-            Ok(settings) => self.capped_by(document, &settings),
-            Err(unread) => {
-                warn!(
-                    "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
-                );
-                document
-            }
+        self.capped_with(document, self.scheduler_caps().as_ref())
+    }
+
+    /// `document` with the caps of `caps`, the scheduler's settings as a
+    /// caller read them ([`Self::scheduler_caps`]); with none where they
+    /// were not read.
+    fn capped_with(&self, document: PolicySpec, caps: Option<&SchedulerSettings>) -> PolicySpec {
+        match caps {
+            Some(settings) => self.capped_by(document, settings),
+            None => document,
         }
     }
 
-    /// The priority scheduler's settings, read once for the maker of every
-    /// later spec of a process ([`Self::hosted_policy_with_caps`]). `None`
-    /// where they cannot be read: the start's own document then takes no
-    /// cap and says so ([`Self::capped`]), and a later spec takes none.
+    /// The priority scheduler's settings, read once: a start reads them
+    /// for its own spec, the maker of later specs and the watch of the
+    /// spec's file ([`Self::hosted_policy_with_caps`]), so an edit of the
+    /// scheduler's file takes a restart. `None` where they cannot be read,
+    /// said in one warning where the spec in force is the routing
+    /// settings' own: it then takes no cap.
     pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
-        settings_from_config(self).ok()
+        match settings_from_config(self) {
+            Ok(settings) => Some(settings),
+            Err(unread) => {
+                if self.policy_spec.is_none() {
+                    warn!(
+                        "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
+                    );
+                }
+                None
+            }
+        }
     }
 
     /// [`Self::policy_document`] for the print of a command line
@@ -232,22 +244,26 @@ impl RouterConfig {
     /// printed it. A conflict names the first difference and the two
     /// values.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
-        self.policy_document_in_force_over(&self.stage_table(None))
+        let caps = self.scheduler_caps();
+        self.policy_document_in_force_over(&self.stage_table(None), caps.as_ref())
     }
 
     /// [`Self::policy_document_in_force`] with the settings asked over
-    /// `stages`, a table of [`Self::stage_table`]. The start asks over
-    /// the table it validates the document over, so the settings' planner
-    /// and the check read one table.
+    /// `stages`, a table of [`Self::stage_table`], and the priority
+    /// scheduler's caps as the start read them (`caps`). The start asks
+    /// over the table it validates the document over, so the settings'
+    /// planner and the check read one table, and the watch of the spec's
+    /// file asks with the start's caps.
     pub(crate) fn policy_document_in_force_over(
         &self,
         stages: &StageRegistry,
+        caps: Option<&SchedulerSettings>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
         let defaults = Self::default().routing_settings();
         let mut settings = self.routing_settings();
         let Some(given) = &self.policy_spec else {
             let document = settings.policy_document_in_force_in(&defaults, stages)?;
-            return Ok(self.capped(document));
+            return Ok(self.capped_with(document, caps));
         };
         // A supplied document may be the settings' own as this gateway
         // prints it: with the priority scheduler's caps under `tenants`.
@@ -257,7 +273,7 @@ impl RouterConfig {
         // document in force holds it again.
         let mut plain = given.clone();
         let tenants = std::mem::take(&mut plain.tenants);
-        let printed = !tenants.is_empty() && self.capped(plain.clone()).tenants == tenants;
+        let printed = !tenants.is_empty() && self.capped_with(plain.clone(), caps).tenants == tenants;
         if printed {
             settings.policy_spec = Some(plain);
         }
@@ -703,8 +719,8 @@ impl RouterConfig {
     /// refusal is answered by its reason alone: the caller names the model
     /// and the policy.
     ///
-    /// `caps` are the priority scheduler's settings as the maker of later
-    /// specs read them, once ([`Self::scheduler_caps`]). The spec holds
+    /// `caps` are the priority scheduler's settings as the start read them,
+    /// once ([`Self::scheduler_caps`]). The spec holds
     /// those caps, and nothing here reads a file: a file that was edited
     /// or lost since turns no rebuilt spec, as it turns no scheduler that
     /// runs. An edit of the file takes a restart.
@@ -725,10 +741,7 @@ impl RouterConfig {
         // takes them: a label rebuilds the spec and lifts no tenant's cap.
         // Where the settings could not be read the start's document took
         // no cap and said so, and neither does this one.
-        let mut document = match caps {
-            Some(settings) => self.capped_by(document, settings),
-            None => document,
-        };
+        let mut document = self.capped_with(document, caps);
         document.generation = generation;
         let spec = self
             .hosted_policy(&document, stages)
