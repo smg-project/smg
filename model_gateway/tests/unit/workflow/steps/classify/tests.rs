@@ -171,13 +171,13 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
 
     use openai_protocol::worker::WorkerSpec;
     use smg_worker::{
-        identity::url_door::ONLY_GRPCS_WORKERS,
+        identity::{basic::RuntimeType, url_door::ONLY_GRPCS_WORKERS},
         jobs::{WorkerJobAsker, WorkerRegistrationMode},
         workflow::WorkerKind,
     };
     use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowInstanceId};
 
-    use super::{stated_kind, ClassifyWorkerTypeStep};
+    use super::{stated_kind, ClassifyWorkerTypeStep, NO_EXTERNAL_GRPCS_WORKER};
     use crate::{
         app_context::testing::app_context_for_tests, config::RouterConfig,
         routers::common::snapshot::WorkerRegistry, workflow::create_worker_workflow_data,
@@ -197,8 +197,7 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
             drop(stream);
         }
     });
-    let classify = |url: String, config: RouterConfig| async move {
-        let mut spec = WorkerSpec::new(url);
+    let classify_spec = |mut spec: WorkerSpec, config: RouterConfig| async move {
         spec.api_key = Some("never-sent-in-plaintext".to_string());
         let data = create_worker_workflow_data(
             spec,
@@ -210,6 +209,7 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
         let result = ClassifyWorkerTypeStep.execute(&mut context).await;
         (result, context.data.worker_kind)
     };
+    let classify = |url: String, config: RouterConfig| classify_spec(WorkerSpec::new(url), config);
     let tls_only = || RouterConfig {
         require_peer_tls: true,
         ..RouterConfig::default()
@@ -239,6 +239,38 @@ async fn a_grpcs_worker_and_a_host_under_tls_alone_send_no_plaintext_probe() {
         0,
         "a host that requires TLS to its workers"
     );
+
+    // An external worker is reached over HTTP, so its steps would dial
+    // the address in plaintext. At a grpcs:// URL it is refused by any
+    // host, and a host that requires TLS refuses it at every URL: the
+    // step that refuses for such a host is no step of an external worker.
+    let external = |url: String| {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = RuntimeType::External;
+        spec
+    };
+    for (url, config, reason) in [
+        (
+            format!("grpcs://{addr}"),
+            RouterConfig::default(),
+            NO_EXTERNAL_GRPCS_WORKER,
+        ),
+        (format!("grpcs://{addr}"), tls_only(), ONLY_GRPCS_WORKERS),
+        (format!("https://{addr}"), tls_only(), ONLY_GRPCS_WORKERS),
+    ] {
+        let (result, kind) = classify_spec(external(url.clone()), config).await;
+        let Err(WorkflowError::StepFailed { message, .. }) = result else {
+            panic!("{url} was classified as an external worker: {result:?}");
+        };
+        assert!(message.contains(reason), "{url}: {message}");
+        assert_eq!(kind, None, "{url}");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "an external worker");
+    // Without the requirement an external worker at an HTTP URL is one.
+    let (result, kind) =
+        classify_spec(external(format!("http://{addr}")), RouterConfig::default()).await;
+    assert!(matches!(result, Ok(StepResult::Success)), "{result:?}");
+    assert_eq!(kind, Some(WorkerKind::External));
 
     // The count is a true one: a host without the requirement does probe.
     let (result, kind) = classify(format!("http://{addr}"), RouterConfig::default()).await;

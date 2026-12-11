@@ -24,6 +24,11 @@ use crate::{
     workflow::data::{require_app_context, WorkerWorkflowData},
 };
 
+/// Why an external worker at a `grpcs://` URL is refused.
+pub(crate) const NO_EXTERNAL_GRPCS_WORKER: &str =
+    "a grpcs:// URL names a gRPC engine to dial under TLS, and an external worker is reached \
+     over HTTP: it is refused rather than dialled in plaintext";
+
 /// Quick-probe timeout for classification. Deliberately short — the full
 /// connection timeout is applied later by `DetectConnectionModeStep`.
 pub(crate) const CLASSIFY_PROBE_TIMEOUT_SECS: u64 = 2;
@@ -113,6 +118,12 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
 /// probe is not a `grpcs://` worker, and is refused here, ahead of the
 /// probes, as the detection step refuses it.
 ///
+/// An external worker is reached over HTTP, and its steps dial the address
+/// in plaintext whatever its scheme. So an external worker at a `grpcs://`
+/// URL is refused, and a host that requires TLS to its workers refuses
+/// every external worker: the detection step, which refuses for such a
+/// host, is no step of an external worker.
+///
 /// Note: external providers on private IPs (e.g., a proxy to OpenAI) must set
 /// `runtime_type: external` explicitly — URL-based detection cannot identify them.
 pub struct ClassifyWorkerTypeStep;
@@ -142,9 +153,28 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
             });
         }
 
+        let app_context = require_app_context(context.data.host.as_ref())?;
+        let tls_only = app_context.registration_settings().tls_only;
+        let stated = stated_kind(config);
+        if stated == Some(WorkerKind::External) {
+            let refusal = if tls_only {
+                Some(ONLY_GRPCS_WORKERS)
+            } else if config.url.starts_with("grpcs://") {
+                Some(NO_EXTERNAL_GRPCS_WORKER)
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                return Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("classify_worker_type"),
+                    message: format!("worker {}: {reason}", Endpoint::redacted_str(&config.url)),
+                });
+            }
+        }
+
         // 1-3. Any explicit runtime, or a known cloud provider's URL →
         // classify immediately, no probing needed
-        if let Some(kind) = stated_kind(config) {
+        if let Some(kind) = stated {
             debug!(
                 "Worker {} states its kind (runtime {}) → {:?}",
                 Endpoint::redacted_str(&config.url),
@@ -156,11 +186,10 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
         }
 
         // Unspecified + unknown URL — probe the endpoint
-        let app_context = require_app_context(context.data.host.as_ref())?;
         // The probes dial in plaintext, and the last sends the worker's API
         // key. A host that requires TLS to its workers takes `grpcs://`
         // workers and no other, and a `grpcs://` worker never comes this far.
-        if app_context.registration_settings().tls_only {
+        if tls_only {
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("classify_worker_type"),
                 message: format!(
