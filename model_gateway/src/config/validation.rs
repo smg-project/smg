@@ -451,7 +451,13 @@ impl ConfigValidator {
     /// The shapes of the routing part: the mode, the bounds, the policy, the
     /// routing-key headers and the cache boundaries. A start's first checks.
     fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_mode(&config.mode, config.door_settings())?;
+        Self::validate_routing_shapes_at(config, config.door_settings())
+    }
+
+    /// [`Self::validate_routing_shapes`], with the worker URLs asked at
+    /// `door`.
+    fn validate_routing_shapes_at(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
+        Self::validate_mode(&config.mode, door)?;
         if config.is_sglang_epd()
             && (config.enable_igw
                 || config.connection_mode != ConnectionMode::Grpc
@@ -516,7 +522,16 @@ impl ConfigValidator {
     /// `--print-policy-spec` runs these alone, over a configuration that
     /// holds the routing part alone. None reads a file.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_routing_shapes(config)?;
+        // The settings that dial `grpcs://` workers are files, which a
+        // start reads and this does not: a `grpcs://` worker passes here,
+        // and a start asks for the files. The switch is of the routing
+        // part, so under it a worker of another scheme is refused here as
+        // a start refuses it.
+        let door = DoorSettings {
+            grpcs: true,
+            tls_only: config.require_peer_tls,
+        };
+        Self::validate_routing_shapes_at(config, door)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
