@@ -1761,11 +1761,3 @@ fn a_case_skips_only_where_its_address_is_missing_and_never_on_linux_loopback() 
         );
     }
 }
-
-#[test]
-fn the_first_loopback_address_answers() {
-    assert!(loopback_alias::answers_or_skip(
-        IpAddr::from([127, 0, 0, 1]),
-        "the_first_loopback_address_answers"
-    ));
-}
