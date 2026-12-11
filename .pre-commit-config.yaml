@@ -86,7 +86,7 @@ repos:
         entry: python scripts/check_unit_test_layout.py
         language: python
         additional_dependencies: ['tomli']
-        types: [rust]
+        types_or: [rust, toml]
         pass_filenames: false
 
       - id: branch-name-check

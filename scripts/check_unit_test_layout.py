@@ -4,8 +4,10 @@ In every package, each `.rs` file under `tests` is loaded by a target of the
 package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `roots_of`). A file that no target loads is built by nobody, and its
-cases run nowhere. A file under `tests/unit` of a package that the unit rule
-binds is that rule's alone.
+cases run nowhere. A `mod` line or an `include!` loads its file whatever cfg
+it stands under, so a test file that a cfg switches off is beyond this check's
+reach. A file under `tests/unit` of a package that the unit rule binds is
+that rule's alone.
 
 The unit rule binds a package that holds a `tests/unit` folder and a `src`
 folder, and no other package. In such a package:
@@ -68,7 +70,10 @@ IDENT = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
 MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r")\s*(?P<end>[;{])")
 CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
 MACRO = re.compile(r"\bmacro_rules\s*!\s*" + IDENT + r"\s*[({\[]")
-PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]*)"\s*\]')
+# Each ends where its string literal begins: `string_at` reads the literal.
+PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*(?=r#*"|")')
+# No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
+INCLUDE = re.compile(r'include\s*!\s*\(\s*(?=r#*"|")')
 # Each kind of target a manifest lists in an array: the folder where cargo finds
 # such targets by itself, and the manifest key that turns that off.
 DISCOVERED = {
@@ -84,6 +89,33 @@ STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.DOTALL)
 CHARACTER = re.compile(r"'(?:\\.[^'\n]*|[^\\'\n])'", re.DOTALL)
 COMMENT_EDGE = re.compile(r"/\*|\*/")
 NOT_LINE_FEED = re.compile(r"[^\n]")
+LITERAL = re.compile(r'(?:r(#*))?"')
+ESCAPE = re.compile(r"\\(?:u\{([0-9A-Fa-f_]+)\}|x([0-9A-Fa-f]{2})|\n\s*|(.))", re.DOTALL)
+ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}
+
+
+def string_at(text, at):
+    """The value of the string literal that begins at `at`, as the compiler
+    reads it, or None where none begins and closes there. A raw string is read
+    as written; in another, each escape stands for its character, and a
+    backslash at a line's end drops the line feed and the white space after it."""
+    found = LITERAL.match(text, at)
+    if not found:
+        return None
+    if found.group(1) is not None:
+        stop = text.find('"' + found.group(1), found.end())
+        return None if stop < 0 else text[found.end() : stop]
+    close = STRING_END.match(text, found.end())
+    if not close:
+        return None
+
+    def character(escape):
+        code, byte, plain = escape.groups()
+        if code or byte:
+            return chr(int((code or byte).replace("_", ""), 16))
+        return "" if plain is None else ESCAPED.get(plain, plain)
+
+    return ESCAPE.sub(character, close.group()[:-1])
 
 
 def blanked(text):
@@ -204,13 +236,14 @@ def path_of(attributes):
     for attribute in attributes:
         found = PATH_ATTRIBUTE.search(attribute)
         if found:
-            return found.group(1)
+            return string_at(attribute, found.end())
     return None
 
 
 class Source:
     """One Rust file as the check reads it: its `mod` lines, each with the
-    inline modules it stands in, and the bodies of its macro rules."""
+    inline modules it stands in, its `include!` lines, and the bodies of its
+    macro rules."""
 
     def __init__(self, text):
         self.text = text
@@ -220,10 +253,13 @@ class Source:
         self.mods = []
         # Each inline module: where its head begins, the span of its body, its name.
         self.inline = []
+        # The path of each `include!` of a literal path.
+        self.includes = []
         self.blank = None
-        if not MOD.search(text):
-            # No `mod` line, in code or in a comment: the text is not taken
-            # apart for one.
+        includes = "include" in text and INCLUDE.search(text)
+        if not MOD.search(text) and not includes:
+            # No `mod` line and no `include!`, in code or in a comment: the
+            # text is not taken apart for one.
             return
         self.macros = [
             (found.start(), closing(self.code, found.end() - 1))
@@ -247,6 +283,12 @@ class Source:
             self.mods.append(
                 (at, raw(name), found.group("end") == "{", [raw(inner) for inner in chain])
             )
+        for found in INCLUDE.finditer(self.code) if includes else ():
+            path = string_at(self.text, found.end())
+            start = found.start()
+            whole = start == 0 or not (text[start - 1].isalnum() or text[start - 1] == "_")
+            if path is not None and whole and not self.in_macro(start):
+                self.includes.append(path)
 
     @property
     def code(self):
@@ -322,27 +364,42 @@ class Source:
         return out, at
 
 
+def named_by_path(path):
+    """A file the compiler reads by its path, not by a module name (a root, a
+    path attribute, an `include!`), with the folder of its children: its own."""
+    path = posixpath.normpath(path)
+    return path, posixpath.dirname(path)
+
+
 def loaded(package, roots, sources):
     """The files a set of roots loads, each by its path from the package's
     folder: the roots, and each file a `mod name;` line of a loaded file names.
 
     The compiler looks for such a child in the folder of the file that holds
     the line where that file owns its folder (a root, a `mod.rs`, a file that a
-    path attribute loads), and in the folder of the file's own name for any
-    other file. Each inline module the line stands in adds its name, or names
+    path attribute or an `include!` loads), and in the folder of the file's own
+    name for any other file. Each inline module the line stands in adds its name, or names
     the folder by a path attribute of its own. A path attribute on the line
     names the file itself: at a file's first level from the file's own folder,
     inside inline modules from the folder where the innermost one's children
-    stand."""
+    stand.
+
+    An `include!` of a literal path reads the file from the folder of the file
+    that holds it. A line loads its file whatever cfg it stands under. A file
+    reached in two ways looks for its children in each of their folders."""
     named = set()
-    queue = [(root, True) for root in roots]
+    # Each file with the folder of its children, as it was reached.
+    reached = set()
+    queue = [named_by_path(root) for root in roots]
     while queue:
-        file, owns = queue.pop()
-        if file in named or not file.endswith(".rs") or not (package / file).is_file():
+        file, children = queue.pop()
+        if (file, children) in reached or not file.endswith(".rs"):
             continue
+        if not (package / file).is_file():
+            continue
+        reached.add((file, children))
         named.add(file)
-        folder, base = posixpath.split(file)
-        children = folder if owns or base == "mod.rs" else posixpath.join(folder, base[:-3])
+        folder = posixpath.dirname(file)
         if file not in sources:
             sources[file] = Source((package / file).read_text(encoding="utf-8"))
         source = sources[file]
@@ -352,11 +409,13 @@ def loaded(package, roots, sources):
             place = source.children(at, children, folder)
             path = path_of(source.attributes(at)[0])
             if path is not None:
-                start = place if chain else folder
-                queue.append((posixpath.normpath(posixpath.join(start, path)), True))
+                queue.append(named_by_path(posixpath.join(place if chain else folder, path)))
                 continue
-            queue.append((posixpath.join(place, name + ".rs"), False))
-            queue.append((posixpath.join(place, name, "mod.rs"), False))
+            own = posixpath.join(place, name)
+            queue.append((own + ".rs", own))
+            queue.append((posixpath.join(own, "mod.rs"), own))
+        for path in source.includes:
+            queue.append(named_by_path(posixpath.join(folder, path)))
     return named
 
 
@@ -600,14 +659,18 @@ def check_package(package, label, sources, moving=False):
 
 def check_test_files(package, label, sources, bound):
     """The faults of a package's `tests` folder: each `.rs` file there that no
-    target of the package loads. Where `bound`, the unit rule holds `tests/unit`."""
+    target of the package loads. Where `bound`, the unit rule holds `tests/unit`.
+    A package nested under `tests` answers for its own files."""
     if not (package / "tests").is_dir():
         return []
     built = loaded(package, [root for roots in roots_of(package) for root in roots], sources)
+    nested = [manifest.parent for manifest in (package / "tests").rglob("Cargo.toml")]
     faults = []
     for path in sorted((package / "tests").rglob("*.rs")):
         rel = path.relative_to(package).as_posix()
         if not path.is_file() or rel in built or (bound and rel.startswith(UNIT + "/")):
+            continue
+        if any(inner in path.parents for inner in nested):
             continue
         faults.append(
             f"{label}/{rel}: no target of the package loads it, so cargo builds it into nothing"

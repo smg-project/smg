@@ -451,6 +451,124 @@ def test_a_path_attribute_on_a_nested_inline_module_counts_from_its_parents_fold
     assert faults(tmp_path, files) == [f"tests/plugin/shared/said.rs: {UNBUILT}"]
 
 
+# Each way a root reaches a file, or does not: the files, and those that no target loads.
+LOADS = [
+    pytest.param(
+        {
+            "tests/plain/main.rs": "#[cfg(any())]\nmod off;\n#[cfg(false)]\nmod outer {\n"
+            '    mod inner;\n}\n#[cfg(any())]\nstd::include!("cases.rs");\nmod gated;\n',
+            "tests/plain/off.rs": "",
+            "tests/plain/outer/inner.rs": "",
+            "tests/plain/cases.rs": "",
+            "tests/plain/gated.rs": "#![cfg(any())]\nmod deep;\n",
+            "tests/plain/gated/deep.rs": "",
+        },
+        [],
+        id="a line loads its file whatever cfg it stands under",
+    ),
+    pytest.param(
+        {
+            "tests/all.rs": "mod api;\n",
+            "tests/api.rs": "mod common;\n",
+            "tests/common.rs": "",
+            "tests/api/common.rs": "",
+        },
+        [],
+        id="a file that is a root and a module",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include!("cases.rs");\n// include!("ghost.rs");\n'
+            'my_include!("other.rs");\n',
+            "tests/suite/cases.rs": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/ghost.rs": "",
+            "tests/suite/other.rs": "",
+        },
+        ["tests/suite/ghost.rs", "tests/suite/other.rs"],
+        id="include",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "mod a;\n",
+            "tests/suite/a.rs": 'include!("sub/cases.rs");\n',
+            "tests/suite/sub/cases.rs": "mod deep;\n",
+            "tests/suite/sub/deep.rs": "",
+            "tests/suite/a/deep.rs": "",
+            "tests/suite/a/sub/deep.rs": "",
+        },
+        ["tests/suite/a/deep.rs", "tests/suite/a/sub/deep.rs"],
+        id="an include into another folder from a module file",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "mod a;\n",
+            "tests/suite/a.rs": 'include!("cases.rs");\n',
+            "tests/suite/cases.rs": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/a/deep.rs": "",
+        },
+        ["tests/suite/a/deep.rs"],
+        id="an include beside a module file",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'mod m {\n    include!("sub/x.rs");\n}\n',
+            "tests/suite/sub/x.rs": "mod deep;\n",
+            "tests/suite/sub/deep.rs": "",
+            "tests/suite/m/deep.rs": "",
+        },
+        ["tests/suite/m/deep.rs"],
+        id="an include inside an inline module",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'mod m {\n    include!(r"x.rs");\n}\ninclude!(r#"y.rs"#);\n'
+            'include!("z\\u{2e}rs");\n#[path = r"w.rs"]\nmod w;\n',
+            "tests/suite/x.rs": "",
+            "tests/suite/y.rs": "",
+            "tests/suite/z.rs": "",
+            "tests/suite/w.rs": "",
+        },
+        [],
+        id="a raw or escaped string literal",
+    ),
+]
+
+# Each string literal as written, and its value as the compiler reads it.
+LITERALS = [
+    ('"cases.rs"', "cases.rs"),
+    ('"a\\"b.rs" + 1', 'a"b.rs'),
+    ('"x\\u{2e}rs"', "x.rs"),
+    ('"x\\x2Ers"', "x.rs"),
+    ('"a\\\\b\\n\\t"', "a\\b\n\t"),
+    ('"a\\\n    b.rs"', "ab.rs"),
+    ('r"x\\y.rs"', "x\\y.rs"),
+    ('r#"say "x".rs"#', 'say "x".rs'),
+    ("cases", None),
+    ('"open', None),
+]
+
+
+@pytest.mark.parametrize(("written", "value"), LITERALS)
+def test_a_string_literal_is_read_as_the_compiler_reads_it(written, value):
+    assert layout.string_at(written, 0) == value
+
+
+@pytest.mark.parametrize(("files", "unbuilt"), LOADS)
+def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, files, unbuilt):
+    assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
+
+
+def test_a_package_nested_under_tests_holds_its_own_files(tmp_path):
+    files = {
+        "tests/fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
+        "tests/fixtures/inner/src/lib.rs": "",
+        "tests/fixtures/inner/tests/lost.rs": "",
+    }
+    assert faults(tmp_path, files) == []
+
+
 PACKAGE = '[package]\nname = "pkg"\nversion = "0.1.0"\n'
 EDITION = PACKAGE + 'edition = "2021"\n'
 # Each package: its manifest, its files, and the paths of its targets as `cargo metadata` gives them.
@@ -762,9 +880,14 @@ def test_the_script_runs_where_python_has_no_tomllib(tmp_path):
     script = Path(layout.__file__)
     ast.parse(script.read_text(), feature_version=(3, 9))
     faults(tmp_path, {"tests/lost/inner.rs": ""})
+    # From Python 3.11 on, the run hides tomllib and stands it in for tomli.
     hide = (
-        "import runpy, sys, tomllib\n"
-        "sys.modules['tomli'], sys.modules['tomllib'] = tomllib, None\n"
+        "import runpy, sys\n"
+        "try:\n"
+        "    import tomllib\n"
+        "    sys.modules['tomli'], sys.modules['tomllib'] = tomllib, None\n"
+        "except ImportError:\n"
+        "    pass\n"
         "sys.argv = sys.argv[1:]\n"
         "runpy.run_path(sys.argv[0], run_name='__main__')\n"
     )
@@ -828,6 +951,8 @@ def test_the_hook_set_runs_the_script_and_the_hosted_job_does_not_skip_it():
     assert hook["language"] == "python"
     assert hook["additional_dependencies"] == ["tomli"]
     assert hook["pass_filenames"] is False
+    # A manifest decides which targets build a test file.
+    assert hook["types_or"] == ["rust", "toml"]
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-test-rust.yml").read_text())
     steps = workflow["jobs"]["pre-commit"]["steps"]
     step = next(step for step in steps if step.get("name") == "Run pre-commit checks")
