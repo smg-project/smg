@@ -7419,7 +7419,14 @@ fn fresh_dp_rank_queue_survives_stale_peer_rank_and_mixed_rollup_rows_resolve_pe
     // Part B: A multi-row fleet rollup mixing one reqs-only row (2 waiting,
     // 0 tokens) and one token-reporting row (1 waiting, 1 token) must resolve
     // per row (2,049 tokens) rather than hiding the reqs-only row behind the
-    // 1-token row.
+    // 1-token row. Use a fresh policy so worker 0 is the sole prefix holder.
+    let mixed_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    mixed_policy.init_workers(&workers);
+    let mixed_feed = TestFeed::attached_to(|rx| mixed_policy.set_load_receiver(rx));
+    workers[1].increment_load();
+    assert_eq!(mixed_policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
     let mixed_rollup = WorkerLoadResponse {
         dp_rank_count: 2,
         sampled_at: Some(now),
@@ -7445,12 +7452,18 @@ fn fresh_dp_rank_queue_survives_stale_peer_rank_and_mixed_rollup_rows_resolve_pe
         ],
         ..Default::default()
     };
-    feed.publish(&HashMap::from([
+    assert_eq!(
+        fresh_rank_load(&mixed_rollup, now, now, SPILL_REPORT_MAX_AGE)
+            .expect("fresh mixed rollup")
+            .queued_tokens,
+        2 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1
+    );
+    mixed_feed.publish(&HashMap::from([
         (workers[0].url().to_string(), mixed_rollup),
         (workers[1].url().to_string(), idle_peer),
     ]));
     assert_eq!(
-        policy.select_worker(&workers, &info),
+        mixed_policy.select_worker(&workers, &info),
         Some(1),
         "one row's positive token count must not suppress another row's reqs-only queue estimate"
     );
