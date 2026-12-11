@@ -416,7 +416,10 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
     assert_eq!(refused_field(&queues(json!([alone]))), bad(path, "true"));
     // The lower of two queues has none either, whatever the upper one says
     // of its own requests.
-    let lower = queues(json!([queue_with(0, right(true)), queue_with(100, reach("always"))]));
+    let lower = queues(json!([
+        queue_with(0, right(true)),
+        queue_with(100, reach("always"))
+    ]));
     assert_eq!(refused_field(&lower), bad(path, "true"));
     // Over a queue that says nothing of its own requests, or `never`, the
     // word is refused: nobody could be put out. The refusal says so, with
@@ -436,7 +439,10 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
     // Over a queue that lets its requests be put out the word is taken,
     // and each queue writes its own word back.
     for said in ["before_first_byte", "always"] {
-        let over = queues(json!([queue_with(100, right(true)), queue_with(0, reach(said))]));
+        let over = queues(json!([
+            queue_with(100, right(true)),
+            queue_with(0, reach(said))
+        ]));
         assert!(over.validate().is_ok(), "{said}");
         assert!(listed(&over)[0].can_preempt);
         assert!(!listed(&over)[1].can_preempt);

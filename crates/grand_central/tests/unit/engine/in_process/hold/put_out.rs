@@ -570,7 +570,9 @@ fn a_put_back_that_two_pushes_meet_is_filed_at_the_third_ask() {
     let push = move |number| {
         let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
         let next = putting_out(holding(stock("round_robin"), number, load_limits, 4));
-        engine.apply(validated(&next)).expect("a number above the standing one");
+        engine
+            .apply(validated(&next))
+            .expect("a number above the standing one");
     };
     at_the_file(move || {
         push(2);
@@ -580,7 +582,10 @@ fn a_put_back_that_two_pushes_meet_is_filed_at_the_third_ask() {
         panic!("put back across two pushes, and not refused");
     };
     assert_eq!(engine.in_force().spec.generation(), 3, "both pushes landed");
-    assert!(engine.tickets.waiter(back.id).is_some(), "its ticket is on file");
+    assert!(
+        engine.tickets.waiter(back.id).is_some(),
+        "its ticket is on file"
+    );
     drop((first, first_wait, second, second_wait));
 }
 

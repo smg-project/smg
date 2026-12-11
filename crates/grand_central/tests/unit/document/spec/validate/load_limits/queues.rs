@@ -152,7 +152,10 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
 
     // No queue over the lower one states the right: each queue says the
     // hold's own two words, and the hold keeps no entry.
-    assert_eq!(of("enforce", false), hold(1000, 8, BandEntries::NONE.over(tops)));
+    assert_eq!(
+        of("enforce", false),
+        hold(1000, 8, BandEntries::NONE.over(tops))
+    );
 
     // The upper queue states the right: it is an entry, and so is the
     // lower one, which keeps its word.
