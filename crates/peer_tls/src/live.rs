@@ -176,22 +176,39 @@ impl Live {
     /// [`Live::refused`]: an HTTP connection that is upgraded hands its
     /// stream to the task of the upgrade.
     pub fn guard<S>(self, stream: S) -> Guarded<S> {
-        let standing = self.standing();
+        let wait = || -> Wait {
+            let standing = self.standing();
+            Box::pin(async move { standing.refused().await })
+        };
         Guarded {
             stream,
+            refused: [wait(), wait()],
             live: self,
-            refused: Box::pin(async move { standing.refused().await }),
         }
     }
+}
+
+/// A wait for the refusal of a connection's peer.
+type Wait = Pin<Box<dyn Future<Output = Refusal> + Send + Sync>>;
+
+/// Which way a poll of a [`Guarded`] stream goes: the place of its wait.
+#[derive(Clone, Copy)]
+enum Way {
+    Read = 0,
+    Write = 1,
 }
 
 /// A stream of a connection that lives under the rules ([`Live::guard`]).
 pub struct Guarded<S> {
     stream: S,
     live: Live,
-    /// Resolves once the peer passes no more. Each read and write polls
-    /// it, so the task that waits in one is woken by the refusal.
-    refused: Pin<Box<dyn Future<Output = Refusal> + Send + Sync>>,
+    /// Each resolves once the peer passes no more: one for the reads, one
+    /// for the writes. A read or a write polls its own, so the task that
+    /// waits in it is woken by the refusal. The two halves of a stream may
+    /// be held by two tasks, and a wait wakes the last task that polled
+    /// it: with one wait between them, a write would take the place of a
+    /// reader that waits.
+    refused: [Wait; 2],
 }
 
 impl<S> Guarded<S> {
@@ -208,12 +225,12 @@ impl<S> Guarded<S> {
     /// The refusal as an I/O error, once the peer passes no more: the kind
     /// is [`io::ErrorKind::ConnectionAborted`], and the [`Refusal`] is the
     /// error inside.
-    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        // The wait resolves once, and the answer is written before it
-        // does: it is polled only while there is no answer yet.
+    fn check(&mut self, way: Way, cx: &mut Context<'_>) -> io::Result<()> {
+        // A wait resolves once, and the answer is written before it does:
+        // it is polled only while there is no answer yet.
         let refusal = match self.live.refusal() {
             Some(refusal) => refusal,
-            None => match self.refused.as_mut().poll(cx) {
+            None => match self.refused[way as usize].as_mut().poll(cx) {
                 Poll::Ready(refusal) => refusal,
                 Poll::Pending => return Ok(()),
             },
@@ -237,7 +254,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Guarded<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check(cx)?;
+        this.check(Way::Read, cx)?;
         Pin::new(&mut this.stream).poll_read(cx, buf)
     }
 }
@@ -249,13 +266,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.check(cx)?;
+        this.check(Way::Write, cx)?;
         Pin::new(&mut this.stream).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check(cx)?;
+        this.check(Way::Write, cx)?;
         Pin::new(&mut this.stream).poll_flush(cx)
     }
 
@@ -270,7 +287,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.check(cx)?;
+        this.check(Way::Write, cx)?;
         Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
     }
 

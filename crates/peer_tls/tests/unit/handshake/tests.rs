@@ -576,15 +576,6 @@ async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
     near.read_exact(&mut four).await.expect("a read");
     assert_eq!(&four, b"pong");
 
-    let refused_as = |error: &io::Error| {
-        (
-            error.kind(),
-            error
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<Refusal>())
-                .copied(),
-        )
-    };
     // The read ends at the refusal. A read that nothing woke would end
     // where its time limit polls it once more, at the limit itself.
     const LIMIT: Duration = Duration::from_secs(6);
@@ -624,4 +615,117 @@ async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
         (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
     );
     assert_eq!(far.live().refusal(), Some(Refusal::Denied));
+}
+
+/// What a read or a write of a refused peer's stream fails with.
+fn refused_as(error: &io::Error) -> (io::ErrorKind, Option<Refusal>) {
+    (
+        error.kind(),
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Refusal>())
+            .copied(),
+    )
+}
+
+/// The two halves of a guarded stream may be held by two tasks, as the
+/// reader and the writer of an upgraded connection are. A refusal wakes
+/// each of them. A reader that waits with nothing to read is woken though
+/// the writer's task polled the stream after it: with one wait between the
+/// two, the writer's poll would take the reader's place in it.
+#[tokio::test]
+async fn a_refusal_wakes_the_reader_of_a_split_stream_after_its_writer_wrote() {
+    const LIMIT: Duration = Duration::from_secs(6);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(3);
+
+    let pair = Pair::new();
+    let (dialed, accepted) =
+        handshake(&pair.connector(&[ENGINES]), &pair.acceptor(&[ROUTER])).await;
+    let (mut near, _near_live) = dialed.expect("a dial that passes");
+    let (far, far_live) = accepted.expect("an accept that passes");
+    let (mut reader, mut writer) = tokio::io::split(far_live.guard(far));
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case is two tasks on one stream: the reader's is this one"
+    )]
+    let reading = tokio::spawn(async move {
+        let mut byte = [0_u8; 1];
+        timeout(LIMIT, reader.read(&mut byte)).await
+    });
+    // The reader waits by now, with nothing to read. The writer's task
+    // then polls the stream: a write and a flush that go through.
+    sleep(Duration::from_millis(50)).await;
+    writer.write_all(b"pong").await.expect("a write");
+    writer.flush().await.expect("a flush");
+    let mut four = [0_u8; 4];
+    near.read_exact(&mut four).await.expect("a read");
+    assert_eq!(&four, b"pong");
+
+    let asked = std::time::Instant::now();
+    pair.listener_files
+        .put("deny.txt", &lines(&[&pair.dialer.serial]));
+    pair.listener_trust.reload();
+    let read = reading.await.expect("the reader's task");
+    let took = asked.elapsed();
+    assert!(took < WOKEN_WITHIN, "the refusal woke no reader: {took:?}");
+    let error = read
+        .expect("a read within its limit")
+        .expect_err("a read of a refused peer's stream");
+    assert_eq!(
+        refused_as(&error),
+        (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
+    );
+    let error = writer.write_all(b"more").await.expect_err("a write");
+    assert_eq!(
+        refused_as(&error),
+        (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
+    );
+}
+
+/// A task that waits in a write is woken by the refusal as one that waits
+/// in a read is: its peer reads nothing, so the pipe is full and the write
+/// has nowhere to go.
+#[tokio::test]
+async fn a_refusal_wakes_a_task_that_waits_in_a_write() {
+    const LIMIT: Duration = Duration::from_secs(6);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(3);
+
+    let pair = Pair::new();
+    let (dialed, accepted) =
+        handshake(&pair.connector(&[ENGINES]), &pair.acceptor(&[ROUTER])).await;
+    let (_near, _near_live) = dialed.expect("a dial that passes");
+    let (far, far_live) = accepted.expect("an accept that passes");
+    let mut far = far_live.guard(far);
+
+    let asked = std::time::Instant::now();
+    let writing = async {
+        let block = [0_u8; 64 * 1024];
+        timeout(LIMIT, async {
+            loop {
+                far.write_all(&block).await?;
+                far.flush().await?;
+            }
+            #[expect(unreachable_code, reason = "the loop ends at the write that fails")]
+            io::Result::Ok(())
+        })
+        .await
+    };
+    let denying = async {
+        // The write is waiting by now: nobody reads the other end.
+        sleep(Duration::from_millis(200)).await;
+        pair.listener_files
+            .put("deny.txt", &lines(&[&pair.dialer.serial]));
+        pair.listener_trust.reload()
+    };
+    let (written, _) = tokio::join!(writing, denying);
+    let took = asked.elapsed();
+    assert!(took < WOKEN_WITHIN, "the refusal woke no write: {took:?}");
+    let error = written
+        .expect("a write that ends within its limit")
+        .expect_err("a write to a refused peer's stream");
+    assert_eq!(
+        refused_as(&error),
+        (io::ErrorKind::ConnectionAborted, Some(Refusal::Denied))
+    );
 }
