@@ -4333,7 +4333,7 @@ fn is_out_of_memory(error: &MediaConnectorError) -> bool {
 
 /// The error of a reservation the allocator refused, which is this process's:
 /// a command's output, the joined output of the seek runs, the raw runner's
-/// frame records, the OpenCV loader's output and frame records.
+/// frame records, the OpenCV loader's output and frame records, decoded audio.
 pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
     MediaConnectorError::DecodeIo(std::io::Error::new(
         std::io::ErrorKind::OutOfMemory,
