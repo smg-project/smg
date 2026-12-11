@@ -567,6 +567,9 @@ struct PushedFile {
     /// until a flush finds the pusher `Ready`: that one writes every
     /// rank's series, publishes the report and clears the mark.
     series_held: bool,
+    /// Whether the monitor has already run its one-shot fallback poll to try
+    /// establishing an unverified decode worker's managed rank width.
+    width_probe_attempted: bool,
     /// The pusher stands in the flush's queue: a record of the same window
     /// queues it once.
     queued: bool,
@@ -590,6 +593,7 @@ impl PushedFile {
             managed_ranks,
             counts_stated: Vec::new(),
             series_held: false,
+            width_probe_attempted: false,
             queued: false,
         }
     }
@@ -600,17 +604,20 @@ impl PushedFile {
     fn record_polled_ranks(&mut self, declared: usize) {
         if self.pusher.dp_rank().is_none() && declared > 0 {
             self.managed_ranks = Some(declared);
-            self.report.dp_rank_count_unverified = false;
             self.update_dp_rank_count();
         }
     }
 
-    /// Updates `report.dp_rank_count` from the rows on file and any known
-    /// managed rank count, so an unpinned multi-rank worker never declares
-    /// partial pushed coverage as complete.
+    /// Updates `report.dp_rank_count` to match the rows on file (preserving
+    /// the pushed-file invariant that `dp_rank_count == loads.len()`) and
+    /// marks `report.dp_rank_count_unverified` whenever the worker's managed
+    /// rank width is unknown or not yet fully covered by the rows on file.
     fn update_dp_rank_count(&mut self) {
-        let count = self.report.loads.len().max(self.managed_ranks.unwrap_or(0));
-        self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
+        self.report.dp_rank_count = i32::try_from(self.report.loads.len()).unwrap_or(i32::MAX);
+        self.report.dp_rank_count_unverified = match self.managed_ranks {
+            Some(expected) => self.report.loads.len() < expected,
+            None => true,
+        };
     }
 
     /// Keeps the rows `keep` says to, each with the statement of its two
@@ -1311,7 +1318,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if worker.is_some_and(|handle| !Arc::ptr_eq(&file.pusher, handle)) {
             return (Vec::new(), None);
         }
-        if load.has_absolute_token_data() && !load.dp_rank_count_unverified {
+        if !load.dp_rank_count_unverified {
             if let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) {
                 file.record_polled_ranks(declared);
             }
@@ -2108,39 +2115,6 @@ impl<G: Generation> WorkerMonitor<G> {
     /// a stream that pushes stays too: the stale rule still judges a worker
     /// that stays registered, and the stop alone takes the mark off
     /// ([`Self::stop`]).
-    /// Whether `worker` currently holds a pushed report whose rank width is
-    /// still unverified (no pinned rank, no `spec.dp_size`, and no completed
-    /// poll recorded yet).
-    fn pushed_rank_count_unverified(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.pushed_reports
-            .lock()
-            .get(worker.url())
-            .is_some_and(|file| {
-                Arc::ptr_eq(&file.pusher, worker) && file.report.dp_rank_count_unverified
-            })
-    }
-
-    /// Records the engine's declared managed rank count from an authoritative
-    /// single-engine poll (carrying absolute token capacity, excluding
-    /// Prometheus gauge fallbacks, truncated answers, retired worker handles,
-    /// and gateway fleet rollups).
-    fn record_polled_rank_count(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
-        if worker.dp_rank().is_some()
-            || !self.worker_registry.is_current_handle(worker)
-            || load.dp_rank_count_unverified
-            || !load.has_absolute_token_data()
-            || !load.ranks_are_dp_ranks()
-        {
-            return;
-        }
-        let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) else {
-            return;
-        };
-        self.polled_rank_counts
-            .lock()
-            .insert(worker.url().to_string(), (Arc::downgrade(worker), declared));
-    }
-
     fn evict_worker_loads(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         self.native_loads_memo
@@ -2183,6 +2157,45 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         self.load_state.enqueue_eviction(Arc::clone(worker));
+    }
+
+    /// Consumes the one-shot fallback-poll budget for an unpinned decode
+    /// worker whose pushed report still lacks a verified rank width. Returns
+    /// `true` at most once per [`PushedFile`] so a worker whose poll cannot
+    /// verify its width returns to `Suppressed` on subsequent ticks.
+    fn take_unverified_width_probe(&self, worker: &Arc<dyn Worker>) -> bool {
+        let mut reports = self.pushed_reports.lock();
+        let Some(file) = reports.get_mut(worker.url()) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&file.pusher, worker)
+            || file.managed_ranks.is_some()
+            || file.width_probe_attempted
+        {
+            return false;
+        }
+        file.width_probe_attempted = true;
+        true
+    }
+
+    /// Records the engine's declared managed rank count from an authoritative
+    /// single-engine native poll (excluding Prometheus gauge scrapes, truncated
+    /// answers, retired worker handles, and gateway fleet rollups), including
+    /// ratio-only native responses whose token capacity is still zero.
+    fn record_polled_rank_count(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
+        if worker.dp_rank().is_some()
+            || !self.worker_registry.is_current_handle(worker)
+            || load.dp_rank_count_unverified
+            || !load.ranks_are_dp_ranks()
+        {
+            return;
+        }
+        let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) else {
+            return;
+        };
+        self.polled_rank_counts
+            .lock()
+            .insert(worker.url().to_string(), (Arc::downgrade(worker), declared));
     }
 
     /// Apply every queued eviction in one snapshot rebuild, and sentinel the
@@ -3500,12 +3513,13 @@ impl OpenFetches {
             let mut mode = monitor.sink.poll_mode(worker, now, interval);
             if mode == PollMode::Suppressed
                 && worker.worker_type() == &crate::worker::WorkerType::Decode
-                && monitor.pushed_rank_count_unverified(worker)
+                && monitor.take_unverified_width_probe(worker)
             {
                 // An unpinned decode worker that started pushing before its
                 // first poll does not yet know its authoritative rank width;
-                // allow one fallback poll to establish it so fresh push traffic
-                // does not keep decode active-KV pricing permanently disabled.
+                // allow a single fallback poll to establish it so fresh push
+                // traffic does not leave active-KV pricing disabled without
+                // polling forever if the worker cannot be verified.
                 mode = PollMode::Fallback;
             }
             monitor
@@ -6983,8 +6997,8 @@ mod native_loads_tests {
             .expect("dp4 partial")
             .0
             .clone();
-        assert_eq!(partial_dp4.dp_rank_count, 4);
-        assert!(!partial_dp4.dp_rank_count_unverified);
+        assert_eq!(partial_dp4.dp_rank_count, 2);
+        assert!(partial_dp4.dp_rank_count_unverified);
         assert_eq!(partial_dp4.verified_dp_rank_count(), None);
 
         monitor.apply_pushed_load(&dp4, 2, &record(0), last);
@@ -7027,25 +7041,29 @@ mod native_loads_tests {
         );
         grpc_single.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&grpc_single)).unwrap();
-        // Pushing before the first poll leaves the unpinned worker unverified
-        // (eligible for a fallback poll to establish its rank width).
+        // Pushing before the first poll leaves the unpinned worker unverified:
+        // its one-shot width probe fires once, and subsequent ticks return to
+        // Suppressed even if the probe fails to verify.
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), t0);
-        assert!(monitor.pushed_rank_count_unverified(&grpc_single));
-        let mut polled_single = WorkerLoadResponse {
+        assert!(monitor.take_unverified_width_probe(&grpc_single));
+        assert!(
+            !monitor.take_unverified_width_probe(&grpc_single),
+            "width probe must be one-shot per PushedFile"
+        );
+        // A ratio-only native poll (max_total_num_tokens == 0) still records
+        // the authoritative rank count and clears `dp_rank_count_unverified`.
+        let mut polled_ratio_only = WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
                 dp_rank: 0,
                 num_running_reqs: 1,
-                num_used_tokens: 50_000,
-                max_total_num_tokens: 200_000,
                 token_usage: 0.25,
                 ..Default::default()
             }],
             ..Default::default()
         };
-        polled_single.sampled_at = Some(t0);
-        monitor.apply_polled_load(grpc_single.url(), &polled_single, t0);
-        assert!(!monitor.pushed_rank_count_unverified(&grpc_single));
+        polled_ratio_only.sampled_at = Some(t0);
+        monitor.apply_polled_load(grpc_single.url(), &polled_ratio_only, t0);
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), last);
         monitor.flush_pushed();
         let after_heartbeat = monitor
@@ -7061,7 +7079,32 @@ mod native_loads_tests {
 
         // Registry lag recovery (`stop_all_groups`) retains verified polled
         // rank counts for live current-handle workers while pruning removed
-        // workers, and `stop()` clears the whole map.
+        // workers, so a polled-only live worker whose first heartbeat arrives
+        // after lag recovery starts verified; `stop()` clears the whole map.
+        let post_lag_grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-post-lag:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        post_lag_grpc.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&post_lag_grpc)).unwrap();
+        let mut polled_single = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 50_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled_single.sampled_at = Some(t0);
+        monitor.apply_polled_load(post_lag_grpc.url(), &polled_single, t0);
+
         let removed_grpc: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://decode-removed:8000")
                 .worker_type(WorkerType::Decode)
@@ -7079,7 +7122,7 @@ mod native_loads_tests {
             monitor
                 .polled_rank_counts
                 .lock()
-                .contains_key(grpc_single.url()),
+                .contains_key(post_lag_grpc.url()),
             "lag recovery must retain verified polled rank count for live worker"
         );
         assert!(
@@ -7089,17 +7132,13 @@ mod native_loads_tests {
                 .contains_key(removed_grpc.url()),
             "lag recovery must prune polled rank counts for removed workers"
         );
-        // Simulate a fresh push arriving right after lag recovery (before the
-        // next poll): the live worker keeps its verified rank width.
-        monitor.evict_worker_loads(&grpc_single);
-        monitor.flush_pending_evictions();
         let after_lag = last + Duration::from_secs(1);
-        monitor.apply_pushed_load(&grpc_single, 0, &record(2), after_lag);
+        monitor.apply_pushed_load(&post_lag_grpc, 0, &record(2), after_lag);
         monitor.flush_pushed();
         let post_lag = monitor
             .load_state
             .snapshot()
-            .report(grpc_single.url())
+            .report(post_lag_grpc.url())
             .expect("post-lag heartbeat")
             .0
             .clone();

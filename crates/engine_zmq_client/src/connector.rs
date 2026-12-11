@@ -130,10 +130,6 @@ struct RequestRegistry<O> {
     /// silence [`Client::output_silence`] counts is theirs. A request the
     /// engine reports at intervals is quiet while healthy and counts none.
     every_step: usize,
-    /// Monotonic generation stamped onto each registration so a late abort or
-    /// rollback for an older request can never retire or release a replacement
-    /// that later registered the same `request_id`.
-    next_generation: u64,
 }
 
 /// One registered request: its output stream, whether the engine reports it
@@ -147,8 +143,6 @@ struct InFlight<O> {
     /// view (the first hand-over adds the shared header; a terminal output
     /// takes the id itself).
     id: FrameStr,
-    /// Unique monotonic registration generation for this request instance.
-    generation: u64,
     prompt_tokens: u64,
     handed: bool,
     started: bool,
@@ -180,23 +174,22 @@ impl<O> Default for RequestRegistry<O> {
             busy_started: Arc::new(Notify::new()),
             prefill_pending: 0,
             every_step: 0,
-            next_generation: 0,
         }
     }
 }
 
 impl<O: EngineOutput> RequestRegistry<O> {
     /// Register a new request of `prompt_tokens`, reported by the engine on
-    /// every step or at intervals (`every_step`), returning its output
-    /// receiver and unique registration generation. The busy period and the
-    /// every-step count start here; the prompt joins the prefill work in hand
-    /// when the engine accepts its frame ([`Self::handed`]).
+    /// every step or at intervals (`every_step`), returning the receiver for
+    /// its output stream. The busy period and the every-step count start
+    /// here; the prompt joins the prefill work in hand when the engine
+    /// accepts its frame ([`Self::handed`]).
     fn register(
         &mut self,
         request_id: String,
         prompt_tokens: u64,
         every_step: bool,
-    ) -> Result<(OutputReceiver<O>, u64)> {
+    ) -> Result<OutputReceiver<O>> {
         if self.closed {
             return Err(Error::ClientClosed {
                 message: "client is shutting down".to_string(),
@@ -220,8 +213,6 @@ impl<O: EngineOutput> RequestRegistry<O> {
             self.in_flight_since = Some(now);
             self.busy_started.notify_one();
         }
-        self.next_generation = self.next_generation.wrapping_add(1);
-        let generation = self.next_generation;
         // The request's own copy of its id, outside any frame: every output
         // it is handed shares it in place of the step frame's view.
         let id = FrameStr::from(request_id.as_str());
@@ -230,7 +221,6 @@ impl<O: EngineOutput> RequestRegistry<O> {
             InFlight {
                 sender,
                 id,
-                generation,
                 prompt_tokens,
                 handed: false,
                 started: false,
@@ -241,7 +231,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         if every_step {
             self.every_step += 1;
         }
-        Ok((receiver, generation))
+        Ok(receiver)
     }
 
     /// The engine accepted the request's add frame: its prompt is prefill
@@ -345,40 +335,31 @@ impl<O: EngineOutput> RequestRegistry<O> {
 
     /// Deliver one output to its request stream; drop the entry when terminal.
     ///
-    /// Returns `(id, generation, terminal)` when the entry was retired here
-    /// (either because `output` was terminal or because its stream receiver
-    /// had already been dropped).
-    ///
     /// The lookup key stays borrowed from the output, so the hot path — a
     /// non-terminal token batch — never allocates one.
-    fn route(&mut self, mut output: O) -> Option<(FrameStr, u64, bool)> {
+    fn route(&mut self, mut output: O) {
         if output.finished() {
             // Terminal: retire the entry before handing the output over, while
             // its request id is still borrowable.
-            return match self.retire(output.request_id()) {
+            match self.retire(output.request_id()) {
                 Some(entry) => {
-                    let id = entry.id.clone();
-                    let generation = entry.generation;
                     // The entry is owned here: its id moves, nothing is cloned.
                     output.own_request_id(entry.id);
                     let _ = entry.sender.send(Ok(output));
-                    Some((id, generation, true))
                 }
-                None => {
-                    trace!(
-                        request_id = output.request_id(),
-                        "output for unknown/finished request; dropping"
-                    );
-                    None
-                }
-            };
+                None => trace!(
+                    request_id = output.request_id(),
+                    "output for unknown/finished request; dropping"
+                ),
+            }
+            return;
         }
         let Some(entry) = self.requests.get_mut(output.request_id()) else {
             trace!(
                 request_id = output.request_id(),
                 "output for unknown/finished request; dropping"
             );
-            return None;
+            return;
         };
         if !entry.started {
             // The first output: the prompt is prefilled (one that overtook the
@@ -393,24 +374,14 @@ impl<O: EngineOutput> RequestRegistry<O> {
         // A failed send hands the output back, so the receiver-gone (stream
         // dropped) path retires the entry without an owned key either.
         if let Err(mpsc::error::SendError(Ok(undelivered))) = entry.sender.send(Ok(output)) {
-            return self
-                .retire(undelivered.request_id())
-                .map(|retired| (retired.id, retired.generation, false));
+            self.retire(undelivered.request_id());
         }
-        None
     }
 
-    /// Retire `request_id` only if its active registration matches
-    /// `generation`. Returns `true` when a *newer* registration with the same
-    /// `request_id` is currently active so callers do not abort or clobber it.
-    fn retire_generation(&mut self, request_id: &str, generation: u64) -> bool {
-        match self.requests.get(request_id) {
-            Some(entry) if entry.generation == generation => {
-                self.retire(request_id);
-                false
-            }
-            Some(_) => true,
-            None => false,
+    /// Remove finished/aborted request ids reported out-of-band by the engine.
+    fn remove_all<'a>(&mut self, request_ids: impl IntoIterator<Item = &'a str>) {
+        for request_id in request_ids {
+            self.retire(request_id);
         }
     }
 
@@ -527,17 +498,16 @@ struct RoutingState {
     /// asked for them ([`Client::keep_kv_transfer`]): the engine reports
     /// them with its steps, the servicer logs them per interval.
     kv_transfer: HashMap<u32, KvTransferStats>,
-    /// This client's own unfinished request generations, per rank: a floor
-    /// under the (possibly stale) reported load, so routing never trusts a
-    /// snapshot that says an engine we just loaded is idle. Keyed by monotonic
-    /// per-registration generation rather than counted or keyed by raw request
-    /// id, because a request has several racing ways to finish — the explicit
+    /// This client's own unfinished request ids, per rank: a floor under the
+    /// (possibly stale) reported load, so routing never trusts a snapshot that
+    /// says an engine we just loaded is idle. Keyed by id rather than counted,
+    /// because a request has several racing ways to finish — the explicit
     /// [`Client::abort`], a dropped stream's auto-abort, and the engine's own
-    /// terminal output or finished-id report — and a replacement may quickly
-    /// reuse the same client request id. Unique generations make every release
-    /// idempotent and prevent an older abort from clearing a replacement's
-    /// reservation.
-    inflight: HashMap<u32, HashSet<u64>>,
+    /// terminal output or finished-id report — and only the first of them may
+    /// count. Identity makes every release idempotent; counters would let one
+    /// request retire several slots and leave the rank looking emptier than it
+    /// is.
+    inflight: HashMap<u32, HashSet<String>>,
 }
 
 /// One frame queued for the engines' shared input socket.
@@ -698,8 +668,8 @@ struct ClientInner<P: EngineProtocol> {
     /// `None` when the ranks step independently (dense DP, DP=1) and so never
     /// pause together.
     wave: Option<Mutex<u64>>,
-    /// Auto-abort channel fed by dropped streams `(engine_id, request_id, generation)`.
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    /// Auto-abort channel fed by dropped streams.
+    abort_tx: mpsc::UnboundedSender<(EngineId, String)>,
     /// Issues utility call ids; the engine echoes one on its reply. Positive
     /// only: vLLM reserves negative ids for notices it sends unprompted.
     next_call_id: AtomicI64,
@@ -763,7 +733,7 @@ impl<P: EngineProtocol> ClientInner<P> {
     ///
     /// Returns the engine's position in `engines`, which is also its place in
     /// `engine_layouts`.
-    fn select_engine(&self, data_parallel_rank: Option<u32>, generation: u64) -> Result<usize> {
+    fn select_engine(&self, data_parallel_rank: Option<u32>, request_id: &str) -> Result<usize> {
         match data_parallel_rank {
             Some(rank) => {
                 let position = self
@@ -779,7 +749,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                     .inflight
                     .entry(rank)
                     .or_default()
-                    .insert(generation);
+                    .insert(request_id.to_string());
                 Ok(position)
             }
             None => {
@@ -814,7 +784,10 @@ impl<P: EngineProtocol> ClientInner<P> {
                 let (_, position) = best.unwrap_or((0.0, 0));
                 let engine = &self.engines[position];
                 if let Some(index) = engine.engine_id.engine_index() {
-                    inflight.entry(index).or_default().insert(generation);
+                    inflight
+                        .entry(index)
+                        .or_default()
+                        .insert(request_id.to_string());
                 }
                 Ok(position)
             }
@@ -864,13 +837,13 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// every request, so an empty in-flight set is ground truth that the
     /// rank's queue is empty; the KV term is left as reported (cache pages
     /// outlive requests).
-    fn release(&self, engine_index: u32, generations: impl IntoIterator<Item = u64>) {
+    fn release<'a>(&self, engine_index: u32, request_ids: impl IntoIterator<Item = &'a str>) {
         let mut routing = self.routing.lock();
         let Some(ids) = routing.inflight.get_mut(&engine_index) else {
             return;
         };
-        for generation in generations {
-            ids.remove(&generation);
+        for request_id in request_ids {
+            ids.remove(request_id);
         }
         if ids.is_empty() {
             if let Some(load) = routing.load.get_mut(&engine_index) {
@@ -884,11 +857,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         self.loads_moved();
     }
 
-    /// Retire one request generation from the rank named by `engine_id`, if it
-    /// has one.
-    fn release_one(&self, engine_id: &EngineId, generation: u64) {
+    /// Retire one request from the rank named by `engine_id`, if it has one.
+    fn release_one(&self, engine_id: &EngineId, request_id: &str) {
         if let Some(index) = engine_id.engine_index() {
-            self.release(index, [generation]);
+            self.release(index, [request_id]);
         }
     }
 
@@ -1662,24 +1634,6 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.routing.lock().load.get(&engine_index).copied()
     }
 
-    /// Whether `engine_index` currently has at least one in-flight request
-    /// reserved on the connector.
-    pub fn engine_has_in_flight(&self, engine_index: u32) -> bool {
-        self.inner
-            .routing
-            .lock()
-            .inflight
-            .get(&engine_index)
-            .is_some_and(|ids| !ids.is_empty())
-    }
-
-    /// Whether this client currently has any in-flight request registered on
-    /// any engine, including engines whose ZMQ identity carries no numeric
-    /// index.
-    pub fn has_any_in_flight(&self) -> bool {
-        !self.inner.registry.lock().requests.is_empty()
-    }
-
     /// The KV-transfer samples every rank's connector reported since the last
     /// call, by engine index in order, nothing for a rank that reported none:
     /// the servicer takes them on its stats tick and logs them in the
@@ -1865,10 +1819,10 @@ impl<P: EngineProtocol> Client<P> {
         // reservation taken before that gate could collide with the live
         // request's own slot and release it on rollback.
         let every_step = P::reported_every_step(&request);
-        let (receiver, generation) = {
+        let receiver = {
             let mut registry = self.inner.registry.lock();
             let quiet = registry.reported_every_step() == 0;
-            let registered =
+            let receiver =
                 registry.register(request_id.clone(), P::prompt_tokens(&request), every_step)?;
             // The silence a request sees counts from its dispatch: an engine
             // with nothing it reports every step had nothing to say until
@@ -1878,21 +1832,18 @@ impl<P: EngineProtocol> Client<P> {
                     .step_reports_since_ms
                     .store(self.inner.clock_ms(), Ordering::Relaxed);
             }
-            registered
+            receiver
         };
 
         // Selection reserves the engine's in-flight slot; every failure path
         // from here to a successful hand-off must release it.
         let position = match self
             .inner
-            .select_engine(P::data_parallel_rank(&request), generation)
+            .select_engine(P::data_parallel_rank(&request), &request_id)
         {
             Ok(position) => position,
             Err(error) => {
-                self.inner
-                    .registry
-                    .lock()
-                    .retire_generation(request_id.as_str(), generation);
+                self.inner.registry.lock().remove_all([request_id.as_str()]);
                 return Err(error);
             }
         };
@@ -1905,7 +1856,6 @@ impl<P: EngineProtocol> Client<P> {
             inner: &self.inner,
             engine_id: self.inner.engines[position].engine_id.clone(),
             request_id,
-            generation,
             armed: true,
         };
         // The registration may have started the engine's silence count
@@ -1956,11 +1906,10 @@ impl<P: EngineProtocol> Client<P> {
             }
         }
 
-        let (engine_id, request_id, generation) = guard.complete();
+        let (engine_id, request_id) = guard.complete();
         Ok(RequestStream {
             request_id,
             engine_id,
-            generation,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
             finished: false,
@@ -1970,15 +1919,8 @@ impl<P: EngineProtocol> Client<P> {
     /// Explicitly abort an in-flight request.
     pub async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
         let request_id = request_id.to_string();
-        let retired = self
-            .inner
-            .registry
-            .lock()
-            .retire(request_id.as_str())
-            .map(|entry| entry.generation);
-        if let Some(generation) = retired {
-            self.inner.release_one(engine_id, generation);
-        }
+        self.inner.registry.lock().remove_all([request_id.as_str()]);
+        self.inner.release_one(engine_id, &request_id);
         self.inner.abort(engine_id, &request_id).await
     }
 
@@ -2365,8 +2307,6 @@ impl<P: EngineProtocol> Dispatcher<P> {
         // Unique finished ids: a terminal output and the out-of-band finished
         // list may name the same request.
         let mut finished: HashSet<FrameStr> = batch.finished_request_ids.into_iter().collect();
-        let mut retired_generations = Vec::new();
-        let mut dropped_non_terminal = Vec::new();
         let mut registry = inner.registry.lock();
         if let Some(reply) = batch.utility {
             registry.resolve_utility(reply);
@@ -2375,31 +2315,16 @@ impl<P: EngineProtocol> Dispatcher<P> {
             if output.finished() {
                 finished.insert(output.request_id_shared());
             }
-            if let Some((id, generation, terminal)) = registry.route(output) {
-                if terminal {
-                    retired_generations.push(generation);
-                } else {
-                    dropped_non_terminal.push((id, generation));
-                }
-            }
+            registry.route(output);
         }
-        for (id, generation) in dropped_non_terminal {
-            if finished.contains(&id) {
-                retired_generations.push(generation);
-            }
-        }
-        for request_id in finished.iter().map(FrameStr::as_str) {
-            if let Some(entry) = registry.retire(request_id) {
-                retired_generations.push(entry.generation);
-            }
-        }
+        registry.remove_all(finished.iter().map(FrameStr::as_str));
         // The work in hand is what the batch left pending; the watchdog counts
         // from its end.
         let now = Instant::now();
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
-        inner.release(batch.engine_index, retired_generations);
+        inner.release(batch.engine_index, finished.iter().map(FrameStr::as_str));
         inner.loads_moved();
         next
     }
@@ -2443,17 +2368,11 @@ impl<P: EngineProtocol> Dispatcher<P> {
     /// behind whatever the engine has not read yet, while the loop keeps
     /// routing the output of every rank. The input writer reports a write
     /// that failed.
-    fn forward_abort(&self, engine_id: EngineId, request_id: String, generation: u64) {
-        let replaced = self
-            .inner
-            .registry
-            .lock()
-            .retire_generation(request_id.as_str(), generation);
-        self.inner.release_one(&engine_id, generation);
-        if !replaced {
-            if let Err(error) = self.inner.queue_abort(&engine_id, &request_id) {
-                warn!(%error, %request_id, "failed to queue abort");
-            }
+    fn forward_abort(&self, engine_id: EngineId, request_id: String) {
+        self.inner.registry.lock().remove_all([request_id.as_str()]);
+        self.inner.release_one(&engine_id, &request_id);
+        if let Err(error) = self.inner.queue_abort(&engine_id, &request_id) {
+            warn!(%error, %request_id, "failed to queue abort");
         }
     }
 
@@ -2510,7 +2429,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
 /// to their engines. Runs until the output channel closes or the engine dies.
 async fn run_dispatcher<P: EngineProtocol>(
     mut out_rx: mpsc::Receiver<Result<EngineBatch<P::Output>>>,
-    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String, u64)>,
+    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String)>,
     inner: Arc<ClientInner<P>>,
 ) {
     // Positive-liveness watchdog: only output from the engine, or a sign of
@@ -2552,8 +2471,8 @@ async fn run_dispatcher<P: EngineProtocol>(
                 }
             }
             abort = abort_rx.recv() => {
-                if let Some((engine_id, request_id, generation)) = abort {
-                    dispatcher.forward_abort(engine_id, request_id, generation);
+                if let Some((engine_id, request_id)) = abort {
+                    dispatcher.forward_abort(engine_id, request_id);
                 }
             }
             () = &mut watchdog => {
@@ -2672,7 +2591,6 @@ struct SubmitGuard<'a, P: EngineProtocol> {
     inner: &'a ClientInner<P>,
     engine_id: EngineId,
     request_id: String,
-    generation: u64,
     armed: bool,
 }
 
@@ -2681,29 +2599,23 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
     /// later read the add frame.
     fn take_back(&mut self, abort: bool) {
         self.armed = false;
-        let replaced = self
-            .inner
+        self.inner
             .registry
             .lock()
-            .retire_generation(self.request_id.as_str(), self.generation);
-        self.inner.release_one(&self.engine_id, self.generation);
-        if abort && !replaced {
-            let _ = self.inner.abort_tx.send((
-                self.engine_id.clone(),
-                self.request_id.clone(),
-                self.generation,
-            ));
+            .remove_all([self.request_id.as_str()]);
+        self.inner.release_one(&self.engine_id, &self.request_id);
+        if abort {
+            let _ = self
+                .inner
+                .abort_tx
+                .send((self.engine_id.clone(), self.request_id.clone()));
         }
     }
 
     /// The submit completed: the stream takes the request over.
-    fn complete(mut self) -> (EngineId, String, u64) {
+    fn complete(mut self) -> (EngineId, String) {
         self.armed = false;
-        (
-            self.engine_id.clone(),
-            std::mem::take(&mut self.request_id),
-            self.generation,
-        )
+        (self.engine_id.clone(), std::mem::take(&mut self.request_id))
     }
 }
 
@@ -2721,9 +2633,8 @@ impl<P: EngineProtocol> Drop for SubmitGuard<'_, P> {
 pub struct RequestStream<P: EngineProtocol> {
     request_id: String,
     engine_id: EngineId,
-    generation: u64,
     receiver: OutputReceiver<P::Output>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
+    abort_tx: mpsc::UnboundedSender<(EngineId, String)>,
     finished: bool,
 }
 
@@ -2783,11 +2694,9 @@ impl<P: EngineProtocol> Drop for RequestStream<P> {
     fn drop(&mut self) {
         if !self.finished {
             // Best-effort auto-abort; the dispatcher sends the Abort frame.
-            let _ = self.abort_tx.send((
-                self.engine_id.clone(),
-                self.request_id.clone(),
-                self.generation,
-            ));
+            let _ = self
+                .abort_tx
+                .send((self.engine_id.clone(), self.request_id.clone()));
         }
     }
 }

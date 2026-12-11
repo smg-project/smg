@@ -134,6 +134,9 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
 pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
+        // `/metrics` aggregates all DP ranks into one synthetic row, so its
+        // `dp_rank_count: 1` is not an authoritative managed scheduler width.
+        dp_rank_count_unverified: true,
         loads: vec![snapshot],
         ..Default::default()
     }

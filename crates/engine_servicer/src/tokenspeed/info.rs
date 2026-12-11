@@ -215,12 +215,12 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
     let (loads, aggregate) = rank_entries(
-        client.get_loads_by_rank().loads,
+        client.get_loads().loads,
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity, client),
+        |dp_rank| unreported_entry(state, dp_rank, &capacity),
     );
     let aggregate = ts::AggregateMetrics {
         total_running_reqs: aggregate.running,
@@ -252,12 +252,12 @@ pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<ts::Sched
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     rank_entry(
-        |index| client.rank_load_by_rank(index),
+        |index| client.rank_load(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |rank| unreported_entry(state, rank, &capacity, client),
+        |rank| unreported_entry(state, rank, &capacity),
     )
 }
 
@@ -285,22 +285,12 @@ fn reported_entry(
         token_usage: figures.usage,
         utilization: figures.usage,
         // The direct TokenSpeed wire reports active pages, excluding
-        // retained cache (unlike the Python legacy GetLoad projection). Once
-        // the client confirms the rank's final request finished (`running == 0`
-        // and `waiting == 0`) AND no newer request is in flight on the rank,
-        // clear active occupancy to 0.0 while keeping `token_usage` as
-        // reported. If a live request is in flight against a retained zeroed
-        // snapshot (before its first load tail arrives), leave active usage
-        // unset rather than advertising 0.0.
-        active_token_usage: if figures.running == 0 && figures.waiting == 0 {
-            rank_is_idle(client, figures.dp_rank).then_some(0.0)
-        } else {
-            Some(figures.usage)
-        },
+        // retained cache (unlike the Python legacy GetLoad projection).
+        active_token_usage: Some(figures.usage),
         num_resident_tokens: load.num_resident_tokens,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
-            .engine_load_for_rank(load.dp_rank as u32)
+            .engine_load(load.dp_rank as u32)
             .and_then(|load| load.num_waiting_uncached_tokens)
             .map_or(estimate.queued_token_work, |tokens| {
                 i32::try_from(tokens).unwrap_or(i32::MAX)
@@ -314,34 +304,16 @@ fn reported_entry(
 
 /// A connected rank no load tail has reported yet: a zero-filled entry with
 /// the servicer's own figures for the rank (see [`rank_entries`]).
-fn unreported_entry(
-    state: &State,
-    dp_rank: i32,
-    capacity: &Capacity,
-    client: &ZmqEngineClient,
-) -> ts::SchedulerLoad {
+fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
-    // Emit 0.0 only when the backing engine for `dp_rank` (mapped through the
-    // handshake rank table) is confirmed idle on the ZMQ connector.
-    let idle = rank_is_idle(client, dp_rank);
     ts::SchedulerLoad {
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
-        active_token_usage: idle.then_some(0.0),
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
         ..Default::default()
     }
-}
-
-/// True only when `dp_rank` maps cleanly to a connected engine with no
-/// in-flight request reservations on the ZMQ connector.
-fn rank_is_idle(client: &ZmqEngineClient, dp_rank: i32) -> bool {
-    u32::try_from(dp_rank)
-        .ok()
-        .and_then(|rank| client.rank_has_in_flight(rank))
-        == Some(false)
 }

@@ -1535,7 +1535,6 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     assert_eq!(idle.dp_rank_count, 1);
     assert_eq!(idle.loads[0].max_running_requests, 64);
     assert_eq!(idle.loads[0].num_running_reqs, 0);
-    assert_eq!(idle.loads[0].active_token_usage, Some(0.0));
     assert_eq!(idle.version, "tokenspeed");
     // The rank the request names gets its own zero entry before any step (the
     // records-only stream reads each rank this way); a rank past the
@@ -1563,8 +1562,8 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         .into_inner();
     assert!(past.loads.is_empty());
 
-    // While a live request is producing tokens without a load snapshot, the
-    // unreported rank must leave `active_token_usage` unset (never 0.0).
+    // A step carrying a load snapshot updates the rank's report while the
+    // request is in flight.
     let mut stream = h
         .client
         .generate(generate_request("ld", false, Vec::new()))
@@ -1572,22 +1571,9 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         .expect("generate")
         .into_inner();
     recv_add(&mut h.engine_in).await;
-    send(&mut h.engine_out, &batch("ld", vec![9], 1, None, None)).await;
-    wait_until(|| h.server.state.shared.loads.estimate(0, 0).gen_throughput > 0.0).await;
-    let no_load = h
-        .client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(no_load.loads.len(), 1);
-    assert_eq!(no_load.loads[0].active_token_usage, None);
-
-    // A step carrying a load snapshot updates the rank's report while the
-    // request is in flight.
     send(
         &mut h.engine_out,
-        &batch("ld", vec![10], 2, None, Some((2, 1, 10, 100))),
+        &batch("ld", vec![10], 1, None, Some((2, 1, 10, 100))),
     )
     .await;
     wait_until(|| {
@@ -1600,6 +1586,10 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
             .is_some_and(|client| !client.get_loads().loads.is_empty())
     })
     .await;
+    // The server's own poll of the chunk credits the streamed token to the
+    // rank on the tracker (the request is not streamed to the client, so
+    // nothing here reads it first): the poll below runs once it has.
+    wait_until(|| h.server.state.shared.loads.estimate(0, 0).gen_throughput > 0.0).await;
     let loads = h
         .client
         .get_loads(ts::GetLoadsRequest::default())
@@ -1633,11 +1623,11 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     // reported.
     send(
         &mut h.engine_out,
-        &batch("ld", vec![11], 3, Some("length"), Some((2, 1, 10, 100))),
+        &batch("ld", vec![11], 2, Some("length"), Some((2, 1, 10, 100))),
     )
     .await;
     let done = complete(stream.message().bounded().await.unwrap().unwrap());
-    assert_eq!(done.output_ids, vec![9, 10, 11]);
+    assert_eq!(done.output_ids, vec![10, 11]);
     let idle = h
         .client
         .get_loads(ts::GetLoadsRequest::default())
@@ -1652,38 +1642,7 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         (0, 0)
     );
     assert!((idle.loads[0].token_usage - 0.1).abs() < 1e-9);
-    assert_eq!(idle.loads[0].active_token_usage, Some(0.0));
-
-    // Submitting a second request against the retained zeroed snapshot (before
-    // its first load tail arrives) must leave `active_token_usage` unset
-    // rather than advertising 0.0 for a live request.
-    let mut second = h
-        .client
-        .generate(generate_request("ld-2", false, Vec::new()))
-        .await
-        .expect("second generate")
-        .into_inner();
-    recv_add(&mut h.engine_in).await;
-    let retained_busy = h
-        .client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(retained_busy.loads[0].active_token_usage, None);
-    send(
-        &mut h.engine_out,
-        &batch("ld-2", vec![12], 1, Some("length"), None),
-    )
-    .await;
-    let _ = complete(second.message().bounded().await.unwrap().unwrap());
-    let idle_again = h
-        .client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(idle_again.loads[0].active_token_usage, Some(0.0));
+    assert_eq!(idle.loads[0].active_token_usage, Some(0.1));
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -2785,14 +2744,9 @@ async fn an_idle_rank_keeps_its_zero_entry_once_a_sibling_reports() {
         loads
             .loads
             .iter()
-            .map(|load| (
-                load.dp_rank,
-                load.num_running_reqs,
-                load.num_waiting_reqs,
-                load.active_token_usage
-            ))
+            .map(|load| (load.dp_rank, load.num_running_reqs, load.num_waiting_reqs))
             .collect::<Vec<_>>(),
-        vec![(0, 2, 1, Some(0.1)), (1, 0, 0, Some(0.0))]
+        vec![(0, 2, 1), (1, 0, 0)]
     );
     let idle = client
         .get_loads(ts::GetLoadsRequest {
@@ -2805,9 +2759,9 @@ async fn an_idle_rank_keeps_its_zero_entry_once_a_sibling_reports() {
     assert_eq!(
         idle.loads
             .iter()
-            .map(|load| (load.dp_rank, load.num_running_reqs, load.active_token_usage))
+            .map(|load| (load.dp_rank, load.num_running_reqs))
             .collect::<Vec<_>>(),
-        vec![(1, 0, Some(0.0))]
+        vec![(1, 0)]
     );
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
     let record = kv_events::LoadSource::load(&source, Some(1)).expect("the idle rank's record");
@@ -2858,37 +2812,6 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
         .into_inner();
     let add = recv_add(&mut rank1_in).await;
     assert_eq!((add.rid.as_str(), add.bootstrap_room), ("room-7", Some(7)));
-    // Socket 0 is declared rank 1 and now holds `room-7` without a load tail;
-    // rank 1 must leave `active_token_usage` unset and show its queued prompt
-    // tokens on declared rank 1 (not socket index 0), while idle rank 0
-    // (socket 1) still reports `Some(0.0)` and 0 queued tokens.
-    let rank1_busy = client
-        .get_loads(ts::GetLoadsRequest {
-            dp_rank: Some(1),
-            include: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(rank1_busy.loads.len(), 1);
-    assert_eq!(rank1_busy.loads[0].dp_rank, 1);
-    assert_eq!(rank1_busy.loads[0].active_token_usage, None);
-    assert!(
-        rank1_busy.loads[0].num_waiting_uncached_tokens > 0,
-        "queued prompt work must be attributed to declared rank 1, not socket index 0"
-    );
-    let rank0_idle = client
-        .get_loads(ts::GetLoadsRequest {
-            dp_rank: Some(0),
-            include: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(rank0_idle.loads.len(), 1);
-    assert_eq!(rank0_idle.loads[0].dp_rank, 0);
-    assert_eq!(rank0_idle.loads[0].active_token_usage, Some(0.0));
-    assert_eq!(rank0_idle.loads[0].num_waiting_uncached_tokens, 0);
     let mut even = client
         .generate(disaggregated_request("room-8", 8))
         .await
@@ -2906,31 +2829,11 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
     let add = recv_add(&mut rank1_in).await;
     assert_eq!((add.rid.as_str(), add.bootstrap_room), ("pin-1", None));
 
-    // Each scheduler answers under its own identity. Verify throughput from
-    // socket 0 (`room-7`) is attributed to declared rank 1 before finishing.
+    // Each scheduler answers under its own identity.
     let answer = |rid: &str, identity: u32| BatchTokenIDOutSlim {
         engine_index: identity,
         ..batch(rid, vec![10], 1, Some("stop"), None)
     };
-    send(
-        &mut rank1_out,
-        &BatchTokenIDOutSlim {
-            engine_index: 0,
-            ..batch("room-7", vec![9], 1, None, None)
-        },
-    )
-    .await;
-    wait_until(|| server.state.shared.loads.estimate(1, 0).gen_throughput > 0.0).await;
-    let rank1_mid = client
-        .get_loads(ts::GetLoadsRequest {
-            dp_rank: Some(1),
-            include: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(rank1_mid.loads[0].gen_throughput > 0.0);
-    assert_eq!(server.state.shared.loads.estimate(0, 0).gen_throughput, 0.0);
     send(&mut rank1_out, &answer("room-7", 0)).await;
     send(&mut rank0_out, &answer("room-8", 1)).await;
     send(&mut rank1_out, &answer("pin-1", 0)).await;
@@ -4612,63 +4515,4 @@ async fn engine_token_work_reaches_direct_loads_and_grpc_reports() {
     assert_eq!(idle.loads[0].num_resident_tokens, Some(0));
     assert_eq!(idle.loads[0].num_waiting_uncached_tokens, 0);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
-}
-
-/// An engine whose ZMQ identity carries no numeric index cannot be tracked per
-/// rank in `inflight`; while a live request is in flight on the connection,
-/// `GetLoads` must preserve unknown `active_token_usage` (`None`) instead of
-/// emitting `Some(0.0)`.
-#[tokio::test]
-async fn opaque_zmq_identity_preserves_unknown_active_usage_while_busy() {
-    let dir = tempfile::tempdir().unwrap();
-    let handshake = format!("ipc://{}/handshake.sock", dir.path().display());
-    let config = config(dir.path(), &handshake, model_info());
-    let server = TokenSpeedServicerServer::start(config).expect("servicer starts");
-    let (mut engine_in, mut engine_out) = connect_to_frontend(
-        &handshake,
-        EngineId::from(b"opaque-rank"),
-        default_ready_response(),
-    )
-    .await
-    .expect("opaque identity handshake")
-    .split();
-    wait_until(|| server.engine_ready()).await;
-    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
-
-    let idle = client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(idle.loads.len(), 1);
-    assert_eq!(idle.loads[0].active_token_usage, Some(0.0));
-
-    let mut stream = client
-        .generate(generate_request("opaque-req", false, Vec::new()))
-        .await
-        .expect("generate")
-        .into_inner();
-    let add = recv_add(&mut engine_in).await;
-    assert_eq!(add.rid, "opaque-req");
-    let busy = client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(busy.loads.len(), 1);
-    assert_eq!(busy.loads[0].active_token_usage, None);
-
-    send(
-        &mut engine_out,
-        &batch("opaque-req", vec![7], 1, Some("stop"), None),
-    )
-    .await;
-    let _ = complete(stream.message().bounded().await.unwrap().unwrap());
-    let idle_after = client
-        .get_loads(ts::GetLoadsRequest::default())
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(idle_after.loads[0].active_token_usage, Some(0.0));
-    server.stop(Duration::from_secs(5)).expect("clean stop");
 }

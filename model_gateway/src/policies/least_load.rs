@@ -1925,7 +1925,7 @@ mod tests {
         xfer.loads[0].num_running_reqs = 0;
         xfer.loads[0].num_waiting_reqs = 2;
         xfer.loads[0].decode_queue_reqs = Some(3);
-        xfer.loads[0].decode_transfer_queue_reqs = Some(3);
+        xfer.loads[0].decode_transfer_queue_reqs = 3;
         xfer.loads[0].num_used_tokens = 260_000;
         xfer.loads[0].max_total_num_tokens = 733_386;
         xfer_feed.publish(&HashMap::from([(xfer_workers[0].url().to_string(), xfer)]));
@@ -2243,26 +2243,66 @@ mod tests {
             "unpinned dark attn-DP worker (2 req / 1x) must beat rank-pinned dark attn-DP worker (1 req / 0.25x)"
         );
 
-        // Multi-rank pushed report: an older rank's transfer count predating
-        // `report.sampled_at` must not offset newer in-flight work.
+        // Multi-rank pushed report: an idle heartbeat on rank 1 keeps rank 0's
+        // unchanged 3 KV-holding transfers (90k active KV) reconciled against
+        // the 3 live in-flight requests without double-charging them.
         let t_now = Instant::now();
         let t_old = t_now - std::time::Duration::from_secs(1);
-        let mut stale_xfer = make_rank(0, 0, 20_000, 200_000);
-        stale_xfer.sampled_at = Some(t_old);
-        stale_xfer.decode_transfer_queue_reqs = Some(2);
-        let mut fresh_xfer = make_rank(1, 0, 20_000, 200_000);
-        fresh_xfer.sampled_at = Some(t_now);
-        fresh_xfer.decode_transfer_queue_reqs = Some(1);
+        let mut rank0_xfer = make_rank(0, 0, 90_000, 200_000);
+        rank0_xfer.sampled_at = Some(t_old);
+        rank0_xfer.decode_transfer_queue_reqs = 3;
+        let mut rank1_idle = make_rank(1, 0, 0, 200_000);
+        rank1_idle.sampled_at = Some(t_now);
         let mut pushed_xfer = WorkerLoadResponse {
             dp_rank_count: 2,
-            loads: vec![stale_xfer, fresh_xfer],
+            loads: vec![rank0_xfer, rank1_idle],
             ..Default::default()
         };
         pushed_xfer.sampled_at = Some(t_now);
         let xfer_facts = het_policy
             .report_facts(&het_workers[0], &pushed_xfer, true)
             .expect("valid report");
-        assert_eq!(xfer_facts.decode_transfer_requests, 1);
+        assert_eq!(xfer_facts.decode_transfer_requests, 3);
+        assert_eq!(xfer_facts.active_kv_tokens, Some(90_000.0));
+        let xfer_worker = Arc::new(
+            BasicWorkerBuilder::new("http://decode-dp2-push-xfer:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        for _ in 0..3 {
+            xfer_worker.increment_load();
+        }
+        let xfer_ref = Arc::new(
+            BasicWorkerBuilder::new("http://decode-dp2-push-ref:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let mut ref_report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                make_rank(0, 0, 90_000, 200_000),
+                make_rank(1, 0, 0, 200_000),
+            ],
+            ..Default::default()
+        };
+        ref_report.loads[0].num_running_reqs = 3;
+        for _ in 0..3 {
+            xfer_ref.increment_load();
+        }
+        het_feed.publish(&HashMap::from([
+            (xfer_worker.url().to_string(), pushed_xfer),
+            (xfer_ref.url().to_string(), ref_report),
+        ]));
+        let xfer_pool: Vec<Arc<dyn Worker>> = vec![xfer_worker, xfer_ref];
+        let xc = het_policy.resolve_for_test(&xfer_pool, &[0, 1]);
+        let xi = het_policy.score_inputs(&xfer_pool, &xc);
+        assert!(
+            (het_policy.score(&xfer_pool[0], &xc[0], &xi)
+                - het_policy.score(&xfer_pool[1], &xc[1], &xi))
+            .abs()
+                < 1e-6,
+            "idle rank-1 heartbeat must not double-charge rank-0's 3 unchanged transfers"
+        );
     }
 
     /// Reclaimable prefix cache does not inflate active KV work on decode
@@ -2353,7 +2393,7 @@ mod tests {
         transfer.loads[0].num_running_reqs = 0;
         transfer.loads[0].num_waiting_reqs = 0;
         transfer.loads[0].decode_queue_reqs = Some(4);
-        transfer.loads[0].decode_transfer_queue_reqs = Some(4);
+        transfer.loads[0].decode_transfer_queue_reqs = 4;
         transfer.loads[0].num_used_tokens = 260_000;
         transfer.loads[0].max_total_num_tokens = 733_386;
         feed.publish(&HashMap::from([
@@ -2386,7 +2426,7 @@ mod tests {
         }
         let mut with_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
         with_xfer.loads[0].num_running_reqs = 4;
-        with_xfer.loads[0].decode_transfer_queue_reqs = Some(1);
+        with_xfer.loads[0].decode_transfer_queue_reqs = 1;
         with_xfer.loads[0].num_used_tokens = 512;
         with_xfer.loads[0].max_total_num_tokens = 200_000;
         let mut no_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
@@ -2451,7 +2491,7 @@ mod tests {
         transfer.loads[0].num_running_reqs = 0;
         transfer.loads[0].num_waiting_reqs = 2;
         transfer.loads[0].decode_queue_reqs = Some(3);
-        transfer.loads[0].decode_transfer_queue_reqs = Some(3);
+        transfer.loads[0].decode_transfer_queue_reqs = 3;
         transfer.loads[0].num_used_tokens = 260_000;
         transfer.loads[0].max_total_num_tokens = 733_386;
 

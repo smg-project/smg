@@ -1806,12 +1806,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_queue_reqs: Option<i32>,
     /// Fresh PD decode transfer-queue depth (`decode_transfer_queue_reqs` only,
-    /// excluding prealloc and retracted requests). Never serialized over `/loads`
-    /// and never carried forward by `keep_telemetry`, so it is present only on
-    /// the rank's own direct sample that carried disaggregation telemetry.
+    /// excluding prealloc and retracted requests; `0` when absent or
+    /// non-positive). Never serialized over `/loads` and never carried forward
+    /// by `keep_telemetry`, so it is present only on the rank's own direct
+    /// sample that carried disaggregation telemetry. Packed into existing
+    /// struct padding so `size_of::<SchedulerLoadSnapshot>()` stays pinned.
     #[serde(skip)]
     #[schemars(skip)]
-    pub decode_transfer_queue_reqs: Option<i32>,
+    pub decode_transfer_queue_reqs: u32,
     /// "prefill", "decode", or "null" as reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disagg_mode: Option<String>,
@@ -1996,8 +1998,6 @@ impl SchedulerLoadSnapshot {
             return 0;
         }
         self.decode_transfer_queue_reqs
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0)
     }
 }
 
@@ -2236,20 +2236,16 @@ impl WorkerLoadResponse {
         })
     }
 
-    /// Fresh PD decode transfer-queue requests across ranks that are
-    /// co-sampled with this report's credit-release cutoff (`self.sampled_at`).
-    ///
-    /// On a polled or single-rank report every rank shares the cutoff. On a
-    /// multi-rank pushed report, a rank whose own `sampled_at` predates
-    /// `self.sampled_at` is excluded so an older transfer cannot offset a
-    /// newer dispatch whose credit was released at the worker-wide cutoff.
+    /// Fresh PD decode transfer-queue requests summed across all ranks of this
+    /// report (consistent with `total_running_reqs`, `total_waiting_reqs`, and
+    /// `sum_active_kv_tokens`). Each rank's contribution is gated on
+    /// `active_kv_tokens > 0`, and both scorers floor active KV against
+    /// `(running + decode_transfer_reqs) * mean_prefill_tokens` so unchanged
+    /// transfers on a quiet rank are neither double-charged nor dropped below
+    /// the per-request fallback.
     pub fn fresh_decode_transfer_reqs(&self, require_active_usage: bool) -> u64 {
         self.loads
             .iter()
-            .filter(|rank| match (rank.sampled_at, self.sampled_at) {
-                (Some(rank_at), Some(report_at)) => rank_at >= report_at,
-                _ => true,
-            })
             .map(|rank| u64::from(rank.fresh_decode_transfer_reqs(require_active_usage)))
             .sum()
     }
@@ -3430,7 +3426,7 @@ mod debug_tests {
         // Fresh transfer-queue count applies only when active KV > 0 and is
         // skipped on JSON round-trips (stacked gateways).
         let transfer_fresh = SchedulerLoadSnapshot {
-            decode_transfer_queue_reqs: Some(3),
+            decode_transfer_queue_reqs: 3,
             ..transfer_core_only.clone()
         };
         assert_eq!(transfer_fresh.fresh_decode_transfer_reqs(false), 3);

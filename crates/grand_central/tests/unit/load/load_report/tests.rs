@@ -684,7 +684,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     // `decode_transfer_queue_reqs` is carried separately only when KV > 0.
     let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
     transfer.decode_queue_reqs = Some(3);
-    transfer.decode_transfer_queue_reqs = Some(3);
+    transfer.decode_transfer_queue_reqs = 3;
     transfer.num_used_tokens = 260_000;
     transfer.max_total_num_tokens = 733_386;
     let handoff = load_row(
@@ -717,20 +717,20 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     );
     assert_eq!(prealloc_row.decode_transfer_reqs, 0);
 
-    // Multi-rank pushed report: a rank whose own `sampled_at` predates the
-    // report-wide credit-release cutoff must not contribute older transfers,
-    // while a rank sampled at the cutoff still does.
+    // Multi-rank pushed report: an idle heartbeat on rank 1 keeps rank 0's
+    // unchanged KV-holding transfer count aligned with rank 0's active KV
+    // tokens so those transfers are not double-charged as unaccounted work.
     let earlier = now - Duration::from_secs(1);
-    let mut old_rank = transfer.clone();
-    old_rank.dp_rank = 0;
-    old_rank.sampled_at = Some(earlier);
-    old_rank.decode_transfer_queue_reqs = Some(2);
-    let mut fresh_rank = transfer;
-    fresh_rank.dp_rank = 1;
-    fresh_rank.sampled_at = Some(now);
-    fresh_rank.decode_transfer_queue_reqs = Some(1);
-    let mut multi_push = report(vec![old_rank, fresh_rank]);
+    let mut rank0_xfer = transfer.clone();
+    rank0_xfer.dp_rank = 0;
+    rank0_xfer.sampled_at = Some(earlier);
+    rank0_xfer.decode_transfer_queue_reqs = 3;
+    let mut rank1_idle = rank(0, 0, 0.0, 0.0, None);
+    rank1_idle.dp_rank = 1;
+    rank1_idle.max_total_num_tokens = 733_386;
+    rank1_idle.sampled_at = Some(now);
+    let mut multi_push = report(vec![rank0_xfer, rank1_idle]);
     multi_push.sampled_at = Some(now);
     let multi_row = load_row(&multi_push, Role::Decode, now, now, SignalSource::Events);
-    assert_eq!(multi_row.decode_transfer_reqs, 1);
+    assert_eq!(multi_row.decode_transfer_reqs, 3);
 }

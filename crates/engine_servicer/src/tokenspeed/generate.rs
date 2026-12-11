@@ -82,8 +82,7 @@ pub(super) async fn generate(
                 subs.iter()
                     .find(|sub| sub.index() == 0)
                     .or_else(|| subs.first())
-                    .and_then(TokenSpeedGenerateStream::engine_index)
-                    .map(|index| client.dp_rank_for_engine_index(index)),
+                    .and_then(TokenSpeedGenerateStream::engine_index),
             );
             (
                 state.shared.loads.submit(Submission {
@@ -117,14 +116,9 @@ pub(super) async fn generate(
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
-            RequestOrigin::Client => ChoiceLoad::new(
-                rank_of(
-                    sub.engine_index()
-                        .map(|index| client.dp_rank_for_engine_index(index)),
-                ),
-                sub.index(),
-                probe,
-            ),
+            RequestOrigin::Client => {
+                ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe)
+            }
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(StopMatched::new(

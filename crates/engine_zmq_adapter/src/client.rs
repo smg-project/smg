@@ -2012,15 +2012,6 @@ impl ZmqEngineClient {
         Ok(())
     }
 
-    /// The engine index backing declared `dp_rank` (mapping TokenSpeed
-    /// handshake rank permutations via `meta.tokenspeed.ranks`).
-    fn engine_index_for_rank(&self, dp_rank: u32) -> Option<u32> {
-        match &self.backend {
-            ZmqBackend::TokenSpeed(_) => self.meta.tokenspeed.ranks.index_of(dp_rank),
-            _ => Some(dp_rank),
-        }
-    }
-
     /// The latest load tail one rank sent (running, waiting, KV usage),
     /// `None` before its first batch: every dialect piggybacks it on its
     /// output batches. What [`Self::get_loads`] lists per rank, for a caller
@@ -2032,57 +2023,6 @@ impl ZmqEngineClient {
             ZmqBackend::Sglang(client) => client.engine_load(engine_index),
             ZmqBackend::Trtllm(client) => client.engine_load(engine_index),
         }
-    }
-
-    /// Declared DP rank for a stream's `engine_index` (mapping TokenSpeed
-    /// handshake rank permutations back to declared rank order).
-    pub fn dp_rank_for_engine_index(&self, engine_index: u32) -> u32 {
-        match &self.backend {
-            ZmqBackend::TokenSpeed(_) => self
-                .meta
-                .tokenspeed
-                .ranks
-                .rank_of(engine_index)
-                .unwrap_or(engine_index),
-            _ => engine_index,
-        }
-    }
-
-    /// Latest load tail for declared `dp_rank` (mapping TokenSpeed handshake
-    /// rank permutations).
-    pub fn engine_load_for_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
-        let index = self.engine_index_for_rank(dp_rank)?;
-        self.engine_load(index)
-    }
-
-    /// Whether declared `dp_rank` currently has at least one in-flight request
-    /// reserved on its backing engine.
-    ///
-    /// Returns `None` when per-rank activity cannot be established — when
-    /// `dp_rank` does not map to a connected engine index, or when any
-    /// connected engine uses a non-numeric ZMQ identity while requests are in
-    /// flight on the connection.
-    pub fn rank_has_in_flight(&self, dp_rank: u32) -> Option<bool> {
-        let has_opaque_engine = self
-            .engines()
-            .iter()
-            .any(|engine| engine.engine_id.engine_index().is_none());
-        if has_opaque_engine {
-            let any_in_flight = match &self.backend {
-                ZmqBackend::Vllm(client) => client.has_any_in_flight(),
-                ZmqBackend::TokenSpeed(client) => client.has_any_in_flight(),
-                ZmqBackend::Sglang(client) => client.has_any_in_flight(),
-                ZmqBackend::Trtllm(client) => client.has_any_in_flight(),
-            };
-            return (!any_in_flight).then_some(false);
-        }
-        let index = self.engine_index_for_rank(dp_rank)?;
-        Some(match &self.backend {
-            ZmqBackend::Vllm(client) => client.engine_has_in_flight(index),
-            ZmqBackend::TokenSpeed(client) => client.engine_has_in_flight(index),
-            ZmqBackend::Sglang(client) => client.engine_has_in_flight(index),
-            ZmqBackend::Trtllm(client) => client.engine_has_in_flight(index),
-        })
     }
 
     /// The engine's silence on the requests in flight on it (the ZMQ client's
@@ -2247,15 +2187,6 @@ impl ZmqEngineClient {
             })
             .then(|| self.reported_load(dp_rank))
             .flatten()
-    }
-
-    /// [`Self::rank_load`] addressed by declared `dp_rank` (mapping TokenSpeed
-    /// handshake rank permutations).
-    pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        let index = self.engine_index_for_rank(dp_rank)?;
-        let mut load = self.rank_load(index)?;
-        load.dp_rank = i32::try_from(dp_rank).unwrap_or(i32::MAX);
-        Some(load)
     }
 
     /// The entry of the engine at `engine_index`, `None` until it has
