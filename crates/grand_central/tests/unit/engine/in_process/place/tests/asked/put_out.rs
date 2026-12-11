@@ -69,9 +69,7 @@ fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProc
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
     document.generation = 1;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(applied.expect("the document validates"))
 }

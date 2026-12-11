@@ -47,12 +47,9 @@ fn sends() -> Value {
     json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }])
 }
 
-/// What a host that states each request's priority band and holds a
-/// binding's labels is answered for `document`.
+/// What a host that holds a binding's labels is answered for `document`.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     AppliedSpec::validate_in(document, &catalog, &[])
 }
 
@@ -65,11 +62,11 @@ fn lacks(document: &PolicySpec) -> (String, &'static str) {
     }
 }
 
-/// An admission that is on under `count-only` validates under a host that
-/// states each request's band, and the engine keeps its load limits. The
-/// document then asks its host what the load limits read: the load reports,
-/// since a report ends the sends a load limit counts, and each request's size
-/// where a load limit prices the sends by their tokens.
+/// An admission that is on under `count-only` validates, and the engine
+/// keeps its load limits. The document then asks its host what the load
+/// limits read: the load reports, since a report ends the sends a load
+/// limit counts, and each request's size where a load limit prices the
+/// sends by their tokens.
 #[test]
 fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read() {
     let mut plain = single();
@@ -95,8 +92,8 @@ fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     let mut unnamed = admitting(single(), sends());
     unnamed.bindings[0].admission = None;
     let off = enforcing(unnamed.clone());
-    let stating_no_band = AppliedSpec::validate(&off);
-    assert!(stating_no_band.is_ok(), "under a host that states no band");
+    let holding_none = AppliedSpec::validate(&off);
+    assert!(holding_none.is_ok(), "under a host that holds no request");
     for document in [off, unnamed] {
         let applied = validated(&document).expect("nothing is on");
         assert!(applied.engine().admitted().is_none());
@@ -118,9 +115,7 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     for admission in enforce.admissions.values_mut() {
         admission.share = 0.5;
     }
-    let holds = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let holds = StageRegistry::builtin().holding_requests();
     let held = AppliedSpec::validate_in(&enforce, &holds, &[]).expect("the host holds requests");
     let admitted = held.engine().admitted();
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
@@ -146,9 +141,7 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     assert_eq!(admitted.of_binding(0), Some(0));
 
     let enforce = enforcing(logged);
-    let holds = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let holds = StageRegistry::builtin().holding_requests();
     let held = AppliedSpec::validate_in(&enforce, &holds, &[]);
     let held = held.expect("a host that holds requests");
     let admitted = held.engine().admitted().expect("an admission is on");

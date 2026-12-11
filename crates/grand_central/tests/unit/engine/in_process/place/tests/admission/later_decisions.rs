@@ -162,6 +162,7 @@ fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
             };
             let ruled = PlaceRequest {
                 admits: Some(&admits),
+                made: Default::default(),
                 ..keyed
             };
             let first = engine.place(&ruled).expect("a placement").id();
@@ -208,6 +209,7 @@ fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     };
     let ruled = PlaceRequest {
         admits: Some(&admits),
+        made: Default::default(),
         ..keyed
     };
     let mut placement = engine.place(&ruled).expect("a placement");

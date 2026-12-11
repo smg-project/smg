@@ -317,8 +317,8 @@ impl EncodeLists<'_> {
     /// that a limit in `enforce` refuses is answered with the limits'
     /// shed, and `placed` is left empty.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call cuts the band in the request's facts to it, ahead of that
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of that
     /// ask, as a pair's lists do ([`PairLists::decide`]). Each call whose
     /// band it lowers is counted, on a first attempt.
     pub fn decide(
@@ -1436,7 +1436,7 @@ impl Loaded<'_, '_> {
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
             // A maker's request is cut here: the engine's own call makes
-            // its request of a cut copy.
+            // its request in the band that it made, cut already.
             if late.is_none() && self.cuts_bands() {
                 self.cut_made(request, true);
             }

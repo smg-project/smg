@@ -21,7 +21,7 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    document::spec::{Admission, Bounds},
+    document::spec::{Admission, Bounds, TenantSpec},
     engine::{
         decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
@@ -67,8 +67,16 @@ fn holding(own: bool) -> InProcess {
 
 /// The document whose one binding names an admission of the bands up to
 /// [`TOP`], which runs under `mode`.
+/// Every tenant's cap lets a request stay one band above the last queue.
 fn admitting(mode: &str) -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.tenants.insert(
+        "*".to_owned(),
+        TenantSpec {
+            max_priority: Some(TOP + 1),
+            ..TenantSpec::default()
+        },
+    );
     let written = json!({
         "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }],
         "scheduler": {
@@ -86,9 +94,7 @@ fn admitting(mode: &str) -> PolicySpec {
 /// An engine of `document` whose host said that it holds requests.
 fn holds(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(applied.expect("the document validates"))
 }

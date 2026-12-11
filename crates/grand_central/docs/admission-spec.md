@@ -20,7 +20,8 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps and their `mode` are main's. |
 
-The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
+The target design also adds a block `refusal` and a queue's `limit_percent` and `preemptible`.
+Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
 
 ## The spec
 
@@ -59,7 +60,6 @@ It also refuses these:
 | Path | What is refused |
 |---|---|
 | `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band: every request there is in band 0. |
 | `admissions.NAME.load_limits` | Load limits of which none names a `sent.` term. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit, and a load limit with no scheduler. |
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
@@ -106,7 +106,7 @@ More notes:
 
 A host that links the library runs the two specs below, and so do an SMG gateway and the standalone service.
 Every number in them is an example.
-Each needs a host that states bands and says that it holds requests.
+Each needs a host that says it holds requests.
 Each writes only the words that it needs: [the policy spec](policy-spec.md#admissions) shows the block with every word.
 
 **One pool.**

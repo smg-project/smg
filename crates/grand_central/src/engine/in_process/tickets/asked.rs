@@ -403,11 +403,10 @@ impl InProcess {
         first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
-        // The request in the band that the document's `tenants` cut it
-        // to: the ticket is held, counted and kept in that band.
+        // The request's band as the document makes it: the ticket is
+        // held, counted and kept in that band.
         let own = self.under(&document);
-        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
-        let (stated, request) = (request, cut.as_ref().unwrap_or(request));
+        let made = own.band_made(request, false);
         let (admission, longest) = Self::asked_holding(&document, request)?;
         let admitted = document.spec.engine().admitted()?;
         // The admission's own table gives all the ticket reads but its wait. Load
@@ -422,10 +421,10 @@ impl InProcess {
         // The scheduler's `refusal` block of that admission, in the cell
         // that the request lends: said where this mint holds the request,
         // and where it sheds it at a cap.
-        let told = move || super::super::refusal::told_scheduler(own, stated, name);
+        let told = move || super::super::refusal::told_scheduler(own, request, name);
         // The host answers the request itself from here: its first
         // decision of it, where a cut of its band is counted.
-        own.count_cut(stated, request.priority);
+        own.count_cut(made.as_ref());
         // The wait counts from the first ask's frame where there is one, and the
         // ticket holds that ask to the wait: the spec in force may hold a request
         // no longer than the frame stated. A ticket with nothing left keeps no ask.
@@ -443,7 +442,7 @@ impl InProcess {
         // A hold entry that names the band caps the minted tickets of its bands,
         // counted only once the admission's whole count reaches that cap; a band
         // no entry names has none. The admission's cap bounds every band.
-        let own = hold.entries.of_band(request.priority);
+        let own = hold.entries.of_band(request.band());
         let full_entry = own.is_some_and(|entry| {
             let cap = usize::from(entry.queue_size);
             let theirs = |mine: &&Own| entry.names(mine.band) && *mine.admission == *name;
@@ -463,7 +462,7 @@ impl InProcess {
         };
         if let Some((judged, reason, emptied_by)) = refused {
             drop(file);
-            admitted.judged(admission, request.priority, judged);
+            admitted.judged(admission, request.band(), judged);
             // The host refuses its own ticket here: the shed is its own
             // answer, and is counted as one.
             self.count_shed(reason, emptied_by);
@@ -493,7 +492,7 @@ impl InProcess {
             until,
             own: Some(Own {
                 admission: name,
-                band: request.priority,
+                band: request.band(),
                 since,
                 first,
             }),
@@ -501,7 +500,7 @@ impl InProcess {
         };
         file.held.insert(id, held);
         drop(file);
-        admitted.judged(admission, request.priority, Judged::Held);
+        admitted.judged(admission, request.band(), Judged::Held);
         // For the refusal that the ticket's wait may end in.
         told();
         let wait = longest.as_micros();
@@ -522,7 +521,7 @@ impl InProcess {
     fn asked_holding(document: &InForce, request: &PlaceRequest<'_>) -> Option<(usize, Duration)> {
         let engine = document.spec.engine();
         let asked = request.attempt != 0 || request.asked_again;
-        if asked || !engine.host_holds() || !document.holds_band(request.priority) {
+        if asked || !engine.host_holds() || !document.holds_band(request.band()) {
             return None;
         }
         let phase = match request.lists {
@@ -530,7 +529,7 @@ impl InProcess {
             _ => Phase::Prefill,
         };
         let (admission, every, _) = engine.admission_for(request.model, phase)?;
-        let wait = engine.admitted()?.held_wait(admission, request.priority)?;
+        let wait = engine.admitted()?.held_wait(admission, request.band())?;
         every.then_some((admission, wait))
     }
 
@@ -552,10 +551,10 @@ impl InProcess {
         request: &PlaceRequest<'_>,
     ) -> Option<Duration> {
         let document = self.in_force();
-        // The request's band as the document's `tenants` cut it.
+        // The request's band as the document makes it.
         let own = self.under(&document);
-        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
-        let (_, wait) = Self::asked_holding(&document, cut.as_ref().unwrap_or(request))?;
+        let _made = own.band_made(request, false);
+        let (_, wait) = Self::asked_holding(&document, request)?;
         Some(wait)
     }
 

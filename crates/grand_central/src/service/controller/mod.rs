@@ -373,12 +373,13 @@ impl Controller {
     /// request takes. So a plan of several sides stands through it
     /// beside a match on a fact of the request, as under every host.
     ///
-    /// It states each request's tenant and its priority band: a decision's
-    /// facts take both off the frame of the client that asks. The
-    /// controller checks no caller. A frame's tenant is as its client's own
-    /// check resolved it. A frame that states no tenant is of none, and one
-    /// that states no band is in band zero: a binding that matches by a
-    /// tenant takes no request of a client that states none.
+    /// It states each request's tenant: a decision's facts take it off the
+    /// frame of the client that asks. The controller checks no caller. A
+    /// frame's tenant is as its client's own check resolved it. A frame
+    /// that states no tenant is of none: a binding that matches by a
+    /// tenant takes no request of a client that states none. A frame's
+    /// priority band is the one that its client's engine read for the
+    /// request, uncut: the controller cuts it by its own document.
     ///
     /// It holds a binding's labels: every frame is decided through the
     /// engine over worker lists, which holds a labelled binding's request
@@ -508,7 +509,6 @@ impl Controller {
         catalog
             .holding_requests()
             .stating_tenants()
-            .stating_priorities()
             .holding_labels()
             .keying_by_binding()
             .naming_profiles()
@@ -535,11 +535,12 @@ impl Controller {
     /// keeps a request from its profile is served too, a single request's
     /// and each side's of a pair: the controller tells a lease's words off
     /// its file, which keeps a word for each side. One that matches by a
-    /// request's tenant or its priority band is served as well: the
-    /// controller says of itself, over `catalog`, that it states both
-    /// facts. A decision takes them off the frame of the client that asks,
-    /// and the controller checks no caller. A frame that states no tenant
-    /// is of none, and one that states no band is in band zero. A `single`
+    /// request's tenant is served as well: the controller says of itself,
+    /// over `catalog`, that it states the tenant. A decision takes it off
+    /// the frame of the client that asks, and the controller checks no
+    /// caller. A frame that states no tenant is of none. One that matches
+    /// by a request's priority band is served over every catalog: the
+    /// band stands in the frame, as the client's engine read it. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
     /// a canary by tenants asks. A `pd-pair` or an `epd` binding's canary is
@@ -950,7 +951,7 @@ impl Controller {
     ///
     /// It is the catalog the controller validates a document over, so it
     /// says what a controller does for a request too. Among its words: it
-    /// states each request's tenant and its priority band. A host that
+    /// states each request's tenant. A host that
     /// decides in its own process validates over a catalog of its own,
     /// which says what that host does.
     ///

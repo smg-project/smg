@@ -46,7 +46,6 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
-    middleware::scheduler::{settings_from_config, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
@@ -582,25 +581,6 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // A request's priority band is read under its tenant's highest
-        // class, by the scheduler's settings: handed where the engine
-        // decides, with the scheduler on or off, and to no other registry.
-        // With the scheduler on, or under a spec that reads a band, the
-        // start read the settings ahead of this read, so a failure here is
-        // a file that changed in between. At any other start this is their
-        // first read. Either way no class is handed, every request is in
-        // band 0, and one line says so.
-        if decides {
-            match settings_from_config(config) {
-                Ok(settings) => {
-                    let classes = StaticTenantPolicyResolver::from_settings(&settings);
-                    registry.callers.set_classes(classes);
-                }
-                Err(error) => warn!(
-                    "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
-                ),
-            }
-        }
         // The pairing word in force is that spec's too: the engine answers
         // it there. A pair under no address reads the field it always
         // read.
@@ -1076,8 +1056,8 @@ impl PolicyRegistry {
     }
 
     /// What a route states of a request's caller where Grand Central
-    /// decides: the caller's tenant and its priority band, each where the
-    /// spec in force reads it ([`Callers::states`]).
+    /// decides: the caller's tenant, where the spec in force reads it
+    /// ([`Callers::states`]).
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers
@@ -1176,8 +1156,16 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
+        // What the next spec reads of a caller joins the word ahead of the
+        // put. A request whose facts are built from here to the word's
+        // refresh states each fact that either spec reads: it does not
+        // meet the new spec without its tenant, which would take the cap
+        // of `"*"`. One whose facts were built ahead of this row states
+        // what the old spec read.
+        self.callers.read_spec_too(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
+            self.read_spec_again(engine);
             return Err(stale);
         }
         workers.publish_again();

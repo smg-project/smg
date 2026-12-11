@@ -1151,7 +1151,7 @@ impl PDRouter {
                 // request: a retry's placement reads the first attempt's.
                 move || {
                     lease.with_view(|view| {
-                        stated_of_body(policies.callers(), view.request, sized, headers, caller)
+                        stated_of_body(policies.callers(), view.request, sized, caller)
                     })
                 },
                 // The body's own id, read where an engine stands and
@@ -4251,7 +4251,6 @@ impl RouterTrait for PDRouter {
                 },
                 placement::stating(
                     &self.policy_registry,
-                    headers,
                     Some(tenant_meta),
                     placement::Stated::nothing,
                 ),

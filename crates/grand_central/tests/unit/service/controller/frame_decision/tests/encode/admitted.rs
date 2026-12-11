@@ -182,9 +182,7 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let taken = AppliedSpec::validate_in(&document, &served, &[]);
     assert!(taken.is_ok(), "the service holds such a request: {taken:?}");
-    let own = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let own = StageRegistry::builtin().holding_requests();
     let taken = AppliedSpec::validate_in(&document, &own, &[]);
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }

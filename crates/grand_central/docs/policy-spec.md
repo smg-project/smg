@@ -56,7 +56,7 @@ These rules hold for the whole spec:
 | `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
 | `sessions` | The sticky rules by name. See [Sessions](#sessions). | Empty |
 | `admissions` | The admissions the bindings name, by name. See [Admissions](#admissions). | Empty |
-| `tenants` | Tenant ids and their optional highest priority bands. See [Tenants](#tenants). | Empty |
+| `tenants` | The tenant ids that bindings can name, each with its optional [priority and cap](#tenants). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
 | `bindings` | The bindings, in order. See [Bindings](#bindings). | Empty |
 | `explain.sample` | Each deciding thread keeps every Nth decision it counts, a pick or a refusal (a shed), for explain. The count can start over: see [Explain](metrics.md#explain). N is 0 to 4294967295. | `0`: keeps none |
@@ -138,6 +138,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | Field | What it holds | Limits | Default |
 |---|---|---|---|
 | `headers` | The request headers a stage may read. | Up to 256 unique lowercase names. | Empty |
+| `priority` | The header that states a request's priority, its values and its default. | A header name as for `headers`, with at most 64 values. | See [Tenants](#tenants) |
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
@@ -872,9 +873,6 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 An admission that is on is refused as not in this build in these cases:
 
-- Under a host that states no priority band, where the admission has a load limit.
-  The example below shows that refusal.
-
 - In a build without the `in-process` feature, which holds no engine over worker lists.
 
 - A scheduler's `mode: enforce`, under a host that does not hold requests.
@@ -921,8 +919,8 @@ Here the spec lists one admission, and no binding names it.
 The admission is off, so it changes no decision.
 Its scheduler leaves `mode` out, so once on it would only judge and count: `count-only` is the default.
 
-A binding that names the admission switches it on, and that needs a host that states each request's priority band.
-The stock stage catalog states none, so it says so:
+A binding that names the admission switches it on under every stage catalog.
+Here the scheduler also asks to hold requests, so the stock catalog refuses its `mode`.
 
 <!-- refused -->
 ```yaml
@@ -940,6 +938,7 @@ admissions:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity_per_worker: 4
     scheduler:
+      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
@@ -952,14 +951,14 @@ bindings:
 ```
 
 ```text
-admissions.batch: an admission that a binding names, under a host that states no priority band is not in this build
+admissions.batch.scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build
 ```
 
-An SMG gateway states each request's band, so it runs such a spec.
-With no `mode` written the scheduler is `count-only` there: it judges and counts each request, and holds none.
+An SMG gateway runs this spec with its priority scheduler off.
+Omit `mode` to run the scheduler in `count-only`, which judges and counts each request without holding it.
 Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
-The standalone service states bands too.
+The standalone service also runs this admission.
 Its engine's load limits read each publication of its own load monitor, and its metrics page shows the same families.
 
 An admission may state limits alone.
@@ -994,50 +993,91 @@ A controller's own load limits are the first part of its sixth.
 
 ## Tenants
 
-`tenants` lists tenant ids and may state each tenant's highest priority band.
-The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
-So a binding's `match.priority`, an admission's queues, its counts and a plugin all read the cut band.
+`tenants` lists the tenant ids that bindings and canaries can name, and may state each tenant's own priority and its cap.
+An entry that states neither only lists its tenant.
+
+A request's priority band is a signed 32-bit number.
+The engine keeps a priority table under a spec that states a priority or reads one.
+A spec states one where an entry of `tenants` writes `priority` or `max_priority`, or where `view.priority` differs from its defaults.
+A spec reads one where a binding uses `match.priority` or names an admission that states a load limit.
+Under any other spec a request keeps the number its host states.
+
+With the table, the engine takes the first number stated in this order.
+
+1. Look up the value of the request header named by `view.priority.header` in `view.priority.values`.
+   Trim the value and ignore ASCII case when comparing it.
+   A missing header or a value outside the table states nothing.
+   A value mapped to 0 states 0.
+
+2. Use `PlaceRequest::priority` if the host sets it to a nonzero number.
+   An SMG gateway leaves it at 0 and hands the engine the request's headers.
+
+3. Use `priority` from the request's own entry in `tenants`.
+   If the entry or its `priority` is missing, use the `priority` of the `"*"` entry.
+   A request with no tenant uses that entry too.
+
+4. Use `view.priority.default`.
+
+The engine then cuts that number to the tenant's cap.
+The cap is the first written of the tenant's own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+Listing a tenant without `max_priority` leaves its cap unchanged.
+A request may lower its priority freely and may raise it only as far as its cap.
+A binding's `match.priority`, an admission's queues and counts, a plugin's view and a gateway's own ticket under a controller all use the cut number.
+
+With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
+The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
+With no `max_priority` anywhere, the table's default caps every request, so the header can only lower a request from that default.
+To allow both `interactive` and `system`, write `tenants: { "*": { max_priority: 200 } }` for all tenants, or give named tenants the caps they need.
+
+At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
+No request can claim those numbers.
+
+A spec can name its own header and values, and a tenant can have a priority of its own.
 
 ```text
+view:
+  priority:
+    header: x-urgency
+    values: { rush: 100, batch: -20 }
+    default: 0
 tenants:
   "auth:team-a":
+    priority: -10
     max_priority: 0
   "*":
     max_priority: 100
 ```
 
+The wildcard cap lets `rush` reach 100 for tenants without a cap of their own.
+For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and `batch` keeps -20.
+
 - List every id a binding names in `match.tenant` or `canary.tenants` under its own key.
   It is found as `match.tenant` finds one: by its fingerprint, and byte for byte where the request states its text.
   An empty id is refused.
-  The section lists 1,024 ids at most.
+  Up to 65,536 ids may stand beside `"*"`.
 
-- `max_priority` is a band: a signed 32-bit integer.
-  A request that states a higher band is decided in that band, and one that states a lower band keeps its own.
-  An entry with no `max_priority` bounds nothing.
-
-- The key `"*"` stands beside the ids, for every request that no id names.
-  A request of no tenant is one of them: a caller lifts no bound by leaving its tenant out.
-  With no such key, the section bounds only the tenants it names.
+- A tenant's `priority` and `max_priority` are signed 32-bit integers.
+  The spec refuses a tenant's written `priority` above its cap.
 
 - The section stands with an admission or with none.
-  An entry that sets `max_priority` needs a host that states each request's tenant and its band.
-  Any other host refuses that bound at `tenants`, and so does a build without the `in-process` feature.
+  A `priority` or a `max_priority` under a named id needs a host that states tenants.
+  Under `"*"` it needs no word from the host, and either needs the `in-process` feature.
+  An entry that states neither asks nothing.
 
-- The standalone service cuts the band of each ask by its own spec, with one table for every gateway.
-  A gateway under it sends the band as its request states it.
-  Where that gateway decides a request alone, its own engine cuts the band by the gateway's spec.
+- A host built on the core engine alone, without the `in-process` feature, holds no priority table.
+  It refuses `match.priority` and a written `view.priority` as not in the build.
+
+- A gateway under a controller sends the number its request asks for, before the cut.
+  The controller applies its own cap and counts the cut at the request's first decision.
+  Where the gateway decides alone, it applies its own spec's cap.
 
 - An SMG gateway holds each id to its two rules for a tenant id, as it holds a canary's `tenants`.
   A refusal names the path `tenants`, the id and the reason.
 
-- The gateway's own bound stays.
-  The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
+- The priority header follows the name rules of `view.headers` and can stand outside that list.
+  Its table holds at most 64 values, each nonempty and unique after trimming and ignoring ASCII case.
 
-- The section alone does not stop a start where the priority scheduler's settings are at fault.
-  Such a gateway says one warning and states band 0 for every request, so the section cuts from 0.
-  [The tenant and the priority band](#the-tenant-and-the-priority-band) names the settings.
-
-The engine counts each request whose stated band stood above its tenant's highest.
+The engine counts a request at its first decision if it lowers the requested priority to the tenant's cap.
 [A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
 
 ## Bindings
@@ -1074,7 +1114,7 @@ A binding's `match` has six fields.
 | `match.uncached_tokens` | The request's estimated uncached tokens, from `min` to `max`. Only a host whose engine takes the estimate takes it. | Unset: every request |
 | `match.header` | The `name` of a header in `view.headers`, and the `values` that match. | Unset: every request |
 | `match.tenant` | One id listed in `tenants`. Only a host that states tenants takes it. | Unset: every request |
-| `match.priority` | The priority band, from `min` to `max`. Only a host that states bands takes it. | Unset: every band |
+| `match.priority` | The [cut priority band](#tenants), from `min` to `max`, under every catalog. It needs the `in-process` feature. | Unset: every band |
 
 Every field in a binding's `match` must hold for the request.
 A single request passes over a binding of `pd-pair` or `epd`.
@@ -1279,31 +1319,26 @@ Every other request uses `shared`.
 ### The tenant and the priority band
 
 A binding can take requests by their tenant or by their priority band.
-Both fields need a host that states that fact of each request.
+Only the tenant match needs a host that states the tenant.
 
 - `match.tenant` is one id listed in `tenants`, compared byte for byte.
   A request with no tenant matches no such binding.
 
 - `match.priority` is a range of priority bands.
   Both bounds are inclusive, and a bound left out is open.
-  A request that states no band is in band 0.
-  Under a spec that writes [`tenants`](#tenants), the band is the one the request states, cut to its tenant's highest.
+  The range reads the request's priority after the [tenant's cap](#tenants).
 
-- The standalone service states both facts, as each client's frame gives them.
+- The standalone service reads the tenant and requested priority from each client's frame.
+  It applies its tenant's cap to the number in the frame.
   It checks no caller: a frame's tenant is what its client's own check resolved.
 
-- A client of that service that states no tenant is of no tenant, and one that states no band is in band 0.
-  A band is the number its client states.
-  The contract names four: 200, 100, 0 and -100.
+- The service accepts a spec with a tenant match even when its clients state no tenant.
+  Their requests pass that match and go to the next binding that takes them.
 
-- So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests.
-  Each goes to the next binding that takes it.
+- A host that embeds the engine declares [`stating_tenants`](extending.md#what-a-host-says-on-its-catalog) for tenant matches.
 
-- A host that embeds the engine says what it states on its stage catalog.
-  [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
-
-An SMG gateway states the tenant and the band, with its priority scheduler on or off.
-A pair's request states both as a single request does, on the HTTP pair routes and on the gRPC pair route.
+An SMG gateway states the tenant and passes the request's headers to the engine.
+It does this for single requests and for pairs over HTTP or gRPC.
 A tenant id is the gateway's own key for the caller, in one of four forms.
 
 | Form | The caller |
@@ -1315,19 +1350,10 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
-A priority band is the request's class, by the numbers the plugin contract names.
-The class is the one the `x-smg-priority` header names, held under the tenant's `max_class` in the priority scheduler's settings.
-Both are read with that scheduler off too.
-So `priority: { min: 100 }` takes the interactive and the system class.
+With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests whose cap is at least 100.
+Write `tenants: { "*": { max_priority: 200 } }` to let requests reach both bands.
 
-| Class | Band |
-|---|---|
-| `bulk` | -100 |
-| `default` | 0 |
-| `interactive` | 100 |
-| `system` | 200 |
-
-The gateway refuses three spec values, at its start and in a spec its controller pushes.
+The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.
 
 - A `match.tenant` in none of the four forms.
@@ -1335,35 +1361,27 @@ Each refusal names the field's path, its value and the reason.
 - A `header:` key while `tenant_resolution.trust_tenant_header` is off: `--trust-tenant-header` switches it on.
   No request has that form then.
 
-- A `match.priority` range that holds none of the four bands.
-  The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches.
+Each id of a canary's `tenants` is held to both rules, under the path `canary.tenants`.
 
-Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
+A priority range can match any number the spec gives a request after its cap, including numbers outside the four default bands.
+The [gateway guide](run-in-the-gateway.md#what-your-flags-already-mean) describes the caps a gateway writes when it builds the spec from its flags.
 
-The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
-Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
-The refusal names that field, the setting, its file and the reason.
-
-Under any other spec the gateway starts and says one warning.
-A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
-
-Four limits stand.
+The gateway passes these facts to the engine.
 
 - A tenant is compared by a 64-bit fingerprint of its key.
   The gateway hands the engine no text of it, and a plugin sees the fingerprint alone.
   Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
 
-- The gateway reads a caller only where the spec reads it.
-  A plugin sees a tenant's fingerprint under a `match.tenant`, a canary by `tenants` or the section [`tenants`](#tenants).
-  It sees a band under a `match.priority`, an admission that is on or that section.
-  Under any other spec it sees neither.
+- A plugin sees the tenant's fingerprint when a binding or canary matches by tenant, or an active admission counts or orders by tenant.
+  It sees it too when an entry of [`tenants`](#tenants) under a tenant's id writes `priority` or `max_priority`.
+
+- A plugin's priority is the same cut number that a binding or an admission reads.
 
 - A request of a route that resolves no tenant states no caller, as a deep health probe does.
-  It is of no tenant and in band 0.
+  The priority rules for a request with no tenant apply.
 
 - If the scheduler fails to start, the gateway admits by its plain limit.
-  A request's band is still its header's class under its tenant's `max_class`.
+  The policy spec still sets the request's priority.
 
 ### What a match on the request changes
 
@@ -1499,7 +1517,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
-`match.tenant` and `match.priority` need a host that states the fact, as under `single`.
+As under `single`, a tenant match needs a host that states tenants, and a priority match works under every catalog.
 `match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
@@ -3094,19 +3112,17 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | An id listed in `tenants`. |
-| `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
-| `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
-| `tenants` | An entry with `max_priority`, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
+| `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans

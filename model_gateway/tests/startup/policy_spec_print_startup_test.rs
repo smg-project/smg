@@ -1,7 +1,8 @@
 //! `--print-policy-spec` answers with the policy document of a command line
 //! and starts nothing: the document alone on stdout and a zero exit, or one
 //! sentence on stderr and a failing exit. It reads the routing part of the
-//! line and no file.
+//! line, and one file where the line names it: the priority scheduler's,
+//! whose caps the document holds.
 
 use std::{
     io,
@@ -199,7 +200,8 @@ fn the_print_reads_no_secret_file() {
 fn the_print_reads_no_file_a_start_reads() {
     // A start refuses each of these lines: the store has no address, and the
     // certificate, the key and the MCP configuration are not there. The
-    // print reads none of those flags and no file, and has its document.
+    // print reads none of those flags and none of those files, and has its
+    // document.
     let lines: [&[&str]; 3] = [
         &["--history-backend", "postgres"],
         &[

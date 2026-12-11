@@ -1001,6 +1001,124 @@ fn the_print_refuses_its_part_of_a_line_as_a_start_refuses_it() {
     }
 }
 
+/// A document's caps are read from three options: the priority scheduler's
+/// default class, its file, and the trust of the tenant header. The routing
+/// part carries the three, so the print answers with the caps that a start's
+/// document takes.
+#[test]
+fn the_print_holds_the_caps_that_a_starts_document_takes() {
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: system\n  \"header:team\":\n    max_class: bulk\n";
+    fs::write(file.path(), text).expect("the file's text");
+    let path = file.path().display().to_string();
+    let line = [
+        "smg",
+        "--priority-scheduler-default-max-class",
+        "interactive",
+        "--priority-scheduler-config",
+        path.as_str(),
+        "--trust-tenant-header",
+    ];
+    let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+    let start = router_config(&argv).expect("the start's configuration");
+    let start = start.policy_document();
+    assert_eq!(one_routing_part(&argv, &start), Ok(()));
+
+    let mut asked = line.to_vec();
+    asked.push("--print-policy-spec");
+    let answer = printed(&asked);
+    assert_eq!(answer.refusal(), None, "{answer:?}");
+    let document = read_back(&answer);
+    assert_eq!(Ok(&document), start.as_ref());
+    let caps: Vec<_> = document
+        .tenants
+        .iter()
+        .map(|(tenant, entry)| (tenant.as_str(), entry.max_priority))
+        .collect();
+    let said = [
+        ("*", Some(100)),
+        ("auth:acme", Some(200)),
+        ("header:team", Some(-100)),
+    ];
+    assert_eq!(caps, said);
+}
+
+/// The reader of `--policy-spec` takes a file of 131,072 bytes at the
+/// most. A print that is larger could not be read back, so it is refused
+/// in one line that says its size and that bound. The scheduler's file
+/// here names 4,000 tenants, each an entry under `tenants`.
+#[test]
+fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
+    use std::fmt::Write as _;
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let mut text = String::from("tenant_policies:\n");
+    for at in 0..4_000 {
+        let entry = write!(
+            text,
+            "  \"auth:tenant-{at:05}\":\n    max_class: interactive\n"
+        );
+        entry.expect("a string takes it");
+    }
+    fs::write(file.path(), text).expect("the file's text");
+    let path = file.path().display().to_string();
+    let line = [
+        "smg",
+        "--priority-scheduler-config",
+        path.as_str(),
+        "--print-policy-spec",
+    ];
+    let PolicySpecPrint::Refused(refusal) = printed(&line) else {
+        panic!("a print over the reader's bound");
+    };
+    assert!(refusal.contains("131072 bytes at the most"), "{refusal}");
+    assert!(
+        refusal.contains("4000 entries under `tenants`"),
+        "{refusal}"
+    );
+}
+
+/// A document without the caps is not the one that a line means. Where the
+/// scheduler's file or its default class cannot be read, the print answers
+/// with no document and names the setting, as a start under the scheduler
+/// refuses the line. A start without the scheduler takes the line: it warns
+/// and builds its document with no cap.
+#[test]
+fn the_print_refuses_a_line_whose_scheduler_settings_cannot_be_read() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let gone = dir.path().join("priority-scheduler.yaml");
+    let gone = gone.display().to_string();
+    let lines: [(&[&str], &str); 2] = [
+        (
+            &["--priority-scheduler-config", gone.as_str()],
+            "priority_scheduler_config",
+        ),
+        (
+            &["--priority-scheduler-default-max-class", "highest"],
+            "priority_scheduler_default_max_class",
+        ),
+    ];
+    for (options, setting) in lines {
+        let mut line = vec!["smg"];
+        line.extend_from_slice(options);
+        let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+        let start = router_config(&argv).expect("a start without the scheduler");
+        let capless = start.policy_document().expect("the start's document");
+        assert!(capless.tenants.is_empty(), "{setting}");
+
+        let mut scheduled = argv.clone();
+        scheduled.push("--priority-scheduler-enabled".to_string());
+        let refused = router_config(&scheduled).expect_err("a start under the scheduler");
+        assert!(refused.contains(setting), "{refused}");
+
+        line.push("--print-policy-spec");
+        let answer = printed(&line);
+        assert_eq!(answer.document(), None, "{setting}");
+        let head = format!("{setting} `");
+        let named = |sentence: &str| is_one_sentence_headed(sentence, &head);
+        assert!(answer.refusal().is_some_and(named), "{answer:?}");
+    }
+}
+
 /// The connection mode is no flag: a start reads it off the worker
 /// addresses, and a pair's document follows it. Over HTTP the document
 /// binds a single request behind the pair, and over gRPC and over ZMQ it

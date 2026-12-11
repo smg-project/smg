@@ -1099,16 +1099,12 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
 }
 
 /// The crate's own stages as a host states them that takes each document
-/// of these two cases: it holds a request to its binding's labels, keys
-/// a request by the binding that takes it, and states each request's
-/// priority band.
+/// of these two cases: it holds a request to its binding's labels, and
+/// keys a request by the binding that takes it.
 #[cfg(feature = "in-process")]
 fn taking() -> crate::stages::StageRegistry {
     let stages = crate::stages::StageRegistry::builtin();
-    stages
-        .holding_labels()
-        .keying_by_binding()
-        .stating_priorities()
+    stages.holding_labels().keying_by_binding()
 }
 
 /// A document a binding of which states a fact of the request in its

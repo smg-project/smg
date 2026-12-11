@@ -185,35 +185,27 @@ fn a_models_epd_bindings_list_labels_of_their_own() {
 /// profile reads who holds a prompt, the encode side among them. An `epd`
 /// binding that lets a request name its profile is taken there, beside a
 /// canary too. An `epd` binding matches by a tenant or a priority band as
-/// a pair's binding and a binding of one profile do: taken under a host
-/// that states the fact, and refused by the field's own name under one
-/// that does not.
+/// a pair's binding and a binding of one profile do. A tenant is taken
+/// under a host that states it, and refused by the field's own name under
+/// one that does not. A band is taken under every host.
 #[test]
 fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
-    // A tenant and a band are the request's own on an `epd` binding too,
-    // under a host that states them. A host that states neither refuses
-    // each by the field's own name, as on every plan.
+    // A tenant and a band are the request's own on an `epd` binding too.
+    // A host that states no tenant refuses that match by the field's own
+    // name, as on every plan. Every host takes a match by a band.
     let stock = StageRegistry::builtin();
-    for (matcher, path, what) in [
-        (
-            r#""tenant":"acme""#,
-            "bindings[0].match.tenant",
-            "the tenant matcher",
-        ),
-        (
-            r#""priority":{"max":-1}"#,
-            "bindings[0].match.priority",
-            "the priority matcher",
-        ),
-    ] {
+    let (tenant, band) = (r#""tenant":"acme""#, r#""priority":{"max":-1}"#);
+    for matcher in [tenant, band] {
         let bindings = format!(r#"{{"match":{{"model":"m",{matcher}}},{EPD}}}"#);
         let validated = document(&bindings).validate_in(&stating(), &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        assert_eq!(
-            lacks(refusal(&bindings, &stock)),
-            (path.to_owned(), what),
-            "{matcher}"
-        );
+        if matcher == band {
+            let validated = document(&bindings).validate_in(&stock, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+            continue;
+        }
+        let unstated = ("bindings[0].match.tenant".to_owned(), "the tenant matcher");
+        assert_eq!(lacks(refusal(&bindings, &stock)), unstated, "{matcher}");
     }
 
     // A side whose profile reads who holds a prompt, on each of the three

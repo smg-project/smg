@@ -1015,8 +1015,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
 
 /// `document` as the run's host applies it: by the cell's own validator,
 /// and under a run that names an admission by the stock catalog of a host
-/// that states each request's priority band, as an admission's load limits ask,
-/// and each request's tenant, as a rate limit by tenant asks. Under
+/// that states each request's tenant, as a rate limit by tenant asks. Under
 /// `--refusal-block` the host says that it answers by a refusal's block
 /// too, as a written block asks.
 pub(super) fn applied(
@@ -1028,7 +1027,7 @@ pub(super) fn applied(
         return validated(document);
     }
     let catalog = StageRegistry::builtin().holding_labels();
-    let catalog = catalog.following_first_decisions().stating_priorities();
+    let catalog = catalog.following_first_decisions();
     let catalog = if run.enforced {
         catalog.holding_requests()
     } else {

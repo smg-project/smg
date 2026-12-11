@@ -93,12 +93,9 @@ fn heard(limits: Value) -> PolicySpec {
     document
 }
 
-/// `document` as applied by a host that states each request's tenant and
-/// its priority band.
+/// `document` as applied by a host that states each request's tenant.
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -121,10 +118,7 @@ pub(super) fn among_hosts(limits: Value) -> &'static InProcess {
     let document = limiting(stock("round_robin"), 1, limits);
     let mut admissions = document.admissions.values();
     assert!(admissions.all(Admission::share_is_auto), "a share left out");
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities()
-        .stating_hosts();
+    let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted_as(applied.expect("the document validates"))
 }

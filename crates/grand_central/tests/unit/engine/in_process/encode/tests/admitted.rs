@@ -124,9 +124,7 @@ fn applied(
     document.generation = generation;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -262,6 +260,7 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
     let mut document = stock();
     let highest = TenantSpec {
         max_priority: Some(-100),
+        ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
     let host = admitting_under(document, 100, 100, 1.0);

@@ -223,6 +223,13 @@
 //! `K` tenants: its tickets then differ, as an order by size, by fit or by
 //! tenant needs them to (the bench's `admitted` file).
 //!
+//! `--priority-tenants N` caps `"*"` and `N` named tenants at priority 100,
+//! for `N` from 0 to 65,536. Each request of a single request's cell at
+//! `--entry place` states one of the tenants by its seed, or none under
+//! `0`. Beside it `--priority-header listed` gives `x-smg-priority` the
+//! value `interactive`, and `unlisted` gives it `gold`. The default,
+//! `none`, leaves the header out.
+//!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
 //! catalog: what such a stage costs beside the preset's own cell, with the
@@ -288,6 +295,8 @@ mod labelled;
 mod pair;
 #[path = "in_process/place.rs"]
 mod place;
+#[path = "in_process/priority.rs"]
+mod priority;
 #[path = "in_process/ruled.rs"]
 mod ruled;
 #[path = "in_process/signals.rs"]
@@ -1719,7 +1728,7 @@ fn by_rows() -> PolicySpec {
 /// catalog says that it reads holders by the profile.
 fn by_profile(document: &PolicySpec) -> AppliedSpec {
     let catalog = smg_grand_central::stages::StageRegistry::builtin().asking_by_placing_calls();
-    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
+    priority::applied(document, catalog)
 }
 
 /// The document of a cell named by a preset and `_by_size`, of the four
@@ -2518,6 +2527,11 @@ struct Run {
     /// place of a copy of the cell's.
     other_profile: Option<String>,
     overloaded: bool,
+    /// The priority header each request carries, where the run names one.
+    priority_header: Option<priority::Header>,
+    /// How many tenants the document names beside `"*"` under a priority
+    /// table. A run that states no count adds no table.
+    priority_tenants: Option<usize>,
     publish_ms: u64,
     /// What refuses every pair of a pair's cell: the bench's `pair` file
     /// reads it.
@@ -2597,6 +2611,8 @@ fn run() -> Run {
         other_models: 0,
         other_profile: None,
         overloaded: false,
+        priority_header: None,
+        priority_tenants: None,
         publish_ms: 0,
         refused: pair::Refused::No,
         room: 0,
@@ -2674,6 +2690,12 @@ fn run() -> Run {
             "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
+            "--priority-header" => run.priority_header = Some(priority::Header::named(&value)),
+            "--priority-tenants" => {
+                let tenants = number();
+                assert!(tenants <= 65_536, "--priority-tenants: at most 65,536");
+                run.priority_tenants = Some(tenants as usize);
+            }
             "--publish-ms" => run.publish_ms = number(),
             "--put-out" => {
                 let stated = number();
@@ -2730,6 +2752,26 @@ fn run() -> Run {
         !run.key_body || (run.entry == place::KEYED && !run.new_keys),
         "--key-body at the entry `place_keyed`, with its sessions' keys"
     );
+    assert!(
+        run.priority_header.is_none() || run.priority_tenants.is_some(),
+        "--priority-header beside --priority-tenants"
+    );
+    if run.priority_tenants.is_some() {
+        assert!(
+            run.entry == "place",
+            "--priority-tenants at the entry `place`"
+        );
+        assert!(
+            run.limit.is_none() && run.admission.is_none(),
+            "--priority-tenants beside no --limit or --admission"
+        );
+        // Such a cell's callers make turns of their own and time them: no
+        // turn of theirs would read the table that the run reports.
+        assert!(
+            run.cell.caller.is_none(),
+            "--priority-tenants on a cell whose callers ask the run's own turn"
+        );
+    }
     run
 }
 
@@ -2992,6 +3034,10 @@ fn main() {
         run.unready == 0 || !by_its_file,
         "--unready on a single request's cell alone"
     );
+    assert!(
+        run.priority_tenants.is_none() || !by_its_file,
+        "--priority-tenants on a single request's cell alone"
+    );
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
@@ -3111,6 +3157,7 @@ fn main() {
         labelled::held(&mut document, run.labels_at.unwrap_or(own));
     }
     admitted::named(&run, &mut document);
+    priority::named(&run, &mut document);
     let spec = admitted::applied(&run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     admitted::counted(&run, engine);
@@ -3159,6 +3206,15 @@ fn main() {
             "a pair's cell alone takes place_alone"
         );
         assert!(run.lists == 1, "--lists 2 at the engine's own entry alone");
+        if let Some(table) = priority::TABLE.get() {
+            let demands = place::held(&host).unwrap_or_default();
+            let ring = place::lent(&host);
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                table.one(&host, seed, demands, ring)
+            });
+            return;
+        }
         // A cell whose single request states a hard demand and is plain
         // but for it: the call states the demand, in a turn of its own
         // (the bench's `place` file).
@@ -3555,6 +3611,11 @@ fn measure(
     // A run under `--put-out` says which.
     print!("{}", waited::word(run));
     // The words a file of its own adds, then the cell's, and the line's end.
-    print!("{}{}", admitted::word(run), place::word());
+    print!(
+        "{}{}{}",
+        priority::word(),
+        admitted::word(run),
+        place::word()
+    );
     println!("{}", (run.cell.words)());
 }

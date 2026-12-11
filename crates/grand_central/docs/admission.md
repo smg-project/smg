@@ -8,7 +8,6 @@ What the table still lists is not built.
 
 | Part of this page | What the target design does with it |
 |---|---|
-| [The class](#the-class), on who states the band | One table under `view` says how a request's priority is read, and a tenant may state a priority of its own. |
 | [The load limits](#the-load-limits) | A load limit is a limit for one worker and a list of metrics, written by role. The filter `has-capacity` reads a load limit too. |
 | [The values and the pool](#the-values-and-the-pool) | The words `pool`, `used`, `capacity_per_worker`, `headroom` and `reopen` go or are renamed. |
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
@@ -44,7 +43,7 @@ This design changes four things that the crate stated.
 All four are on main.
 A section at the top holds each admission by name, where a spec reserved the block on a binding.
 Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `rate_limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
-The plugin contract said a band is 0 without the gateway's priority scheduler: a gateway states one without it, and the contract now says 0 where the host states none.
+A plugin sees the same priority band as the queue that takes the request.
 
 [Decision 6](design-decisions.md#decision-6-a-gateway-under-a-controller-that-gets-no-answer-in-time) of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
@@ -110,7 +109,7 @@ flowchart TD
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | Nothing more. |
 | The wire | A decision carries a queue ticket, an ask its request's ticket, and `Released` gives one up. A controller tells each turn. The library's call holds on that ticket. | Nothing more. |
 | The spec's block | The `admissions` section lists each admission with its load limits, and a binding names one. `count-only` runs in every kind of host. `enforce` runs in a host that holds requests. | Nothing more. |
-| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
+| The class | `match.priority` reads the band the engine cuts to the tenant's cap. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
 | A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single`, `prefill` and `decode` sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term on the `prefill` and `decode` sides at a controller; a gateway's case of it on those sides, and under a controller. |
@@ -119,38 +118,37 @@ flowchart TD
 
 ## The class
 
-**The host states the band, and the admission's queues determine which bands it holds.**
-A request's class is its priority band: a signed number its host states with the request.
-The engine reads no header for it.
+**The admission names the bands it holds.**
+A request's band is its [priority after its tenant's cap](policy-spec.md#tenants).
+The spec can name the priority header and its values, and a tenant can have a priority of its own.
 
-- A request that states no band is in band 0.
-  The contract names four bands: 200, 100, 0 and -100.
+- A request that states no priority takes its tenant's `priority`, else the table's `default` of 0.
+  The stock table names four bands: 200, 100, 0 and -100.
 
 - A queue's `priority` is a signed 32-bit integer that no other queue of the scheduler states.
   The queue holds its priority and every lower number above the next queue's priority.
   The lowest queue holds every number below its own.
   A scheduler that holds only the bands below 0, which the contract calls sheddable, writes `priority: -1` on its queue.
 
-- Such a queue never holds a request that states no band.
-  A caller's mark can put its own request into the hold, and nothing more.
+- A caller can mark its request down into a held band.
+  An unmarked request can also enter that band through its tenant's priority.
 
-- A queue that takes priority 0 holds unmarked requests too, as a top queue with no `priority` does.
-  A caller can leave the hold by stating a priority above the highest queue priority, if its host allows it.
-  A top queue with no `priority` holds those priorities too.
-  A spec's `tenants` bounds that band by tenant too: [A scheduler by band](#a-scheduler-by-band).
+- A queue that takes priority 0 holds unmarked requests at the default too, as a top queue with no `priority` does.
+  A caller can leave the hold by stating a priority above the highest queue priority, if its tenant's cap allows it.
+  With no written cap, the highest band is the priority table's default.
 
 Two places for the class were weighed:
 
 | Place | What it needs | Verdict |
 |---|---|---|
 | (a) The match: a binding of its own for the class, by `match.priority`. | A pair's match takes a band in a host's own process and through the standalone service. A binding that names an admission would hold every request it takes. | Not the class's place. |
-| (b) The admission names its bands, each queue by its own priority. | Nothing new in the match. A lone queue that writes `priority: -1` holds no unmarked request. | Recommended. |
+| (b) The admission names its bands, each queue by its own priority. | Nothing new in the match. A lone queue that writes `priority: -1` holds no request at the default of 0. | Recommended. |
 
 **What `match.priority` is for beside them.**
 A match chooses a request's binding, and so its profile and its admission.
 The admission may hold the request if one of its queues takes the request's priority.
 A binding that takes one class by a header can name an admission that its neighbour does not.
-[The SMG gateway](#the-smg-gateway) says how that gateway states a band.
+[The policy spec](policy-spec.md#tenants) says how the engine sets the band.
 
 ## A request's size
 
@@ -761,7 +759,7 @@ While a later spec is put in force, a request of an admission that holds a waiti
 The calls a host makes, as a sketch:
 
 ```rust
-// The host says that it holds requests, as it says that it states bands.
+// The host says that it holds requests.
 impl StageRegistry { pub fn holding_requests(self) -> Self; }
 
 pub struct Ticket { pub id: u64, pub max_wait_micros: u32 }
@@ -825,13 +823,13 @@ Decision 57 gave the block these three parts.
 
 | In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
-| A class, by `X-SMG-Priority`. | `priority` is the highest number the queue holds. The header stays the host's. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
+| A class, by `X-SMG-Priority`. | `priority` is the highest number the queue holds, of the band after the cap. The spec's `view.priority` names the header. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
 | `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every load limit's ceiling that lower bands leave free, but for a starved ticket. | 0 to under 1. A scheduler's shares sum under 1. Above 0 only where another queue's band lies under the queue. | 0 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a held band lies under the queue. | No |
-| `tenant_policies`, and the default class bound | `tenants.ID.max_priority`, in a section at the spec's top: that tenant's highest band. A key is a tenant id, as `match.tenant` reads one. | A band. At most 1,024 ids. `"*"` is every other request. | Unset: no bound |
+| `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else `view.priority.default` |
 
 | Word | What the engine keeps | What a request pays | What a controller does for a fleet |
 |---|---|---|---|
@@ -839,7 +837,7 @@ Decision 57 gave the block these three parts.
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `reserved_share` | One factor for each level of reserve, nine at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply at each load limit, for a band under a reserve; a band above every reserve multiplies nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
-| `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
+| `max_priority` | A cap by tenant. | One lookup to cut the requested band before matching. | It cuts the number its gateway sends. |
 | `can_preempt` | A list, by band, of the placed requests that have sent no byte, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
 
 - **A band with no queue** is never held: its request passes the step.
@@ -885,21 +883,20 @@ Decision 57 gave the block these three parts.
   One that turns starved between two events is tried at the upkeep's next pass.
   Only a queue's first ticket is asked its age.
 
-- **A tenant's highest band.**
-  The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
+- **A tenant's priority and cap.**
+  A named entry can state either field and inherit the other from `"*"`.
 
 - **An id is found as `match.tenant` finds one**: by its fingerprint, and byte for byte where the request states its text.
   An empty id is refused.
   An SMG gateway holds each to its two rules for an id, as a canary's `tenants`.
 
 - **Who is bound.**
-  `"*"` bounds every request that no id names, one of no tenant too: a caller lifts no bound by leaving a fact out.
-  A `max_priority` needs a host that states tenants and bands.
-  The gateway's own bound stays, so the lower of the two holds.
+  The [tenant's cap](policy-spec.md#tenants) applies to every request, including one of no tenant.
+  A priority or a cap under a named id needs a host that states tenants, while `"*"` alone needs no word from the host.
 
 - **Who reads the cut band.**
   A binding's match, the admission's queues, its counts, a plugin and a gateway's own ticket under a controller all read it.
-  An ask states the band as its host stated it, and the controller cuts it by its own spec.
+  An ask states the asked band uncut, and the controller cuts it by its own spec and counts the cut.
 
 - **Preemption** is a queue's `can_preempt`.
   An arrival of the queue's bands that would take a ticket may put one placed request of a lower band out.
@@ -1014,6 +1011,7 @@ Decision 57 gave the block these three parts.
 The queues below give three bands numbers of the priority scheduler's defaults, in a scheduler that holds every band up to 100.
 The queue at 99 holds priorities 1 through 99, since the next queue states 0.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
+A request reaches the first queue only under a cap of 100 or more, such as `tenants: { "*": { max_priority: 100 } }`.
 
 ```yaml
     scheduler:
@@ -1317,7 +1315,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 |---|---|---|
 | `Decision.queue`, with `ticket` and `max_wait_micros` | Carried. A controller issues one. It gives up a ticket whose answer does not leave. | Used as it is. |
 | `Released.ticket`, with a reason | A gateway can send it. The controller gives that ticket up in its engine's file. | Used as it is: the client left, the gateway gave up, or an answer that is no queue ended the ticket. |
-| `RequestFacts.priority` | Carried. | Used as it is. |
+| `RequestFacts.priority` | The number the request asks for, before the gateway's cap. | The controller applies its tenant's cap to that number. |
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
 | A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
@@ -1574,11 +1572,9 @@ Under `--grand-central on`, a spec that holds meets them so:
 - Under a controller a scheduler's cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
-- On main the gateway states a band with its priority scheduler on or off.
-  This design refuses a holding spec beside that scheduler, so it reads the band with the scheduler off.
-
-- The band is the class the `X-SMG-Priority` header names, by the priority scheduler's own classes and its bound for a tenant.
-  Each is read with that scheduler off too, and the contract now says 0 where the host states none.
+- The gateway states the tenant and passes the request's headers to the engine.
+  Its engine reads the priority header named by the spec.
+  [The class](#the-class) says which band the admission holds.
 
 - An encode request states its caller as every request does.
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
@@ -1586,7 +1582,7 @@ Under `--grand-central on`, a spec that holds meets them so:
 
 **The HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
-The caller marked the request as one that may wait, so the refusal is a limit and no fault.
+The admission holds that request's band, so the refusal is a limit.
 The gateway's own queues answer 503 at a timeout, so this is a decision.
 
 **The scheduler's block.**
@@ -1626,7 +1622,7 @@ A flag passes three steps, each in a release of its own:
 
 | Decision | The gate and its flags | The spec's word | What the word cannot do yet | Recommended |
 |---|---|---|---|---|
-| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); no case yet on `epd` or under a controller. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
+| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); no case yet on `epd` or under a controller. A request parked with its body unread. More than 65,536 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
@@ -1659,7 +1655,7 @@ A flag passes three steps, each in a release of its own:
 [Hold low-priority requests](hold-low-priority-requests.md#try-it-in-count-only-first) says what `mode: count-only` counts and what skews the counts: the rows below are the design's own.
 
 - No ticket is issued and no request waits.
-  So it runs in any host that states bands, one that cannot hold a request among them.
+  So a host that cannot hold a request can still run the scheduler in `count-only`.
 
 - At the whole `share` no request books its part: a part reaches a load limit at the request's send.
   Requests that arrive together are each judged against the same room, so `would-hold` reads low under a burst.
@@ -1702,9 +1698,9 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` | A load limit's use over its ceiling, in one model's pool. At 1 the load limit is crossed. An encoders' load limit that closes nothing reads 0. |
 | `smg_policy_admission_load_limit_workers{admission,model,load_limit}` | The workers the load limit counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
 | `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests that an arrival put out ahead of their first byte: `band` is the request's own, `by_band` the arrival's. |
-| `smg_policy_tenant_priority_cut_total` | Requests whose stated band stood above their tenant's highest, each at its first decision. No label, and no such family under a spec with no `tenants`. |
+| `smg_policy_tenant_priority_cut_total` | Every spec that states or reads priority shows this [unlabelled count](metrics.md#a-tenants-highest-band) of requests the engine lowered to their tenant's cap at their first decision. |
 
-- `band` is one of the contract's four bands, or `other`.
+- `band` labels the cut number as `200`, `100`, `0`, `-100` or `other`.
   A controller shows the same families on its own metrics page.
 
 - `band-full` is a request shed at its queue's `size` while the hold had room.
@@ -1791,7 +1787,7 @@ Log lines come at an edge, and none at a request:
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
 | Held requests fill a gateway. | Each takes a connection, memory and a permit. A gateway keeps them under its concurrency bound: its start checks the caps' sum, and under a controller it counts them. |
 | A queue states no `priority`. | It is the top queue, and one queue at most leaves it out. It takes every priority above the others; alone, every priority. A lone queue with `priority: -1` holds only the sheddable bands. |
-| Work that nobody marked floods the pool. | An unmarked request has priority 0. The hold takes it if the highest queue priority is at least 0 or the top queue states none. |
+| Work that nobody marked floods the pool. | An unmarked request takes its tenant's `priority`, else the table's `default` of 0. The hold takes it if the highest queue priority is at least that band or the top queue states none. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
@@ -2015,12 +2011,12 @@ Log lines come at an edge, and none at a request:
 
 - **Main's six cells** move by 2.2 instructions at the most by the engine's own entry, and read up to 21.9 fewer by the placing call.
 
-- **A tenant's highest band, as built.**
-  Under a spec with `tenants` no maker's word that a request is plain is taken: each is built.
-  It looks its tenant up at the cut, and again at each walk of bindings that match by a fact.
+- **A request's band, as built.**
+  Under a spec that states a priority or reads one no maker's word that a request is plain is taken: each is built.
+  The placing call reads the priority header once and looks its tenant up once.
   No cell counts such a spec.
 
-- **A spec with no `tenants` pays one test at each such place**: 6.7 instructions more a decision at the most in main's six cells, and 8.1 by the placing call.
+- **A spec that neither states a priority nor reads one pays one test at each such place**: 6.7 instructions more a decision at the most in main's six cells, and 8.1 by the placing call.
   Served, no function of the crate reads 3 or more for a stream, and a pair's entry reads 3 more.
 
 - **A request's size, as built on a `single` load limit.**
@@ -2253,8 +2249,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
    Without it a controller hands tickets to gateways that refuse them.
 
 8. Which header states the band in an SMG gateway.
-   Recommended: `X-SMG-Priority`, with the priority scheduler's own classes and tenant bound, each read with that scheduler off.
-   The contract's sentence "0 without a scheduler" then changes: it now says 0 where the host states none.
+   The policy spec names the header and its values under [`view.priority`](policy-spec.md#tenants).
 
 9. How a load limit avoids flapping.
    Recommended: the `reopen` mark, and no window.
@@ -2353,10 +2348,9 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     Recommended: yes, as the priority scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter.
     A band that states none does not age.
 
-33. A tenant's highest band.
-    Recommended: a section `tenants` at the spec's top, at most 1,024 ids, cut by the engine ahead of every match, with one counter of cut requests.
-    `"*"` bounds a request of no tenant too.
-    Decision 8 stands beside it until decision 37's last step.
+33. A tenant's priority and cap.
+    The `tenants` section names up to 65,536 ids, and `"*"` can supply either field for any id that leaves it out.
+    The engine applies the cap before any match and counts cut requests.
 
 34. Preemption before the first byte.
     Recommended: a queue's `can_preempt`, as the priority scheduler's: an arrival that would wait puts one placed request of a lower band out.
@@ -2460,10 +2454,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
    The bench shows what a spec with no admission pays.
 
 3. **The gateway reads.**
-   It states the band and shows the series, and the engine logs a load limit's turns.
-   Its start refuses a spec that reads a band it cannot state.
+   It passes the request's headers to the engine and shows the series, and the engine logs a load limit's turns.
    A holding spec's two refusals come with piece 5.
-   An operator can now set load limits on live traffic.
+   An operator can set load limits on live traffic.
 
 4. **Enforce in a host's own process.**
    Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.

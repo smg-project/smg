@@ -64,6 +64,212 @@ fn the_view_lists_at_most_256_headers() {
 }
 
 #[test]
+fn an_omitted_priority_table_reads_the_stock_header_values_and_default() {
+    let priority = spec_with_view("{}").view.priority;
+    assert_eq!(priority.header, "x-smg-priority");
+    assert_eq!(
+        priority.values,
+        BTreeMap::from([
+            ("system".to_owned(), 200),
+            ("interactive".to_owned(), 100),
+            ("default".to_owned(), 0),
+            ("bulk".to_owned(), -100),
+        ])
+    );
+    assert_eq!(priority.default, 0);
+}
+
+#[test]
+fn a_priority_header_alone_keeps_the_stock_values_and_default() {
+    let spec = spec_with_view(r#"{"priority":{"header":"x-importance"}}"#);
+    assert_eq!(
+        spec.view.priority,
+        PrioritySpec {
+            header: "x-importance".to_owned(),
+            ..PrioritySpec::default()
+        }
+    );
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
+fn a_written_priority_table_and_tenant_priority_round_trip_through_yaml_and_json() {
+    let yaml = "apiVersion: smg.policy/v1\n\
+                view: {priority: {header: x-importance, values: {' Rush ': 25, low: -9}, default: -3}}\n\
+                tenants: {acme: {priority: -5}, other: {}}\n\
+                profiles: {p: {pick: best}}";
+    let spec: PolicySpec = serde_yaml::from_str(yaml).expect("a YAML document");
+    let json = serde_json::to_value(&spec).expect("the document writes as JSON");
+    assert_eq!(
+        json["view"]["priority"],
+        serde_json::json!({
+            "header": "x-importance",
+            "values": {" Rush ": 25, "low": -9},
+            "default": -3
+        })
+    );
+    assert_eq!(
+        json["tenants"],
+        serde_json::json!({"acme": {"priority": -5}, "other": {}})
+    );
+    let read: PolicySpec = serde_json::from_value(json).expect("the JSON reads back");
+    assert_eq!(read, spec);
+    let written = serde_yaml::to_string(&read).expect("the document writes as YAML");
+    assert_eq!(
+        serde_yaml::from_str::<PolicySpec>(&written).expect("the YAML reads back"),
+        spec
+    );
+}
+
+#[test]
+fn the_priority_block_refuses_an_unknown_key() {
+    let yaml =
+        "apiVersion: smg.policy/v1\nview: {priority: {headers: []}}\nprofiles: {p: {pick: best}}";
+    let refused = serde_yaml::from_str::<PolicySpec>(yaml).expect_err("an unknown key");
+    let message = refused.to_string();
+    assert!(
+        message.contains("view.priority") && message.contains("unknown field `headers`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_priority_header_must_be_a_header_name() {
+    for header in ["", "x importance"] {
+        let spec = spec_with_view(&format!(r#"{{"priority":{{"header":"{header}"}}}}"#));
+        assert_eq!(bad_field(&spec), "view.priority.header");
+    }
+}
+
+#[test]
+fn the_priority_header_must_be_lowercase() {
+    let spec = spec_with_view(r#"{"priority":{"header":"X-Importance"}}"#);
+    assert_eq!(bad_field(&spec), "view.priority.header");
+}
+
+#[test]
+fn the_priority_header_refuses_a_stock_denied_name() {
+    let spec = spec_with_view(r#"{"priority":{"header":"cookie"}}"#);
+    assert_eq!(
+        spec.validate().err(),
+        Some(SpecError::DeniedHeader {
+            path: "view.priority.header".into(),
+            name: "cookie".into(),
+        })
+    );
+}
+
+/// A written table is read, so its header is held to the names that the
+/// host keeps to itself: the engine over worker lists reads it.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_priority_header_refuses_a_host_denied_name() {
+    let spec = spec_with_view(r#"{"priority":{"header":"x-importance"}}"#);
+    assert_eq!(
+        spec.validate_with(&["X-Importance"]).err(),
+        Some(SpecError::DeniedHeader {
+            path: "view.priority.header".into(),
+            name: "x-importance".into(),
+        })
+    );
+}
+
+/// A host may keep the unwritten priority header to itself. A document
+/// that reads no priority is taken there: nothing reads the header. One
+/// that states a priority or reads one is refused by the header's path.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_host_denied_priority_header_is_refused_where_a_document_reads_it() {
+    let plain = spec_with_view("{}");
+    assert_eq!(plain.validate_with(&["X-SMG-Priority"]).err(), None);
+    let mut reading = spec_with_view("{}");
+    let capped = serde_json::from_str(r#"{"max_priority":10}"#).expect("an entry");
+    reading.tenants.insert("*".to_owned(), capped);
+    assert_eq!(
+        reading.validate_with(&["X-SMG-Priority"]).err(),
+        Some(SpecError::DeniedHeader {
+            path: "view.priority.header".into(),
+            name: "x-smg-priority".into(),
+        })
+    );
+}
+
+/// A build without the engine over worker lists holds no table of
+/// priorities, so it refuses the words that the table serves: a written
+/// `view.priority`, and a binding's match by priority.
+#[cfg(not(feature = "in-process"))]
+#[test]
+fn a_build_without_the_placing_engine_refuses_the_priority_words() {
+    let written = spec_with_view(r#"{"priority":{"default":-10}}"#);
+    assert_eq!(
+        written.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "view.priority".into(),
+            what: "a request's priority",
+        })
+    );
+    let mut matched = spec_with_view("{}");
+    let binding = r#"{"match":{"model":"*","priority":{"min":1}},"profile":"p"}"#;
+    matched.bindings = vec![serde_json::from_str(binding).expect("a binding")];
+    assert!(matches!(
+        matched.validate().err(),
+        Some(SpecError::NotInBuild {
+            what: "the priority matcher",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_priority_table_takes_64_names_and_refuses_a_65th() {
+    let mut spec = spec_with_view("{}");
+    spec.view.priority.values = (0..64).map(|i| (format!("v{i}"), i)).collect();
+    assert!(spec.validate().is_ok());
+    spec.view.priority.values.insert("one-more".into(), 0);
+    assert_eq!(
+        spec.validate().err(),
+        Some(SpecError::TooManyListed {
+            path: "view.priority.values",
+            count: 65,
+            max: 64,
+        })
+    );
+}
+
+#[test]
+fn a_priority_value_name_must_have_text_after_trimming() {
+    let spec = spec_with_view(r#"{"priority":{"values":{" \t ":1}}}"#);
+    assert_eq!(bad_field(&spec), "view.priority.values");
+}
+
+#[test]
+fn priority_value_names_must_be_distinct_after_trimming_and_folding_ascii_case() {
+    let spec = spec_with_view(r#"{"priority":{"values":{" Rush ":1,"rush":2}}}"#);
+    assert_eq!(
+        spec.validate().err(),
+        Some(SpecError::Duplicate {
+            path: "view.priority.values".into(),
+            name: "rush".into(),
+        })
+    );
+    let distinct = spec_with_view(r#"{"priority":{"values":{"É":1,"é":1}}}"#);
+    assert!(distinct.validate().is_ok());
+}
+
+#[test]
+fn a_priority_value_written_twice_is_refused_while_reading_the_map() {
+    let json = r#"{"apiVersion":"smg.policy/v1","view":{"priority":{"values":{"rush":1,"rush":2}}},"profiles":{"p":{"pick":"best"}}}"#;
+    let repeated = "the key `rush` is written twice";
+    assert!(parse_error(json).contains(repeated));
+    let refused = serde_yaml::from_str::<PolicySpec>(json).expect_err("a repeated key");
+    let message = refused.to_string();
+    assert!(
+        message.contains("view.priority.values") && message.contains(repeated),
+        "{message}"
+    );
+}
+
+#[test]
 fn the_view_checks_block_size_boundaries_and_the_hash_cap() {
     assert_eq!(
         bad_field(&spec_with_view(r#"{"block_size":0}"#)),

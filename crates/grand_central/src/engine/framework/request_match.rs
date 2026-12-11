@@ -22,7 +22,7 @@
 //!   ([`Engine::asked_pair_side`]), and each of a pair's decisions (and an encode
 //!   request's pass) is found by its request, under its own binding's labels.
 //!
-//! `TenantBands` holds each tenant's highest band; the walk cuts the band it reads by it.
+//! `TenantBands` holds the priority table and each tenant's own priority and cap; the walk cuts the band it reads by it.
 
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, sync::Arc};
@@ -34,7 +34,10 @@ use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
 #[cfg(feature = "in-process")]
-use crate::document::spec::{TenantSpec, EVERY_OTHER_TENANT};
+use crate::document::spec::{
+    routing_key::{KeptName, SourceRead},
+    PrioritySpec, TenantSpec, EVERY_OTHER_TENANT,
+};
 use crate::{
     document::spec::Needs,
     engine::view::{fingerprint, Identity, Phase, RequestFacts},
@@ -174,10 +177,11 @@ impl RequestMatch {
     }
 
     /// Whether every field holds for the request of `facts`. `band` is its
-    /// band, cut to its tenant's highest where `tenants` states one
-    /// ([`ByModel::walked`]); without `ESTIMATED` the estimate is not read.
-    /// A field added here is added to `Made::matched` (in_process/made.rs)
-    /// too: a debug build asserts at each making that both find one binding.
+    /// band, cut to its tenant's cap where the document states a priority
+    /// or reads one ([`ByModel::walked`]); without `ESTIMATED` the estimate
+    /// is not read. A field added here is added to `Made::matched`
+    /// (in_process/made.rs) too: a debug build asserts at each making that
+    /// both find one binding.
     fn holds<const ESTIMATED: bool>(&self, facts: &RequestFacts<'_>, band: i32) -> bool {
         let Self {
             prompt_size,
@@ -274,7 +278,7 @@ impl ByModel {
     /// binding, so every lookup misses it. `asked` is each binding's match
     /// in order; `decode_rings` each pair binding's decode profile that
     /// reads a ring, at its place (empty where none does); `bands` the
-    /// tenants' highest bands, which cut the band a match reads.
+    /// tenants' caps, which cut the band a match reads.
     fn asking(
         asked: Box<[RequestMatch]>,
         decode_rings: Box<[Option<u16>]>,
@@ -369,9 +373,9 @@ impl ByModel {
     /// One walk of [`Self::taker`]: `ESTIMATED` says whether the bindings
     /// are asked the estimate too ([`RequestMatch::holds`]).
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the bindings are asked by the request's band as cut to it, so every
-    /// lookup reads the cut band, whoever stated its facts.
+    /// Under a document that states a priority or reads one (`TenantBands`)
+    /// the bindings are asked by the request's band as cut to its tenant's
+    /// cap, so every lookup reads the cut band, whoever stated its facts.
     #[cold]
     #[inline(never)]
     pub(super) fn walked<const ESTIMATED: bool>(
@@ -709,9 +713,10 @@ impl Engine {
     /// and band alone.
     ///
     /// `None` under a document that states no request field, and where one
-    /// of them asks a tenant, a header or the estimate, or asks a band
-    /// while `tenants` cuts bands ([`ByModel::walked`]): the engine's
-    /// lookup then answers each request.
+    /// of them asks a tenant, a header or the estimate: the engine's lookup
+    /// then answers each request. Where the engine makes a request's band,
+    /// the band asked by size and band is the made one
+    /// (`place::placed_cut`).
     #[cfg(feature = "in-process")]
     pub(super) fn takers_at<T>(
         &self,
@@ -729,9 +734,6 @@ impl Engine {
                 continue;
             }
             let (sizes, bands) = asks.sizes_and_bands()?;
-            if asks.priority.is_some() && table.bands.is_some() {
-                return None;
-            }
             takers.push(kept(at, entry, sizes, bands));
         }
         Some((takers, self.place_of_no_binding()))
@@ -1363,10 +1365,12 @@ impl Engine {
 
     /// Whether the document reads a request's tenant, and whether it reads
     /// its priority band. The tenant is read by `match.tenant`, by a canary
-    /// that names requests by tenant (`canary.tenants`), and by an admission
-    /// that is on and states a limit by tenant or `order: tenant-fair`; the
-    /// band by `match.priority` and by an admission that is on and states a
-    /// load limit. A document whose `tenants` states a highest band reads both.
+    /// that names requests by tenant (`canary.tenants`), by an admission
+    /// that is on and states a limit by tenant or `order: tenant-fair`, and
+    /// by a `tenants` entry that states a priority or a cap under an id; the
+    /// band by `match.priority`, by an admission that is on and states a
+    /// load limit, and by any other statement of a priority (`"*"`,
+    /// `view.priority`).
     ///
     /// A host whose catalog says it states the two facts may read each at a
     /// cost of its own only where this says the document reads it: nothing
@@ -1374,15 +1378,15 @@ impl Engine {
     /// plugin's view shows a request's tenant or band only where read so.
     #[must_use]
     pub fn asks_of_callers(&self) -> (bool, bool) {
-        #[cfg(feature = "in-process")]
-        if self.cuts_bands() {
-            return (true, true);
-        }
         let asked = self.by_model.as_deref();
         let (tenant, priority) = asked.map_or((false, false), ByModel::asks_tenant_and_band);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         #[cfg(feature = "in-process")]
-        let tenant = tenant || self.limits_by_tenant() || self.orders_by_tenant();
+        let (tenant, priority) = {
+            let named = self.tenant_bands().is_some_and(TenantBands::names_tenants);
+            let tenant = tenant || self.limits_by_tenant() || self.orders_by_tenant();
+            (tenant || named, priority || self.cuts_bands())
+        };
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)
     }
@@ -1407,26 +1411,40 @@ impl Engine {
 
 #[cfg(feature = "in-process")]
 impl Engine {
-    /// Takes the highest bands that the document's `tenants` states: the
-    /// engine over worker lists cuts each request's band by them. A
-    /// section in which no entry states a band leaves the engine with no
-    /// table. Called ahead of [`Self::match_requests`], which hands the
-    /// table to the walk of the bindings.
-    pub(crate) fn bound_tenants(&mut self, tenants: &BTreeMap<String, TenantSpec>) {
-        self.tenant_bands = TenantBands::of(tenants);
+    /// Takes the document's priority table (`view.priority`) and what its
+    /// `tenants` states of each tenant: the engine over worker lists makes
+    /// each request's priority band by them. The validator calls this for
+    /// a document that states a priority or reads one, and every other
+    /// document leaves the engine with no table. Called ahead of
+    /// [`Self::match_requests`], which hands the table to the walk of the
+    /// bindings.
+    pub(crate) fn bound_tenants(
+        &mut self,
+        tenants: &BTreeMap<String, TenantSpec>,
+        priority: &PrioritySpec,
+    ) {
+        let bands = TenantBands::of(tenants, priority);
+        self.tenant_bands = Some(Arc::new(bands));
     }
 
-    /// Whether the document states a tenant's highest band (`tenants`): the
-    /// engine over worker lists then cuts each request's band by its
-    /// tenant.
+    /// Whether the document states a request's priority or reads one
+    /// ([`Self::bound_tenants`]): the engine over worker lists then makes
+    /// each request's band and cuts it to its tenant's cap.
     #[inline]
     pub(crate) fn cuts_bands(&self) -> bool {
         self.tenant_bands.is_some()
     }
 
-    /// The band that a request of `tenant` is decided in where it states
-    /// `band` ([`TenantBands::cut`]): `band` itself under a document whose
-    /// `tenants` states no band.
+    /// The table that [`Self::bound_tenants`] took, under a document that
+    /// states a priority or reads one.
+    #[inline]
+    pub(crate) fn tenant_bands(&self) -> Option<&TenantBands> {
+        self.tenant_bands.as_deref()
+    }
+
+    /// The band that a request of `tenant` is decided in where it asks
+    /// `band` ([`TenantBands::cut`]): `band` itself under a document that
+    /// neither states a priority nor reads one.
     #[inline]
     pub(crate) fn cut_band(&self, tenant: Identity<'_>, band: i32) -> i32 {
         let bands = self.tenant_bands.as_deref();
@@ -1434,54 +1452,221 @@ impl Engine {
     }
 }
 
-/// The highest band of each tenant that a document's `tenants` names, and
-/// of every other request (the key `"*"`).
+/// What a document states of its requests' priority: the header that
+/// states one with its values (`view.priority`), and of each tenant that
+/// its `tenants` names, and of every other request (the key `"*"`), a
+/// priority of its own and a cap.
 ///
-/// The engine over worker lists cuts a request's band to its tenant's
-/// highest once, where the request enters a decision; every reader behind
-/// (an admission's range and counts, a plugin's view) reads the cut band.
-/// A binding's match cuts the band it reads by itself, whatever facts it is
-/// asked (`ByModel::walked`). A document that states no band holds none.
+/// A request's band is made in two steps: the band it asks
+/// ([`Self::asked`]), read where the engine over worker lists states a
+/// request's facts and in a frame it asks a controller by; then the cut to
+/// its tenant's cap ([`Self::cut`]), where the request enters a decision.
+/// Every reader behind the cut (an admission's range and counts, a
+/// plugin's view) reads the cut band. A binding's match cuts the band it
+/// reads by itself, whatever facts it is asked (`ByModel::walked`). A
+/// document that neither states a priority nor reads one holds none.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
 pub(crate) struct TenantBands {
-    /// The tenants named, each with its highest band (`None` bounds nothing),
-    /// sorted by fingerprint so two ids of one fingerprint stand side by side.
-    named: Box<[(Tenant, Option<i32>)]>,
-    /// The highest band of a request that no id names, one of no tenant
-    /// too: a caller lifts no bound by leaving its tenant out.
-    others: Option<i32>,
+    /// The tenants named, each with its words, sorted by fingerprint so two
+    /// ids of one fingerprint stand side by side.
+    named: Box<[(Tenant, Band)]>,
+    /// The words of a request that no id names, one of no tenant too: a
+    /// caller lifts no cap by leaving its tenant out.
+    others: Band,
+    /// The header that states a priority, as written, and its kept form.
+    header: Box<str>,
+    kept: KeptName,
+    /// The header's values, trimmed, each with the priority it states.
+    values: Box<[(Box<str>, i32)]>,
+    /// The lowest cap of the table: that of `"*"` or a named tenant's.
+    least: i32,
+}
+
+/// `value` with the ASCII blanks at its two ends taken off, the ones
+/// `str::trim` takes off, so the two trims leave the same bytes.
+#[cfg(feature = "in-process")]
+fn trimmed(mut value: &[u8]) -> &[u8] {
+    const fn blank(byte: u8) -> bool {
+        matches!(byte, b'\t'..=b'\r' | b' ')
+    }
+    while let [first, rest @ ..] = value {
+        if !blank(*first) {
+            break;
+        }
+        value = rest;
+    }
+    while let [rest @ .., last] = value {
+        if !blank(*last) {
+            break;
+        }
+        value = rest;
+    }
+    value
+}
+
+/// What [`TenantBands`] holds of one tenant, with the words its entry
+/// leaves out read in: those of `"*"`, then the table's default.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+struct Band {
+    /// The band the tenant's request asks where it states none. Not cut
+    /// here: a priority read from `"*"` or the default may stand above the
+    /// cap, and is cut as a header's value is.
+    own: i32,
+    /// The tenant's cap.
+    cap: i32,
 }
 
 #[cfg(feature = "in-process")]
 impl TenantBands {
-    /// The table of `tenants`: `None` where no entry of the section states
-    /// a band. An entry with no band lists its tenant for the bindings
-    /// that name it, and bounds nothing.
-    fn of(tenants: &BTreeMap<String, TenantSpec>) -> Option<Arc<Self>> {
-        let cuts = tenants.values().any(|entry| entry.max_priority.is_some());
-        let others = tenants.get(EVERY_OTHER_TENANT);
-        let others = others.and_then(|entry| entry.max_priority);
-        let named = tenants.iter().filter(|(id, _)| *id != EVERY_OTHER_TENANT);
-        let named = named.map(|(id, entry)| (Tenant::of(id), entry.max_priority));
+    /// The table of `tenants` under `priority`.
+    fn of(tenants: &BTreeMap<String, TenantSpec>, priority: &PrioritySpec) -> Self {
+        let every_other = tenants.get(EVERY_OTHER_TENANT).copied().unwrap_or_default();
+        let band = |entry: TenantSpec| {
+            let own = entry.priority.or(every_other.priority);
+            Band {
+                own: own.unwrap_or(priority.default),
+                cap: entry.cap(&every_other, priority.default),
+            }
+        };
+        // An entry that states no priority only lists its tenant: its words
+        // are those of `"*"`, and the table holds none of it.
+        let named = tenants.iter();
+        let named =
+            named.filter(|(id, entry)| *id != EVERY_OTHER_TENANT && entry.states_priority());
+        let named = named.map(|(id, entry)| (Tenant::of(id), band(*entry)));
         let mut named: Box<[_]> = named.collect();
         named.sort_by_key(|(tenant, _)| tenant.hash);
-        cuts.then(|| Arc::new(Self { named, others }))
+        let values = priority.values.iter();
+        let others = band(every_other);
+        let caps = named.iter().map(|(_, band)| band.cap);
+        Self {
+            least: caps.fold(others.cap, i32::min),
+            named,
+            others,
+            header: priority.header.as_str().into(),
+            kept: KeptName::of(&priority.header),
+            values: values
+                .map(|(value, at)| (value.trim().into(), *at))
+                .collect(),
+        }
     }
 
-    /// The band that a request of `tenant` is decided in where it states
-    /// `band`: the lower of `band` and its tenant's highest. An id the
-    /// section names is found by its fingerprint, and by its text, byte
-    /// for byte, where the request holds the text ([`Tenant::is`]). Every
-    /// other request reads the band of `"*"`. One search of the
-    /// fingerprints, whatever the count of ids.
-    pub(crate) fn cut(&self, tenant: Identity<'_>, band: i32) -> i32 {
+    /// Whether the table names a tenant beside `"*"`: the engine then
+    /// reads each request's tenant.
+    pub(super) fn names_tenants(&self) -> bool {
+        !self.named.is_empty()
+    }
+
+    /// The words of `tenant`. An id the table names is found by its
+    /// fingerprint, and by its text, byte for byte, where the request holds
+    /// the text ([`Tenant::is`]). Every other request reads the words of
+    /// `"*"`. One search of the fingerprints, whatever the count of ids.
+    fn band_of(&self, tenant: Identity<'_>) -> Band {
+        // A table that names no tenant: every request reads `"*"`.
+        if self.named.is_empty() {
+            return self.others;
+        }
         let from = self.named.partition_point(|(id, _)| id.hash < tenant.hash);
         let alike = self.named[from..].iter();
         let mut alike = alike.take_while(|(named, _)| named.hash == tenant.hash);
         let named = alike.find(|(named, _)| named.is(tenant));
-        let highest = named.map_or(self.others, |(_, highest)| *highest);
-        highest.map_or(band, |highest| band.min(highest))
+        named.map_or(self.others, |(_, band)| *band)
+    }
+
+    /// The band that a request of `tenant` is decided in where it asks
+    /// `band`: the lower of `band` and its tenant's cap. A request may
+    /// lower its band freely, and is raised no higher than the cap.
+    pub(crate) fn cut(&self, tenant: Identity<'_>, band: i32) -> i32 {
+        band.min(self.band_of(tenant).cap)
+    }
+
+    /// The lowest cap of the table. A band at or under it is cut by no
+    /// tenant's cap, so its cut asks no lookup.
+    pub(crate) fn least_cap(&self) -> i32 {
+        self.least
+    }
+
+    /// The band that a request of `tenant` asks, ahead of its cut
+    /// ([`Self::cut`]): the first that is stated of four.
+    ///
+    /// 1. `header`, the request's value of the table's header, where the
+    ///    table lists the value: read as text, trimmed, with no regard to
+    ///    ASCII case. A value that the table lacks states nothing.
+    /// 2. `stated`, the number the request's host states, where it is not
+    ///    0: a host that states none states 0.
+    /// 3. The tenant's own priority, or that of `"*"` where its entry
+    ///    writes none.
+    /// 4. The table's default.
+    ///
+    /// One walk of the values where the request carries the header, 64 at
+    /// most, and one search of the fingerprints where neither the header
+    /// nor the host states a band.
+    pub(crate) fn asked(&self, tenant: Identity<'_>, stated: i32, header: Option<&[u8]>) -> i32 {
+        let stated = self.stated(stated, header);
+        stated.unwrap_or_else(|| self.band_of(tenant).own)
+    }
+
+    /// The band that a request of `tenant` asks ([`Self::asked`]) and the
+    /// band it is decided in ([`Self::cut`]), by one lookup of the tenant:
+    /// what the call that makes a request's band reads.
+    #[inline]
+    pub(crate) fn asked_and_cut(
+        &self,
+        tenant: Identity<'_>,
+        stated: i32,
+        header: Option<&[u8]>,
+    ) -> (i32, i32) {
+        let band = self.band_of(tenant);
+        let asked = self.stated(stated, header).unwrap_or(band.own);
+        (asked, asked.min(band.cap))
+    }
+
+    /// The band that a request states itself, the first two of the four
+    /// ([`Self::asked`]): the value of the table's header where the table
+    /// lists it, else `stated`, its host's number, where that is not 0.
+    #[inline]
+    fn stated(&self, stated: i32, header: Option<&[u8]>) -> Option<i32> {
+        let listed = header.and_then(|value| self.listed(value));
+        listed.or_else(|| (stated != 0).then_some(stated))
+    }
+
+    /// The priority that the table lists for `value`, a header's value:
+    /// read as text, trimmed, with no regard to ASCII case. A value of
+    /// ASCII alone is trimmed and compared as bytes: the blanks of ASCII
+    /// are the ones that a text's trim takes off such a value
+    /// ([`trimmed`]). Any other value is read as UTF-8 and trimmed as
+    /// text, and one that is no UTF-8 is listed nowhere.
+    fn listed(&self, value: &[u8]) -> Option<i32> {
+        let found = |value: &[u8]| {
+            let alike = |listed: &str| listed.as_bytes().eq_ignore_ascii_case(value);
+            let found = self.values.iter().find(|(listed, _)| alike(listed));
+            found.map(|(_, at)| *at)
+        };
+        if value.is_ascii() {
+            return found(trimmed(value));
+        }
+        let text = std::str::from_utf8(value).ok()?;
+        found(text.trim().as_bytes())
+    }
+
+    /// The value of the table's header as `headers` carry it: the headers
+    /// of a request as its host hands them, read by the header's name,
+    /// whether the view lists it or not.
+    pub(crate) fn stated_by<'a>(&self, headers: &impl SourceRead<'a>) -> Option<&'a [u8]> {
+        self.kept.read(&self.header, headers)
+    }
+
+    /// The values of the table that no request can claim, each with its
+    /// number: those above every cap that the document holds, the cap of
+    /// `"*"` and each named tenant's. A request that carries one is
+    /// decided at its tenant's cap.
+    pub(crate) fn unclaimed(&self) -> impl Iterator<Item = (&str, i32)> {
+        let named = self.named.iter().map(|(_, band)| band.cap);
+        let highest = named.fold(self.others.cap, i32::max);
+        let above = self.values.iter().filter(move |(_, at)| *at > highest);
+        above.map(|(value, at)| (&**value, *at))
     }
 }
 

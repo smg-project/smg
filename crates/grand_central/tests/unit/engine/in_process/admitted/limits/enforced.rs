@@ -494,10 +494,7 @@ fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
     let following = |number: u64| {
         let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
         let document = limiting(stock("round_robin"), number, limits);
-        let catalog = StageRegistry::builtin()
-            .stating_tenants()
-            .stating_priorities()
-            .stating_hosts();
+        let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         applied.expect("the document validates")
     };

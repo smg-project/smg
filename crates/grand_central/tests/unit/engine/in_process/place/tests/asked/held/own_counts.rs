@@ -565,9 +565,7 @@ async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_
 
     let mut next = admitting("count-only");
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");

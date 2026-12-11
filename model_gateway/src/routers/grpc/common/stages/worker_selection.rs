@@ -761,14 +761,14 @@ impl WorkerSelectionStage {
         // by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
-            let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+            let meta = &input.tenant_request_meta;
             let stated = placement::Stated::nothing();
             let callers = policies.callers();
             if input.rate_limit_cell.is_none() || meta.is_none() {
-                return callers.states(stated, headers.as_ref(), meta.as_ref());
+                return callers.states(stated, meta.as_ref());
             }
             let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
-            callers.states_sized(stated, headers.as_ref(), meta.as_ref(), size)
+            callers.states_sized(stated, meta.as_ref(), size)
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1250,7 +1250,7 @@ impl WorkerSelectionStage {
                 let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
                 let restated = move || {
                     let stated = placement::Stated::nothing();
-                    policies.callers().states(stated, headers, caller)
+                    policies.callers().states(stated, caller)
                 };
                 // The registry's engine is read once, as at a first
                 // attempt. A gateway that started none is under no
@@ -1389,7 +1389,7 @@ impl WorkerSelectionStage {
                         .as_ref()
                         .and_then(WorkerSelection::decode)
                         .map_or_else(placement::Stated::nothing, Placed::stated);
-                    policies.callers().states(kept, headers, caller)
+                    policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -6691,7 +6691,7 @@ mod tests {
                 let acme = caller("auth:acme");
                 until("the spec that binds the tenant", || {
                     let callers = app.policy_registry.callers();
-                    let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+                    let stated = callers.states(placement::Stated::nothing(), Some(&acme));
                     stated.tenant != 0
                 })
                 .await;

@@ -20,11 +20,11 @@ use self::{
 use super::{
     selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepth, HashDepths,
     HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, NamedPlugin, Needs, OverloadSpec, Override,
-    PlanName, PluginFailure, PolicySpec, ProfileNames, ProfileSpec, RoutingKeySpec, SessionsSpec,
-    ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS,
-    KEY_BYTES, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES,
-    MAX_KEY_SOURCES, MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES,
-    STOCK,
+    PlanName, PluginFailure, PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec,
+    SessionsSpec, ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS,
+    DENIED_KEY_HEADERS, KEY_BYTES, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS,
+    MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME,
+    MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
     document::spec::routing_key::{BindingSources, KeySources, ISSUED_BYTES},
@@ -188,6 +188,7 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_header_name(header, format!("view.headers[{i}]"), denied)?;
     }
     check_unique(&view.headers, "view.headers")?;
+    check_priority(&view.priority)?;
     at.nonzero("block_size", view.block_size)?;
     at.number(
         "max_report_age_ms",
@@ -240,6 +241,44 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         Some(block) => check_routing_key(block, denied, &at.sub("routing_key")),
         None => Ok(()),
     }
+}
+
+/// The checks of `view.priority`: a header name by the rules of
+/// `view.headers`, and at most [`MAX_PRIORITY_VALUES`] values, none empty
+/// and each once. A value is taken as a request's header is read: trimmed,
+/// and with no regard to ASCII case.
+///
+/// The names that a host keeps to itself are asked of the header where a
+/// document reads it ([`PolicySpec::built`]): the unwritten name stands in
+/// every document, and one that reads no priority reads no header.
+fn check_priority(priority: &PrioritySpec) -> Result<(), SpecError> {
+    check_header_name(&priority.header, "view.priority.header".to_owned(), &[])?;
+    let path = "view.priority.values";
+    if priority.values.len() > MAX_PRIORITY_VALUES {
+        return Err(SpecError::TooManyListed {
+            path,
+            count: priority.values.len(),
+            max: MAX_PRIORITY_VALUES,
+        });
+    }
+    let mut read = BTreeSet::new();
+    for value in priority.values.keys() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(SpecError::BadField {
+                path: path.to_owned(),
+                value: format!("{value:?}"),
+                reason: "a value of the header, of one character or more once trimmed",
+            });
+        }
+        if !read.insert(trimmed.to_ascii_lowercase()) {
+            return Err(SpecError::Duplicate {
+                path: path.to_owned(),
+                name: value.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A list the view declares: at most `max` entries, none empty, each once.
@@ -362,15 +401,25 @@ fn resolve_signals(signals: &BTreeMap<String, SignalSpec>) -> Arc<[SignalColumn]
         .collect()
 }
 
-/// The `tenants` section's checks, each refused by the path `tenants`: an
-/// id of at least one character, and at most [`super::MAX_TENANTS`] ids
-/// beside the key `"*"`. `told` says that the host states each request's
-/// tenant and its band ([`Stated`]). A section one of whose entries states
-/// a highest band is noted in `deferred` under any other host: there the
-/// engine would cut by a fact it is not told. It is noted in a build
-/// without the engine over worker lists too: that engine is the one that
-/// cuts a request's band. An entry that states no band only lists its
-/// tenant ([`check_tenants_listed`]), and every host takes it.
+/// The `tenants` section's checks. Two are refused by the path `tenants`:
+/// an id of at least one character, and at most [`super::MAX_TENANTS`] ids
+/// beside the key `"*"`. An entry's `priority` above its cap is refused by
+/// its own path ([`super::TenantSpec::cap`]). The priority that an entry reads
+/// from the `"*"` entry is held to the cap of `"*"` alone: above the
+/// entry's own cap it is cut, as a header's value is, so that a tenant
+/// with a low cap need not restate it.
+///
+/// `told` says that the host states each request's tenant ([`Stated`]). A
+/// section in which a named tenant's entry states a priority, its own or
+/// its cap, is noted in `deferred` under any other host: there the engine
+/// would read a fact it is not told. The entry of the key `"*"` reads no
+/// tenant, and stands under every host. A section in which an entry
+/// states a priority is noted in a build without the engine over worker
+/// lists: that engine is the one that makes a request's priority. So is
+/// a written `view.priority` there: no engine of that build reads a
+/// request's header through the table, and none could hold a request to
+/// the table's `default`. An entry that states none only lists its tenant
+/// ([`check_tenants_listed`]), and every host takes it.
 fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Result<(), SpecError> {
     let tenants = &spec.tenants;
     if tenants.contains_key("") {
@@ -380,17 +429,38 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
             reason: "a tenant id",
         });
     }
-    let count = tenants.len() - usize::from(tenants.contains_key(super::EVERY_OTHER_TENANT));
-    if count > super::MAX_TENANTS {
+    let every_other = tenants.get(super::EVERY_OTHER_TENANT);
+    let named = tenants.len() - usize::from(every_other.is_some());
+    if named > super::MAX_TENANTS {
         return Err(SpecError::TooManyListed {
             path: "tenants",
-            count,
+            count: named,
             max: super::MAX_TENANTS,
         });
     }
-    let cuts = tenants.values().any(|tenant| tenant.max_priority.is_some());
-    if cuts && !(told && cfg!(feature = "in-process")) {
-        deferred.note("tenants".to_owned(), "a tenant's highest band");
+    let every_other = every_other.copied().unwrap_or_default();
+    for (id, tenant) in tenants {
+        let cap = tenant.cap(&every_other, spec.view.priority.default);
+        if let Some(priority) = tenant.priority.filter(|priority| *priority > cap) {
+            return Err(At::new(format!("tenants.{id}")).bad(
+                "priority",
+                priority,
+                "at most the tenant's cap: the first written of its `max_priority`, that of `\"*\"` and `view.priority.default`",
+            ));
+        }
+    }
+    let stating = || {
+        tenants
+            .iter()
+            .filter(|(_, tenant)| tenant.states_priority())
+    };
+    let of_a_tenant = stating().any(|(id, _)| id != super::EVERY_OTHER_TENANT);
+    let read = cfg!(feature = "in-process") && (told || !of_a_tenant);
+    if stating().next().is_some() && !read {
+        deferred.note("tenants".to_owned(), "a tenant's priority");
+    }
+    if !cfg!(feature = "in-process") && !super::is_default(&spec.view.priority) {
+        deferred.note("view.priority".to_owned(), "a request's priority");
     }
     Ok(())
 }
@@ -706,9 +776,10 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
 /// asks of a request beside its model, as the engine asks it
 /// ([`Engine::match_requests`]). A range's bound left out stands at the end
 /// of its numbers. A field this build does not hold is noted by its path
-/// and asks nothing: the tenant and the band under a host that states
-/// neither, and the estimate under a host that takes none of a request of
-/// the binding's plan ([`Stated::estimates_under`]).
+/// and asks nothing: the tenant under a host that states none, and the
+/// estimate under a host that takes none of a request of the binding's
+/// plan ([`Stated::estimates_under`]). The band is the engine's own to
+/// make: every host holds it.
 fn check_matcher(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -736,10 +807,12 @@ fn check_matcher(
     }
     if let Some(priority) = &m.priority {
         check_bounds(priority, &at.sub("priority"))?;
-        if cx.stated.priorities {
-            let least = priority.min.unwrap_or(i32::MIN);
-            asked.priority = Some((least, priority.max.unwrap_or(i32::MAX)));
-        } else {
+        let least = priority.min.unwrap_or(i32::MIN);
+        asked.priority = Some((least, priority.max.unwrap_or(i32::MAX)));
+        // The engine over worker lists makes a request's priority and
+        // cuts it to its tenant's cap. A build without it holds no table:
+        // the match would read a number that no cap had cut.
+        if !cfg!(feature = "in-process") {
             deferred.note(at.field("priority"), "the priority matcher");
         }
     }
@@ -832,9 +905,6 @@ fn labels_lack(holds: bool) -> Option<&'static str> {
 struct Stated {
     /// Each request's tenant ([`StageRegistry::stating_tenants`]).
     tenants: bool,
-    /// Each request's priority band
-    /// ([`StageRegistry::stating_priorities`]).
-    priorities: bool,
     /// Each request's estimated uncached tokens, which the engine's own
     /// placing calls take themselves
     /// (`StageRegistry::estimating_uncached_tokens`).
@@ -851,7 +921,6 @@ impl Stated {
     fn by(catalog: &StageRegistry) -> Self {
         Self {
             tenants: catalog.states_tenants(),
-            priorities: catalog.states_priorities(),
             estimates: catalog.estimates_uncached_tokens(),
             by_frames: catalog.states_places_by_frames(),
         }
@@ -874,12 +943,11 @@ impl Stated {
 /// the field's path, its value and the host's reason. The key `"*"` of
 /// `tenants` names no tenant, and is not asked.
 ///
-/// A binding's tenants are asked first: its match's, then each one its
-/// canary lists. Its priority band is asked last, with a bound the
-/// document leaves out at the end of its numbers. A binding of any plan
-/// is asked alike: a pair's request states its caller as a single one does.
-/// A binding names a tenant that the section lists, so the section's walk
-/// refuses a tenant that no binding names.
+/// A binding's tenants are asked: its match's, then each one its canary
+/// lists. A binding of any plan is asked alike: a pair's request states
+/// its caller as a single one does. A binding names a tenant that the
+/// section lists, so the section's walk refuses a tenant that no binding
+/// names.
 ///
 /// Nothing of the document is checked yet where this is asked. It reads
 /// the section's keys and two fields of a binding, and takes each as the
@@ -899,17 +967,6 @@ fn check_callers(spec: &PolicySpec, callers: &dyn Callers) -> Result<(), SpecErr
                 return Err(refused(index, field, tenant.clone(), reason));
             }
         }
-        let Some(bounds) = &matcher.priority else {
-            continue;
-        };
-        let (min, max) = (
-            bounds.min.unwrap_or(i32::MIN),
-            bounds.max.unwrap_or(i32::MAX),
-        );
-        if let Some(reason) = callers.band(min, max) {
-            let value = serde_json::to_string(bounds).unwrap_or_default();
-            return Err(refused(index, "match.priority", value, reason));
-        }
     }
     let listed = spec.tenants.keys();
     for id in listed.filter(|id| *id != super::EVERY_OTHER_TENANT) {
@@ -926,8 +983,8 @@ fn check_callers(spec: &PolicySpec, callers: &dyn Callers) -> Result<(), SpecErr
 
 /// Whether a binding of `bindings` matches by a fact of the request beside
 /// its model and its phase: it states one of the five request fields
-/// (`match.prompt_tokens`, `match.header`, and under a host that states
-/// the fact `match.tenant`, `match.priority` and `match.uncached_tokens`).
+/// (`match.prompt_tokens`, `match.header`, `match.priority`, and under a
+/// host that states the fact `match.tenant` and `match.uncached_tokens`).
 /// A field its host does not state is refused by its own name
 /// ([`check_matcher`]), ahead of what stands beside a match: a document
 /// whose one such field is refused reads that refusal, not one of what
@@ -936,9 +993,12 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
     bindings.iter().any(|binding| {
         let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
-        let priority = stated.priorities && m.priority.is_some();
         let estimate = matches_estimate(binding, stated);
-        m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
+        m.prompt_tokens.is_some()
+            || m.header.is_some()
+            || m.priority.is_some()
+            || tenant
+            || estimate
     })
 }
 
@@ -1134,9 +1194,10 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// for the model's place on a lent ring names no side's shadow.
 ///
 /// A binding of a plan of several sides matches by a tenant or a priority
-/// band as a binding of one profile does, under a host that states that
-/// fact: the host's word is said of each request, a pair's and an encode
-/// request's too.
+/// band as a binding of one profile does. A tenant is matched under a host
+/// that states tenants: the host's word is said of each request, a pair's
+/// and an encode request's too. A priority band is matched under every
+/// host.
 ///
 /// A canary is taken on a binding of either plan. The pair's first
 /// decision asks the canary of the request's own binding, and a decode
@@ -2867,13 +2928,13 @@ impl PolicySpec {
             build.push(built, asked);
         }
         // The admissions, behind the profiles and ahead of the bindings
-        // that name them. One that is on asks four words of the host.
+        // that name them. One that is on asks three words of the host: the
+        // band it holds by is the engine's own to make.
         // The engine over worker lists sizes a held request by its
         // estimate wherever a build has it: in a host's own process, and
         // in the standalone controller by its own index of cache events.
         // The catalog's word of an admission's share says nothing of it.
         let host = Host {
-            states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
@@ -2881,10 +2942,10 @@ impl PolicySpec {
             answers_refusal_blocks: catalog.answers_refusal_blocks(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
-        // The tenants' highest bands, beside the admissions that hold by
-        // a band; then each tenant that a binding names, held to the
-        // section's ids.
-        check_tenants(self, stated.tenants && stated.priorities, &mut deferred)?;
+        // The tenants' own priorities and their caps, beside the admissions
+        // that hold by a band; then each tenant that a binding names, held
+        // to the section's ids.
+        check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings
         // that name them.
@@ -3096,9 +3157,29 @@ impl PolicySpec {
         if let Some(admitted) = admitted {
             engine.admit(admitted);
         }
-        // Each tenant's highest band, for the engine that cuts by it.
+        // The table of priorities and each tenant's words, for the engine
+        // that makes a request's band by them: under a document that
+        // states a priority (an entry of `tenants`, `view.priority`) or reads one (a
+        // binding's match, an admission that is on and states a load limit:
+        // its queues take a request by its band). Under any other document
+        // nothing reads a band: the engine holds no table, and a request
+        // pays one test for it. An admission of rate limits alone reads
+        // none.
         #[cfg(feature = "in-process")]
-        engine.bound_tenants(&self.tenants);
+        {
+            let states = self.tenants.values().any(|tenant| tenant.states_priority());
+            let states = states || !super::is_default(&self.view.priority);
+            let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
+            let holds = engine.admitted().is_some_and(|on| on.has_load_limits());
+            if states || holds || self.bindings.iter().any(matched) {
+                // The table's header is read from here on: a name that the
+                // host keeps to itself is refused where a document reads
+                // it, and under no other document.
+                let path = "view.priority.header".to_owned();
+                check_header_name(&self.view.priority.header, path, denied_headers)?;
+                engine.bound_tenants(&self.tenants, &self.view.priority);
+            }
+        }
         // The word of a host that holds requests, for the call such a host
         // makes under a controller: its own document may name no
         // admission.

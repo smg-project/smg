@@ -78,7 +78,7 @@ fn estimating(held: bool, key: &str, profile: &str) -> AppliedSpec {
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
     let served = Controller::served_catalog(StageRegistry::builtin());
-    let served = served.stating_priorities().holding_requests();
+    let served = served.holding_requests();
     let applied = AppliedSpec::validate_in(&document, &served, &[]);
     applied.expect("a controller takes a single binding's match by the estimate")
 }

@@ -42,12 +42,6 @@ use crate::{
 /// admission that a binding names: no engine keeps its load limits.
 const ADMISSION_ON: &str = "an admission that a binding names";
 
-/// What this build lacks under a host that states no priority band: every
-/// request there is in band 0, so an admission that a binding names would
-/// hold none or all.
-const ON_WITH_NO_BANDS: &str =
-    "an admission that a binding names, under a host that states no priority band";
-
 /// What this build lacks under a host that does not hold requests: a held
 /// request would be refused where the document says that it waits.
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
@@ -218,8 +212,6 @@ impl Sizing {
 /// What a host says on its catalog that an admission asks of it.
 #[derive(Clone, Copy)]
 pub(super) struct Host {
-    /// Whether the host states each request's priority band.
-    pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
     /// Whether the host states each request's tenant.
@@ -287,11 +279,6 @@ pub(super) fn check_admissions(
         check_admission(admission, spec, signals, &at, sizing, named)?;
         if !named {
             continue;
-        }
-        // The band is the hold's word: an admission with no load limit asks
-        // none.
-        if !admission.load_limits.is_empty() && !host.states_bands {
-            deferred.note(at.0.clone(), ON_WITH_NO_BANDS);
         }
         if admission.holds() && !host.holds_requests {
             deferred.note(at.sub("scheduler").field("mode"), ENFORCE_WITH_NO_HOLD);

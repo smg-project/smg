@@ -350,9 +350,14 @@ fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
         path: "admissions.held.scheduler.queues[1].order".to_owned(),
         what: TENANT_FAIR_WITH_NO_TENANT,
     };
-    refused_where_built(&on, &banded_host(), &told);
-    assert!(taken_where_built(&on, &banded_host().stating_tenants()));
-    assert!(queues(listed).validate_in(&banded_host(), &[]).is_ok());
+    refused_where_built(&on, &StageRegistry::builtin(), &told);
+    assert!(taken_where_built(
+        &on,
+        &StageRegistry::builtin().stating_tenants()
+    ));
+    assert!(queues(listed)
+        .validate_in(&StageRegistry::builtin(), &[])
+        .is_ok());
 }
 
 /// Every order that the word lists is built. A word that is no order at

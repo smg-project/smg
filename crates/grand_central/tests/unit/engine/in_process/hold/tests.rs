@@ -99,12 +99,9 @@ fn stock(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a built-in preset")
 }
 
-/// `document` as a host validates it that states each request's priority
-/// band and holds requests.
+/// `document` as a host validates it that holds requests.
 fn validated(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -134,23 +131,19 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
     document
 }
 
-/// The engine of `document` under a host that states each request's
-/// priority band and does not say that it holds requests, as that host
-/// holds it: for the life of the process.
+/// The engine of `document` under a host that does not say that it holds
+/// requests, as that host holds it: for the life of the process.
 fn log_hosted(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
 }
 
-/// The engine of `document` under a host that states each request's
-/// priority band and reads no `share`, as a controller does, as that
-/// host holds it: for the life of the process.
+/// The engine of `document` under a host that reads no `share`, as a
+/// controller does, as that host holds it: for the life of the process.
 fn served(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .reading_no_share();
+    let catalog = StageRegistry::builtin().reading_no_share();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))
@@ -1404,9 +1397,7 @@ fn in_order_spec(mut document: PolicySpec) -> AppliedSpec {
         profile.pick = "in-order".into();
         profile.filter.retain(|filter| *filter != healthy);
     }
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let added = catalog.picker("in-order", || Box::new(InOrder));
     added.expect("a free name");
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -1479,9 +1470,7 @@ fn panicking(mut document: PolicySpec) -> &'static InProcess {
     for profile in document.profiles.values_mut() {
         profile.pick = "panics".into();
     }
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let added = catalog.picker("panics", || Box::new(Panics));
     added.expect("a free name");
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -1657,7 +1646,6 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     document.bindings[0].profile_override = Override::Allowed;
     let document = holding(document, 1, load_limits, 8);
     let catalog = StageRegistry::builtin()
-        .stating_priorities()
         .holding_requests()
         .naming_profiles();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -1938,9 +1926,7 @@ fn panicking_at_an_end(mut document: PolicySpec) -> &'static InProcess {
     for profile in document.profiles.values_mut() {
         profile.pick = "panics-at-an-end".into();
     }
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let added = catalog.picker("panics-at-an-end", || Box::new(PanicsAtAnEnd));
     added.expect("a free name");
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);

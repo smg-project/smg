@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    middleware::{scheduler::settings_from_config, AuthConfig, TokenBucket},
+    middleware::{AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -1199,18 +1199,12 @@ impl AppContextBuilder {
     /// never validated too
     /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     ///
-    /// A document that reads a request's priority band ends the start too
-    /// where the priority scheduler's settings are not read, with that
-    /// scheduler on or off. An admission that is on and states a load limit
-    /// judges a request by its band, under count-only as well: one of
-    /// rate limits alone reads no band. A binding that matches by a priority
-    /// takes a request by it. This gateway reads a band's class by those
-    /// settings. The refusal names such an admission, or with none the
-    /// first such binding's field, and the settings' own fault: the
-    /// field, its value, which is the file's path for a fault of the file,
-    /// and the reason. It stands ahead of the document's check. Under any
-    /// other document this test ends no start, and the policy registry
-    /// says in one warning that every request is in band 0.
+    /// A document makes a request's priority by its own table
+    /// (`view.priority`) and its own `tenants`, so no fault of the priority
+    /// scheduler's settings ends a start here. The document the routing
+    /// settings mean takes those settings' caps where it is built
+    /// (`RouterConfig::policy_document`), and one warning says where they
+    /// were not read.
     ///
     /// The classic policies stay in place with the option off, and with it
     /// on in a gateway whose every router is one provider's
@@ -1277,24 +1271,6 @@ impl AppContextBuilder {
         let document = config
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        // A spec that reads a request's band needs one this gateway can
-        // state: an admission that a binding names and that states a load
-        // limit reads it, and so does a binding that matches by a priority.
-        // An admission of limits alone holds no request and reads none. The
-        // scheduler's settings are read here for that one question.
-        let mut admissions = document.admissions.iter();
-        let on = admissions.find(|(name, admission)| {
-            document.names_admission(name) && !admission.load_limits.is_empty()
-        });
-        let on = on.map(|(name, _)| format!("admissions.{name}"));
-        let mut bindings = document.bindings.iter();
-        let banded = bindings.position(|binding| binding.matcher.priority.is_some());
-        let banded = banded.map(|at| format!("bindings[{at}].match.priority"));
-        if let Some(reads) = on.or(banded) {
-            settings_from_config(config).map_err(|unread| {
-                format!("Grand Central: {reads} needs a request's priority band, and this gateway reads none: {unread}")
-            })?;
-        }
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         // A hash entry keys a pair's side at the view's boundaries by the
@@ -1402,7 +1378,7 @@ impl AppContextBuilder {
     /// The maker of every later spec of this process. A spec it makes is
     /// the one the routing settings mean with a model's own policy for each
     /// worker's `policy` label. It is checked as the start checks its own
-    /// (`RouterConfig::hosted_policy_with_labels`). The maker owns a copy of
+    /// (`RouterConfig::hosted_policy_with_caps`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
     /// stock one where it was handed none, as `RouterConfig::stage_table`
     /// makes either.
@@ -1414,8 +1390,10 @@ impl AppContextBuilder {
     fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
+        // Read once, here: a later spec holds these caps and reads no file.
+        let caps = config.scheduler_caps();
         Box::new(move |labels, generation| {
-            config.hosted_policy_with_labels(labels, generation, &stages)
+            config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
         })
     }
 

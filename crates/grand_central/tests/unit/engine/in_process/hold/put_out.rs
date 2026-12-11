@@ -776,9 +776,7 @@ fn engine_sweeping_at_an_end() -> &'static InProcess {
         profile.pick = "sweeps-at-an-end".into();
     }
     let stands = Arc::new(OnceLock::new());
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let lent = Arc::clone(&stands);
     let added = catalog.picker("sweeps-at-an-end", move || {
         Box::new(SweepsAtAnEnd(Arc::clone(&lent)))
@@ -896,9 +894,7 @@ fn engine_reporting_at_an_end(loads: &Arc<LoadSnapshot>) -> &'static InProcess {
         profile.pick = "reports-at-an-end".into();
     }
     let stands = Arc::new(OnceLock::new());
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let (lent, told) = (Arc::clone(&stands), Arc::clone(loads));
     let added = catalog.picker("reports-at-an-end", move || {
         let (stands, loads) = (Arc::clone(&lent), Arc::clone(&told));
@@ -1745,9 +1741,7 @@ fn engine_placing_within(waits: bool) -> (&'static InProcess, Arc<Within>) {
         inside: AtomicBool::new(false),
         placed: Mutex::default(),
     });
-    let mut catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let picker = Arc::clone(&within);
     let added = catalog.picker("places-within", move || {
         Box::new(PlacesWithin(Arc::clone(&picker)))

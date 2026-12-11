@@ -38,8 +38,8 @@ fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
 /// request of a lower band out, and its second holds the bands under
 /// them. With none, its one queue holds every band under zero. Eight
 /// requests wait at the most, a second each. It is validated for a host
-/// that states bands and holds requests. The one text of these cases'
-/// admission: a pair's cases lay their document by it too.
+/// that holds requests. The one text of these cases' admission: a pair's
+/// cases lay their document by it too.
 pub(super) fn granting(
     mut document: PolicySpec,
     load_limits: serde_json::Value,
@@ -71,9 +71,7 @@ pub(super) fn granting(
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")
 }

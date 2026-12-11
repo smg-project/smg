@@ -30,11 +30,12 @@ use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
         ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
-        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError,
+        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError, TenantSpec,
     },
     stages::{Callers, StageRegistry},
 };
 use smg_worker::identity::basic::ConnectionMode;
+use tracing::warn;
 
 use super::{
     CacheIndexKind, GroupedDpSticky, ManualAssignmentMode, PdPairingMode, PolicyConfig,
@@ -42,7 +43,7 @@ use super::{
 };
 use crate::{
     app_context::effective_max_concurrent_requests,
-    middleware::scheduler::Class,
+    middleware::scheduler::{settings_from_config, Class, SchedulerConfigError, SchedulerSettings},
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
     tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
 };
@@ -52,10 +53,6 @@ use crate::{
 const NO_TENANT_KEY: &str = "a tenant key of this gateway: `auth:` and an authenticated caller's id, `header:` and the trusted tenant header's value, `ip:` and an address, or `anonymous`";
 /// Why a `header:` key is refused while the tenant header is not trusted.
 const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`";
-/// Why a `match.priority` whose range holds no class's band is refused:
-/// the four bands, by the numbers the plugin contract names.
-const NO_BAND_IN_RANGE: &str =
-    "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
 /// Why an admission under `enforce` is refused while the priority scheduler
 /// is on.
 const BESIDE_SCHEDULER: &str = "a mode this gateway takes while priority_scheduler_enabled is on: the scheduler holds a request for its class already, and a request waits in one hold alone; switch the scheduler off, or write `count-only`";
@@ -76,14 +73,11 @@ const ISSUED_UNDER_REQUEST_ID: &str = "issuing a session id under `x-request-id`
 ///   ([`is_canonical_serving_tenant_key`]).
 /// - A `header:` key while the tenant header is not trusted: the rate
 ///   limit's own rule for a key of its file ([`is_header_tenant_key`]).
-/// - A range that holds none of the four classes' bands ([`Class::band`]).
-///   A range whose `min` is above its `max` is left to the document's own
-///   check, which names the bound.
 ///
-/// A priority band is taken with the priority scheduler on or off: a
-/// request's band is its class under the scheduler's settings either way.
+/// A range of priorities is the spec's own: the engine makes a request's
+/// priority by the spec's table, so the gateway refuses no range.
 ///
-/// A pair binding's tenants are held to the first two as a single's are:
+/// A pair binding's tenants are held to the two as a single's are:
 /// the pair routes state their request's caller too.
 struct GatewayCallers {
     /// Whether the tenant header is trusted.
@@ -96,12 +90,6 @@ impl Callers for GatewayCallers {
             return Some(NO_TENANT_KEY);
         }
         (is_header_tenant_key(id) && !self.trusted).then_some(HEADER_KEY_UNTRUSTED)
-    }
-
-    fn band(&self, min: i32, max: i32) -> Option<&'static str> {
-        let range = min..=max;
-        let holds = |class: &Class| range.contains(&class.band());
-        (!range.is_empty() && !Class::ALL.iter().any(holds)).then_some(NO_BAND_IN_RANGE)
     }
 }
 
@@ -118,7 +106,9 @@ impl RouterConfig {
     /// The policy document this configuration says, or the first of its
     /// settings that no document says.
     ///
-    /// A pure function of the configuration. The controller validates a
+    /// A function of the configuration and of the priority scheduler's
+    /// file, where the configuration names one (`capped`). The
+    /// controller validates a
     /// document where it is applied, and names there a stage its build
     /// does not run yet. What the settings check ahead of that is said at
     /// [`RoutingSettings::policy_document`].
@@ -131,8 +121,84 @@ impl RouterConfig {
     /// block of the size, and it keys short a ring whose depth ends on
     /// none.
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
-        self.routing_settings()
-            .policy_document_in(&self.stage_table(None))
+        let document = self.routing_settings();
+        let document = document.policy_document_in(&self.stage_table(None))?;
+        Ok(self.capped(document))
+    }
+
+    /// `document`, a spec that the routing settings mean, with the caps of
+    /// the gateway's priority scheduler written into its `tenants`: the
+    /// spec then cuts a request's priority where the scheduler's settings
+    /// cut its class, with the scheduler on or off.
+    ///
+    /// The entry `"*"` takes the class of `priority_scheduler_default_max_class`
+    /// as its `max_priority`, by the class's number ([`Class::band`]), where
+    /// that class is not `default`: a spec that writes no cap holds a
+    /// request at 0, the number of `default`. Each tenant of the scheduler's
+    /// file takes an entry with its own class. A tenant that no request of
+    /// this gateway resolves to is left out, as the spec's check would
+    /// refuse it. A supplied spec states its own caps and takes none of
+    /// these.
+    ///
+    /// The scheduler's settings are read here, wherever a spec is built.
+    /// Where they cannot be read the spec takes no cap, and one line says
+    /// so.
+    fn capped(&self, document: PolicySpec) -> PolicySpec {
+        match settings_from_config(self) {
+            Ok(settings) => self.capped_by(document, &settings),
+            Err(unread) => {
+                warn!(
+                    "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
+                );
+                document
+            }
+        }
+    }
+
+    /// The priority scheduler's settings, read once for the maker of every
+    /// later spec of a process ([`Self::hosted_policy_with_caps`]). `None`
+    /// where they cannot be read: the start's own document then takes no
+    /// cap and says so ([`Self::capped`]), and a later spec takes none.
+    pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
+        settings_from_config(self).ok()
+    }
+
+    /// [`Self::policy_document`] for the print of a command line
+    /// (`--print-policy-spec`), which shows no document without its caps.
+    /// Where the priority scheduler's settings cannot be read, their
+    /// refusal is answered in the document's place. The settings are read
+    /// once, so the caps are those of the settings that were checked.
+    pub(crate) fn policy_document_or_unread(
+        &self,
+    ) -> Result<Result<PolicySpec, RoutingSettingsError>, SchedulerConfigError> {
+        let settings = settings_from_config(self)?;
+        let document = self.routing_settings();
+        let document = document.policy_document_in(&self.stage_table(None));
+        Ok(document.map(|document| self.capped_by(document, &settings)))
+    }
+
+    /// `document` with the caps that `settings` state, the priority
+    /// scheduler's as they were read ([`Self::capped`]).
+    fn capped_by(&self, mut document: PolicySpec, settings: &SchedulerSettings) -> PolicySpec {
+        let cap = |class: Class| {
+            let mut entry = TenantSpec::default();
+            entry.max_priority = Some(class.band());
+            entry
+        };
+        if settings.default_max_class != Class::Default {
+            let every_other = cap(settings.default_max_class);
+            document.tenants.insert("*".to_owned(), every_other);
+        }
+        let callers = GatewayCallers {
+            trusted: self.tenant_resolution.trust_tenant_header,
+        };
+        for (tenant, policy) in &settings.tenant_policies {
+            if callers.tenant(tenant.as_str()).is_none() {
+                let entry = cap(policy.max_class);
+                document.tenants.insert(tenant.as_str().to_owned(), entry);
+            }
+        }
+        document
     }
 
     /// The policy document this configuration says, with a policy of its
@@ -143,22 +209,28 @@ impl RouterConfig {
     /// for is refused by its model and its policy, and no document is
     /// answered: the caller leaves that label out and asks again.
     ///
-    /// A pure function of the configuration and the labels, and not
+    /// A function of the configuration, the labels and the priority
+    /// scheduler's file (`capped`), and not
     /// validated here. It reads no supplied document: beside one no label
     /// is read.
     pub fn policy_document_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        self.routing_settings()
-            .policy_document_with_labels_in(labels, &self.stage_table(None))
+        let document = self.routing_settings();
+        let document = document.policy_document_with_labels_in(labels, &self.stage_table(None))?;
+        Ok(self.capped(document))
     }
 
     /// The document this gateway runs. Without a supplied document, it is
-    /// the one the routing settings mean. A supplied document takes effect
+    /// the one the routing settings mean, with the priority scheduler's
+    /// caps (`capped`). A supplied document takes effect
     /// if the settings describe the same document or the default
-    /// configuration's document for this mode. A conflict names the first
-    /// difference and the two values.
+    /// configuration's document for this mode. The same document is the
+    /// settings' own with those caps or without them: a document that
+    /// this configuration printed is taken beside the settings that
+    /// printed it. A conflict names the first difference and the two
+    /// values.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
         self.policy_document_in_force_over(&self.stage_table(None))
     }
@@ -172,8 +244,28 @@ impl RouterConfig {
         stages: &StageRegistry,
     ) -> Result<PolicySpec, RoutingSettingsError> {
         let defaults = Self::default().routing_settings();
-        self.routing_settings()
-            .policy_document_in_force_in(&defaults, stages)
+        let mut settings = self.routing_settings();
+        let Some(given) = &self.policy_spec else {
+            let document = settings.policy_document_in_force_in(&defaults, stages)?;
+            return Ok(self.capped(document));
+        };
+        // A supplied document may be the settings' own as this gateway
+        // prints it: with the priority scheduler's caps under `tenants`.
+        // The settings' document is compared without them. So where the
+        // supplied `tenants` is what this configuration writes, the
+        // comparison reads the supplied document without it, and the
+        // document in force holds it again.
+        let mut plain = given.clone();
+        let tenants = std::mem::take(&mut plain.tenants);
+        let printed = !tenants.is_empty() && self.capped(plain.clone()).tenants == tenants;
+        if printed {
+            settings.policy_spec = Some(plain);
+        }
+        let mut document = settings.policy_document_in_force_in(&defaults, stages)?;
+        if printed {
+            document.tenants = tenants;
+        }
+        Ok(document)
     }
 
     /// The families of requests this gateway serves that `document`, its
@@ -412,13 +504,11 @@ impl RouterConfig {
     /// and over a host's own, which may say the word itself.
     ///
     /// The gateway states every request's tenant, the key its own check of
-    /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
-    /// every request's priority band too, with its priority scheduler on
-    /// or off: the class the request's priority header names, under its
-    /// tenant's highest class by the scheduler's settings
-    /// ([`StageRegistry::stating_priorities`]). A document's `match.tenant`,
-    /// its `match.priority`, a canary's `tenants` and an admission's bands
-    /// are checked over the two.
+    /// the caller resolves ([`StageRegistry::stating_tenants`]). A
+    /// document's `match.tenant`, a canary's `tenants` and the tenants its
+    /// own `tenants` names are checked over that word. The gateway states
+    /// no priority: the engine reads a request's priority header through
+    /// the document's own table (`view.priority`).
     ///
     /// One more word makes the crate's validator refuse, ahead of the
     /// document's own check, a binding that names a caller no request of
@@ -456,7 +546,6 @@ impl RouterConfig {
             effective_max_concurrent_requests(self.max_concurrent_requests)
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
-        let stages = stages.stating_priorities();
         let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {
@@ -613,17 +702,32 @@ impl RouterConfig {
     /// A refusal is answered in its own words and no spec. A label's
     /// refusal is answered by its reason alone: the caller names the model
     /// and the policy.
-    pub(crate) fn hosted_policy_with_labels(
+    ///
+    /// `caps` are the priority scheduler's settings as the maker of later
+    /// specs read them, once ([`Self::scheduler_caps`]). The spec holds
+    /// those caps, and nothing here reads a file: a file that was edited
+    /// or lost since turns no rebuilt spec, as it turns no scheduler that
+    /// runs. An edit of the file takes a restart.
+    pub(crate) fn hosted_policy_with_caps(
         &self,
         labels: &BTreeMap<String, String>,
         generation: u64,
         stages: &StageRegistry,
+        caps: Option<&SchedulerSettings>,
     ) -> Result<(PolicySpec, AppliedSpec), String> {
         let settings = self.routing_settings();
-        let mut document = match settings.policy_document_with_labels_in(labels, stages) {
+        let document = match settings.policy_document_with_labels_in(labels, stages) {
             Ok(document) => document,
             Err(RoutingSettingsError::Label { reason, .. }) => return Err(reason),
             Err(refused) => return Err(refused.to_string()),
+        };
+        // The caps that the maker read once, as the start's own document
+        // takes them: a label rebuilds the spec and lifts no tenant's cap.
+        // Where the settings could not be read the start's document took
+        // no cap and said so, and neither does this one.
+        let mut document = match caps {
+            Some(settings) => self.capped_by(document, settings),
+            None => document,
         };
         document.generation = generation;
         let spec = self

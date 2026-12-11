@@ -8,7 +8,7 @@ use super::{
     HeaderAsked, RequestMatch, Tenant,
 };
 use crate::{
-    document::spec::{PolicySpec, ProfileSpec, SpecError},
+    document::spec::{PolicySpec, ProfileSpec, SpecError, TenantSpec},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -54,21 +54,33 @@ fn engine_of(bindings: &str) -> Engine {
         .expect("the document validates")
 }
 
-/// The stock catalog of a host that states each request's tenant and its
-/// priority band: a binding matches by either one over it, and over no
-/// catalog that does not say so.
+/// The stock catalog of a host that states each request's tenant: a
+/// binding matches by a tenant over it, and over no catalog that does not
+/// say so. A binding matches by a priority band over every catalog.
 fn stating() -> StageRegistry {
-    StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities()
+    StageRegistry::builtin().stating_tenants()
 }
 
-/// [`engine_of`] under a host that states a tenant and a band
-/// ([`stating`]).
+/// [`engine_of`] under a host that states a tenant ([`stating`]).
 fn engine_stating(bindings: &str) -> Engine {
     let document = document(bindings);
     let engine = document.validate_in(&stating(), &[]);
     engine.expect("the document validates")
+}
+
+/// `document` with every tenant's cap at the highest band, so that a
+/// request keeps the band its facts state: a document that writes no cap
+/// holds each request at the table's default. A build without the engine
+/// over worker lists makes no band and takes no `tenants`.
+fn uncapped(mut document: PolicySpec) -> PolicySpec {
+    if cfg!(feature = "in-process") {
+        let highest = TenantSpec {
+            max_priority: Some(i32::MAX),
+            ..Default::default()
+        };
+        document.tenants.insert("*".to_owned(), highest);
+    }
+    document
 }
 
 /// Long prompts of the `chat-` models under `first`, their other requests
@@ -391,10 +403,7 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
-    let catalog = estimating()
-        .naming_profiles()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = estimating().naming_profiles().holding_requests();
     let lacks = |mode: &str, bindings: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
@@ -491,14 +500,14 @@ fn a_binding_takes_the_requests_of_its_tenant() {
 /// A binding that states `match.priority` takes the requests whose band
 /// lies in its bounds, both ends among them, and a bound left out stands
 /// at the end of the bands. A request that states no band is in band
-/// zero.
+/// zero. The document caps no band ([`uncapped`]).
 #[test]
 fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
-    let engine = engine_stating(
-        r#"{"match":{"priority":{"min":10}},"profile":"first"},
+    let bindings = r#"{"match":{"priority":{"min":10}},"profile":"first"},
            {"match":{"priority":{"min":-5,"max":-1}},"profile":"second"},
-           {"match":{"priority":{"max":-6}},"profile":"third"}"#,
-    );
+           {"match":{"priority":{"max":-6}},"profile":"third"}"#;
+    let engine = uncapped(document(bindings)).validate_in(&stating(), &[]);
+    let engine = engine.expect("the document validates");
     for (priority, profile) in [
         (i32::MAX, Some(0)),
         (10, Some(0)),
@@ -519,9 +528,9 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
     assert_eq!(profile_of(&engine, &RequestFacts::default()), None);
 }
 
-/// A host reads a request's caller only where a binding asks it: the
-/// engine says whether one matches by a tenant and whether one matches by
-/// a priority band, each apart, on any binding of the document. A document
+/// A host reads a request's caller only where the document asks it: the
+/// engine says whether it reads a request's tenant and whether it reads a
+/// priority band, each apart, on any binding of the document. A document
 /// that states neither field says no twice, one that matches by a prompt
 /// size among them. A canary that names its requests by their tenants
 /// reads the tenant as a match by it does, and a canary by a share reads
@@ -655,13 +664,15 @@ fn a_binding_takes_the_requests_that_carry_its_header() {
 /// binding.
 #[test]
 fn every_field_a_binding_states_holds_for_a_request_it_takes() {
-    let engine = with_headers(
-        r#"{"match":{"model":"chat-*","tenant":"acme","priority":{"min":1,"max":3},
+    let bindings = r#"{"match":{"model":"chat-*","tenant":"acme","priority":{"min":1,"max":3},
                      "prompt_tokens":{"max":100},
                      "header":{"name":"x-tier","values":["gold"]}},"profile":"first"},
-           {"match":{"model":"*"},"profile":"second"}"#,
-        &stating(),
-    );
+           {"match":{"model":"*"},"profile":"second"}"#;
+    // The headers of [`with_headers`], and no cap: the band 2 stands.
+    let mut document = uncapped(document(bindings));
+    document.view.headers = vec!["x-other".to_owned(), "x-tier".to_owned()];
+    let engine = document.validate_in(&stating(), &[]);
+    let engine = engine.expect("the document validates");
     let gold = [Header {
         name: 1,
         value: "gold",
@@ -927,8 +938,8 @@ fn a_first_binding_of_every_model_takes_its_requests_with_no_walk() {
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
 /// profile that reads a hash ring has its own cases ([`rings`]). Each of the
-/// four request fields is such a match, a tenant and a band under a host
-/// that states them. A canary is taken beside such a match. A pair's
+/// four request fields is such a match, a tenant under a host that
+/// states tenants. A canary is taken beside such a match. A pair's
 /// canary must name its profiles by side.
 /// A pair's that names its sides is taken beside such a match over a
 /// catalog that says a later decode's word, and refused by the canary's
@@ -1472,11 +1483,12 @@ fn aware() -> ProfileSpec {
 /// document's order, each with the sizes and the bands it takes. A
 /// request is found among them what the lookup of every binding finds
 /// it, at each bound of a size and of a band, and a request none takes
-/// is lent the place past the last binding. Nothing is kept of a model
-/// one of whose bindings asks a tenant, nor of one whose binding asks a
-/// band under a document that states a tenant's highest band: the band a
-/// match reads is cut there by the tenant. Nothing is kept under a
-/// document that states no request field.
+/// is lent the place past the last binding. The engine of a document
+/// that asks a band makes each request's band, and asks the kept bindings
+/// with the made one: a band at or under its tenant's cap, which the
+/// lookup cuts no lower. Nothing is kept of a model one of whose bindings
+/// asks a tenant, and nothing under a document that states no request
+/// field.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
@@ -1497,7 +1509,7 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
         {"match":{"model":"other"},"profile":"third"},
         {"match":{"model":"chat-*","prompt_tokens":{"min":8,"max":64}},"profile":"second"},
         {"match":{"model":"chat-a"},"profile":"third"}"#;
-    let kept = engine(KEPT, "");
+    let kept = engine(KEPT, r#","tenants":{"*":{"max_priority":9}}"#);
     let takers = kept.takers_of("chat-a", Phase::Single);
     let takers = takers.expect("sizes and bands alone");
     assert_eq!(takers.places(), [0, 2, 3], "its own and the pattern's");
@@ -1536,9 +1548,21 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
     let others = by_tenant.takers_of("other", Phase::Single);
     assert_eq!(others.expect("sizes alone").places(), [2, 3]);
 
+    // A lower cap keeps them as well: a made band stands at or under it.
     let cut = engine(KEPT, r#","tenants":{"acme":{"max_priority":4}}"#);
     let banded = cut.takers_of("chat-a", Phase::Single);
-    assert_eq!(banded, None, "a band is read as its tenant cuts it");
+    let banded = banded.expect("sizes and bands alone");
+    assert_eq!(banded.places(), [0, 2, 3]);
+    for band in [-1, 0] {
+        let facts = RequestFacts {
+            model: "chat-a",
+            prompt_tokens: 16,
+            priority: band,
+            ..RequestFacts::default()
+        };
+        let looked = cut.drawn_profile_of(&facts);
+        assert_eq!(banded.found(&facts), looked, "band {band}");
+    }
     let pattern = cut.takers_of("chat-b", Phase::Single);
     assert_eq!(pattern.expect("sizes alone").places(), [2]);
 

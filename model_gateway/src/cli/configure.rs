@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
+use smg_grand_central::document::operator::MAX_DOCUMENT_BYTES;
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
 use smg_worker::identity::{
@@ -848,8 +849,9 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
-            // Grand Central reads the file's classes for a request's
-            // priority band, with the scheduler on or off.
+            // Under Grand Central the spec built from the flags takes the
+            // file's classes as its tenants' caps, with the scheduler on
+            // or off.
             (
                 self.serving.priority_scheduler_config.is_some()
                     && !self.serving.priority_scheduler_enabled
@@ -1158,6 +1160,11 @@ impl CliArgs {
     /// start's assembly builds on the routing part and `--print-policy-spec`
     /// converts it alone, so the two read one routing part. No file is read
     /// here.
+    ///
+    /// The part holds what the document's caps are read from as well
+    /// (`RouterConfig::policy_document`): the priority scheduler's default
+    /// class, the path of its file, and whether the tenant header is
+    /// trusted. The file is read where the document is built.
     fn routing_part(&self, mode: RoutingMode) -> ConfigResult<RouterConfigBuilder> {
         let connection_mode = self.effective_connection_mode(&mode);
         let startup_worker_runtime_type =
@@ -1186,6 +1193,11 @@ impl CliArgs {
             .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)
+            .trust_tenant_header(self.serving.trust_tenant_header)
+            .priority_scheduler_default_max_class(
+                self.serving.priority_scheduler_default_max_class.clone(),
+            )
+            .priority_scheduler_config(self.serving.priority_scheduler_config.clone())
             .pd_pairing_mode(
                 PdPairingMode::parse(&self.routing.pd_pairing_mode).unwrap_or_default(),
             )
@@ -1319,10 +1331,6 @@ impl CliArgs {
             .prefill_queue_size(self.workers.prefill_queue_size)
             .prefill_queue_timeout_secs(self.workers.prefill_queue_timeout_secs)
             .priority_scheduler_enabled(self.serving.priority_scheduler_enabled)
-            .priority_scheduler_default_max_class(
-                self.serving.priority_scheduler_default_max_class.clone(),
-            )
-            .priority_scheduler_config(self.serving.priority_scheduler_config.clone())
             .priority_scheduler_tenant_metric_top_n(
                 self.serving.priority_scheduler_tenant_metric_top_n,
             )
@@ -1387,7 +1395,6 @@ impl CliArgs {
                 (!self.serving.storage_context_headers.is_empty())
                     .then(|| Self::parse_selector(&self.serving.storage_context_headers)),
             )
-            .trust_tenant_header(self.serving.trust_tenant_header)
             .maybe_rate_limit_tokens_per_second(self.serving.rate_limit_tokens_per_second)
             .max_background_responses(self.serving.max_background_responses)
             .maybe_model_path(self.model.model_path.as_ref())
@@ -1610,9 +1617,10 @@ impl CliArgs {
     /// The routing part of a command line alone, as a configuration, checked
     /// by the validator's rules for that part
     /// ([`RouterConfigBuilder::build_routing`]). It reads the command line
-    /// and no file: no secret, no key and no store address. A start checks
-    /// the rest of the line, and it alone resolves a Consul address and the
-    /// Consul environment.
+    /// and no file: no secret, no key and no store address. The priority
+    /// scheduler's file is named here and read where the document is built.
+    /// A start checks the rest of the line, and it alone resolves a Consul
+    /// address and the Consul environment.
     fn routing_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1633,6 +1641,18 @@ impl CliArgs {
     /// the line is read alone ([`Self::routing_config`]). Nothing is bound
     /// or spawned.
     ///
+    /// The document holds the caps that a start's document takes of the
+    /// priority scheduler's settings
+    /// (`RouterConfig::policy_document_or_unread`), so the scheduler's
+    /// file is the one file read, once, where the line names it.
+    /// Where those settings cannot be read, a start under the scheduler
+    /// refuses the line, and a start without it warns and runs with no cap.
+    /// The print refuses such a line with the setting by its name: a
+    /// document without the caps is not the one that the line means.
+    /// It refuses a document larger than the reader of `--policy-spec`
+    /// takes too, by its size and that bound: such a print could not be
+    /// read back.
+    ///
     /// The stock stages are this gateway's own table of them
     /// (`RouterConfig::stage_table`), which says that a gateway lends its
     /// ring: the print is the document a gateway's own process runs. A
@@ -1652,14 +1672,26 @@ impl CliArgs {
             Ok(config) => config,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
-        let document = match config.policy_document() {
-            Ok(document) => document,
-            Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
+        let document = match config.policy_document_or_unread() {
+            Ok(Ok(document)) => document,
+            Ok(Err(refusal)) => return PolicySpecPrint::Refused(refusal.to_string()),
+            Err(unread) => return PolicySpecPrint::Refused(unread.to_string()),
         };
         let yaml = match serde_yaml::to_string(&document) {
             Ok(yaml) => yaml,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
+        // The reader of `--policy-spec` takes a file of so many bytes at the
+        // most. A larger print could not be read back, so it is refused by
+        // its size and that bound: each tenant of the priority scheduler's
+        // file is an entry of the document.
+        let size = u64::try_from(yaml.len()).unwrap_or(u64::MAX);
+        if size > MAX_DOCUMENT_BYTES {
+            let entries = document.tenants.len();
+            return PolicySpecPrint::Refused(format!(
+                "the policy spec that this line means is {size} bytes, and `--policy-spec` reads a file of {MAX_DOCUMENT_BYTES} bytes at the most: it holds {entries} entries under `tenants`"
+            ));
+        }
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
         match config.hosted_policy(&document, &config.stage_table(None)) {
@@ -1682,7 +1714,8 @@ pub(crate) enum PolicySpecPrint {
     /// sentence. The answer is a failure.
     DocumentRefused { document: String, refusal: String },
     /// No document, and why in one sentence: the configuration's own
-    /// refusal, or the setting no document says.
+    /// refusal, the priority scheduler's setting that cannot be read, or the
+    /// setting no document says.
     Refused(String),
 }
 

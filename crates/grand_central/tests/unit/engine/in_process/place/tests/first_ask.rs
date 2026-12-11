@@ -207,6 +207,7 @@ async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
     let every = |_: &dyn Worker| true;
     let ruled = PlaceRequest {
         admits: Some(&every),
+        made: Default::default(),
         ..request
     };
     assert_eq!(named(engine, &ruled, 0), four, "under a rule");

@@ -1099,10 +1099,10 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
 /// by a fact of the request, refused by its path: a pair's side whose
 /// profile reads who holds a prompt. A pair's binding that lets a request
 /// name its profile is taken there. A pair's binding matches by a tenant
-/// or a priority band as a binding of one profile does: taken under a
-/// host that states the fact, and refused by the field's own name under
-/// one that does not. The `epd` plan stands beside a pair's, under every
-/// host.
+/// or a priority band as a binding of one profile does. A tenant is taken
+/// under a host that states it, and refused by the field's own name under
+/// one that does not. A band is taken under every host. The `epd` plan
+/// stands beside a pair's, under every host.
 #[test]
 fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
@@ -1121,31 +1121,23 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     assert!(beside.is_ok(), "{:?}", beside.err());
 
     // A tenant and a band are the request's own on a pair's binding too,
-    // under a host that states them, as on a binding of one profile. A
-    // host that states neither refuses each by the field's own name, on
-    // either plan.
-    for (matcher, path, what) in [
-        (
-            r#""tenant":"acme""#,
-            "bindings[0].match.tenant",
-            "the tenant matcher",
-        ),
-        (
-            r#""priority":{"max":-1}"#,
-            "bindings[0].match.priority",
-            "the priority matcher",
-        ),
-    ] {
+    // as on a binding of one profile. A host that states no tenant refuses
+    // that match by the field's own name, on either plan. Every host takes
+    // a match by a band.
+    let (tenant, band) = (r#""tenant":"acme""#, r#""priority":{"max":-1}"#);
+    for matcher in [tenant, band] {
         let paired = format!(r#"{{"match":{{"model":"m",{matcher}}},{PAIR}}}"#);
         let single = format!(r#"{{"match":{{"model":"m",{matcher}}},"profile":"first"}}"#);
         for bindings in [&paired, &single] {
             let validated = document(bindings).validate_in(&stating(), &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-            assert_eq!(
-                lacks(refusal(bindings, &stock)),
-                (path.to_owned(), what),
-                "{bindings}"
-            );
+            if matcher == band {
+                let validated = document(bindings).validate_in(&stock, &[]);
+                assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+                continue;
+            }
+            let unstated = ("bindings[0].match.tenant".to_owned(), "the tenant matcher");
+            assert_eq!(lacks(refusal(bindings, &stock)), unstated, "{bindings}");
         }
     }
     // A header is the request's own on a pair's binding too.

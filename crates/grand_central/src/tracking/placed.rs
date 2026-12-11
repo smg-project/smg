@@ -44,7 +44,9 @@ pub struct Stated {
     /// the limit: one answer's, whatever the request's count of samples or
     /// prompts. Zero states none.
     pub max_output_tokens: u32,
-    /// The request's priority band. A request of no class is in band zero.
+    /// The priority that the request's host states for it. Zero states
+    /// none: under a spec that states a priority or reads one, the engine
+    /// then makes the request's priority itself.
     pub priority: i32,
     /// The fingerprint of the request's tenant, as the host's own check of
     /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
@@ -73,13 +75,15 @@ impl Stated {
     }
 
     /// The same record for a request of the tenant whose fingerprint is
-    /// `tenant` (zero: of none), in the priority band `priority`. A host
-    /// whose catalog says it states the two facts
-    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants),
-    /// [`StageRegistry::stating_priorities`](crate::stages::StageRegistry::stating_priorities))
-    /// hands them on with its request
+    /// `tenant` (zero: of none), for which its host states the priority
+    /// band `priority` (zero: it states none). A host whose catalog says
+    /// it states a request's tenant
+    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants))
+    /// hands the two on with its request
     /// ([`PlaceRequest::tenant_hash`](crate::engine::PlaceRequest::tenant_hash),
     /// [`PlaceRequest::priority`](crate::engine::PlaceRequest::priority)).
+    /// The engine reads the number where the request's priority header
+    /// states none, under a document that states a priority or reads one.
     #[inline]
     #[must_use]
     pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {

@@ -220,7 +220,6 @@ fn credited_under_a_load_limit() -> PolicySpec {
 #[test]
 fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() {
     let (catalog, readers) = catalog();
-    let catalog = catalog.stating_priorities();
     let engine = credited_under_a_load_limit().validate_in(&catalog, &[]);
     let engine = engine.expect("the document validates");
     assert_eq!(engine.sent_credits.len(), 2, "the profile's, and its own");

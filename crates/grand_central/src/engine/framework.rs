@@ -115,6 +115,8 @@ pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
+#[cfg(feature = "in-process")]
+pub(crate) use request_match::TenantBands;
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
@@ -7973,12 +7975,12 @@ pub struct Engine {
     /// ([`Self::admit`]): none under a document that turns none on.
     #[cfg(feature = "in-process")]
     admitted: Option<Arc<admission::Admitted>>,
-    /// Each tenant's highest priority band, as the document's `tenants`
-    /// states it ([`Self::bound_tenants`]): none under a document that
-    /// writes no such section. The walk of the bindings holds it too
-    /// ([`ByModel::walked`]).
+    /// The document's table of priorities, with each tenant's own priority
+    /// and cap ([`Self::bound_tenants`]): none under a document that
+    /// neither states a priority nor reads one. The walk of the bindings
+    /// holds it too ([`ByModel::walked`]).
     #[cfg(feature = "in-process")]
-    tenant_bands: Option<Arc<request_match::TenantBands>>,
+    tenant_bands: Option<Arc<TenantBands>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -8849,13 +8851,13 @@ struct ByModel {
     /// alone is ([`Engine::canary_decode`]).
     #[cfg(feature = "in-process")]
     canary_decode_by_request: bool,
-    /// Each tenant's highest priority band, under a document that states
-    /// them (`tenants`) beside a request field
-    /// ([`Engine::match_requests`]): a binding's match reads a request's
+    /// Each tenant's cap, under a document that asks a request field
+    /// ([`Engine::match_requests`]) and states a priority or reads one
+    /// ([`Engine::bound_tenants`]): a binding's match reads a request's
     /// band as cut to it ([`Self::walked`]). `None` under every other
     /// document.
     #[cfg(feature = "in-process")]
-    bands: Option<Arc<request_match::TenantBands>>,
+    bands: Option<Arc<TenantBands>>,
 }
 
 impl ByModel {

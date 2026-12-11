@@ -104,9 +104,9 @@ const LIMIT_TOKENS: Family = Family {
     kind: "counter",
     help: "Tokens of a rate limit's charged requests at their ends, by kind.",
 };
-/// Requests whose stated priority band stood over the highest band of
-/// their tenant (`tenants`), each at its first decision. No label: a
-/// document may name 1,024 tenants.
+/// Requests whose asked priority band stood over their tenant's cap
+/// (`tenants`), each at its first decision. No label: a document may
+/// name 65,536 tenants.
 const TENANT_CUTS: Family = Family {
     name: "smg_policy_tenant_priority_cut_total",
     kind: "counter",
@@ -186,8 +186,8 @@ impl Engine {
     /// tenant's highest ([`TENANT_CUTS`]) to `out`: its two head lines and
     /// its one row, `count`. The count is its caller's: the engine over
     /// worker lists keeps it for its life, across documents. An engine
-    /// whose document states no such band (`tenants`) leaves `out` as it
-    /// was.
+    /// whose document neither states a priority nor reads one leaves
+    /// `out` as it was.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
         if self.cuts_bands() {

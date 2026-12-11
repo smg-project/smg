@@ -39,7 +39,8 @@ pub struct PolicySpec {
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
     pub sessions: BTreeMap<String, SessionsSpec>, // the sticky rules, each under a name
     pub admissions: BTreeMap<String, Admission>, // the admissions a binding can name
-    pub tenants: BTreeMap<String, TenantSpec>,   // the tenant ids a binding or canary can name
+    pub tenants: BTreeMap<String, TenantSpec>,   // the tenant ids a binding or canary can name,
+                                                 // each with its priority and its cap, where written
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
     pub bindings: Vec<BindingSpec>,              // in order; the first match wins; an empty
                                                  // list binds a lone profile under the `single`
@@ -90,7 +91,7 @@ pub struct Match {
     // its estimated uncached tokens, a closed range, where the host's engine takes the estimate
     pub uncached_tokens: Option<Bounds<u32>>,
     pub tenant: Option<String>,             // an id listed in `tenants`
-    pub priority: Option<Bounds<i32>>,      // its priority band, a closed range, under such a host
+    pub priority: Option<Bounds<i32>>,      // a closed range of bands after the tenant's cap
     pub header: Option<HeaderMatch>,        // a header of the view: present, or one value of it
 }
 ```
@@ -185,17 +186,23 @@ The decode decided again states that count and asks no list, so its decision fin
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
-A tenant and a band are matched under a host whose stage catalog says it states that fact (`StageRegistry::stating_tenants`, `StageRegistry::stating_priorities`).
-Over any other catalog the field is refused as not in this build: such a binding would take no request there.
-The standalone controller says both of itself, over every catalog it is bound over: a decision there takes the two off its client's frame, and it checks no caller.
-A frame that states no tenant is of none, and one that states no band is in band 0.
+A tenant match needs `StageRegistry::stating_tenants` on the host's catalog.
+Every catalog takes a priority match.
+
+The standalone controller declares `stating_tenants` over every catalog it is bound over.
+It takes the tenant from its client's frame and checks no caller.
+A frame that states no tenant is of none.
+A gateway sends the priority its request asks for in the frame, before the cut.
+The controller only applies its [tenant's cap](policy-spec.md#tenants), including when the number is 0.
 
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+
 A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
-It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+Every priority match reads the cut band.
 A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
+
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
@@ -264,7 +271,7 @@ On a binding that names no canary such a side is taken, beside another binding's
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
 `override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
-A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
+A binding of either plan matches by priority under every catalog and by tenant under a host that states tenants.
 A binding of either plan may name a sessions rule: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
 A host that keys a request by its own binding takes rules of two keys there, and any other host holds a model's bindings of either plan to one key.
 
@@ -317,7 +324,7 @@ The crate turns the routing settings into the document they mean.
 The settings include the policy name and its options, the mode, the overload switch and shed word, and the sticky-session options.
 
 ```text
-routing settings ──> RoutingSettings::policy_document() ──> PolicySpec ──> validate ──> AppliedSpec
+routing settings ──> RoutingSettings::policy_document() ──> PolicySpec ──> gateway adds tenant caps ──> validate ──> AppliedSpec
                      (document/routing_settings.rs, a pure function)
 ```
 
@@ -698,9 +705,9 @@ The table can also carry the program's own judge of a document (`StageRegistry::
 The check asks the judge first, at every door that validates over the table, and answers a refusal of the judge's as its own.
 A judge builds no stage.
 
-A table can say what a caller of the program's requests can be (`StageRegistry::resolving_callers`).
+A table can say which tenants the program serves (`StageRegistry::resolving_callers`).
 The validator asks it after the judge and before checking the document's content.
-It refuses a binding's tenant, a canary's tenant or a priority band that no request of the program has, in the program's own words.
+It refuses an id in `tenants`, a binding's tenant or a canary's tenant that no request of the program has, in the program's own words.
 
 **[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it: the decision of its prefill with the overload filter lifted.
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.

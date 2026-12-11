@@ -183,6 +183,7 @@ fn refused(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u16, Opti
     let kept = Cell::new(None);
     let request = PlaceRequest {
         refusal_amount_kept: Some(&kept),
+        made: Default::default(),
         ..*request
     };
     let unplaced = engine.place(&request).map(drop).expect_err("no placement");
@@ -340,10 +341,7 @@ fn a_request_kept_out_until_a_first_count_takes_its_estimate() {
             document = limiting(document, limits);
         }
         document.generation = number;
-        let catalog = StageRegistry::builtin()
-            .stating_priorities()
-            .holding_requests()
-            .stating_hosts();
+        let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         applied.expect("the document validates")
     };

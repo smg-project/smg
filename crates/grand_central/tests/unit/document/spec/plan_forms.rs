@@ -218,8 +218,8 @@ fn the_words_that_left_a_binding_are_refused_at_the_read() {
 
 /// A tenant that a binding's `match` or its canary names is a key of
 /// `tenants`. One that is not listed is refused by the path that names
-/// it, and the key `"*"` lists nobody. An entry that states no band only
-/// lists its tenant: it raises no note, under any host.
+/// it, and the key `"*"` lists nobody. An entry that states no priority
+/// only lists its tenant: it raises no note, under any host.
 #[test]
 fn a_tenant_a_binding_names_is_listed_under_tenants() {
     let written = |tenants: &str, binding: &str| {
@@ -255,11 +255,12 @@ fn a_tenant_a_binding_names_is_listed_under_tenants() {
     let listed = written(r#"{"acme":{},"globex":{}}"#, canary);
     assert_eq!(listed.validate_in(&stating, &[]).err(), None);
 
-    // An entry with no band is a listing alone; one with a band is noted
-    // under a host that states no request's band.
+    // An entry that states no priority is a listing alone; a named one
+    // that states a cap is noted under a host that states no request's
+    // tenant.
     let plain = r#"{"profile":"q"}"#;
     assert_eq!(written(r#"{"acme":{}}"#, plain).validate().err(), None);
-    let banded = written(r#"{"acme":{"max_priority":0}}"#, plain);
-    let noted = ("tenants".to_owned(), "a tenant's highest band");
-    assert_eq!(not_in_build(&banded), noted);
+    let capped = written(r#"{"acme":{"max_priority":0}}"#, plain);
+    let noted = ("tenants".to_owned(), "a tenant's priority");
+    assert_eq!(not_in_build(&capped), noted);
 }

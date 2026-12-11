@@ -76,7 +76,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
-| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no file. |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no spec file. |
 
 ## As a service
 
@@ -111,8 +111,8 @@ Every word here is one the crate's own pages use.
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request by a fact such as its model, prompt size, header, tenant or priority. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
-| priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
-| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
+| priority band | The number that bindings, queues, counts and plugins read after the [tenant's cap](policy-spec.md#tenants). | |
+| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`. The [spec built from the gateway's flags](run-in-the-gateway.md#what-your-flags-already-mean) carries its caps. | |
 | label | A `key` or `key=value` that a worker registers with; a binding can limit its requests to the workers that carry its labels. | A metric's label: a name on its series, such as `policy`. |
 | override | A binding's `override: allowed`, which lets a request name its profile in the header `x-smg-policy-profile`. | The gateway's `--routing-key-override` flag, which turns on sticky sessions. |
 

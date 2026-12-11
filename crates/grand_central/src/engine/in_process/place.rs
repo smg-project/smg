@@ -137,7 +137,7 @@ use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
-    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
+    request::{matched_of, plain_of, shown, stated_band, ByKeptName, PlaceRequest, Ticket},
     sheds::Owed,
     unplaced::{GivenUp, Turn, Unplaced},
     InProcess, Loaded, WorkerLists,
@@ -225,7 +225,9 @@ impl<'a> Made<'_, 'a> {
             tenant: request
                 .tenant
                 .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
-            priority: request.priority,
+            // The band the request asks, by the document's table: its cut
+            // to the tenant's cap follows where the request is decided.
+            priority: stated_band(spec, request),
             streaming: request.streaming,
             max_output_tokens: request.max_output_tokens,
             // A key that leaves in the clear is the one the placement names,
@@ -1583,11 +1585,13 @@ impl InProcess {
     /// the call began. A document put in force during the call decides
     /// the next call ([`InProcess::apply`]).
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call decides the request in the lower of that band and the one
-    /// it states ([`PlaceRequest::priority`]): the band is cut once, ahead
-    /// of every read of it, and a first attempt whose band was cut is
-    /// counted ([`Self::render_series`]).
+    /// Under a document that states a priority or reads one the call
+    /// makes the request's band. The request asks one by its priority
+    /// header through the document's table, else by its own number
+    /// ([`PlaceRequest::priority`]), else by its tenant's words, and is
+    /// decided in the lower of that band and its tenant's cap. The band
+    /// is made once, ahead of every read of it, and a first attempt
+    /// whose band was cut is counted ([`Self::render_series`]).
     ///
     /// A call that answers a shed counts it, by its reason and by the name
     /// it is answered under ([`Self::render_series`]): once a call, whatever
@@ -1763,16 +1767,17 @@ impl InProcess {
 /// or the one that document holds for the profile a request names
 /// ([`InProcess::place_overriding`]).
 ///
-/// Under a document that states a tenant's highest band (`tenants`) the
-/// call goes on out of line, with a copy of the request cut to it
-/// ([`placed_cut`]). A request under any other document pays this one
-/// test, and so does such a copy.
+/// Under a document that states a priority or reads one the call goes on
+/// out of line, where the band that the document makes of the request is
+/// written into it ([`placed_cut`]). A request under any other document
+/// pays this one test, and so does one whose band is made.
 #[inline(always)]
 fn placed_under<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
-    if own.cuts_bands() && !request.band_cut {
+    if own.cuts_bands() && request.made.get().is_none() {
+        std::hint::cold_path();
         return placed_cut(own, request);
     }
     match request.lists {
@@ -1818,18 +1823,21 @@ fn placed_under<'a>(
     }
 }
 
-/// [`placed_under`] under a document that states a tenant's highest band
-/// (`tenants`): the call goes on with a copy of `request` whose band is
-/// cut to it (`Loaded::cut_copy`). Out of line and cold, with a body of
-/// its own, so a request under a document that states no such band runs
-/// none of it: no word of the copy stands in the body that places it.
-#[cold]
+/// [`placed_under`] under a document that states a priority or reads one:
+/// the band of `request` is made by the document's table, cut to its
+/// tenant's cap and written into the request for the length of the call
+/// (`Loaded::band_made_in_line`). Out of line, with a body of its own,
+/// so a request under any other document runs none of it: no word of
+/// the making stands in the body that places it. The branch into it is
+/// the unlikely one there, and the body is built as one that runs: every
+/// request of such a document comes through it.
 #[inline(never)]
 fn placed_cut<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
-    placed_under(own, &own.cut_copy(request, true))
+    let _made = own.band_made_in_line(request, true);
+    placed_under(own, request)
 }
 
 #[cfg(test)]

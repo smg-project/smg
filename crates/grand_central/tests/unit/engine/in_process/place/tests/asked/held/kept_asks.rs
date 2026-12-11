@@ -449,9 +449,7 @@ async fn kept_then_spec<'h>(
     let batch = next.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
     scheduler.queues[0].timeout_ms = Some(hold_ms);
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");

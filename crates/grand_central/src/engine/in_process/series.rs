@@ -178,12 +178,14 @@ impl InProcess {
     ///   alone adds to `output`. A count goes on across an applied document
     ///   as the limit's counters do.
     ///
-    /// One more, under a document that states a tenant's highest band
-    /// (`tenants`), with an admission or with none:
+    /// One more, under a document that states a priority or reads one (an
+    /// entry of `tenants` that writes a priority or a cap, `view.priority`,
+    /// a binding's match by priority, an admission that is on and states a
+    /// load limit):
     ///
     /// - `smg_policy_tenant_priority_cut_total`, a counter with no label:
-    ///   the requests whose stated band stood over the highest band of
-    ///   their tenant, a count of zero too. A request is counted once, at
+    ///   the requests whose asked band stood over their tenant's cap, a
+    ///   count of zero too. A request is counted once, at
     ///   its first decision: a retry, a request that states a ticket, an
     ///   ask made again and a pair's decode decided again count nothing.
     ///   The count is the engine's own, for its life, so it goes on

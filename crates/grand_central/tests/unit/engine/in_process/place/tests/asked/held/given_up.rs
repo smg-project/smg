@@ -368,12 +368,12 @@ fn cutting() -> InProcess {
     document.bindings.insert(0, above);
     let highest = TenantSpec {
         max_priority: Some(TOP),
+        ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
     document.generation = 1;
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(applied.expect("the document validates"))

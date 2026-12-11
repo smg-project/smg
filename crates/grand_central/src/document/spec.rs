@@ -80,6 +80,22 @@ pub const DENIED_HEADERS: [&str; 7] = [
 /// header by its position in one byte.
 pub const MAX_HEADERS: usize = 256;
 
+/// The header of `view.priority` in a document that writes none.
+const PRIORITY_HEADER: &str = "x-smg-priority";
+
+/// The values of `view.priority` in a document that writes none, each with
+/// the priority it states.
+const PRIORITY_VALUES: [(&str, i32); 4] = [
+    ("system", 200),
+    ("interactive", 100),
+    ("default", 0),
+    ("bulk", -100),
+];
+
+/// The most values `view.priority.values` may list: the bound of
+/// `view.runtimes`.
+const MAX_PRIORITY_VALUES: usize = MAX_ENGINES;
+
 /// Header names no routing key source may carry: the credentials of
 /// [`DENIED_HEADERS`]. `cookie` may be a source, and stays off every
 /// allow-list: a key read from it leaves as its fingerprint alone
@@ -464,6 +480,10 @@ pub struct ViewSpec {
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
+    /// How a request states its priority: a header, and the table of the
+    /// header's values.
+    #[serde(skip_serializing_if = "is_default")]
+    pub priority: PrioritySpec,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
     /// record learned from an engine's events wins at run time.
@@ -556,6 +576,7 @@ impl Default for ViewSpec {
     fn default() -> Self {
         Self {
             headers: Vec::new(),
+            priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
             max_block_hashes: 256,
@@ -583,9 +604,9 @@ impl ViewSpec {
     }
 
     /// Whether this view and `other` are equal but for what no stage is
-    /// built from: their header lists and their routing keys. A host reads
-    /// both of a request, and a stage reads what the host made of them.
-    /// Two equal views are such a pair.
+    /// built from: their header lists, their priority tables and their
+    /// routing keys. A host or the engine reads each of a request, and a
+    /// stage reads what was made of them. Two equal views are such a pair.
     #[cfg(feature = "in-process")]
     pub(crate) fn same_for_stages(&self, other: &Self) -> bool {
         // Every field stands here by its name, with no `..`. So a field
@@ -593,6 +614,7 @@ impl ViewSpec {
         // or names it as left out.
         let Self {
             headers: _,
+            priority: _,
             block_size,
             boundaries,
             max_block_hashes,
@@ -609,6 +631,51 @@ impl ViewSpec {
             && *labels == other.labels
             && *zones == other.zones
             && *engines == other.engines
+    }
+}
+
+/// How a request states its priority: `view.priority`. A request's
+/// priority is the first that is stated of three: its header's value
+/// through the table, its tenant's `priority`, the table's `default`. A
+/// host of the engine that states a number of its own for a request, as
+/// the gateway does not, is read behind the header and ahead of the
+/// tenant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PrioritySpec {
+    /// The request header that states a priority, by the rules of a name
+    /// in `view.headers`. Unwritten: `x-smg-priority`.
+    #[schemars(extend("pattern" = HEADER_NAME_PATTERN))]
+    pub header: String,
+    /// The header's values, each with the priority it states. A value is
+    /// read trimmed and with no regard to ASCII case, and a value the
+    /// table lacks states nothing. At most 64, none empty, each once as it
+    /// is read. Unwritten: `system` 200, `interactive` 100, `default` 0
+    /// and `bulk` -100.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "maxProperties" = MAX_PRIORITY_VALUES,
+        "propertyNames" = { "minLength": 1 }
+    ))]
+    pub values: BTreeMap<String, i32>,
+    /// The priority of a request that states none: no listed value in its
+    /// header, no number other than 0 from its host, and none under its
+    /// tenant. Also the cap of a tenant for which neither its entry nor
+    /// that of `"*"` writes a `max_priority`. Unwritten: 0.
+    pub default: i32,
+}
+
+impl Default for PrioritySpec {
+    fn default() -> Self {
+        Self {
+            header: PRIORITY_HEADER.to_owned(),
+            values: PRIORITY_VALUES
+                .into_iter()
+                .map(|(value, priority)| (value.to_owned(), priority))
+                .collect(),
+            default: 0,
+        }
     }
 }
 
@@ -2629,8 +2696,10 @@ pub enum PluginFailure {
 }
 
 /// The most tenant ids a document's `tenants` lists. The key `"*"` stands
-/// beside them and is not counted.
-const MAX_TENANTS: usize = 1_024;
+/// beside them and is not counted. The number follows the most tenants
+/// that one rate limit counts (`limits::TENANTS`): a case holds the two
+/// equal. A written document is bound sooner, by its own size.
+const MAX_TENANTS: usize = 65_536;
 
 /// The key of `tenants` that stands for every request no id of the section
 /// names.
@@ -2641,11 +2710,42 @@ pub(crate) const EVERY_OTHER_TENANT: &str = "*";
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct TenantSpec {
-    /// The tenant's highest priority band. The engine cuts the band that a
-    /// request of the tenant states to it, ahead of every match. Absent: no
-    /// bound.
+    /// The tenant's cap: the engine cuts the priority that a request of
+    /// the tenant asks to it, ahead of every match. A request may lower
+    /// its priority freely, and is raised no higher than the cap. Absent:
+    /// that of the `"*"` entry, and with none there
+    /// `view.priority.default`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_priority: Option<i32>,
+    /// The priority of a request of the tenant that states none: no listed
+    /// value in its header, and no number other than 0 from its host.
+    /// One written above the tenant's cap is refused. The cap is the first
+    /// that is written of three: the entry's `max_priority`, that of the
+    /// `"*"` entry, `view.priority.default`. An entry that writes none
+    /// reads that of the `"*"` entry, which is cut to the entry's own cap
+    /// and never refused by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+impl TenantSpec {
+    /// The tenant's cap: the first that is written of the entry's own
+    /// `max_priority`, that of `every_other`, the `"*"` entry, and
+    /// `default`, the default of `view.priority`. The one statement of the
+    /// rule: the check of a written `priority` and the engine's table both
+    /// read it.
+    pub(crate) fn cap(&self, every_other: &Self, default: i32) -> i32 {
+        let written = self.max_priority.or(every_other.max_priority);
+        written.unwrap_or(default)
+    }
+
+    /// Whether the entry states a priority: its own, or its cap. An entry
+    /// that states neither only lists its tenant for the bindings that
+    /// name it: it turns no table on, and its tenant's words are those of
+    /// the `"*"` entry.
+    pub(crate) fn states_priority(&self) -> bool {
+        self.priority.is_some() || self.max_priority.is_some()
+    }
 }
 
 /// One plugin the document names: a plugin its process holds loaded. The
@@ -2761,7 +2861,7 @@ pub struct PolicySpec {
     ))]
     pub admissions: BTreeMap<String, Admission>,
     /// What the document states of a tenant, by the tenant's id as
-    /// `match.tenant` writes one: at least one character. At most 1,024
+    /// `match.tenant` writes one: at least one character. At most 65,536
     /// ids. The key `"*"` stands beside them, for every request that no id
     /// names: one of no tenant too.
     #[serde(

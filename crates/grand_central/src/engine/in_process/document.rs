@@ -130,9 +130,13 @@ pub(in crate::engine) struct InForce {
     /// The bands the admissions that keep a booking hold, as one inclusive range, empty where none
     /// does. Read behind [`Self::pair_beside`], and by [`Self::holds_band`].
     held_bands: (i32, i32),
-    /// Whether the document states a tenant's highest band (`tenants`): each request's band is then
-    /// cut to its tenant's, once, where it enters a call ([`Loaded::cut_copy`], [`Loaded::made`]).
+    /// Whether the document states a priority or reads one (`Engine::cuts_bands`): each request's
+    /// band is then made and cut to its tenant's cap, once, where it enters a call
+    /// ([`Loaded::make_band`], [`Loaded::made`]).
     pub(super) cuts_bands: bool,
+    /// The lowest cap of the document's priority table (`TenantBands::least_cap`): a made band at
+    /// or under it needs no lookup ([`Loaded::cut_made`]). `i32::MAX` where no table is held.
+    pub(super) least_cap: i32,
     /// Whether an admission that is on states a limit of tokens.
     pub(super) settles: bool,
     /// Whether an admission may put a placed request out.
@@ -399,6 +403,28 @@ impl InForce {
         );
     }
 
+    /// Warns once, at the document's start, of each value of `view.priority.values` that no
+    /// request can claim: its number stands above every cap the document holds
+    /// (`TenantBands::unclaimed`), so a request carrying it is cut to its tenant's cap. A
+    /// document with no table says nothing.
+    fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
+        let Some(bands) = spec.engine().tenant_bands() else {
+            return;
+        };
+        let unclaimed: Vec<String> = bands
+            .unclaimed()
+            .map(|(value, at)| format!("{value} ({at})"))
+            .collect();
+        if unclaimed.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            values = %unclaimed.join(", "),
+            "no request can claim these values of `view.priority`, which stand above every tenant's cap, so a request that carries one is cut to its tenant's cap: write a `max_priority` under `tenants`, for the tenants that may claim them or for `\"*\"`"
+        );
+    }
+
     /// Says one line, and no warning, where an admission that is on has a `share` of `auto`,
     /// written or left out, and the host states no count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)). Several
@@ -474,6 +500,8 @@ impl InForce {
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let cuts_bands = engine.cuts_bands();
+        let bands = engine.tenant_bands();
+        let least_cap = bands.map_or(i32::MAX, |bands| bands.least_cap());
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let lists = on.is_some_and(|on| on.puts_out());
@@ -528,6 +556,7 @@ impl InForce {
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
             cuts_bands,
+            least_cap,
             settles,
             lists,
             settles_alone: settles && !lists,
@@ -1013,9 +1042,10 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, one for a pair's binding behind a `single` one, then a line, and no
-    /// warning, where an admission's `share` is `auto` and the host states no count of hosts. Each
-    /// is said once for the document; the documents held for its named profiles say nothing.
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for the values
+    /// of its priority table no request can claim, then a line, and no warning, where an
+    /// admission's `share` is `auto` and the host states no count of hosts. Each is said once for
+    /// the document; the documents held for its named profiles say nothing.
     ///
     /// An engine says them itself where it starts and where it puts a document in force, so a host
     /// that runs an engine does not call this. It is for a host that checks a document and starts
@@ -1025,6 +1055,7 @@ impl InProcess {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
         InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_unclaimed_priorities(spec);
         InForce::say_of_one_host_alone(spec);
     }
 

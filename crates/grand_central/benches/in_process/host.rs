@@ -311,7 +311,7 @@ pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
         })
         .and_then(|stages| stages.scorer(OWNER, || Box::new(OwnsHead)));
     added.expect("seven free names");
-    AppliedSpec::validate_in(document, &stages, &[]).expect("a valid document")
+    super::priority::applied(document, stages)
 }
 
 /// `document` with the scorer `name` added to each of its profiles, at

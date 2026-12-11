@@ -72,10 +72,9 @@ fn stock(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a built-in preset")
 }
 
-/// `document` as applied by a host that states each request's priority
-/// band.
+/// `document` as the stock catalog applies it.
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
@@ -438,11 +437,10 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let mut document = admitting(presets, 1, load_limits);
     let highest = TenantSpec {
         max_priority: Some(-100),
+        ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -995,7 +993,7 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
         inside: AtomicBool::new(false),
         placed: AtomicUsize::new(0),
     });
-    let mut catalog = StageRegistry::builtin().stating_priorities();
+    let mut catalog = StageRegistry::builtin();
     let picker = Arc::clone(&within);
     let added = catalog.picker("places-within", move || {
         Box::new(PlacesWithin(Arc::clone(&picker)))
@@ -1554,7 +1552,7 @@ fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_sen
     for profile in document.profiles.values_mut() {
         profile.sent_ttl_ms = Some(1_000);
     }
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let refused = AppliedSpec::validate_in(&document, &catalog, &[]).err();
     let why = format!("{:?}", refused.expect("no stage reads the count"));
     assert!(why.contains("sent_ttl_ms"), "{why}");
