@@ -9,8 +9,12 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
-from smg.launch_router import RouterArgs, launch_router
+from smg.launch_router import RouterArgs, _enable_igw_for_runtime_workers, launch_router
 from smg.router import Router, policy_from_str
+
+CONTROLLER = "127.0.0.1:30100"
+DISCOVERY_REASON = "service discovery is turned on"
+CONTROLLER_REASON = "the gateway follows its controller's worker list (--grand-central-address)"
 
 
 # Local helper mirroring the router logger setup used in production
@@ -561,6 +565,48 @@ class TestRouterInitialization:
             launch_router(args)
 
         assert captured_args["enable_igw"] is True
+
+    @pytest.mark.parametrize(
+        "selection,reason",
+        [
+            (dict(service_discovery=True), DISCOVERY_REASON),
+            (dict(discovery_provider="file", discovery_file="/w.json"), DISCOVERY_REASON),
+            (dict(grand_central_address=CONTROLLER), CONTROLLER_REASON),
+            (dict(grand_central_address=CONTROLLER, backend="vllm"), CONTROLLER_REASON),
+            (dict(grand_central_address=CONTROLLER, enable_igw=True), None),
+            (
+                dict(grand_central_address=CONTROLLER, epd_disaggregation=True, backend="sglang"),
+                None,
+            ),
+            (
+                dict(grand_central_address=CONTROLLER, epd_disaggregation=True, backend="SGLang"),
+                None,
+            ),
+            (dict(service_discovery=True, epd_disaggregation=True, backend="SGLang"), None),
+            (dict(grand_central_address=CONTROLLER, backend="openai"), None),
+            (dict(grand_central_address=CONTROLLER, backend="Anthropic"), None),
+            (dict(grand_central_address=CONTROLLER, backend="gemini"), None),
+            (dict(), None),
+        ],
+    )
+    def test_igw_turns_on_by_itself_only_where_no_router_was_chosen(self, selection, reason):
+        """Each selection's reason for turning IGW on, None where it stays as given."""
+        args = RouterArgs(**selection)
+        igw_before = args.enable_igw
+
+        assert _enable_igw_for_runtime_workers(args) == reason
+        assert args.enable_igw is (igw_before or reason is not None)
+
+    def test_launch_under_a_controller_mounts_every_router_family(self, caplog):
+        """The launch under a controller hands the router IGW and logs why."""
+        args = RouterArgs(grand_central="on", grand_central_address=CONTROLLER)
+
+        with patch("smg.launch_router.Router") as router_mod, caplog.at_level(logging.INFO):
+            launch_router(args)
+
+        (launched,) = router_mod.from_args.call_args.args
+        assert launched.enable_igw is True
+        assert f"IGW mode automatically enabled because {CONTROLLER_REASON}" in caplog.messages
 
     def test_router_initialization_with_retry_config(self):
         """Test router initialization with retry configuration."""

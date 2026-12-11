@@ -7,26 +7,30 @@ import sys
 import setproctitle
 
 from smg.router_args import RouterArgs
-from smg.smg_rs import print_banner
+from smg.smg_rs import BackendType, print_banner
 
 logger = logging.getLogger("router")
 
 try:
-    from smg.router import Router
+    from smg.router import Router, backend_from_str
 except ImportError:
     Router = None  # type: ignore[assignment,misc]
     logger.warning("Rust Router is not installed")
 
+PROVIDER_BACKENDS = (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
+
 
 def _enable_igw_for_runtime_workers(router_args: RouterArgs) -> str | None:
     """Turns IGW on where the workers arrive at run time, over a wire not known at the start,
-    unless the native SGLang EPD pipeline is selected. Returns why it did, or None."""
-    native_epd = router_args.epd_disaggregation and router_args.backend == "sglang"
+    unless a router is chosen: the native SGLang EPD pipeline, or a provider backend under a
+    controller, left to the start's own check of that pairing. Returns why it did, or None."""
+    backend = backend_from_str(router_args.backend)
+    native_epd = router_args.epd_disaggregation and backend == BackendType.Sglang
     if router_args.enable_igw or native_epd:
         return None
     if router_args.selected_discovery_provider():
         why = "service discovery is turned on"
-    elif router_args.grand_central_address is not None:
+    elif router_args.grand_central_address is not None and backend not in PROVIDER_BACKENDS:
         why = "the gateway follows its controller's worker list (--grand-central-address)"
     else:
         return None
