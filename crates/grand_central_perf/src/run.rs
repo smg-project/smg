@@ -160,8 +160,8 @@ impl Memory {
 /// A `/proc/<pid>/status` as text, its bytes that are not UTF-8 replaced: the kernel cuts
 /// a process name at 15 bytes, which may split a character.
 fn read_status(path: &Path) -> io::Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(fs::read(path)?)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 /// Whether a run's memory can be read here, by a read of `status` (this process's

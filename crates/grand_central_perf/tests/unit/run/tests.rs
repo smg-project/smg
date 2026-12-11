@@ -1,5 +1,3 @@
-use std::os::unix::fs::symlink;
-
 use super::*;
 
 const STATUS: &str = "Name:\tin_process\nVmPeak:\t  200000 kB\nVmHWM:\t    9200 kB\nVmRSS:\t    9100 kB\nRssAnon:\t    5300 kB\nRssFile:\t    3800 kB\nRssShmem:\t       0 kB\nThreads:\t2\n";
@@ -92,11 +90,18 @@ fn a_status_whose_name_is_cut_inside_a_character_is_read_for_its_memory() {
 )]
 fn a_plain_run_of_a_program_whose_name_is_cut_inside_a_character_gives_its_memory() {
     let scratch = tempfile::tempdir().unwrap();
-    // The kernel names a process by its file, so a shell under this name has a cut name.
+    // The kernel names a process by its file, so a script under this name has a cut name.
     let program = scratch.path().join("αβγδεζηθ");
-    symlink("/bin/sh", &program).unwrap();
-    let line = shell("sleep 0.2; echo cell=shell");
-    let ran = plain(&program, &line, None, &scratch.path().join("run")).unwrap();
+    // A child writes it, so no fork of another test holds it open to write ("Text file busy").
+    let written = Command::new("/bin/sh")
+        .args(shell(
+            r#"printf '#!/bin/sh\nsleep 0.2; echo cell=shell\n' > "$0" && chmod 755 "$0""#,
+        ))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let ran = plain(&program, &[], None, &scratch.path().join("run")).unwrap();
     assert!(ran.memory.samples > 0, "{:?}", ran.memory);
 }
 
