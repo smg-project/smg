@@ -920,3 +920,21 @@ async fn a_spec_read_through_a_log_of_the_run_folder_is_copied_whole() {
     assert!(!format!("{failed:#}").contains("the spec of"), "{failed:#}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
 }
+
+/// A log that is no file, a pipe here, is read as empty at once: a pipe's
+/// open would wait for a writer.
+#[test]
+fn a_log_that_is_a_pipe_is_read_without_a_wait() {
+    use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("gateway.log");
+    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    let (sent, read) = mpsc::channel();
+    thread::spawn(move || sent.send((files::log_end(&log), files::log_holds(&log, "x"))));
+    let read = read.recv_timeout(Duration::from_secs(5));
+    assert_eq!(
+        read.expect("the read waited on the pipe"),
+        (String::new(), false)
+    );
+}

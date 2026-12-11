@@ -3,6 +3,10 @@
 
 use std::process::ExitCode;
 
+/// The exit code of a run that could not be made: no measurement of the
+/// cells. A run that was made ends with the code its outcomes give.
+const NO_RUN: u8 = 2;
+
 #[cfg(unix)]
 mod cli;
 
@@ -18,5 +22,5 @@ fn main() -> ExitCode {
 )]
 fn main() -> ExitCode {
     eprintln!("gateway-e2e runs on Unix only");
-    ExitCode::FAILURE
+    ExitCode::from(NO_RUN)
 }

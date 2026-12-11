@@ -17,10 +17,26 @@ const DOCUMENT_BYTES: u64 = 128 * 1024;
 /// The most of a program's log read at once.
 const LOG_PART: u64 = 64 * 1024;
 
+/// Opens the file at `path` to read. Every read of the harness opens
+/// through here, so none waits on what is no file: a pipe's open waits for
+/// a writer, and a device's read may never end.
+fn open_file(path: &Path) -> io::Result<File> {
+    let no_file = || io::Error::other(format!("{} is no file", path.display()));
+    if !fs::metadata(path)?.is_file() {
+        return Err(no_file());
+    }
+    let file = File::open(path)?;
+    // What stands there may have changed since the look above.
+    if !file.metadata()?.is_file() {
+        return Err(no_file());
+    }
+    Ok(file)
+}
+
 /// The whole text of the file at `path`, of `DOCUMENT_BYTES` at most.
 pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     let reading = || format!("reading {}", path.display());
-    let file = File::open(path).with_context(reading)?;
+    let file = open_file(path).with_context(reading)?;
     let mut text = Vec::new();
     file.take(DOCUMENT_BYTES + 1)
         .read_to_end(&mut text)
@@ -36,7 +52,7 @@ pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
 /// The last `LOG_PART` bytes of the log at `path`, or none where unreadable.
 pub(crate) fn log_end(path: &Path) -> String {
     let read = || -> io::Result<Vec<u8>> {
-        let mut file = File::open(path)?;
+        let mut file = open_file(path)?;
         let len = file.metadata()?.len();
         file.seek(SeekFrom::Start(len.saturating_sub(LOG_PART)))?;
         let mut end = Vec::new();
@@ -48,7 +64,7 @@ pub(crate) fn log_end(path: &Path) -> String {
 
 /// Whether the log at `path` holds `text` anywhere, read a part at a time.
 pub(crate) fn log_holds(path: &Path, text: &str) -> bool {
-    let (text, Ok(mut file)) = (text.as_bytes(), File::open(path)) else {
+    let (text, Ok(mut file)) = (text.as_bytes(), open_file(path)) else {
         return false;
     };
     let mut seen = Vec::new();

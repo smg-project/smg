@@ -22,11 +22,10 @@ use gateway_e2e::{
 };
 use tokio::runtime::Builder;
 
+use crate::NO_RUN;
+
 /// The cells that stand in the crate's own folder.
 const CELLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/cells");
-/// The exit code of a run that could not be made: no measurement of the
-/// cells. A run that was made ends with the code its outcomes give.
-const NO_RUN: u8 = 2;
 
 #[derive(Parser, Debug)]
 #[command(

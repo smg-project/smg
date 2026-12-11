@@ -819,3 +819,24 @@ fn a_cell_name_that_is_no_utf8_is_refused() {
     let refused = format!("{:#}", name_of(root, &dir).unwrap_err());
     assert!(refused.contains("is not UTF-8"), "{refused}");
 }
+
+/// A spec that is no file, a pipe here, is refused at load and does not
+/// hold the load: a pipe's open would wait for a writer.
+#[test]
+fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
+    use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_path_buf();
+    fs::write(dir.join(CELL_FILE), CELL).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join(SPEC_FILE)).status();
+    assert!(made.unwrap().success());
+    let (sent, loaded) = mpsc::channel();
+    thread::spawn(move || sent.send(load(&dir, &dir).map(|_| ())));
+    let refused = loaded.recv_timeout(Duration::from_secs(5));
+    let refused = format!(
+        "{:#}",
+        refused.expect("the load waited on the pipe").unwrap_err()
+    );
+    assert!(refused.contains("is no file"), "{refused}");
+}
