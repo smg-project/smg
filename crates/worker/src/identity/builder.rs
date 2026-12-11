@@ -9,7 +9,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::DecodingLabels,
+    metadata::{dp_width_from_labels, DecodingLabels},
 };
 use crate::{
     connection::{
@@ -104,6 +104,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    /// Fallback managed DP rank count carried from registration when neither
+    /// `spec.dp_rank`, `spec.dp_size`, nor labels name one.
+    expected_load_ranks: Option<usize>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -137,6 +140,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            expected_load_ranks: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let mut builder = Self::from_spec((*metadata.spec).clone())
             .http2(worker.http2())
             .discovered_labels((*metadata.discovered_labels).clone())
+            .expected_load_ranks(metadata.expected_load_ranks)
             .health_config(metadata.health_config.clone())
             .health_endpoint(metadata.health_endpoint.clone())
             .resilience(worker.resilience().clone())
@@ -472,6 +477,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Record the managed DP rank count expected in this worker's load reports
+    /// when `spec.dp_rank`, `spec.dp_size`, and metadata labels do not name
+    /// one (for example, an operator-configured `dp_size` on an unpinned
+    /// worker when DP-aware routing is disabled).
+    pub fn expected_load_ranks(mut self, ranks: Option<usize>) -> Self {
+        self.expected_load_ranks = ranks;
+        self
+    }
+
     /// Build the BasicWorker instance.
     ///
     /// Building writes no metric series: a worker publishes its own where it
@@ -497,12 +511,18 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .health_config
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
+        let expected_load_ranks = resolve_expected_load_ranks(
+            &self.spec,
+            &self.discovered_labels,
+            self.expected_load_ranks,
+        );
         let metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             redacted_url: self.spec.redacted_url(),
             decoding: DecodingLabels::of(&self.spec),
             running_window: running_window(&self.spec.labels),
+            expected_load_ranks,
             spec: Arc::new(self.spec),
             health_config,
             health_endpoint: self.health_endpoint,
@@ -586,6 +606,35 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             metric_handles,
         }
     }
+}
+
+/// Expected number of DP ranks covered by this worker's load reports, resolved
+/// once at construction so hot-path scoring never parses metadata labels:
+/// `Some(1)` for a rank-pinned worker, `Some(width)` when the managed DP width
+/// is stated in `spec.dp_size`, metadata labels, or registration config, and
+/// `None` when an unpinned worker's managed rank count is unknown or malformed.
+fn resolve_expected_load_ranks(
+    spec: &WorkerSpec,
+    discovered_labels: &HashMap<String, String>,
+    fallback: Option<usize>,
+) -> Option<usize> {
+    if spec.dp_rank.is_some() {
+        return Some(1);
+    }
+    if let Some(width) = spec.dp_size {
+        return Some(width.max(1));
+    }
+    match dp_width_from_labels(discovered_labels) {
+        Ok(Some(width)) => return Some(width.max(1)),
+        Err(_) => return None,
+        Ok(None) => {}
+    }
+    match dp_width_from_labels(&spec.labels) {
+        Ok(Some(width)) => return Some(width.max(1)),
+        Err(_) => return None,
+        Ok(None) => {}
+    }
+    fallback.map(|width| width.max(1))
 }
 
 /// The host a worker's partners reach it at for the bootstrap handshake:

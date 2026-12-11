@@ -455,12 +455,12 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
 #[test]
 fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     let now = Instant::now();
-    let mut busy = rank(3, 0, 0.62, 1_200.0, None);
+    let mut busy = rank(3, 0, 136_557.0 / 220_783.0, 1_200.0, None);
     busy.num_used_tokens = 136_557;
     busy.max_total_num_tokens = 220_783;
 
-    let mut idle_cached = rank(0, 0, 1.0, 0.0, None);
-    idle_cached.num_used_tokens = 200_000;
+    let mut idle_cached = rank(0, 0, 0.0, 0.0, None);
+    idle_cached.num_used_tokens = 0;
     idle_cached.max_total_num_tokens = 220_783;
 
     let row = load_row(
@@ -489,8 +489,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (0, false)
     );
 
-    // Incomplete DP report is uncounted too, including when dp_rank_count
-    // equals loads.len() on a partial multi-rank push/poll report.
+    // Incomplete DP report or unknown expected DP width leaves the row uncounted.
     let mut incomplete = report(vec![busy.clone()]);
     incomplete.dp_rank_count = 2;
     let partial = load_row(&incomplete, Role::Decode, now, now, SignalSource::Poll);
@@ -501,7 +500,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     let partial_for_4 = load_row_for_ranks(
         &report(vec![busy.clone(), busy.clone()]),
         Role::Decode,
-        4,
+        Some(4),
         now,
         now,
         SignalSource::Poll,
@@ -511,6 +510,22 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             partial_for_4.active_kv_tokens,
             partial_for_4.active_kv_tokens_counted,
             partial_for_4.active_kv_invalid,
+        ),
+        (0, false, false)
+    );
+    let unknown_ranks = load_row_for_ranks(
+        &report(vec![busy.clone()]),
+        Role::Decode,
+        None,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            unknown_ranks.active_kv_tokens,
+            unknown_ranks.active_kv_tokens_counted,
+            unknown_ranks.active_kv_invalid,
         ),
         (0, false, false)
     );
@@ -528,9 +543,10 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert!(invalid.active_kv_invalid);
     assert!(!invalid.active_kv_tokens_counted);
 
-    // Decode handoff-queue requests (`decode_queue_reqs > 0` with running == 0
-    // and waiting == 0) keep active KV visible and surface in `queued`.
-    let mut transfer = rank(0, 0, 0.3545, 0.0, None);
+    // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
+    // while `LoadRow.queued` remains pure `num_waiting_reqs` (matching Classic
+    // and preserving plugin/regime semantics).
+    let mut transfer = rank(0, 0, 260_000.0 / 733_386.0, 0.0, None);
     transfer.decode_queue_reqs = Some(4);
     transfer.num_used_tokens = 260_000;
     transfer.max_total_num_tokens = 733_386;
@@ -547,6 +563,6 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             handoff.active_kv_tokens,
             handoff.active_kv_tokens_counted
         ),
-        (4, 260_000, true)
+        (0, 260_000, true)
     );
 }

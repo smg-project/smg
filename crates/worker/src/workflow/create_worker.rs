@@ -244,6 +244,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                             .into_iter()
                             .filter(|(key, _)| !config.labels.contains_key(key))
                             .collect(),
+                    )
+                    // Preserve any known managed DP width for load completeness
+                    // checks even when DP-aware routing is disabled and
+                    // `spec.dp_size` is cleared for unpinned gRPC/HTTP workers.
+                    .expected_load_ranks(
+                        context
+                            .data
+                            .dp_info
+                            .as_ref()
+                            .map(|info| info.dp_size)
+                            .or(config.dp_size),
                     );
 
                 if let Some((rank, size)) = dp {

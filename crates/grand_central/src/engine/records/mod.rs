@@ -785,7 +785,7 @@ fn report_into(
         report,
         sampled_at,
         row.role,
-        stated_ranks(&worker.metadata().spec),
+        worker.metadata().expected_load_ranks,
         clock,
     );
     row.load = Some(load);
@@ -826,7 +826,7 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
-    expected_ranks: usize,
+    expected_ranks: Option<usize>,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
     // The conversion is asked the age of a report at its own sample.

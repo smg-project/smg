@@ -1097,9 +1097,16 @@ fn load_sample(
     now: Instant,
 ) -> Option<proto::LoadSample> {
     let (report, sampled_at) = loads.report_or_kept(object.url())?;
-    let role = records::stated_role(&object.metadata().spec);
-    let ranks = records::stated_ranks(&object.metadata().spec);
-    let load = load_row_for_ranks(report, role, ranks, now, sampled_at, SignalSource::Poll);
+    let metadata = object.metadata();
+    let role = records::stated_role(&metadata.spec);
+    let load = load_row_for_ranks(
+        report,
+        role,
+        metadata.expected_load_ranks,
+        now,
+        sampled_at,
+        SignalSource::Poll,
+    );
     Some(proto::LoadSample {
         worker_id: id.0,
         // One sample a worker, under no rank: the report's ranks summed.

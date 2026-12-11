@@ -1946,62 +1946,28 @@ impl SchedulerLoadSnapshot {
         self.values.iter().cloned().chain(fixed)
     }
 
-    /// Fresh PD decode handoff queue depth (`prealloc + transfer + retracted`)
-    /// carried by this snapshot: `0` when absent or retained from an older
-    /// pushed record (`LoadTelemetry::DISAGGREGATION` in `kept`).
-    pub fn fresh_decode_queue_reqs(&self) -> i32 {
-        if self.kept.contains(LoadTelemetry::DISAGGREGATION) {
-            0
-        } else {
-            self.decode_queue_reqs.unwrap_or(0).max(0)
-        }
-    }
-
     /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank does not report absolute KV capacity
     /// (such as a ratio-only Prometheus scrape) or when the active/usage ratio
     /// is `NaN`.
     ///
-    /// An idle rank (no running, waiting, or fresh PD decode handoff-queue
-    /// requests) holds zero active KV tokens regardless of retained prefix
-    /// cache. When the engine reports `active_token_usage`, active tokens are
-    /// derived from it so reclaimable prefix cache is excluded. When a pushed
-    /// core-only record retains a previous `num_used_tokens`
-    /// (`LoadTelemetry::USED_TOKENS` in `kept`), occupancy is derived from the
-    /// record's fresh `token_usage` ratio and known capacity instead of
-    /// reading the stale count.
+    /// Derived from `active_token_usage` when present, otherwise `token_usage`,
+    /// multiplied by `max_total_num_tokens`. Both ratios are core telemetry
+    /// fields that stay fresh across core-only pushed records and JSON
+    /// round-trips through stacked gateways (unlike `num_used_tokens`, which
+    /// can be retained from an earlier heartbeat), and reflect active
+    /// occupancy — including PD decode transfer-queue allocations — while
+    /// excluding reclaimable prefix cache on engines that distinguish it.
     pub fn active_kv_tokens(&self) -> Option<u64> {
         if self.max_total_num_tokens <= 0 {
             return None;
         }
-        let is_idle = self.num_running_reqs <= 0
-            && self.num_waiting_reqs <= 0
-            && self.fresh_decode_queue_reqs() <= 0;
-        if let Some(active) = self.active_token_usage {
-            if active.is_nan() {
-                return None;
-            }
-            if is_idle {
-                return Some(0);
-            }
-            let tokens = (active.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
-            return Some(tokens as u64);
+        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
+        if ratio.is_nan() {
+            return None;
         }
-        if self.kept.contains(LoadTelemetry::USED_TOKENS) {
-            if self.token_usage.is_nan() {
-                return None;
-            }
-            if is_idle {
-                return Some(0);
-            }
-            let tokens =
-                (self.token_usage.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
-            return Some(tokens as u64);
-        }
-        if is_idle {
-            return Some(0);
-        }
-        Some(u64::try_from(self.num_used_tokens).unwrap_or(0))
+        let tokens = (ratio.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
+        Some(tokens as u64)
     }
 }
 
@@ -2206,16 +2172,20 @@ impl WorkerLoadResponse {
     }
 
     /// Non-evictable KV tokens held by active requests summed across all DP
-    /// ranks; `None` unless the report covers at least `expected_ranks` ranks
-    /// (as well as its own `dp_rank_count`) and every rank reports absolute KV
-    /// token data ([`SchedulerLoadSnapshot::active_kv_tokens`]).
+    /// ranks; `None` unless `expected_ranks` is known (`Some(n)`), the report
+    /// covers at least `n` ranks (as well as its own `dp_rank_count`), and
+    /// every rank reports absolute KV capacity and a finite usage ratio
+    /// ([`SchedulerLoadSnapshot::active_kv_tokens`]).
     ///
-    /// Pass `1` for a non-DP or rank-pinned worker, and `dp_size` for an
-    /// unpinned multi-rank worker: pushed load monitors and some servicers set
-    /// `dp_rank_count` to the number of ranks seen so far, so
-    /// [`Self::lists_every_rank`] alone cannot detect a partial DP report.
-    pub fn total_active_kv_tokens(&self, expected_ranks: usize) -> Option<u64> {
-        if !self.lists_every_rank() || self.loads.len() < expected_ranks.max(1) {
+    /// Pass `Some(1)` for a rank-pinned worker, `Some(dp_size)` for an
+    /// unpinned worker whose managed DP rank count is known, and `None` when
+    /// an unpinned worker's managed rank count is unknown: pushed load
+    /// monitors and some servicers set `dp_rank_count` to the number of ranks
+    /// seen so far, so [`Self::lists_every_rank`] alone cannot detect a
+    /// partial DP report.
+    pub fn total_active_kv_tokens(&self, expected_ranks: Option<usize>) -> Option<u64> {
+        let expected = expected_ranks?;
+        if !self.lists_every_rank() || self.loads.len() < expected.max(1) {
             return None;
         }
         self.loads.iter().try_fold(0u64, |sum, rank| {
@@ -3241,7 +3211,7 @@ mod debug_tests {
     }
 
     #[test]
-    fn active_kv_tokens_handles_capacity_idle_active_usage_and_partial_ranks() {
+    fn active_kv_tokens_handles_capacity_ratios_core_only_pushes_and_partial_ranks() {
         use super::{LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse};
         // Ratio-only snapshot (no KV capacity) returns None.
         let ratio_only = SchedulerLoadSnapshot {
@@ -3253,47 +3223,43 @@ mod debug_tests {
         };
         assert_eq!(ratio_only.active_kv_tokens(), None);
 
-        // SGLang/vLLM style: active_token_usage omitted, num_used_tokens used directly.
+        // SGLang/vLLM style: active_token_usage omitted, derived from
+        // token_usage * max_total_num_tokens.
         let sglang_busy = SchedulerLoadSnapshot {
             num_running_reqs: 3,
             num_used_tokens: 136_557,
             max_total_num_tokens: 220_783,
-            token_usage: 0.6185,
+            token_usage: 136_557.0 / 220_783.0,
             ..Default::default()
         };
         assert_eq!(sglang_busy.active_kv_tokens(), Some(136_557));
 
-        // Idle rank holds zero active KV tokens even if num_used_tokens retains cache.
+        // Idle SGLang radix-cached rank reports token_usage = 0.0 (excluding
+        // evictable cache), yielding 0 active KV tokens.
         let idle_cached = SchedulerLoadSnapshot {
             num_running_reqs: 0,
             num_waiting_reqs: 0,
-            num_used_tokens: 200_000,
+            num_used_tokens: 0,
             max_total_num_tokens: 220_783,
-            token_usage: 0.905,
+            token_usage: 0.0,
             ..Default::default()
         };
         assert_eq!(idle_cached.active_kv_tokens(), Some(0));
 
-        // Decode handoff-queue requests (`decode_queue_reqs > 0`) hold
-        // preallocated KV even when running and waiting are both 0.
-        let transfer_queued = SchedulerLoadSnapshot {
+        // Decode transfer-queue occupancy stays visible even on a core-only
+        // event push that clears disaggregation telemetry while running and
+        // waiting are both 0.
+        let transfer_core_only = SchedulerLoadSnapshot {
             num_running_reqs: 0,
             num_waiting_reqs: 0,
-            decode_queue_reqs: Some(4),
-            num_used_tokens: 260_000,
+            decode_queue_reqs: None,
+            num_used_tokens: 0,
             max_total_num_tokens: 733_386,
-            token_usage: 0.3545,
+            token_usage: 260_000.0 / 733_386.0,
+            kept: LoadTelemetry::USED_TOKENS | LoadTelemetry::DISAGGREGATION,
             ..Default::default()
         };
-        assert_eq!(transfer_queued.active_kv_tokens(), Some(260_000));
-
-        // A stale `decode_queue_reqs` retained across a core-only push must
-        // not keep an idle rank looking non-idle.
-        let stale_transfer_idle = SchedulerLoadSnapshot {
-            kept: LoadTelemetry::DISAGGREGATION,
-            ..transfer_queued
-        };
-        assert_eq!(stale_transfer_idle.active_kv_tokens(), Some(0));
+        assert_eq!(transfer_core_only.active_kv_tokens(), Some(260_000));
 
         // TokenSpeed style: active_token_usage excludes reclaimable prefix cache.
         let tokenspeed = SchedulerLoadSnapshot {
@@ -3306,7 +3272,15 @@ mod debug_tests {
         };
         assert_eq!(tokenspeed.active_kv_tokens(), Some(50_000));
 
-        // NaN active_token_usage yields None.
+        // Idle TokenSpeed prefix-cached rank reports active_token_usage = 0.0.
+        let tokenspeed_idle = SchedulerLoadSnapshot {
+            num_running_reqs: 0,
+            active_token_usage: Some(0.0),
+            ..tokenspeed.clone()
+        };
+        assert_eq!(tokenspeed_idle.active_kv_tokens(), Some(0));
+
+        // NaN active_token_usage or NaN token_usage yields None.
         let nan_active = SchedulerLoadSnapshot {
             active_token_usage: Some(f64::NAN),
             ..tokenspeed.clone()
@@ -3314,9 +3288,9 @@ mod debug_tests {
         assert_eq!(nan_active.active_kv_tokens(), None);
 
         // Core-only pushed record after an idle heartbeat retains stale
-        // `num_used_tokens = 0` with `USED_TOKENS` in `kept`, while carrying a
-        // fresh `token_usage` ratio: derive occupancy from `token_usage` and
-        // known capacity instead of reading the stale 0.
+        // `num_used_tokens = 0` while carrying fresh `token_usage`: stays
+        // accurate both locally (`kept` set) and after JSON round-trip through
+        // a stacked gateway (`kept` skipped by serde).
         let idle_to_busy_kept = SchedulerLoadSnapshot {
             num_running_reqs: 1,
             num_used_tokens: 0,
@@ -3327,30 +3301,36 @@ mod debug_tests {
             ..Default::default()
         };
         assert_eq!(idle_to_busy_kept.active_kv_tokens(), Some(45_000));
+        let json = serde_json::to_string(&idle_to_busy_kept).unwrap();
+        let stacked: SchedulerLoadSnapshot = serde_json::from_str(&json).unwrap();
+        assert!(stacked.kept.is_empty());
+        assert_eq!(stacked.active_kv_tokens(), Some(45_000));
 
-        // Kept `USED_TOKENS` with NaN `token_usage` yields None.
-        let nan_kept = SchedulerLoadSnapshot {
+        // NaN token_usage without active_token_usage yields None.
+        let nan_usage = SchedulerLoadSnapshot {
             token_usage: f64::NAN,
             ..idle_to_busy_kept
         };
-        assert_eq!(nan_kept.active_kv_tokens(), None);
+        assert_eq!(nan_usage.active_kv_tokens(), None);
 
-        // Multi-rank sum requires every expected rank (even when a monitor or
-        // servicer sets `dp_rank_count = loads.len()` on a partial DP report).
+        // Multi-rank sum requires a known expected rank count and coverage of
+        // every expected rank (even when a monitor or servicer sets
+        // `dp_rank_count = loads.len()` on a partial DP report).
         let two_ranks = WorkerLoadResponse {
             dp_rank_count: 2,
             loads: vec![sglang_busy.clone(), tokenspeed.clone()],
             ..Default::default()
         };
-        assert_eq!(two_ranks.total_active_kv_tokens(2), Some(186_557));
-        assert_eq!(two_ranks.total_active_kv_tokens(4), None);
+        assert_eq!(two_ranks.total_active_kv_tokens(Some(2)), Some(186_557));
+        assert_eq!(two_ranks.total_active_kv_tokens(Some(4)), None);
+        assert_eq!(two_ranks.total_active_kv_tokens(None), None);
 
         let partial = WorkerLoadResponse {
             dp_rank_count: 2,
             loads: vec![sglang_busy.clone()],
             ..Default::default()
         };
-        assert_eq!(partial.total_active_kv_tokens(1), None);
+        assert_eq!(partial.total_active_kv_tokens(Some(1)), None);
 
         // Rank-pinned worker expects 1 rank and succeeds on its single rank.
         let single_rank = WorkerLoadResponse {
@@ -3358,6 +3338,6 @@ mod debug_tests {
             loads: vec![sglang_busy],
             ..Default::default()
         };
-        assert_eq!(single_rank.total_active_kv_tokens(1), Some(136_557));
+        assert_eq!(single_rank.total_active_kv_tokens(Some(1)), Some(136_557));
     }
 }

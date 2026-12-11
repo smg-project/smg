@@ -1187,7 +1187,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                ll.wait_of(report, ll.owed_work(report, work, false), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1415,35 +1415,39 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "after poll releases credit into active_kv_tokens, heavy (136.6k) must still beat light (182k): {scores:?}"
     );
 
-    // Unaccounted in-transit requests on decode are priced at mean active context:
-    // worker 0 has 2 reported (90k -> 45k/req) + 2 unaccounted = 180k tokens;
-    // worker 1 has 3 reported (135k) + 0 unaccounted = 135k tokens.
-    let transit_ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let mut transit_a = candidate(0, 4);
-    transit_a.role = Role::Decode;
-    transit_a.load = Some(LoadRow {
-        running: 2,
-        kv_usage_permille: 400,
-        active_kv_permille: 400,
-        active_kv_tokens: 90_000,
+    // Transfer-queue parity: a decode worker holding 260k active KV with 4
+    // in-flight handoffs (`running == 0, queued == 0`) prices 260k + 4 * 1024
+    // tokens (matching Classic, never double-charging `queued` or inflating
+    // unaccounted work by `active_kv / running`).
+    let transfer_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut transfer_a = candidate(0, 4);
+    transfer_a.role = Role::Decode;
+    transfer_a.load = Some(LoadRow {
+        running: 0,
+        queued: 0,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 260_000,
         active_kv_tokens_counted: true,
         ..LoadRow::default()
     });
-    let mut transit_b = candidate(1, 3);
-    transit_b.role = Role::Decode;
-    transit_b.load = Some(LoadRow {
+    let mut transfer_b = candidate(1, 3);
+    transfer_b.role = Role::Decode;
+    transfer_b.load = Some(LoadRow {
         running: 3,
-        kv_usage_permille: 600,
-        active_kv_permille: 600,
-        active_kv_tokens: 135_000,
+        queued: 0,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 265_000,
         active_kv_tokens_counted: true,
         ..LoadRow::default()
     });
-    let transit_pool = [transit_a, transit_b];
-    transit_ll.score(&facts, &transit_pool, &kept(2), &mut scores);
+    // transfer_a = 260_000 + 4 * 1024 = 264_096 < transfer_b = 265_000.
+    let transfer_pool = [transfer_a, transfer_b];
+    transfer_ll.score(&facts, &transfer_pool, &kept(2), &mut scores);
     assert!(
-        scores[1] > scores[0],
-        "unaccounted requests must be priced at mean active context: {scores:?}"
+        scores[0] > scores[1],
+        "transfer-queue decode worker must price active_kv + unaccounted * mean_prefill: {scores:?}"
     );
 
     // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,

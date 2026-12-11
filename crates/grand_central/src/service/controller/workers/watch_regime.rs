@@ -288,12 +288,12 @@ pub(crate) fn read(
         let counted = health.routable_ignoring_overload().then(|| {
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
-                let role = records::stated_role(&worker.metadata().spec);
-                let ranks = records::stated_ranks(&worker.metadata().spec);
+                let metadata = worker.metadata();
+                let role = records::stated_role(&metadata.spec);
                 let row = load_row_for_ranks(
                     report,
                     role,
-                    ranks,
+                    metadata.expected_load_ranks,
                     sampled_at,
                     sampled_at,
                     SignalSource::Poll,

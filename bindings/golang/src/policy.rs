@@ -82,6 +82,7 @@ impl GrpcWorker {
             redacted_url: spec.redacted_url(),
             decoding: DecodingLabels::of(&spec),
             running_window: running_window(&spec.labels),
+            expected_load_ranks: None,
             spec: Arc::new(spec),
             discovered_labels: Arc::default(),
             health_config: HealthCheckConfig::default(),

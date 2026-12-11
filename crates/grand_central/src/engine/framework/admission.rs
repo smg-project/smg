@@ -1456,7 +1456,7 @@ impl Held {
             report,
             sampled_at,
             self.role,
-            usize::from(self.ranks),
+            self.worker.metadata().expected_load_ranks,
             clock,
         ));
         if !columns.is_empty() {

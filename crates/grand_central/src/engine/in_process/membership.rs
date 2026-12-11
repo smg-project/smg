@@ -272,6 +272,9 @@ pub(super) struct Joined {
     /// report of several rows is told its named values where it lists
     /// that many.
     pub(super) ranks: usize,
+    /// Expected managed DP rank count for load completeness checks
+    /// (`WorkerMetadata::expected_load_ranks`).
+    pub(super) expected_load_ranks: Option<usize>,
     /// The sample instant of the report the stages were told last of this
     /// record: none until its first.
     pub(super) told_at: Cell<Option<Instant>>,
@@ -279,12 +282,14 @@ pub(super) struct Joined {
 
 impl Joined {
     fn of(worker: &dyn Worker) -> Self {
-        let spec = &worker.metadata().spec;
+        let metadata = worker.metadata();
+        let spec = &metadata.spec;
         Self {
             address: worker.url().into(),
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
+            expected_load_ranks: metadata.expected_load_ranks,
             told_at: Cell::new(None),
         }
     }

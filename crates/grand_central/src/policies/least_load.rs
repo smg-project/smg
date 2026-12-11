@@ -167,49 +167,24 @@ impl LeastLoad {
     }
 
     /// The token-work a reporting candidate owes once its credit work is
-    /// known: what waits, what runs and the credit work.
+    /// known: what waits, what runs and the credit work. When `active_kv` is
+    /// set (reporting decode candidate in a pool where every decode peer
+    /// carries active KV counts), running work is floored at
+    /// `r.active_kv_tokens` so long-context decode requests stay visible after
+    /// poll release.
     #[inline(always)]
-    fn owed_work(&self, r: &LoadRow, credit_work: f32) -> f32 {
+    fn owed_work(&self, r: &LoadRow, credit_work: f32, active_kv: bool) -> f32 {
         let mean = self.mean_prefill_tokens as f32;
         let queued = if r.waiting_uncached_tokens > 0 {
             r.waiting_uncached_tokens as f32
         } else {
             r.queued as f32 * mean
         };
-        let running = r.running as f32 * mean;
+        let mut running = r.running as f32 * mean;
+        if active_kv {
+            running = running.max(r.active_kv_tokens as f32);
+        }
         queued + running + credit_work
-    }
-
-    /// Token-work for a reporting decode candidate carrying active KV token
-    /// counts: the waiting queue, the active KV tokens (floored at
-    /// `running * mean_prefill_tokens`), the since-report credit tokens, and
-    /// unaccounted in-transit requests priced at the worker's mean active
-    /// context per running request (keeping the score monotone as queued
-    /// waiters arrive).
-    #[inline(always)]
-    fn decode_owed_work(
-        &self,
-        r: &LoadRow,
-        in_flight: u32,
-        credit_tokens: u64,
-        credit_requests: u64,
-    ) -> f32 {
-        let mean = self.mean_prefill_tokens as f32;
-        let queued = if r.waiting_uncached_tokens > 0 {
-            r.waiting_uncached_tokens as f32
-        } else {
-            r.queued as f32 * mean
-        };
-        let active_kv = r.active_kv_tokens as f32;
-        let running = active_kv.max(r.running as f32 * mean);
-        let reported = u64::from(r.running) + u64::from(r.queued);
-        let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
-        let unaccounted_unit = if r.running > 0 {
-            (active_kv / r.running as f32).max(mean)
-        } else {
-            mean
-        };
-        queued + running + unaccounted as f32 * unaccounted_unit + credit_tokens as f32
     }
 
     /// Whether any reporting decode candidate in `kept` with a valid pressure
@@ -259,7 +234,7 @@ impl LeastLoad {
                         tokens,
                         u64::from(sent.requests),
                     );
-                    let owed = self.owed_work(report, work);
+                    let owed = self.owed_work(report, work, false);
                     *slot = self.wait_of(report, owed, self.default_throughput);
                 }
             }
@@ -429,6 +404,12 @@ impl LeastLoad {
                         PENDING
                     } else {
                         let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                        let work = self.credit_work(
+                            report,
+                            facts.in_flight(c),
+                            tokens,
+                            u64::from(sent.requests),
+                        );
                         // Decode workers run requests concurrently in a batch, so
                         // their live generation throughput scales with
                         // `num_running_reqs`. Draining them at `default_throughput`
@@ -437,33 +418,16 @@ impl LeastLoad {
                         // Pricing running work by active KV tokens keeps long-context
                         // requests visible across poll releases.
                         if c.role == Role::Decode {
-                            let owed = if report.active_kv_tokens_counted {
+                            let active_kv = report.active_kv_tokens_counted;
+                            if active_kv {
                                 walked.decode_active_kv = true;
-                                self.decode_owed_work(
-                                    report,
-                                    facts.in_flight(c),
-                                    tokens,
-                                    u64::from(sent.requests),
-                                )
                             } else {
                                 walked.decode_missing_kv = true;
-                                let work = self.credit_work(
-                                    report,
-                                    facts.in_flight(c),
-                                    tokens,
-                                    u64::from(sent.requests),
-                                );
-                                self.owed_work(report, work)
-                            };
+                            }
+                            let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.default_throughput)
                         } else {
-                            let work = self.credit_work(
-                                report,
-                                facts.in_flight(c),
-                                tokens,
-                                u64::from(sent.requests),
-                            );
-                            let owed = self.owed_work(report, work);
+                            let owed = self.owed_work(report, work, false);
                             if report.live_rate > 0 {
                                 let rate = report.live_rate as f32;
                                 if SUMS {

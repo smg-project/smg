@@ -1478,3 +1478,56 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
 
     assert_eq!(card.aliases, ["second", "first", "third"]);
 }
+
+/// Unpinned gRPC decode workers with DP-aware routing disabled clear
+/// `spec.dp_size` but still preserve `expected_load_ranks` from discovered
+/// labels or operator config, while leaving it `None` when unknown.
+#[tokio::test]
+async fn unpinned_grpc_decode_preserves_expected_load_ranks_when_dp_aware_is_off() {
+    let mut settings = registration_settings();
+    settings.dp_awareness.decode = false;
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+
+    // Discovered `dp_size = 4` preserved even when `spec.dp_size` is cleared.
+    let mut discovered_spec = WorkerSpec::new("decode-dp4:9000");
+    discovered_spec.worker_type = WorkerType::Decode;
+    let mut data = local_data(discovered_spec, ConnectionMode::Grpc, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[("served_model_name", "m"), ("dp_size", "4")]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let w = &ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(w.dp_rank(), None);
+    assert_eq!(w.dp_size(), None);
+    assert_eq!(w.metadata().expected_load_ranks, Some(4));
+
+    // Operator-configured `config.dp_size = Some(4)` preserved when labels omit it.
+    let mut configured_spec = WorkerSpec::new("decode-cfg4:9000");
+    configured_spec.worker_type = WorkerType::Decode;
+    configured_spec.dp_size = Some(4);
+    let mut cfg_data = local_data(configured_spec, ConnectionMode::Grpc, Arc::clone(&host));
+    cfg_data.discovered_labels = labels_of(&[("served_model_name", "m")]);
+    let mut cfg_ctx = WorkflowContext::new(WorkflowInstanceId::new(), cfg_data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut cfg_ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let w_cfg = &cfg_ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(w_cfg.dp_size(), None);
+    assert_eq!(w_cfg.metadata().expected_load_ranks, Some(4));
+
+    // Unknown DP width stays `None` so active KV pricing is skipped.
+    let mut unknown_spec = WorkerSpec::new("decode-unknown:9000");
+    unknown_spec.worker_type = WorkerType::Decode;
+    let mut unk_data = local_data(unknown_spec, ConnectionMode::Grpc, Arc::clone(&host));
+    unk_data.discovered_labels = labels_of(&[("served_model_name", "m")]);
+    let mut unk_ctx = WorkflowContext::new(WorkflowInstanceId::new(), unk_data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut unk_ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let w_unk = &unk_ctx.data.actual_workers.as_ref().unwrap()[0];
+    assert_eq!(w_unk.metadata().expected_load_ranks, None);
+}
