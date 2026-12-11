@@ -835,6 +835,38 @@ fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
+/// A standby's failed read leaves its state unread: once reads work it is
+/// shown, so a mount one step behind brings nothing older back.
+#[test]
+fn a_standbys_failed_read_is_read_again_and_brings_no_older_document_back() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 0, "a standby's silence is no verdict");
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 1, "told under the lead");
+    assert!(elector.release().expect("a release"), "it held the lease");
+
+    assert_eq!(file.poll(), Look::Shown, "read again once reads work");
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    follow(&bed, &[LEAST_LOAD, RANDOM, &bound_to(1)]);
+    elector.tick(Instant::now()).expect("a take again");
+    assert_eq!(file.poll(), Look::Same, "its document stood here since");
+    assert_eq!(
+        (bed.generation(), bed.answered().2),
+        (3, bound_to(1).into())
+    );
+}
+
 /// A failed read seen between a take's new term and its count is told once.
 #[test]
 fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
