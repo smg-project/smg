@@ -23,7 +23,7 @@ use kube::{
 use rustls::crypto::ring;
 use smg_mesh::{
     gossip::{NodeState, NodeStatus},
-    member_transition_line, status_of, ClusterState,
+    member_transition_line, status_of, write_discovered, ClusterState,
 };
 use smg_service_discovery::{
     build_watcher_config, matches_selector, pod_ip, pod_is_ready, selector_string, watch_client,
@@ -185,7 +185,9 @@ impl RouterPods {
 
 /// Apply one router-watcher event to the mesh cluster state. A hard delete
 /// or a set deletion timestamp marks the node Down; the mesh SWIM/CRDT layer
-/// owns convergence, so no store snapshot is needed here. A status change
+/// owns convergence, so no store snapshot is needed here. A ready pod is a
+/// discovery's word, which a live member's own word under the pod's name
+/// outranks (`write_discovered`). A status change
 /// writes the membership's transition line, as the gossip loop and the
 /// probe handler do; an event that changes no status writes nothing at info.
 fn apply_router_event(
@@ -241,8 +243,10 @@ fn apply_router_event(
             version: existing_version + 1,
             metadata: HashMap::new(),
         };
-
-        state.insert(pod_info.name.clone(), node_state.clone());
+        if !write_discovered(&mut state, node_state.clone()) {
+            debug!("Router node {} stands on its own word", pod_info.name);
+            return;
+        }
         // A ready pod seen again at its address changes nothing. One at another
         // address while the table held it `Alive` is a change the peers dial
         // (a pod replaced while the watch was away: the relist brings the new

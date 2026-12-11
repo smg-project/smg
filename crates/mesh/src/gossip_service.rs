@@ -56,7 +56,7 @@ use super::{
             gossip_server::{Gossip, GossipServer},
             GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
         },
-        member_transition_line, status_of, ClusterState,
+        is_discovered, member_transition_line, status_of, ClusterState,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -255,7 +255,8 @@ impl GossipService {
     /// joins, a member it holds is replaced by a later version. A `Leaving`
     /// entry also replaces a held `Suspected` one of the same version: a
     /// member that missed the leave and then probed the stopped node writes
-    /// that version too, and the leave is the node's own word. The entry
+    /// that version too, and the leave is the node's own word. So does a
+    /// member's own word replace a discovery's of the same version. The entry
     /// under this node's own name keeps the status and address this node
     /// wrote: where a peer holds a later version of it, this node raises its
     /// own version one past that one, so its entry and its next write (the
@@ -286,7 +287,10 @@ impl GossipService {
                     if node.version > entry.version
                         || (node.version == entry.version
                             && node.status == NodeStatus::Leaving as i32
-                            && entry.status == NodeStatus::Suspected as i32) =>
+                            && entry.status == NodeStatus::Suspected as i32)
+                        || (node.version == entry.version
+                            && is_discovered(entry)
+                            && !is_discovered(&node)) =>
                 {
                     if node.status != entry.status {
                         log::info!(

@@ -484,3 +484,88 @@ fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
         "held Suspected, then took Leaving; held Leaving or Alive, kept it"
     );
 }
+
+/// A gateway is one live member in a reader's table by its own word, and
+/// none once it is gone, whatever its name beside its pod's and whether a
+/// peer's watch of pods wrote its pod first: the member's own word replaces
+/// the watch's, and the watch never writes over a live member's own word.
+#[test]
+fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
+    use std::{collections::HashSet, sync::Arc};
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+    use crate::{is_discovered, write_discovered};
+
+    let address: SocketAddr = "127.0.0.1:39533".parse().unwrap();
+    let entry = |name: &str, address: &str| NodeState {
+        name: name.to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    // The watch's word for the gateway's pod `r1`, as `apply_router_event`
+    // writes it for a ready pod.
+    let watch = |table: &ClusterState| {
+        let mut table = table.write();
+        let version = table.get("r1").map_or(0, |held| held.version) + 1;
+        let pod = NodeState {
+            version,
+            ..entry("r1", "10.1.0.1:7100")
+        };
+        write_discovered(&mut table, pod);
+    };
+    let gone = |table: &ClusterState, name: &str| {
+        if let Some(held) = table.write().get_mut(name) {
+            held.status = NodeStatus::Down as i32;
+            held.version += 1;
+        }
+    };
+    for name in ["r1", "Mesh_ab"] {
+        for watch_first in [true, false] {
+            let case = format!("named {name}, the watch first: {watch_first}");
+            let own = entry(name, "10.9.0.1:7100");
+            let watcher: ClusterState = Arc::default();
+            watcher
+                .write()
+                .insert("w".into(), entry("w", "10.1.0.2:7100"));
+            let reader: ClusterState = Arc::default();
+            reader
+                .write()
+                .insert("m".into(), entry("m", "10.1.0.3:7100"));
+            let at_watcher = GossipService::new(Arc::clone(&watcher), address, address, "w");
+            let at_reader = GossipService::new(Arc::clone(&reader), address, address, "m");
+            let watchers_table = || watcher.read().values().cloned().collect::<Vec<_>>();
+            if watch_first {
+                watch(&watcher);
+                at_reader.merge_state(watchers_table());
+            }
+            at_watcher.merge_state(vec![own.clone()]);
+            at_reader.merge_state(vec![own.clone()]);
+            watch(&watcher);
+            at_reader.merge_state(watchers_table());
+
+            let live = |own_word: bool| {
+                let table = reader.read();
+                let others = table
+                    .values()
+                    .filter(|node| !["w", "m"].contains(&&*node.name));
+                let live = others.filter(|node| {
+                    let status = node.status;
+                    status == NodeStatus::Alive as i32 || status == NodeStatus::Suspected as i32
+                });
+                let by = live.filter(|node| is_discovered(node) != own_word);
+                by.map(|node| node.address.clone()).collect::<HashSet<_>>()
+            };
+            assert_eq!(live(true), HashSet::from([own.address.clone()]), "{case}");
+
+            gone(&watcher, "r1");
+            gone(&reader, name);
+            at_reader.merge_state(watchers_table());
+            assert!(
+                live(true).is_empty() && live(false).is_empty(),
+                "{case}: gone"
+            );
+        }
+    }
+}

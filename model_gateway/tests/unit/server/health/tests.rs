@@ -1497,13 +1497,16 @@ async fn maintainer_exits_when_registry_dropped() {
 
 /// Readiness under a spec whose admission follows the count of gateways.
 mod under_a_share_of_auto {
-    use std::{num::NonZeroU32, time::Instant};
+    use std::{
+        num::NonZeroU32,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
 
     use smg_grand_central::{
         document::AppliedSpec,
         engine::{DecisionEngine, InProcess},
     };
-    use tokio::sync::oneshot;
     use tracing_test::traced_test;
 
     use super::*;
@@ -1711,7 +1714,7 @@ mod under_a_share_of_auto {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_mesh_only_start_tells_its_engine_1_after_the_lone_wait() {
+    async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
         let mut config = discovering(&[]);
         config.health_check.disable_health_check = true;
         let spec = sharing(&config, 1, None);
@@ -1719,8 +1722,11 @@ mod under_a_share_of_auto {
         let context = Arc::new(context.expect("a context"));
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         context.policy_registry.set_engine(engine);
-        let (gossip, started) = oneshot::channel();
-        let named = Some(("g1".to_owned(), started));
+        let sought = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&sought);
+        let sought_flag: Box<dyn Fn() -> bool + Send> =
+            Box::new(move || flag.load(Ordering::Relaxed));
+        let named = Some(("g1".to_owned(), sought_flag));
         let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
         let mesh = Some(mesh_of(&restarted));
         let mesh_count = CountSource::Mesh;
@@ -1728,8 +1734,14 @@ mod under_a_share_of_auto {
         let tasks = tasks.await;
         assert_eq!(tasks.0.len(), 1, "the mesh's count");
         assert_eq!(hosts_shown(engine), "smg_policy_hosts 0");
-        gossip.send(()).expect("the task waits for gossip");
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(
+            hosts_shown(engine),
+            "smg_policy_hosts 0",
+            "peers not sought"
+        );
+        sought.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
     }
 
@@ -1750,14 +1762,13 @@ mod under_a_share_of_auto {
             CountSource::Controller,
             CountSource::Alone,
         ] {
-            let (gossip, started) = oneshot::channel();
-            let named = Some(("g0".to_owned(), started));
+            let sought: Box<dyn Fn() -> bool + Send> = Box::new(|| true);
+            let named = Some(("g0".to_owned(), sought));
             let mesh = Some(mesh_of(&peers));
             let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), source);
             let tasks = tasks.await;
             assert!(tasks.0.is_empty(), "{source:?}: no task");
-            let _ = gossip.send(());
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(hosts_shown(engine), "smg_policy_hosts 0", "{source:?}");
         }
     }

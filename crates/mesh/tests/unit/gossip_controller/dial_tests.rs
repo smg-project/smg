@@ -1,8 +1,8 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -200,6 +200,7 @@ fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
         "self",
         seeds.clone(),
         Dialer::new(None),
+        Arc::default(),
     );
     let nobody = BTreeMap::new();
 
@@ -234,11 +235,109 @@ fn the_rounds_dial_the_join_peers_in_turn_while_the_table_is_empty() {
         "self",
         Vec::new(),
         Dialer::new(None),
+        Arc::default(),
     );
     assert!(
         alone.peer_to_dial(&nobody, 0).is_none(),
         "no join peer configured, nobody to dial"
     );
+}
+
+/// A node has sought its peers once the first dial of every join peer has
+/// ended, answered or refused, or once its table holds a member to probe;
+/// a dial still in backoff ends nothing, and with no join peer the node
+/// has sought them from the start.
+#[test]
+fn a_node_has_sought_its_peers_once_its_join_peers_are_dialled_or_a_member_is_known() {
+    let answered = || DialOutcome::JoinPeerAlone {
+        next_delay: Duration::from_secs(1),
+    };
+    let refused = || DialOutcome::Failed {
+        error: anyhow::anyhow!("refused"),
+        attempt: 1,
+        next_delay: Duration::from_secs(1),
+    };
+    let waiting = || DialOutcome::BackingOff {
+        next_delay: Duration::from_secs(1),
+    };
+    type Dial = (&'static str, fn() -> DialOutcome);
+    type Case<'a> = (&'a str, usize, &'a [&'a str], &'a [Dial], [bool; 2]);
+    let cases: [Case<'_>; 5] = [
+        (
+            "answered",
+            1,
+            &[],
+            &[("init_peer", answered), ("init_peer", answered)],
+            [true; 2],
+        ),
+        (
+            "refused",
+            1,
+            &[],
+            &[("init_peer", refused), ("init_peer", refused)],
+            [true; 2],
+        ),
+        (
+            "the first of two answered",
+            2,
+            &[],
+            &[("init_peer", answered), ("init_peer_1", waiting)],
+            [false; 2],
+        ),
+        (
+            "the second of two refused",
+            2,
+            &[],
+            &[("init_peer", answered), ("init_peer_1", refused)],
+            [false, true],
+        ),
+        (
+            "a member in the table",
+            2,
+            &["peer-a"],
+            &[("peer-a", answered), ("peer-a", waiting)],
+            [true; 2],
+        ),
+    ];
+    for (case, join_peers, members, dials, sought) in cases {
+        let table = members.iter().map(|name| (name.to_string(), node(name)));
+        let seeds = (1..)
+            .take(join_peers)
+            .map(|port: u16| SocketAddr::from(([127, 0, 0, 1], port)));
+        let flag = Arc::new(AtomicBool::new(false));
+        let controller = GossipController::new(
+            Arc::new(RwLock::new(table.collect())),
+            "127.0.0.1:9".parse().unwrap(),
+            "self",
+            seeds.collect(),
+            Dialer::new(None),
+            Arc::clone(&flag),
+        );
+        let mut unprobed: HashSet<String> = (0..join_peers).map(join_peer_name).collect();
+        let after: Vec<bool> = dials
+            .iter()
+            .map(|(peer, outcome)| {
+                controller.seek(&mut unprobed, peer, &outcome());
+                flag.load(Ordering::Acquire)
+            })
+            .collect();
+        assert_eq!(after, sought, "{case}");
+    }
+
+    let alone = crate::MeshServerBuilder::new(
+        "self".to_string(),
+        "127.0.0.1:9".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        Vec::new(),
+    );
+    assert!(alone.build().1.peers_sought(), "no join peer");
+    let joining = crate::MeshServerBuilder::new(
+        "self".to_string(),
+        "127.0.0.1:9".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        vec!["127.0.0.1:1".parse().unwrap()],
+    );
+    assert!(!joining.build().1.peers_sought(), "a join peer not dialled");
 }
 
 /// Two failures in a row double the wait, and each peer keeps its own
@@ -304,6 +403,7 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
         "self",
         Vec::new(),
         Dialer::new(None),
+        Arc::default(),
     );
 
     for status in [NodeStatus::Leaving, NodeStatus::Alive] {
@@ -320,6 +420,53 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
             "an answer under the name of this node moved its entry ({status:?})"
         );
     }
+}
+
+/// A member's answer to a probe is its own word: an entry a discovery wrote
+/// for it becomes the member's.
+#[test]
+fn a_probe_answer_makes_a_discovered_entry_the_members_own() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    crate::write_discovered(&mut state.write(), node("peer-a"));
+    assert!(crate::is_discovered(&state.read()["peer-a"]));
+    let answer = NodeUpdate {
+        name: "peer-a".to_string(),
+        address: "127.0.0.1:2".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    let entry = GossipController::record_in_table(&state, "self", &answer).expect("recorded");
+    assert!(!crate::is_discovered(&entry), "{entry:?}");
+}
+
+/// A discovery's entry that a member answers under another name turns
+/// `Down`; one answered under its own name, or not a discovery's, stands.
+#[test]
+fn a_discovered_entry_answered_under_another_name_turns_down() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    crate::write_discovered(&mut state.write(), node("r1"));
+    state.write().insert("peer-b".to_string(), node("peer-b"));
+    let answer = |name: &str| NodeUpdate {
+        name: name.to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    let probed = state.read()["r1"].clone();
+    GossipController::retire_alias(&state, &probed, &answer("r1"));
+    let peer_b = state.read()["peer-b"].clone();
+    GossipController::retire_alias(&state, &peer_b, &answer("Mesh_ab"));
+    let status = |name: &str| state.read()[name].status;
+    assert_eq!(status("r1"), NodeStatus::Alive as i32, "its own name");
+    assert_eq!(
+        status("peer-b"),
+        NodeStatus::Alive as i32,
+        "not a discovery's"
+    );
+    GossipController::retire_alias(&state, &probed, &answer("Mesh_ab"));
+    assert_eq!(status("r1"), NodeStatus::Down as i32, "another name");
 }
 
 /// A failed probe writes its verdict only over the entry it read: a leave
@@ -355,6 +502,7 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
         "self",
         Vec::new(),
         Dialer::new(None),
+        Arc::default(),
     );
     let probe = |read: NodeState| {
         let probed = controller.connect_to_peer(read);
@@ -527,6 +675,7 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
         "self",
         Vec::new(),
         Dialer::new(None),
+        Arc::default(),
     );
 
     // A peer held Leaving stays Leaving whether the probe read Alive or Leaving.

@@ -27,11 +27,11 @@
 //! [`transport::peer_stream`](crate::transport::peer_stream).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -52,7 +52,7 @@ use super::{
             gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
             PingReq, StateSync, StreamMessage,
         },
-        member_transition_line, status_of, ClusterState,
+        is_discovered, member_transition_line, status_of, ClusterState, DISCOVERED,
     },
 };
 use crate::{
@@ -106,6 +106,8 @@ pub struct GossipController {
     /// The node's dials: the probes, the relayed probes and the status
     /// broadcasts go through it, one channel per peer address.
     dialer: Arc<Dialer>,
+    /// Whether this node has sought its peers: see [`Self::seek`].
+    peers_sought: Arc<AtomicBool>,
     // Track active sync_stream connections
     sync_connections: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Current stream round batch, drained once per round from MeshKV.
@@ -125,11 +127,13 @@ impl GossipController {
         self_name: &str,
         init_peers: Vec<SocketAddr>,
         dialer: Arc<Dialer>,
+        peers_sought: Arc<AtomicBool>,
     ) -> Self {
         Self {
             state,
             self_name: self_name.to_string(),
             self_addr,
+            peers_sought,
             init_peers,
             dialer,
             sync_connections: Arc::new(Mutex::new(HashMap::new())),
@@ -158,6 +162,8 @@ impl GossipController {
     pub async fn event_loop(self, mut signal: watch::Receiver<bool>) -> Result<()> {
         let mut round: u64 = 0;
         let mut retry_managers: HashMap<String, RetryManager> = HashMap::new();
+        let mut unprobed: HashSet<String> =
+            (0..self.init_peers.len()).map(join_peer_name).collect();
 
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
@@ -188,6 +194,7 @@ impl GossipController {
                         || self.has_another_member(),
                     )
                     .await;
+                    self.seek(&mut unprobed, &peer.name, &outcome);
                     match outcome {
                         DialOutcome::Connected => {
                             log::debug!("Successfully connected to peer {}", peer.name);
@@ -226,6 +233,20 @@ impl GossipController {
     }
 
     // ---- The round's phases ----
+
+    /// Notes a dial of `peer` that came to `outcome`, and turns
+    /// `peers_sought` true once this node has nothing more to learn of its
+    /// peers by dialling: the first dial of every join peer in `unprobed`
+    /// has ended, answered or failed, or the table holds a member to probe
+    /// (whose table, gossiped, names the mesh).
+    fn seek(&self, unprobed: &mut HashSet<String>, peer: &str, outcome: &DialOutcome) {
+        if !matches!(outcome, DialOutcome::BackingOff { .. }) {
+            unprobed.remove(peer);
+        }
+        if unprobed.is_empty() || self.has_another_member() {
+            self.peers_sought.store(true, Ordering::Release);
+        }
+    }
 
     /// Drop the handles of sync-stream tasks that have ended, so a peer whose
     /// stream closed is dialled again.
@@ -368,7 +389,8 @@ impl GossipController {
     /// A peer's answer to a probe, direct or relayed, written into the
     /// table: an `Alive` or `Leaving` status and the address it advertises
     /// go in and the entry comes back, with one info line when the status
-    /// held for the member changed (the member's own word); any other
+    /// held for the member changed (the member's own word, so an entry a
+    /// discovery wrote becomes the member's); any other
     /// status is left to the verdict path and `None` comes back. An answer
     /// under `self_name`, the name of this node, is left out as well: this
     /// node alone writes its own entry.
@@ -392,6 +414,7 @@ impl GossipController {
             .and_modify(|e| {
                 e.status = node_update.status;
                 e.address.clone_from(&node_update.address);
+                e.metadata.remove(DISCOVERED);
             })
             .or_insert_with(|| NodeState {
                 name: node_update.name.clone(),
@@ -449,6 +472,27 @@ impl GossipController {
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
         Self::record_in_table(state, self_name, node_update);
         true
+    }
+
+    /// A discovery's entry that a member answers under another name (its own,
+    /// or this node's) names that member a second time: the entry, as the
+    /// probe read it, turns `Down`, so one gateway is one live member.
+    pub(crate) fn retire_alias(state: &ClusterState, probed: &NodeState, answer: &NodeUpdate) {
+        if answer.name == probed.name || !is_discovered(probed) {
+            return;
+        }
+        let mut table = state.write();
+        let Some(entry) = table.get_mut(&probed.name) else {
+            return;
+        };
+        if entry.version != probed.version || entry.status == NodeStatus::Down as i32 {
+            return;
+        }
+        let held = status_of(entry);
+        entry.status = NodeStatus::Down as i32;
+        entry.version += 1;
+        let how = format_args!("answered as {}; was {held:?}", answer.name);
+        log::info!("{}", member_transition_line(entry, how));
     }
 
     /// Record a peer's answer to a direct probe: its status and address
@@ -522,7 +566,10 @@ impl GossipController {
             )
             .await
         {
-            Ok(node_update) => self.record_answer(node_update).await,
+            Ok(node_update) => {
+                Self::retire_alias(&self.state, &peer, &node_update);
+                self.record_answer(node_update).await;
+            }
             Err(e) => {
                 log::warn!(
                     "Failed to connect to peer {} at {}: {}, now try ping-req",

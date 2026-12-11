@@ -1,11 +1,13 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use parking_lot::{Mutex, RwLock};
-use smg_mesh::gossip::NodeState;
-use tokio::sync::oneshot;
+use smg_mesh::{gossip::NodeState, write_discovered};
 
 use super::*;
 
@@ -71,14 +73,14 @@ fn a_suspected_peer_keeps_its_share_until_it_is_down_or_leaving() {
     let held = [("g2", NodeStatus::Suspected), ("g3", NodeStatus::Alive)];
     assert_eq!(mesh_count(&table(&held), "g1", false), Some(count(3)));
     let gone = [("g2", NodeStatus::Down), ("g3", NodeStatus::Leaving)];
-    assert_eq!(mesh_count(&table(&gone), "g1", false), Some(count(1)));
+    assert_eq!(mesh_count(&table(&gone), "g1", true), Some(count(1)));
 }
 
 #[test]
 fn the_mesh_count_never_falls_to_0_while_this_gateway_runs() {
     let with_self_down = [("g1", NodeStatus::Down), ("g2", NodeStatus::Leaving)];
     assert_eq!(
-        mesh_count(&table(&with_self_down), "g1", false),
+        mesh_count(&table(&with_self_down), "g1", true),
         Some(count(1))
     );
     assert_eq!(mesh_count(&table(&[]), "g1", true), Some(count(1)));
@@ -97,10 +99,39 @@ fn two_names_at_one_address_count_as_one_gateway() {
 }
 
 #[test]
-fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_its_wait_ends() {
+fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers() {
     let alone = table(&[("g1", NodeStatus::Alive)]);
     assert_eq!(mesh_count(&alone, "g1", false), None);
     assert_eq!(mesh_count(&alone, "g1", true), Some(count(1)));
+}
+
+/// A discovery's entry for a pod is no gateway of its own: beside members'
+/// own words it counts for nothing, and alone it holds the answer back until
+/// its member answers for it or it is down.
+#[test]
+fn a_discovered_entry_counts_only_by_its_members_own_word() {
+    let state = table(&[("g1", NodeStatus::Alive)]);
+    write_discovered(
+        &mut state.write(),
+        member("r2", "10.1.0.2:7000", NodeStatus::Alive).1,
+    );
+    assert_eq!(
+        mesh_count(&state, "g1", true),
+        None,
+        "a discovery's entry alone"
+    );
+    let own = member("Mesh_ab", "10.9.0.2:7000", NodeStatus::Alive);
+    state.write().insert(own.0, own.1);
+    assert_eq!(
+        mesh_count(&state, "g1", true),
+        Some(count(2)),
+        "beside its own word"
+    );
+    state.write().remove("Mesh_ab");
+    if let Some(r2) = state.write().get_mut("r2") {
+        r2.status = NodeStatus::Down as i32;
+    }
+    assert_eq!(mesh_count(&state, "g1", true), Some(count(1)), "down");
 }
 
 #[test]
@@ -110,16 +141,20 @@ fn a_source_with_no_answer_yet_tells_the_engine_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_mesh_task_waits_from_the_start_of_gossip_and_follows_each_round() {
+async fn the_mesh_task_answers_alone_once_it_has_sought_its_peers_and_follows_each_round() {
     let state = table(&[("g1", NodeStatus::Alive)]);
     let (source, told) = told_source();
-    let (gossip, started) = oneshot::channel();
-    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string(), started);
-    time::sleep(LONE_MESH_WAIT * 2).await;
-    assert!(told.lock().is_empty(), "no answer before gossip starts");
-    gossip.send(()).expect("the task waits");
-    time::sleep(LONE_MESH_WAIT - MESH_READ_PERIOD / 2).await;
-    assert!(told.lock().is_empty(), "no answer inside the wait");
+    let sought = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&sought);
+    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string(), move || {
+        flag.load(Ordering::Relaxed)
+    });
+    time::sleep(Duration::from_secs(600)).await;
+    assert!(
+        told.lock().is_empty(),
+        "no answer before the peers are sought"
+    );
+    sought.store(true, Ordering::Relaxed);
     time::sleep(MESH_READ_PERIOD).await;
     assert_eq!(*told.lock(), [1]);
     state

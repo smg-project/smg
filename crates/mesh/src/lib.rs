@@ -35,8 +35,8 @@ pub use metrics::init_mesh_metrics;
 pub use mtls::{MTLSConfig, MTLSManager};
 pub use partition::PartitionDetector;
 pub use service::{
-    gossip, member_transition_line, status_of, ClusterState, MeshServer, MeshServerBuilder,
-    MeshServerConfig, MeshServerHandler, PreparedMeshServer,
+    gossip, is_discovered, member_transition_line, status_of, write_discovered, ClusterState,
+    MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler, PreparedMeshServer,
 };
 pub use transport::limits::MAX_STREAM_CHUNK_BYTES;
 pub use types::WorkerState;

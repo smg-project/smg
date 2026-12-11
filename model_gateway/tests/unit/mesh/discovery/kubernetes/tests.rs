@@ -444,3 +444,33 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
          gateways reads 1, so this gateway takes the whole of a share of auto"
     ));
 }
+
+/// A gateway named for its pod, as the chart names it, keeps its own entry:
+/// the watch writes the pod over no live member's own word, the watching
+/// gateway's included, and writes it where the member is gone.
+#[test]
+fn the_watch_writes_a_pod_over_no_live_members_own_word() {
+    let (config, pod) = router_config_and_pod();
+    let own = NodeState {
+        name: "r1".to_string(),
+        address: "10.9.0.1:7100".to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..NodeState::default()
+    };
+    let cluster_state: ClusterState = Arc::default();
+    cluster_state.write().insert(own.name.clone(), own.clone());
+    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    assert_eq!(cluster_state.read()["r1"], own);
+
+    if let Some(gone) = cluster_state.write().get_mut("r1") {
+        gone.status = NodeStatus::Down as i32;
+    }
+    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    let written = cluster_state.read()["r1"].clone();
+    assert_eq!(
+        (written.address.as_str(), written.status),
+        ("10.1.0.1:7100", NodeStatus::Alive as i32)
+    );
+    assert!(smg_mesh::is_discovered(&written));
+}

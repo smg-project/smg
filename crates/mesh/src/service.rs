@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -56,9 +59,17 @@ pub struct MeshServerHandler {
     /// goes through the channels the probes keep, with the node's TLS
     /// identity when the mesh has one.
     dialer: Arc<Dialer>,
+    peers_sought: Arc<AtomicBool>,
 }
 
 impl MeshServerHandler {
+    /// Whether the gossip loop has sought its peers: the first dial of every
+    /// join peer has ended, answered or failed, or the table holds a member
+    /// to probe. True from the start with no join peer.
+    pub fn peers_sought(&self) -> bool {
+        self.peers_sought.load(Ordering::Acquire)
+    }
+
     /// Get partition detector
     pub fn partition_detector(&self) -> Option<&Arc<PartitionDetector>> {
         self.partition_detector.as_ref()
@@ -201,6 +212,7 @@ impl MeshServerBuilder {
         // One dialer for the server, its gossip loop and the handler: every
         // dial to a peer, from any of them, goes through the same channel.
         let dialer = Dialer::new(self.mtls_manager.clone());
+        let peers_sought = Arc::new(AtomicBool::new(self.init_peers.is_empty()));
         (
             MeshServer {
                 state: self.state.clone(),
@@ -212,6 +224,7 @@ impl MeshServerBuilder {
                 partition_detector: Some(partition_detector.clone()),
                 dialer: Arc::clone(&dialer),
                 mesh_kv: mesh_kv.clone(),
+                peers_sought: Arc::clone(&peers_sought),
             },
             MeshServerHandler {
                 state: self.state.clone(),
@@ -220,6 +233,7 @@ impl MeshServerBuilder {
                 partition_detector: Some(partition_detector),
                 mesh_kv,
                 dialer,
+                peers_sought,
             },
         )
     }
@@ -253,6 +267,7 @@ pub struct MeshServer {
     dialer: Arc<Dialer>,
     /// Node-wide MeshKV handle shared by the gossip controller and service.
     mesh_kv: Arc<MeshKV>,
+    peers_sought: Arc<AtomicBool>,
 }
 
 impl MeshServer {
@@ -273,6 +288,7 @@ impl MeshServer {
             &self.self_name,
             self.init_peers.clone(),
             Arc::clone(&self.dialer),
+            Arc::clone(&self.peers_sought),
         )
         .with_mesh_kv(self.mesh_kv.clone())
     }
@@ -406,6 +422,31 @@ impl PreparedMeshServer {
 /// reads as `Init`).
 pub fn status_of(entry: &NodeState) -> NodeStatus {
     NodeStatus::try_from(entry.status).unwrap_or(NodeStatus::Init)
+}
+
+/// The metadata key that marks an entry a discovery wrote for a member, such
+/// as a watch of pods: a word about the member, which the member's own word
+/// replaces.
+pub(crate) const DISCOVERED: &str = "discovered";
+
+/// Whether a discovery, not the member itself, wrote `entry`.
+pub fn is_discovered(entry: &NodeState) -> bool {
+    entry.metadata.contains_key(DISCOVERED)
+}
+
+/// Writes `entry` into `table` as a discovery's word, unless the table holds
+/// the member's own word that it is `Alive` or `Suspected`: that word stands.
+/// Whether it was written.
+pub fn write_discovered(table: &mut BTreeMap<String, NodeState>, mut entry: NodeState) -> bool {
+    let live_word = table.get(&entry.name).is_some_and(|held| {
+        !is_discovered(held) && matches!(status_of(held), NodeStatus::Alive | NodeStatus::Suspected)
+    });
+    if live_word {
+        return false;
+    }
+    entry.metadata.insert(DISCOVERED.to_owned(), Vec::new());
+    table.insert(entry.name.clone(), entry);
+    true
 }
 
 /// The one info line a member's status change writes, whoever changes the

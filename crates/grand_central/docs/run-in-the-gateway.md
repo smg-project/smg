@@ -238,6 +238,7 @@ A gateway learns that count from one source, and with none it takes the whole.
 
 A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
 Two member names at one address count once: a gateway that restarts on its socket takes a new name.
+A pod watch never writes a ready pod over a gateway's own live entry, and its entry counts once the gateway answers for it.
 The count never falls under 1.
 Under a router selector, `auto` does not count gateways outside it that share the workers: write the share as a number there.
 
@@ -246,8 +247,7 @@ A fleet that starts together counts 1 at each gateway until its peers turn Ready
 
 A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
 One whose Kubernetes client settings cannot be read never turns ready, with or without a mesh.
-A mesh that hears of no peer answers 1 six seconds after gossip starts.
-On static peers a dial's backoff can outlast that, and the gateway then turns ready at 1.
+A mesh that knows no other gateway answers 1 once the first dial of each join peer (`--mesh-peer-urls`) has ended, and at once with none.
 
 A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
 In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
