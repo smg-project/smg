@@ -116,7 +116,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
                     .saturating_add(d.decode_retracted_queue_reqs)
             }),
             decode_transfer_queue_reqs: disagg
-                .and_then(|d| u32::try_from(d.decode_transfer_queue_reqs).ok())
+                .map(|d| u16::try_from(d.decode_transfer_queue_reqs.max(0)).unwrap_or(u16::MAX))
                 .unwrap_or(0),
             disagg_mode: disagg.map(|d| d.mode.clone()),
             values,

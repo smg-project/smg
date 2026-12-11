@@ -1813,7 +1813,7 @@ pub struct SchedulerLoadSnapshot {
     /// struct padding so `size_of::<SchedulerLoadSnapshot>()` stays pinned.
     #[serde(skip)]
     #[schemars(skip)]
-    pub decode_transfer_queue_reqs: u32,
+    pub decode_transfer_queue_reqs: u16,
     /// "prefill", "decode", or "null" as reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disagg_mode: Option<String>,
@@ -1997,7 +1997,7 @@ impl SchedulerLoadSnapshot {
         {
             return 0;
         }
-        self.decode_transfer_queue_reqs
+        u32::from(self.decode_transfer_queue_reqs)
     }
 }
 

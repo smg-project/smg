@@ -694,7 +694,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             }),
             decode_transfer_queue_reqs: disagg
                 .as_ref()
-                .and_then(|d| u32::try_from(d.decode_transfer_queue_reqs).ok())
+                .map(|d| u16::try_from(d.decode_transfer_queue_reqs.max(0)).unwrap_or(u16::MAX))
                 .unwrap_or(0),
             disagg_mode: disagg.map(|d| d.mode),
             values: crate::stated_values(&load.values),
