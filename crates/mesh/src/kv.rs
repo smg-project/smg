@@ -135,7 +135,15 @@ impl SubscriberRegistry {
         }
     }
 
+    fn prune_closed(&self) {
+        self.subscribers.retain(|_, senders| {
+            senders.retain(|tx| !tx.is_closed());
+            !senders.is_empty()
+        });
+    }
+
     fn register(&self, prefix: &str, tx: mpsc::Sender<SubscriptionEvent>) {
+        self.prune_closed();
         self.subscribers
             .entry(prefix.to_string())
             .or_default()
@@ -143,6 +151,7 @@ impl SubscriberRegistry {
     }
 
     fn register_with_peer(&self, prefix: &str, tx: mpsc::Sender<PeerSubscriptionEvent>) {
+        self.prune_closed();
         self.subscribers
             .entry(prefix.to_string())
             .or_default()

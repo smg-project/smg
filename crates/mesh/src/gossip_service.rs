@@ -458,6 +458,7 @@ impl Gossip for GossipService {
             let mut counted = None;
             let mut sequence: u64 = 0;
 
+            let mut peer_arc: Arc<str> = Arc::from("");
             while let Some(msg) = next_frame(&mut incoming, &peer_id).await {
                 // Bind peer_id to the first non-empty inbound id. A later
                 // frame whose msg.peer_id (empty or otherwise) doesn't
@@ -467,6 +468,7 @@ impl Gossip for GossipService {
                 if peer_id.is_empty() {
                     if !msg.peer_id.is_empty() {
                         peer_id = msg.peer_id.clone();
+                        peer_arc = Arc::from(peer_id.as_str());
                         counted = Some(peer_connection_opened(&peer_id));
                         *learned_peer_inbound.write() = Some(peer_id.clone());
                     }
@@ -482,7 +484,7 @@ impl Gossip for GossipService {
 
                 let frame = handle_frame(
                     msg,
-                    &peer_id,
+                    &peer_arc,
                     &self_name,
                     mesh_kv.as_deref(),
                     &acked_inbound,
@@ -508,6 +510,7 @@ impl Gossip for GossipService {
                         ..
                     } => record_ack(&peer_id, success),
                     Frame::Nack { .. } => record_nack(&peer_id),
+                    Frame::PeerMismatch => break,
                 }
             }
 

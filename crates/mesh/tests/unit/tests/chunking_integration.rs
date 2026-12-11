@@ -118,8 +118,7 @@ async fn round_trip_single_chunk_fires_subscriber() {
 
     let (sender, peer_key, peer_payload) = peer_sub
         .receiver
-        .recv()
-        .await
+        .try_recv()
         .expect("peer subscriber should yield event");
     assert_eq!(sender.as_deref(), Some("sender"));
     assert_eq!(peer_key, "td:model-1");
@@ -405,8 +404,7 @@ async fn same_key_from_two_peers_reassembles_independently() {
     for _ in 0..2 {
         let (peer, _k, frag) = peer_sub
             .receiver
-            .recv()
-            .await
+            .try_recv()
             .expect("peer subscriber receives both assemblies");
         attributed.push((
             peer.map(|p| p.to_string()),

@@ -42,7 +42,7 @@ use crate::{
             wrap_crdt_batch,
         },
         limits::{MAX_STREAM_CHUNK_BYTES, STREAM_IDLE_TIMEOUT},
-        sync_stream::{build_peer_stream_batches, dispatch_stream_batch, wrap_stream_batch},
+        sync_stream::{build_peer_stream_batches, dispatch_stream_batch_shared, wrap_stream_batch},
     },
 };
 
@@ -205,6 +205,10 @@ pub(crate) enum Frame {
     },
     /// The peer nacked; the end logs or records it.
     Nack { sequence: u64 },
+    /// Frame reported a non-empty `peer_id` that conflicts with this
+    /// connection's bound/dialed peer identity; the end closes the stream
+    /// without dispatching the payload.
+    PeerMismatch,
 }
 
 /// One inbound frame from `peer`, the same on both ends: a heartbeat is
@@ -215,7 +219,7 @@ pub(crate) enum Frame {
 /// logged and ignored. An ack or a nack is returned for the end to handle.
 pub(crate) async fn handle_frame<S: StreamSink>(
     msg: StreamMessage,
-    peer: &str,
+    peer: &Arc<str>,
     self_name: &str,
     mesh_kv: Option<&MeshKV>,
     acked: &RwLock<CrdtWatermark>,
@@ -224,8 +228,19 @@ pub(crate) async fn handle_frame<S: StreamSink>(
 ) -> Frame {
     let kind = msg.message_type();
     let StreamMessage {
-        payload, sequence, ..
+        payload,
+        sequence,
+        peer_id,
+        ..
     } = msg;
+    if !peer.is_empty() && !peer_id.is_empty() && peer_id != peer.as_ref() {
+        log::warn!(
+            expected_peer_id = %peer,
+            received_peer_id = %peer_id,
+            "sync_stream frame peer_id conflicts with connection peer; closing stream"
+        );
+        return Frame::PeerMismatch;
+    }
     match kind {
         StreamMessageType::Heartbeat => {
             log::trace!(peer = %peer, "Received heartbeat");
@@ -241,7 +256,8 @@ pub(crate) async fn handle_frame<S: StreamSink>(
         StreamMessageType::Nack => Frame::Nack { sequence },
         StreamMessageType::StreamBatch => {
             if let (Some(mesh_kv), Some(StreamPayload::StreamBatch(batch))) = (mesh_kv, payload) {
-                dispatch_stream_batch(mesh_kv, peer, batch.entries);
+                let source_peer = (!peer.is_empty()).then_some(peer);
+                dispatch_stream_batch_shared(mesh_kv, source_peer, batch.entries);
             }
             Frame::Continue
         }

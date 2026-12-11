@@ -779,11 +779,12 @@ impl GossipController {
                 };
 
                 // Handle incoming messages
+                let peer_arc: Arc<str> = Arc::from(peer_name.as_str());
                 while let Some(msg) = next_frame(&mut incoming_stream, &peer_name).await {
                     sequence.fetch_add(1, Ordering::Relaxed);
                     let frame = handle_frame(
                         msg,
-                        &peer_name,
+                        &peer_arc,
                         &self_name,
                         mesh_kv.as_deref(),
                         &acked,
@@ -799,6 +800,7 @@ impl GossipController {
                         Frame::Nack { sequence } => {
                             log::warn!("Received NACK from {} (seq: {})", peer_name, sequence);
                         }
+                        Frame::PeerMismatch => break,
                     }
                 }
 
