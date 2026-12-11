@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use axum::{http::StatusCode, response::IntoResponse};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::identity::basic::WorkerType;
@@ -23,12 +24,12 @@ use crate::{
 };
 
 /// The model the cases' workers serve, and the alias they serve it under.
-const MODEL: &str = "m";
+pub(super) const MODEL: &str = "m";
 const ALIAS: &str = "m-latest";
 
 /// A spec whose one binding names [`MODEL`] and holds its workers to
 /// `tier=gold`.
-const HELD_TO_GOLD: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+pub(super) const HELD_TO_GOLD: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"labels":["tier=gold"]},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "bindings":[{"match":{"model":"m"},"labels":["tier=gold"],"profile":"p"}]}"#;
@@ -69,12 +70,32 @@ fn planned_to_gold(plan: &str) -> String {
 
 /// A router that answers the name of the family it is mounted for.
 #[derive(Debug)]
-struct Named(&'static str);
+pub(super) struct Named(pub(super) &'static str);
 
 #[async_trait]
 impl RouterTrait for Named {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    async fn route_decisions(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: DecisionsRequest,
+        _model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, self.0).into_response()
+    }
+
+    async fn route_messages_count_tokens(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: CountMessageTokensRequest,
+        _model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, self.0).into_response()
     }
 
     fn router_type(&self) -> &'static str {
@@ -102,6 +123,15 @@ fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
         };
         registry.register(Arc::new(worker.build())).unwrap();
     }
+    let gateway = igw(registry, spec);
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(Named("http")));
+    gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(Named("grpc")));
+    gateway
+}
+
+/// A gateway in IGW mode over `registry`, behind a default router named
+/// `fallback`. Its policies hold an engine over `spec` if one is given.
+pub(super) fn igw(registry: Arc<WorkerRegistry>, spec: Option<&str>) -> Gateway {
     let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
     if let Some(spec) = spec {
         let document: PolicySpec = serde_json::from_str(spec).expect("a policy document");
@@ -112,8 +142,6 @@ fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
     let mut gateway = Gateway::new(registry).with_policies(policies);
     gateway.enable_igw = true;
     gateway.register_router(RouterId::new("fallback"), Arc::new(Named("fallback")));
-    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(Named("http")));
-    gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(Named("grpc")));
     gateway
 }
 
@@ -144,11 +172,11 @@ fn drawn_as(
 }
 
 /// [`drawn_as`], counting the draws that named `http`.
-fn drawn(gateway: &Gateway, model: Option<&str>) -> (BTreeSet<&'static str>, usize) {
+pub(super) fn drawn(gateway: &Gateway, model: Option<&str>) -> (BTreeSet<&'static str>, usize) {
     drawn_as(gateway, model, "http")
 }
 
-const BOTH: [&str; 2] = ["grpc", "http"];
+pub(super) const BOTH: [&str; 2] = ["grpc", "http"];
 
 /// Under a binding that lists a label the draw weighs each regular family
 /// by the workers of its pool that carry it. A family that holds none takes
