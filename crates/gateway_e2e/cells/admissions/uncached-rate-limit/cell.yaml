@@ -34,3 +34,7 @@ expect:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: uncached, result: refused, amount: uncached_tokens }
       is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: uncached, kind: uncached }
+      is: 600

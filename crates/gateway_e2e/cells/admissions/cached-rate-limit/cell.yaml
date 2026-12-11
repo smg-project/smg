@@ -3,9 +3,9 @@ shows: An enforced budget of cached input tokens takes the cached part the worke
 workers:
   # The realistic engine reports the part of a prompt it served from its
   # cache: none the first time, and the second time all but its last,
-  # partial block.
+  # partial block of 16 tokens.
   - name: a
-    args: [--engine, realistic]
+    args: [--engine, realistic, --block-size, "16"]
 
 script:
   - send: { as: first, prompt_tokens: 600 }
@@ -38,3 +38,7 @@ expect:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: cached, result: refused, amount: cached_tokens }
       is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: cached, kind: cached }
+      is: 592

@@ -6,7 +6,11 @@ workers:
     args: [--output-tokens, "600"]
 
 script:
-  - send: { as: within, count: 2 }
+  # A check that wanted room for the cap of 800 would refuse the second.
+  - send:
+      as: within
+      count: 2
+      body: { model: mock-model, max_tokens: 800, messages: [{ role: user, content: hello }] }
   - send: { as: over }
 
 expect:
@@ -33,3 +37,7 @@ expect:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: output, result: refused, amount: output_tokens }
       is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      is: 1200
