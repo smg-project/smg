@@ -1516,22 +1516,33 @@ fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl()
     }
 }
 
-/// Only a failed commit's or a late decision's release takes a new key's claim back, and its row under no TTL.
+/// Only a failed commit's or a late decision's release takes a new key's claim back, and under no TTL its row if no other request read it.
 #[test]
 fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
     // The fewest requests place the key on the first worker.
     let pool = [candidate(0, 0), candidate(1, 5)];
     let claimed = pool[0].id;
+    // No arm for the rest: a new reason fails to build here; list it in `reasons` too.
+    let takes_claim_back = |reason| match reason {
+        ReleaseReason::CommitFailed | ReleaseReason::LateDecision => true,
+        ReleaseReason::Abandoned
+        | ReleaseReason::ClientGone
+        | ReleaseReason::Expired
+        | ReleaseReason::WorkerRemoved
+        | ReleaseReason::Preempted => false,
+    };
     let reasons = [
-        (ReleaseReason::CommitFailed, true),
-        (ReleaseReason::LateDecision, true),
-        (ReleaseReason::Abandoned, false),
-        (ReleaseReason::ClientGone, false),
-        (ReleaseReason::Expired, false),
-        (ReleaseReason::WorkerRemoved, false),
+        ReleaseReason::CommitFailed,
+        ReleaseReason::LateDecision,
+        ReleaseReason::Abandoned,
+        ReleaseReason::ClientGone,
+        ReleaseReason::Expired,
+        ReleaseReason::WorkerRemoved,
+        ReleaseReason::Preempted,
     ];
     for (rule, rows, site) in [(SESSIONS, 0, "no TTL"), (ENDING, 1, "a TTL")] {
-        for (reason, takes) in reasons {
+        for reason in reasons {
+            let takes = takes_claim_back(reason);
             for read_again in [false, true] {
                 let site = format!("{site}, {reason:?}, read again: {read_again}");
                 let engine = session_engine(rule);
