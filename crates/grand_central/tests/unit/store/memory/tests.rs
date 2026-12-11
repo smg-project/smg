@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicU32, mpsc};
 
 use super::*;
 use crate::{
@@ -613,6 +613,68 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
         leave.send(()).expect("the decider waits for the word");
     });
     assert_eq!(MemoryStore::expire(&store, due).len(), 1);
+}
+
+/// One count for every worker: what a busy filter reads.
+#[derive(Default)]
+struct Booked(AtomicU32);
+
+impl HostCount for Booked {
+    fn booked(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+
+    fn freed(&self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Another file's `apply_waiting` leaves the count one high until this file's next apply.
+#[test]
+fn a_count_lags_after_a_rested_watch_until_the_sweep_or_the_next_hand() {
+    let now = Instant::now();
+    let store = Arc::new(MemoryStore::new().with_decision_slots(2));
+    let count = Arc::new(Booked::default());
+    let reader = Arc::clone(&count);
+    let kept = store.counted_by(move |_| Some(Arc::clone(&reader) as Arc<dyn HostCount>));
+    assert!(kept, "the store's first reader");
+    MemoryStore::set_term(&store, 1);
+    let booked = || count.0.load(Relaxed);
+    let gone = Said::Released(None, ReleaseReason::ClientGone);
+    let hand = Hand::new(GatewayId(1));
+
+    // The second file's decider watches three leases, then rests.
+    let (ids, mut watching) = {
+        let _acting = DecisionSlot::new(1).enter();
+        let deadline = now + Duration::from_secs(5);
+        let issue = |request| store.issue_decided(waiting(now, request, deadline), |_| {});
+        let ids: Vec<_> = (1..=3)
+            .map(|request| issue(request).expect("the lease is filed").id)
+            .collect();
+        (ids, store.at_work())
+    };
+    assert_eq!(watching.look(), LookOutcome::Quiet);
+    watching.rest();
+    assert_eq!(store.watches(), 0);
+    assert_eq!(booked(), 3);
+
+    let deciding = {
+        let _acting = DecisionSlot::new(0).enter();
+        store.at_work()
+    };
+    store.hand_past_a_cleared_watch(&hand, ids[0], gone);
+    deciding.apply_waiting();
+    assert_eq!(booked(), 3, "the busy filter reads the released lease");
+    // The sweep's pass applies it, with no deadline due.
+    assert!(MemoryStore::expire(&store, now).is_empty());
+    assert_eq!(booked(), 2);
+
+    store.hand_past_a_cleared_watch(&hand, ids[1], gone);
+    deciding.apply_waiting();
+    assert_eq!(booked(), 2, "the busy filter reads the released lease");
+    // The next hand to the file applies in place, the waiting frame first.
+    store.hand(&hand, ids[2], gone);
+    assert_eq!(booked(), 0);
 }
 
 /// Indexes that hold no index and name one block size: what a case
