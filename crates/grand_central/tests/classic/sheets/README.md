@@ -745,5 +745,6 @@ fails once the reason no longer holds.
   The rule of every row takes a worker of each pool. The sheet records no rule that takes no worker of a
   pool, no request held to a wire, and no worker over its thresholds.
 - `context_window.json`: every row replays.
-- `constraint_decider.json`: owed whole. No module replays this sheet yet, and the replay names it as owed
-  until the change that brings its module.
+- `constraint_decider.json`: every row replays. A worker states its decoding class as a number, and a retry
+  demands its first worker's number. The gateway judges overload over every ready worker of the pool, whatever the
+  engine's reason. So a retry whose class alone is over its thresholds is unavailable where shedding is on.
