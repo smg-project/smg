@@ -459,8 +459,7 @@ impl BandEntries {
     }
 
     /// These entries with each one's words of a put-out, in the document's
-    /// order: whether it may put a placed request of a lower band out
-    /// (`can_preempt`), and how far a put-out reaches it (`preemptible`).
+    /// order: its `can_preempt` over lower bands, and its own `preemptible`.
     pub(crate) fn putting_out(
         mut self,
         words: impl IntoIterator<Item = (bool, QueuePreemptible)>,
@@ -496,13 +495,14 @@ impl BandEntries {
     /// requests, the lowest entry first, and how many they are: the order
     /// a list of placed requests keeps its classes in. No band stands in
     /// two entries, so the entries stand apart by their lowest band.
-    pub(crate) fn ranges(&self) -> ([((i32, i32), QueuePreemptible); Self::MOST], usize) {
+    pub(crate) fn ranges(&self) -> ([(i32, i32, QueuePreemptible); Self::MOST], usize) {
         let listed = usize::from(self.listed);
         let mut reach = self.reaches.into_iter();
-        let with_reach = |entry: BandTerms| (entry.bands, reach.next().unwrap_or_default());
+        let with_reach =
+            |BandTerms { bands, .. }| (bands.0, bands.1, reach.next().unwrap_or_default());
         let mut ranges = self.entries.map(with_reach);
         if let Some(stated) = ranges.get_mut(..listed) {
-            stated.sort_unstable_by_key(|&((lowest, _), _)| lowest);
+            stated.sort_unstable_by_key(|&(lowest, _, _)| lowest);
         }
         (ranges, listed)
     }

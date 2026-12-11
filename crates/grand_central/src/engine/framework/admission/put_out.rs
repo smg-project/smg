@@ -506,7 +506,7 @@ pub(crate) struct List {
     /// The entries' bands, the lowest entry first, each with how far a
     /// put-out reaches into its requests (its queue's `preemptible`), and
     /// how many they are: the bounds of the classes.
-    ranges: [((i32, i32), QueuePreemptible); BandEntries::MOST],
+    ranges: [(i32, i32, QueuePreemptible); BandEntries::MOST],
     stated: usize,
     /// A request of a band under it may be put out, as far as its own
     /// entry's word reaches: the highest of the lowest bands of the entries
@@ -568,7 +568,7 @@ impl List {
     /// put out.
     fn entry_of(&self, band: i32) -> Option<(usize, QueuePreemptible)> {
         let stated = self.ranges.iter().take(self.stated);
-        for (class, &((lowest, highest), reach)) in stated.enumerate() {
+        for (class, &(lowest, highest, reach)) in stated.enumerate() {
             if band < lowest {
                 break;
             }
@@ -586,7 +586,7 @@ impl List {
     fn under(&self, floor: i32) -> usize {
         let stated = self.ranges.iter().take(self.stated);
         stated
-            .take_while(|&&((_, highest), _)| highest < floor)
+            .take_while(|&&(_, highest, _)| highest < floor)
             .count()
     }
 
