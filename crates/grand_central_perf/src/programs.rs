@@ -26,6 +26,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -54,6 +56,9 @@ const HELD: &str = "held.lock";
 
 /// The file of a side's folder whose lock one build at a time holds.
 const BUILD_LOCK: &str = "build.lock";
+
+const TRIES: u32 = 5;
+const TRY_AGAIN_AFTER: Duration = Duration::from_millis(10);
 
 /// One side of an A/B, opened from its folder.
 #[derive(Clone, Debug)]
@@ -131,11 +136,21 @@ fn shared(build: &Path, wait: bool) -> Option<Arc<File>> {
 /// A build that a side's folder names is waited for: its builder lets the lock go
 /// behind the name, and a later build holds it only while it removes the folder. A
 /// build's own folder is not: its builder holds it alone for as long as it builds.
+/// It is tried [`TRIES`] times, [`TRY_AGAIN_AFTER`] apart: a child that any thread
+/// spawns holds a copy of the lock's descriptor until its exec, past the builder's drop.
 fn locked(held: File, path: &Path, wait: bool) -> Option<Arc<File>> {
     if wait {
         held.lock_shared().ok()?;
     } else {
-        held.try_lock_shared().ok()?;
+        let mut tried = held.try_lock_shared();
+        for _ in 1..TRIES {
+            if !matches!(tried, Err(TryLockError::WouldBlock)) {
+                break;
+            }
+            thread::sleep(TRY_AGAIN_AFTER);
+            tried = held.try_lock_shared();
+        }
+        tried.ok()?;
     }
     let (ours, stands) = (held.metadata().ok()?, fs::metadata(path).ok()?);
     (ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held))

@@ -321,6 +321,20 @@ fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
 
+/// A copy of the builder's descriptor, as a child holds until its exec, outlasts the tries.
+#[test]
+fn a_builds_folder_is_no_side_while_a_copy_of_its_builders_descriptor_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stage, held) = staged(dir.path()).unwrap();
+    fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
+    let copy = held.try_clone().unwrap();
+    drop(held);
+    let error = Side::open("pr", &stage).unwrap_err();
+    assert!(format!("{error:#}").contains("is not whole"), "{error:#}");
+    drop(copy);
+    assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
+}
+
 /// A build whose name cannot be written leaves nothing of itself: the folder it made
 /// goes under the lock that it held from the start, and the side stands as it was.
 #[test]
