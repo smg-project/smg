@@ -1,7 +1,6 @@
 //! The controller's process series: its state, its start time, the load
 //! monitor's counts, the decide call's, the store's and the holder's count
-//! of the members outside a list (design 14 names the rest, which arrive
-//! with the scopes, the replication and the election), and the engine's
+//! of the members outside a list, and the engine's
 //! families of the panics it held and of its shadow decisions and the
 //! worker crate's count of health probes, each as a gateway names it.
 //! They live on a

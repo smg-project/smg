@@ -1,8 +1,8 @@
-//! The `Session` call (design 5.2 and 5.3): one stream a gateway. `Hello`
-//! comes first and `Welcome` answers it; from the `Welcome` the gateway is
-//! present ([`Gateways`]) and stays so for the
-//! grace period after the stream's end, one period more at most while a
-//! session a newer one replaced still runs.
+//! The `Session` call (`docs/design-controller.md`, "On main, call by
+//! call"): one stream a gateway. `Hello` comes first and `Welcome`
+//! answers it; from the `Welcome` the gateway is present ([`Gateways`])
+//! and stays so for the grace period after the stream's end, one period
+//! more at most while a session a newer one replaced still runs.
 //!
 //! A stream says `Hello` within [`HELLO_DEADLINE`] of its open or is ended,
 //! and while it waits it reads the election's steps: a replica that stops
@@ -137,7 +137,7 @@ use crate::{
     tracking::lease::DISPATCH_TTL,
 };
 
-/// The stream rule's grace period (design 4.3): how long a gateway stays
+/// The stream rule's grace period: how long a gateway stays
 /// present after its session ended with no new `Hello`. A session a newer
 /// one replaced that still runs holds it one period more at most.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(10);
@@ -164,7 +164,7 @@ const NOT_LEADING: &str = "this controller does not lead: find the leader throug
 /// How many vetoes a `Hello` lists at most: what a gateway holds.
 const LISTED_MAX: usize = VETOES_MAX;
 
-/// How often a gateway polls `Leader` for its term floor (design 5.3).
+/// How often a gateway polls `Leader` for its term floor.
 const LEADER_POLL: Duration = Duration::from_secs(1);
 
 /// The frames a session sends before its loop reads again: a `Welcome` and

@@ -1,4 +1,4 @@
-//! The standalone controller's run loop (design 2, 6, 8 and 10): the store,
+//! The standalone controller's run loop: the store,
 //! the load monitor's task, the election, the gRPC listeners with their
 //! scopes, the service and the health service on each, the admin listener,
 //! readiness and the drain. The service answers `Leader`, a gateway's
@@ -121,14 +121,11 @@ use crate::{
 /// The protobuf package of the controller's API.
 pub(crate) const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
 
-/// The gRPC service every scope is a part of (design 8: one service, four
+/// The gRPC service every scope is a part of (one service, three
 /// credentialed scopes), as the health service names it. Every listener
-/// reports it `NOT_SERVING` from its bind on, and no line reports it
-/// `SERVING` yet: `Session` being served moves no listener's word. The
-/// design's rule waits for the steps that serve a scope's work: `SERVING`
-/// while the listener's replica leads and its scope's work can be done
-/// there (on the gateway scope, a decision answered). `Leader` is every
-/// scope's and moves no listener's word.
+/// reports it `NOT_SERVING` from its bind on. A listener of the control
+/// scope whose layer places a principal reports it `SERVING` while its
+/// replica leads (`tell_role`). No other listener's word moves.
 pub const SERVICE_NAME: &str = "smg.policy.v1.GrandCentral";
 
 /// A controller with its listeners bound and nothing served yet.
@@ -963,10 +960,11 @@ impl Controller {
         &self.catalog
     }
 
-    /// Takes the controller's policy spec from the file at `path` (design
-    /// 4.6). A replica alone over its lease reads and applies the document
-    /// now, as generation 1 or under the number its `generation` line
-    /// writes, and the control scope answers `GetPolicySpec` with it.
+    /// Takes the controller's policy spec from the file at `path`
+    /// (`docs/guarantees.md`, "From a file"). A replica alone over its
+    /// lease reads and applies the document now, as generation 1 or under
+    /// the number its `generation` line writes, and the control scope
+    /// answers `GetPolicySpec` with it.
     /// [`Self::serve`] then watches the file: a changed one is applied as
     /// the next generation, or under the number it writes, and one that
     /// does not run is rejected whole, with the running generation kept.
@@ -1022,7 +1020,8 @@ impl Controller {
     }
 
     /// Takes the controller's policy spec through the apply call, persisted
-    /// in the directory at `dir` (design 4.6): the newest generation on
+    /// in the directory at `dir` (`docs/guarantees.md`, "From a spec
+    /// store"): the newest generation on
     /// file is applied now, under the number its name states, and the
     /// control scope then takes `ApplyPolicySpec` in enforce mode where
     /// this replica leads. A document is persisted in the directory, then
@@ -1126,7 +1125,7 @@ impl Controller {
         self.readiness.clone()
     }
 
-    /// The controller's one fence (design 5.3), valid across
+    /// The controller's one fence, valid across
     /// [`Self::serve`]: the term this replica leads under, or none past its
     /// renew deadline. A shard thread reads it before every decision it
     /// sends; readiness and the `Leader` call read the same one.
