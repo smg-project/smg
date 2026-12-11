@@ -2193,18 +2193,18 @@ fn version_flag(args: &[String]) -> Option<String> {
 /// Phase 1, parse: clap over the command line with the `--prefill` /
 /// `--encode` occurrences already taken out, `smg launch ...` and the bare
 /// form alike. A usage error or `--help` ends the process here, before the
-/// banner. Selecting a discovery provider turns IGW mode on here as well, so
-/// the flags are final when this returns and the phases after it only read
-/// them; the second value says whether this call turned IGW on, for the
-/// announcement.
-fn parse_cli_args(clap_args: Vec<String>) -> (CliArgs, bool) {
+/// banner. Selecting a discovery provider, or following a controller's
+/// worker list, turns IGW mode on here as well, so the flags are final when
+/// this returns and the phases after it only read them; the second value
+/// says why this call turned IGW on, where it did, for the announcement.
+fn parse_cli_args(clap_args: Vec<String>) -> (CliArgs, Option<&'static str>) {
     let cli = Cli::parse_from(clap_args);
     let mut cli_args = match cli.command {
         Some(Commands::Launch { args }) => args,
         None => cli.router_args,
     };
-    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
-    (cli_args, igw_enabled_for_discovery)
+    let igw_turned_on = cli_args.enable_igw_for_runtime_workers();
+    (cli_args, igw_turned_on)
 }
 
 /// Phase 4, serve: the async runtime (tokio's container-aware default size
@@ -2289,7 +2289,7 @@ pub(super) fn main_from_args(
         return Ok(ExitCode::SUCCESS);
     }
     let command_line = CommandLine::split(&args);
-    let (mut cli_args, igw_enabled_for_discovery) = parse_cli_args(command_line.clap_args);
+    let (mut cli_args, igw_turned_on) = parse_cli_args(command_line.clap_args);
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
@@ -2312,7 +2312,7 @@ pub(super) fn main_from_args(
         return Ok(ExitCode::SUCCESS);
     }
     cli_args.announce(
-        igw_enabled_for_discovery,
+        igw_turned_on,
         &command_line.prefill_urls,
         &command_line.encode_urls,
     );
@@ -4639,7 +4639,8 @@ mod tests {
         }
     }
 
-    /// IGW mode follows the selected provider, whichever spelling selected it.
+    /// IGW mode follows the selected provider, whichever spelling selected
+    /// it, and a controller's worker list.
     #[test]
     fn selecting_a_discovery_provider_enables_igw() {
         for selection in [
@@ -4656,17 +4657,51 @@ mod tests {
             ][..],
         ] {
             let mut cli = cli_args_from(selection);
-            assert!(cli.enable_igw_for_discovery(), "{selection:?}");
+            assert_eq!(
+                cli.enable_igw_for_runtime_workers(),
+                Some("service discovery is turned on"),
+                "{selection:?}"
+            );
             assert!(cli.routing.enable_igw, "{selection:?}");
         }
 
         let mut already_on = cli_args_from(&["--service-discovery", "--enable-igw"]);
-        assert!(!already_on.enable_igw_for_discovery());
+        assert_eq!(already_on.enable_igw_for_runtime_workers(), None);
         assert!(already_on.routing.enable_igw);
 
         let mut no_discovery = cli_args_from(&[]);
-        assert!(!no_discovery.enable_igw_for_discovery());
+        assert_eq!(no_discovery.enable_igw_for_runtime_workers(), None);
         assert!(!no_discovery.routing.enable_igw);
+    }
+
+    /// A gateway that follows a controller's worker list turns IGW on, as
+    /// one with a discovery provider does: its workers arrive at run time,
+    /// gRPC or HTTP, and with no start-up worker URL the gateway would
+    /// mount the HTTP router family alone. The native SGLang EPD pipeline
+    /// keeps its own router.
+    #[test]
+    fn following_a_controllers_worker_list_enables_igw() {
+        let under = [
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "127.0.0.1:30100",
+        ];
+        let mut cli = cli_args_from(&under);
+        assert_eq!(
+            cli.enable_igw_for_runtime_workers(),
+            Some("the gateway follows its controller's worker list (--grand-central-address)")
+        );
+        assert!(cli.routing.enable_igw);
+
+        let mut already_on = cli_args_from(&[&under[..], &["--enable-igw"]].concat());
+        assert_eq!(already_on.enable_igw_for_runtime_workers(), None);
+        assert!(already_on.routing.enable_igw);
+
+        let epd = [&under[..], &["--epd-disaggregation", "--backend", "sglang"]].concat();
+        let mut sglang_epd = cli_args_from(&epd);
+        assert_eq!(sglang_epd.enable_igw_for_runtime_workers(), None);
+        assert!(!sglang_epd.routing.enable_igw);
     }
 
     /// `--worker-auto-recovery` follows discovery when it is not given:
