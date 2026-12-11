@@ -138,8 +138,8 @@ pub(crate) struct StandingVeto {
     pub(crate) held: bool,
 }
 
-/// Ids a list holds per veto from which a search per veto costs less than one
-/// walk of the ids: where the two counted equal over lists of 64 to 256 ids.
+/// Ids a list holds per veto from which a search per veto (the list's logarithm in steps) costs
+/// less than one walk (a compare an id): where the two counted equal over lists of 64 to 256 ids.
 #[cfg_attr(
     not(any(test, feature = "controller")),
     expect(
@@ -380,8 +380,8 @@ impl Iterator for StandingAmong<'_> {
     }
 }
 
-/// The most runs a world holds where [`run_of`] still walks (to the middle at
-/// most); above it, it searches. Where the walk to the middle and the search timed equal.
+/// The most runs [`run_of`] walks (to the middle at most) before it searches, where the two timed
+/// equal: a walk reads a fleet's few runs in order, while a search waits on each step.
 const WALKED_RUNS: usize = 160;
 
 /// Runs a walk passes in one step while all are short of the gateway: a run-by-run

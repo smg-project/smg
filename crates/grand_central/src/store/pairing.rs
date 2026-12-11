@@ -306,8 +306,9 @@ fn runtimes(prefill: &Member<'_>, decode: &Member<'_>) -> Agreement {
 ///    refuses under strict only;
 /// 4. protocols set by operators, compared whole: equal settles the pair, different refuses;
 ///    one set on one side alone is refused under strict, and lenient goes on to the facts;
-/// 5. the transport as the runtime, then each KV layout fact: a known difference refuses, one
-///    side's report alone refuses under strict only, and a fact neither reports is not compared;
+/// 5. the transport as the runtime; then each KV layout fact: a known difference refuses, one
+///    side's report alone refuses under strict only, and a layout fact neither reports is not
+///    compared;
 /// 6. the version, under strict alone and only where both report one: workers report it
 ///    unevenly and a rolling upgrade mixes versions.
 pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Option<Mismatch> {

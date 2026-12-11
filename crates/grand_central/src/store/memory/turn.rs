@@ -184,8 +184,8 @@ struct Shown {
 /// to 8 per cent fewer decisions a second in a timed pair of runs.
 #[repr(align(128))]
 struct Working {
-    /// The mark ([`me`]) of the one thread at work at the file (its decider with a job), 0 for
-    /// none. Read and written only by `File::{begin_work, leave_work, may_act, has_worker}`.
+    /// The mark ([`me`]) of the file's one thread at work (its decider with a job), 0 if none. Only
+    /// [`File::begin_work`], [`File::leave_work`], [`File::may_act`], [`File::has_worker`] use it.
     at_work: AtomicUsize,
 }
 
