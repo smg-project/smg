@@ -18,10 +18,10 @@
 //! per thread per decision and shared by every plugin and side over the same
 //! [`OpenDecisions`](crate::plugins::shared::OpenDecisions). Its bound on the clock, what the
 //! decision has left at most the frame, counts its thread's CPU time from a reading
-//! (`plugin/clock.rs`), or wall time for an `init` and on a host with no thread clock. A call draws the remainder by the larger of its fuel time and its wall time.
-//! The breaker counts one failure a decision at most (`plugins/shared/breaker.rs`): later opens of
-//! that decision, and every stage while the breaker is open, fall back without a call
-//! ([`Failure`](crate::plugins::shared::Failure)).
+//! (`plugin/clock.rs`), or wall time for an `init` and on a host with no thread clock. A call draws
+//! the remainder by the larger of its fuel time and its wall time. The breaker
+//! (`plugins/shared/breaker.rs`) counts one failure a decision at most: later opens of that
+//! decision fall back without a call ([`Failure`](crate::plugins::shared::Failure)).
 //!
 //! # Invariants
 //! - A guest has no WASI: a component importing a `wasi:` interface, or anything but the package's

@@ -540,9 +540,9 @@ impl PluginBinding {
                     .as_ref()
                     .is_some_and(|i| i.generation == open.generation);
                 if same_store {
-                    // The destructor's fuel frame is outside the remainder: a spent budget drops no
-                    // healthy instance. Its own clock bound cannot stretch the decision by a frame.
-                    // No latency sample. Running out of either drops the instance as a call fault.
+                    // The destructor runs under its own fuel frame and clock bound, outside the
+                    // remainder (`DESTRUCTOR_FRAME_MICROS`, `DESTRUCTOR_BOUND_MILLIS`), and is no
+                    // latency sample. Running out of either drops the instance as a call fault.
                     let mut alone = Budget::alone(DESTRUCTOR_BOUND_MICROS);
                     let frame = Frame {
                         cap: plugin.frame.fuel_of(DESTRUCTOR_FRAME_MICROS),
