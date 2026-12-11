@@ -1,0 +1,22 @@
+shows: Under a consistent-hash profile every request of one routing key goes to the one worker its key falls on.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - send:
+      as: one-key
+      count: 8
+      headers: { x-user: user-1 }
+
+expect:
+  - answers:
+      of: one-key
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: ring }
+      is: 8

@@ -1,0 +1,22 @@
+shows: A rate limit with no mode written serves every request and counts the ones over its budget as would-refuse.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: all, count: 5 }
+
+expect:
+  - answers:
+      of: all
+      status: 200
+      worker: { a: 5 }
+  - received: { a: 5 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: would-refuse, amount: requests }
+      is: 3

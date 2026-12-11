@@ -1,0 +1,48 @@
+shows: While the load limit is crossed, a request whose band no queue takes is placed at once, and a request of a queue's band is held.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Unmarked, band 0, so never held. 32 passes of 250 ms: it runs 8
+  # seconds, and fills the load limit while it runs.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
+  # The script goes on within 2 seconds of that send, or the cell fails.
+  - until:
+      gateway_reads: { worker: a, running: 1 }
+      within_ms: 2000
+  # Unmarked too: placed at once beside `ahead`, answered in its own pass.
+  - send:
+      as: unmarked
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Bulk, band -100: the queue's band, so it waits for `ahead` to end.
+  - send:
+      as: bulk
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Placed at once: one pass, well under the 3 seconds that a hold would
+  # take at the least.
+  - answers:
+      of: unmarked
+      status: 200
+      took_ms: { max: 3000 }
+  # Sent within 2 seconds of `ahead` and one pass of `unmarked` after,
+  # it waits out what is left of the 8 seconds: 5 at the least. It is
+  # then placed within a second, the engine's look for room, and
+  # answered in its own pass: under 10 seconds in all.
+  - answers:
+      of: bulk
+      status: 200
+      took_ms: { min: 3000, max: 11000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1

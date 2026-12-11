@@ -1,0 +1,34 @@
+shows: An enforced budget of requests a minute passes its amount, then refuses with 429 policy_rate_limit_exceeded and a Retry-After of the wait for the next request's refill.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: within, count: 2 }
+  - send: { as: over, count: 3 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 2 }
+  # rate-limit-tenants.md: the bucket "starts full" and "refills evenly,
+  # the whole amount in a minute", so one request every 30 seconds; and
+  # `Retry-After` "is the wait until every limit that refused has room for
+  # the request, rounded up to a whole second". The script takes well
+  # under five seconds, so the hint is 30 less the time gone, rounded up.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 25, max: 30 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 3

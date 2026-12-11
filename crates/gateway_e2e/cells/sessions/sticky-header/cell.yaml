@@ -1,0 +1,25 @@
+shows: A sessions rule keeps every request of one key on the worker that took its first, where the profile alone would take the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One key, one request after the other: never two in flight, so the
+  # rule's cap of 2 never moves the key.
+  - send:
+      as: one-key
+      count: 6
+      headers: { x-session-id: talk-1 }
+  # No key: the profile alone, in turn.
+  - send: { as: no-key, count: 6 }
+
+expect:
+  - answers:
+      of: one-key
+      status: 200
+      one_worker: true
+  - answers:
+      of: no-key
+      status: 200
+      worker: { a: 3, b: 3 }

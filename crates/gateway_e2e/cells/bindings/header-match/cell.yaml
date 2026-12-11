@@ -1,0 +1,35 @@
+shows: A binding that matches a header with values takes only the requests whose header equals one of them; the others fall to the next binding.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: gold
+      count: 3
+      headers: { x-tier: gold }
+  - send:
+      as: silver
+      count: 2
+      headers: { x-tier: silver }
+  # A value not listed, and no header at all: both pass over the first
+  # binding.
+  - send:
+      as: bronze
+      count: 3
+      headers: { x-tier: bronze }
+  - send: { as: bare, count: 1 }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: silver, status: 200 }
+  - answers: { of: bronze, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: listed }
+      is: 5
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 4

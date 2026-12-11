@@ -1,0 +1,14 @@
+# A hash ring over the workers: a request's key, read from x-user, falls on
+# one worker of the ring, and the profile prefers that worker.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-user
+profiles:
+  ring:
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

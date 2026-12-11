@@ -1,0 +1,21 @@
+shows: Where two bindings match a request, the first listed decides it, even where a later one names the model exactly.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: chats, count: 4 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+  # Each selection is counted under its profile's name: all four are the
+  # first binding's, and no selection is counted under another name.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: wide }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      is: 4
