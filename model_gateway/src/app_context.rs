@@ -399,7 +399,6 @@ impl AppContext {
     }
 
     /// Create AppContext from config with all components initialized
-    /// This is the main entry point that replaces ~194 lines of initialization in server.rs
     pub fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -860,8 +859,7 @@ impl AppContextBuilder {
         })
     }
 
-    /// Initialize AppContext from config - creates ALL components
-    /// This replaces ~194 lines of initialization logic from server.rs
+    /// A builder with every component made from `router_config`, ready for [`Self::build`].
     pub async fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -1525,11 +1523,12 @@ impl AppContextBuilder {
     ///
     /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
-    /// dial is plain. The address is held to the validator's refusals here
-    /// too, for a configuration that was never validated. Without an
-    /// address no follower is started: a gateway alone watches its own spec
-    /// file where it was started with one ([`Self::with_spec_watch`]), over
-    /// the same `stages`.
+    /// dial is under TLS where `grand_central_ca_cert_path` is set, and
+    /// plain where it is not ([`controller_tls`]). The address is held to
+    /// the validator's refusals here too, for a configuration that was never
+    /// validated. Without an address no follower is started: a gateway alone
+    /// watches its own spec file where it was started with one
+    /// ([`Self::with_spec_watch`]), over the same `stages`.
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
