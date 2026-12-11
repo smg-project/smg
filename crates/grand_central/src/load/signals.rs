@@ -60,8 +60,8 @@ pub struct SignalCell {
 }
 
 impl SignalCell {
-    /// No value. The engine writes only finite values or this cell and a host must too, so a
-    /// read tests for this cell alone, not every value; a debug build asserts the rule on the read.
+    /// No value. The engine over worker lists and a host must write only finite values or this
+    /// cell, so a read tests for this cell alone; a debug build asserts the rule on the read.
     pub const NONE: Self = Self {
         value: f64::NAN,
         sampled_at_micros: 0,
@@ -215,8 +215,8 @@ impl SignalCells {
 pub struct ReportSignals<'a>(&'a [SignalCell]);
 
 impl<'a> ReportSignals<'a> {
-    /// No named value: every column reads none. A report states it where no stage keeping reports
-    /// keeps a signal's column or it is not its worker's whole object; so does a host stating none.
+    /// No named value. A report states it where no stage keeping reports keeps a signal's column,
+    /// or where the report is not the whole of its worker object; so does a host stating none.
     pub const NONE: Self = Self(&[]);
 
     /// The values in `cells`: one cell a signal the document declares, in
