@@ -251,7 +251,12 @@ async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
 
 /// A chat whose body streams unread, as a router with no retries takes it.
 fn streamed_chat() -> Request {
-    let body = serde_json::to_vec(&asking("hello", false)).expect("a chat's bytes");
+    streamed(&asking("hello", false))
+}
+
+/// `chat` as a request whose body streams unread.
+fn streamed(chat: &ChatCompletionRequest) -> Request {
+    let body = serde_json::to_vec(chat).expect("a chat's bytes");
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/chat/completions")
@@ -289,7 +294,10 @@ fn refusals(router: &Router) -> (u64, u64) {
 /// What `router`'s engine counted of the requests its limit refused, and
 /// of its sheds.
 fn limited(router: &Router) -> (u64, u64) {
-    let refused = r#"smg_policy_admission_rate_limit_requests_total{admission="batch",rate_limit="0",result="refused""#;
+    let refused = concat!(
+        r#"smg_policy_admission_rate_limit_requests_total"#,
+        r#"{admission="batch",rate_limit="0",result="refused""#,
+    );
     (
         engine_rows(router, refused),
         engine_rows(router, "smg_policy_sheds_total{"),
@@ -461,16 +469,18 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
 /// How long a ticket waits at the longest in the cases of a second model.
 const WAIT_MS: u32 = 2_000;
 
-/// A streamed chat of the model `m`, refused on `router` where its ticket's
-/// wait runs out after a worker of the model `other`, at `other_url`, has
-/// registered. `router` serves `m` alone, and its admission holds one send
-/// of `m`'s worker, taken by a request that is never sent. The clock is the
-/// case's paused one, so the registration comes first. Returns the caller
-/// of the chat the streamed path hands back, and the request ahead.
+/// A streamed chat whose body names `model`, refused under the model `m` on
+/// `router` where its ticket's wait runs out after a worker of the model
+/// `other`, at `other_url`, has registered. `router` serves `m` alone, and
+/// its admission holds one send of `m`'s worker, taken by a request that is
+/// never sent. The clock is the case's paused one, so the registration comes
+/// first. Returns the chat the streamed path hands back, read as its handler
+/// reads it (its caller and its body), and the request ahead.
 async fn handed_back_by_a_second_model(
     router: &Router,
     other_url: &str,
-) -> (TenantRequestMeta, placement::Placed) {
+    model: &str,
+) -> (TenantRequestMeta, ChatCompletionRequest, placement::Placed) {
     holding_on(router, WAIT_MS).await;
     let (workers, policies) = (&router.worker_registry, &router.policy_registry);
     let ahead = placement::OwnPlacer(policies.engine()).select_single(
@@ -483,7 +493,9 @@ async fn handed_back_by_a_second_model(
         placement::Stated::nothing,
     );
     let ahead = ahead.expect("the load limit has room");
-    let mut chat = streamed_chat();
+    let mut chat = asking("hello", false);
+    chat.model = model.to_owned();
+    let mut chat = streamed(&chat);
     let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     chat.extensions_mut().insert(caller);
     let waiting = router.route_streaming_request(chat, "/v1/chat/completions", false);
@@ -498,7 +510,13 @@ async fn handed_back_by_a_second_model(
         r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
     assert_eq!(rows, [body_path]);
     let caller = handed_back.extensions().get::<TenantRequestMeta>().cloned();
-    (caller.expect("the chat's caller"), ahead)
+    let body = handed_back
+        .into_body()
+        .collect()
+        .await
+        .expect("the unread body");
+    let chat = serde_json::from_slice(&body.to_bytes()).expect("the chat's whole body");
+    (caller.expect("the chat's caller"), chat, ahead)
 }
 
 /// A chat refused on the streamed path once a second model registered goes
@@ -511,9 +529,11 @@ async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
     router.retry_config.max_retries = 1;
     let worker = worker_of("http://127.0.0.1:9", "m");
     router.worker_registry.register_or_replace(Arc::new(worker));
-    let (caller, _ahead) = handed_back_by_a_second_model(&router, "http://127.0.0.1:10").await;
+    let refused = handed_back_by_a_second_model(&router, "http://127.0.0.1:10", "m");
+    let (caller, chat, _ahead) = refused.await;
     let started = tokio::time::Instant::now();
-    let typed = router.route_chat(None, &caller, Arc::new(asking("hello", false)), "m");
+    let model = chat.model.clone();
+    let typed = router.route_chat(None, &caller, Arc::new(chat), &model);
     let (answer, rows) = with_router_rows(typed).await;
     assert_eq!(counted(&router), (1, 1), "the chat takes one ticket");
     assert!(
@@ -550,12 +570,12 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
     router.retry_config.max_retries = 1;
     let worker = worker_of("http://127.0.0.1:9", "m");
     router.worker_registry.register_or_replace(Arc::new(worker));
-    let (caller, _ahead) = handed_back_by_a_second_model(&router, &url).await;
-    let mut chat = asking("hello", false);
-    chat.model = "other".to_owned();
+    let (caller, chat, _ahead) = handed_back_by_a_second_model(&router, &url, "other").await;
+    assert_eq!(chat.model, "other", "the body as it was sent");
     let_go.notify_one();
+    let model = chat.model.clone();
     let answer = router
-        .route_chat(None, &caller, Arc::new(chat), "other")
+        .route_chat(None, &caller, Arc::new(chat), &model)
         .await;
     assert_eq!(answer.status(), StatusCode::OK);
     assert_eq!(
