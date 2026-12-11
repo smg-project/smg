@@ -6,9 +6,9 @@
 //! the survivors with the fewest requests in flight, `passthrough` the first
 //! survivor, and `round-robin` each survivor once a row over a whole cycle.
 //! Every target of a drawn picker is a survivor, named once, and a two-draw
-//! picker's lead is the better of its two. Where the hard filters keep a row
-//! only once a veto is lifted, every picker takes a row with the fewest
-//! requests in flight.
+//! picker names both its draws, the better first. Where the hard filters
+//! keep a row only once a veto is lifted, every picker takes a row with the
+//! fewest requests in flight.
 //!
 //! The scorers are those that read a row's count and report alone. The
 //! generated values are small multiples of powers of two, so the engine's
@@ -461,7 +461,8 @@ impl Profile {
             .into_iter()
             .filter(|_| generator.one_in(2))
             .collect();
-        // Any order, soft before hard included: the rows kept may not turn on it.
+        // Any order: a soft filter's place moves no row, while the hard
+        // filters' order decides which vetoes the last resort lifts.
         for i in (1..filters.len()).rev() {
             filters.swap(i, generator.up_to(i as u32) as usize);
         }
@@ -612,6 +613,29 @@ impl Profile {
             .map(|(&i, _)| i)
             .collect()
     }
+
+    /// A two-draw picker names both its draws, or the one survivor, and the
+    /// better of the two leads. Other pickers are not held to it.
+    fn keeps_the_two_draw_rule(
+        &self,
+        pool: &[Candidate],
+        survivors: &[usize],
+        targets: &[usize],
+    ) -> bool {
+        let lead_is_better = |lead: &usize| match self.picker {
+            Picker::PowerOfTwoCountFirst => self
+                .best(pool, &fewest_in_flight(pool, targets))
+                .contains(lead),
+            _ => self.best(pool, targets).contains(lead),
+        };
+        match (self.picker, targets) {
+            (Picker::PowerOfTwo | Picker::PowerOfTwoCountFirst, [lead, _]) => lead_is_better(lead),
+            (Picker::PowerOfTwo | Picker::PowerOfTwoCountFirst, _) => {
+                targets.len() == survivors.len().min(2)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// The rows of `survivors` with the fewest requests in flight.
@@ -724,8 +748,8 @@ impl Case {
 
     /// The engine's targets for the request of `seed`: a shed exactly where
     /// nothing survives, else each target a survivor named once, led in a
-    /// steered pool by a survivor with the fewest requests in flight and
-    /// under a two-draw picker by the better of the two.
+    /// steered pool by a survivor with the fewest requests in flight, and
+    /// elsewhere keeping the two-draw rule.
     fn targets(&mut self, seed: u64) -> Vec<usize> {
         let mut facts = RequestFacts::default();
         facts.model = "m";
@@ -772,21 +796,13 @@ impl Case {
             let fewest = fewest_in_flight(&self.pool, survivors);
             assert!(fewest.contains(&pick), "steered to {pick}\n{self}");
         }
-        if let (false, [primary, alternate, ..]) = (self.steered, targets.as_slice()) {
-            let drawn = [*primary, *alternate];
-            let better = match self.profile.picker {
-                Picker::PowerOfTwo => self.profile.best(&self.pool, &drawn),
-                Picker::PowerOfTwoCountFirst => {
-                    let fewer = fewest_in_flight(&self.pool, &drawn);
-                    self.profile.best(&self.pool, &fewer)
-                }
-                _ => drawn.to_vec(),
-            };
-            assert!(
-                better.contains(primary),
-                "{primary} leads {alternate}\n{self}"
-            );
-        }
+        assert!(
+            self.steered
+                || self
+                    .profile
+                    .keeps_the_two_draw_rule(&self.pool, survivors, &targets),
+            "{targets:?} breaks the two-draw rule\n{self}"
+        );
         targets
     }
 }
@@ -876,7 +892,8 @@ fn every_target_of_a_drawn_pick_is_a_survivor_named_once() {
     }
 }
 
-/// Two rows a lifted veto keeps, the busier first: every picker takes the second.
+/// Two rows a lifted veto keeps, the busier first and scored best: every
+/// picker takes the second.
 #[test]
 fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
     let refused_by = [Filter::Healthy, Filter::NotOverloaded];
@@ -885,29 +902,70 @@ fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
         .flat_map(|veto| Picker::ALL.map(|picker| (veto, picker)))
         .enumerate()
     {
-        let pool: Vec<Candidate> = [3, 1]
-            .into_iter()
-            .zip(0..)
-            .map(|(in_flight, position)| {
-                let mut row =
-                    Candidate::ready(position, WorkerId(u64::from(position)), Role::Single);
-                row.health.stalled = veto == Filter::Healthy;
-                row.health.overloaded = veto == Filter::NotOverloaded;
-                row.in_flight = in_flight;
-                row
-            })
-            .collect();
+        let mut pool = pool_in_flight(&[3, 1]);
+        for row in &mut pool {
+            row.health.stalled = veto == Filter::Healthy;
+            row.health.overloaded = veto == Filter::NotOverloaded;
+        }
+        let busier_costs_less = Scorer::LeastCost {
+            weight: 1.0,
+            terms: vec![(Term::InFlight, -1.0)],
+            absolute_margin: 0.0,
+            relative_margin: 0.0,
+            unreported: Unreported::MissingAsZero,
+        };
         let profile = Profile {
             filters: vec![veto],
-            scorers: vec![Scorer::LeastRequests { weight: 1.0 }],
+            scorers: vec![busier_costs_less],
             picker,
         };
         let mut case = Case::of(number as u64, profile, pool);
         assert!(case.steered, "{case}");
+        assert_eq!(case.profile.best(&case.pool, &[0, 1]), [0], "{case}");
         for seed in 1..=4 {
             assert_eq!(case.targets(seed).first(), Some(&1), "{case}");
         }
     }
+}
+
+/// Over rows with 2, 6 and 4 in flight, which picks the two-draw rule allows.
+#[test]
+fn the_two_draw_rule_names_both_draws_the_better_first() {
+    let pool = pool_in_flight(&[2, 6, 4]);
+    let table: [(&[usize], &[usize], bool); 9] = [
+        (&[0, 1, 2], &[0, 1], true),
+        (&[0, 1, 2], &[2, 1], true),
+        (&[0, 1, 2], &[1, 0], false),
+        (&[0, 1, 2], &[0], false),
+        (&[0, 1, 2], &[1], false),
+        (&[0, 1, 2], &[0, 1, 2], false),
+        (&[0, 1], &[0, 1], true),
+        (&[1], &[1], true),
+        (&[1], &[], false),
+    ];
+    for picker in [Picker::PowerOfTwo, Picker::PowerOfTwoCountFirst] {
+        let profile = Profile {
+            filters: Vec::new(),
+            scorers: vec![Scorer::LeastRequests { weight: 1.0 }],
+            picker,
+        };
+        for (survivors, targets, keeps) in table {
+            let verdict = profile.keeps_the_two_draw_rule(&pool, survivors, targets);
+            assert_eq!(verdict, keeps, "{picker:?} {targets:?} of {survivors:?}");
+        }
+    }
+}
+
+/// Ready rows with these requests in flight.
+fn pool_in_flight(counts: &[u32]) -> Vec<Candidate> {
+    (0..)
+        .zip(counts)
+        .map(|(position, &in_flight)| {
+            let mut row = Candidate::ready(position, WorkerId(u64::from(position)), Role::Single);
+            row.in_flight = in_flight;
+            row
+        })
+        .collect()
 }
 
 /// No case's stream starts on a draw of the case before it.
