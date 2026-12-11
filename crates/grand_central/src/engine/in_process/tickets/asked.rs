@@ -9,7 +9,7 @@
 //! answered all the same.
 //!
 //! The controller keeps the order: it notifies a turn on the host's session,
-//! the link's reader notifies the waiter ([`Link::holds`]), and the host asks
+//! the link's reader notifies the waiter ([`Link::file_waiter`]), and the host asks
 //! again with a frame that states the ticket. A session that stands on the
 //! link notifies every waiter too: a controller that took the lead holds no
 //! ticket of the one before until it is asked so. The longest wait runs here,
@@ -304,14 +304,14 @@ impl InProcess {
                 held.follows_own |= follows_own;
                 if held.waiter.read().is_some() || held.waiter.deadline < held.until {
                     held.waiter = waiter_until(held.until, seed, terms);
-                    held.link.holds(id, &held.waiter);
+                    held.link.file_waiter(id, &held.waiter);
                 }
             }
             Entry::Vacant(free) => {
                 let left = Instant::now() + Duration::from_micros(queue.max_wait_micros.into());
                 let until = first.map_or(left, |first| first.min(left));
                 let waiter = waiter_until(until, seed, terms);
-                link.holds(id, &waiter);
+                link.file_waiter(id, &waiter);
                 let link = link.clone();
                 free.insert(Held {
                     waiter,
@@ -335,9 +335,9 @@ impl InProcess {
     /// That wait ends as a turn does where a session stands on the ticket's
     /// link, and as `again` says: behind the pause; at the next session, at
     /// once where one stands by now; or, for a ticket this file minted, as soon
-    /// as the link has room ([`Link::holds_for_room`]), the pause at the latest.
+    /// as the link has room ([`Link::file_waiter_for_credit`]), the pause at the latest.
     /// A turn the link kept for the ticket, notified since the wait before this
-    /// one ended, ends it at once too ([`Link::holds`]). `None` for a ticket no
+    /// one ended, ends it at once too ([`Link::file_waiter`]). `None` for a ticket no
     /// longer on file, one of the engine's own file, and behind the close: the
     /// host's engine decides such a request.
     pub(in crate::engine::in_process) fn asked_kept(
@@ -365,9 +365,9 @@ impl InProcess {
             let ends = paused.map_or(held.until, |paused| paused.min(held.until));
             held.waiter = waiter_until(ends, held.waiter.seed, held.waiter.terms);
             if room {
-                held.link.holds_for_room(id, &held.waiter);
+                held.link.file_waiter_for_credit(id, &held.waiter);
             } else {
-                held.link.holds(id, &held.waiter);
+                held.link.file_waiter(id, &held.waiter);
             }
             let left = held.until.saturating_duration_since(now);
             (Arc::clone(&held.waiter), held.link.clone(), left)

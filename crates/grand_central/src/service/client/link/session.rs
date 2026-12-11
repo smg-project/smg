@@ -1,7 +1,7 @@
 //! What the handles of one link share, and the session the link runs on it.
 //!
 //! [`Shared`] stands behind a [`Link`] and its clones: the lock of the
-//! link's state, the turn of a dial, the document its controller pushed
+//! link's state, the lock of a dial, the document its controller pushed
 //! last, whether its host says its breaker's vetoes, and the keys of the
 //! workers a page can name. Its calls seat a session, start it and end
 //! it, make its hello, send the host's reports and vetoes, queue its
@@ -189,9 +189,9 @@ impl Shared {
         self.state.lock()
     }
 
-    /// A dial's turn at the link: a session's open holds it, so a second
-    /// dial opens its session behind the first.
-    pub(super) async fn turn(&self) -> AsyncMutexGuard<'_, ()> {
+    /// The lock of a dial: a session's open holds it, so a second dial
+    /// opens its session behind the first.
+    pub(super) async fn dialing(&self) -> AsyncMutexGuard<'_, ()> {
         self.dialing.lock().await
     }
 
@@ -344,7 +344,7 @@ impl Shared {
         iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
             let shared = shared.upgrade()?;
             let state = shared.state.lock();
-            state.holds(session).then_some(())?;
+            state.is_current(session).then_some(())?;
             seq += 1;
             Some(numbered(seq, state.floor, frame))
         }))
@@ -357,8 +357,8 @@ impl Shared {
     ) -> impl Stream<Item = DecideRequest> + use<> {
         let shared = Arc::downgrade(self);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let held = shared.upgrade()?.state.lock().holds(session);
-            held.then_some(request)
+            let current = shared.upgrade()?.state.lock().is_current(session);
+            current.then_some(request)
         })
     }
 
@@ -513,22 +513,22 @@ impl Shared {
             (state.generation, vetoes, state.listed(offered, now))
         };
         let mut first = hello(gateway_id, floor, generation, vetoes);
-        if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
-            said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
-            said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
-            said.resume = states_all;
-            said.reads_counts = true;
+        if let Some(gateway_frame::Frame::Hello(hello_body)) = &mut first.frame {
+            hello_body.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+            hello_body.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+            hello_body.resume = states_all;
+            hello_body.reads_counts = true;
         }
         let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);
         let keys = self.keys.lock();
         for (at, lease) in held.iter().enumerate() {
-            let mut said = lease.asserted(now);
-            said.worker_key = keys.of(said.worker_id);
-            let body = said.encoded_len();
+            let mut assertion = lease.asserted(now);
+            assertion.worker_key = keys.of(assertion.worker_id);
+            let body = assertion.encoded_len();
             // An entry of the page's list, with its tag and its length.
             size += 1 + length_delimiter_len(body) + body;
-            page.leases.push(said);
+            page.leases.push(assertion);
             // The page leaves where one entry more could pass a bound.
             let whole = page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME;
             if whole || at + 1 == held.len() {
@@ -572,7 +572,7 @@ impl Shared {
         &self,
         worker: WorkerId,
         kind: gateway_veto::Kind,
-        standing: Duration,
+        duration: Duration,
         window: Option<(&[WorkerId], u64)>,
     ) -> Result<(), VetoRefused> {
         if kind == gateway_veto::Kind::Unspecified {
@@ -580,10 +580,10 @@ impl Shared {
         }
         // Zero alone lifts: a shorter length than the field counts is said
         // as the least it counts.
-        let for_micros = if standing.is_zero() {
+        let for_micros = if duration.is_zero() {
             0
         } else {
-            micros(standing).max(1)
+            micros(duration).max(1)
         };
         let key = (worker, kind);
         let now = Instant::now();
@@ -603,8 +603,8 @@ impl Shared {
             let end = now + Duration::from_micros(for_micros.into());
             // One frame a window: the table holds this window's veto, to
             // an end inside the grain of this one, or a later veto.
-            let stands = |held: &Instant| *held + WINDOW_GRAIN >= end;
-            if window.is_some() && state.vetoes.get(&key).is_some_and(stands) {
+            let covers = |table_end: &Instant| *table_end + WINDOW_GRAIN >= end;
+            if window.is_some() && state.vetoes.get(&key).is_some_and(covers) {
                 return Ok(());
             }
             // A window's veto is said beside workers that bear no veto of
@@ -832,7 +832,7 @@ impl Shared {
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
-        let again = state.unanswered.holds(&id);
+        let again = state.unanswered.contains(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word. Its two bytes can take
@@ -845,7 +845,7 @@ impl Shared {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
-            state.unanswered.said(id.as_slice());
+            state.unanswered.forget(id.as_slice());
         }
         // The word beside a decode call takes that side's last issue back.
         if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
@@ -948,8 +948,8 @@ impl Shared {
         // count states none at all, and a replica that does not lead states 0.
         self.count(frame.gateways);
         match frame.frame {
-            Some(controller_frame::Frame::NotLeader(told)) => {
-                Self::end(state, session, Error::NotLeader(told.leader_address));
+            Some(controller_frame::Frame::NotLeader(not_leader)) => {
+                Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             // The holder reads the last push: a later one replaces it. The
             // one it replaced is freed outside the lock.
@@ -1117,7 +1117,7 @@ impl Shared {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
-        state.turned.retain(|(told, _)| *told != id);
+        state.turned.retain(|(turn, _)| *turn != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
     }
@@ -1178,26 +1178,26 @@ impl<S: Deref<Target = Shared>> Pending<S> {
         }
     }
 
-    /// Holds the ask to `left` from this call, where the deadline it was
-    /// registered under comes later ([`Kept::held_to`]): the record takes
+    /// Ends the ask's wait `left` from this call, where the deadline it was
+    /// registered under comes later ([`Kept::wait_at_most`]): the record takes
     /// the earlier deadline, and so does its entry in the table of the
     /// session it went out on.
     ///
-    /// [`Kept::held_to`]: super::Kept::held_to
+    /// [`Kept::wait_at_most`]: super::Kept::wait_at_most
     #[inline]
-    pub(super) fn held_to(&mut self, left: Duration) {
+    pub(super) fn wait_at_most(&mut self, left: Duration) {
         let Some(by) = Instant::now().checked_add(left) else {
             return;
         };
-        let held = self.deadline.map_or(by, |at| at.min(by));
-        self.deadline = Some(held);
+        let deadline = self.deadline.map_or(by, |at| at.min(by));
+        self.deadline = Some(deadline);
         let mut state = self.shared.state.lock();
         // A later session's table holds nothing of this ask.
         let own = state.session == self.session;
         let open = state.open.as_mut().filter(|_| own);
         let waiting = open.and_then(|open| open.pending.get_mut(self.id.as_slice()));
         if let Some(waiting) = waiting {
-            waiting.deadline = Some(held);
+            waiting.deadline = Some(deadline);
         }
     }
 }
