@@ -325,6 +325,198 @@ def test_rank_zero_channels_carry_one_deferred_sender_and_other_ranks_are_untouc
     assert zmq_plugin._state.context is not None
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _MetricsChannels:
+    """The engine's channels with the field its metrics socket lives in."""
+
+    recv_from_tokenizer: object
+    recv_from_rpc: object
+    send_to_tokenizer: object
+    send_to_detokenizer: object
+    send_metrics_from_scheduler: object
+
+
+def _metrics_socket_as_the_engine_opens_it(context, address):
+    """The engine's ``get_zmq_socket(context, zmq.PUSH, port_args.metrics_ipc_name,
+    False)``: a PUSH socket with no send limit that connects."""
+    import zmq
+
+    socket = context.socket(zmq.PUSH)
+    socket.setsockopt(zmq.SNDHWM, 0)
+    socket.connect(address)
+    return socket
+
+
+def _emit_as_the_engine_does(socket) -> bool:
+    """The send of the engine's ``emit_kv_metrics``: guarded by ``closed``, and
+    blocking. Returns whether it sent."""
+    if not socket.closed:
+        socket.send(b"kv-metrics")
+        return True
+    return False
+
+
+def _create_with_metrics(context, address, seen_rank_zero):
+    """An engine-shaped ``SchedulerIpcChannels.create`` whose channels carry an
+    open metrics socket; records the ``is_rank_zero`` it was asked for."""
+
+    def create(cls, *, is_rank_zero, **_kwargs):
+        seen_rank_zero.append(is_rank_zero)
+        return _MetricsChannels(
+            recv_from_tokenizer=None,
+            recv_from_rpc=None,
+            send_to_tokenizer="null-sender",
+            send_to_detokenizer="null-sender",
+            send_metrics_from_scheduler=_metrics_socket_as_the_engine_opens_it(context, address),
+        )
+
+    return create
+
+
+@pytest.fixture
+def reflecting_peer():
+    """A TCP listener that sends every byte back, so a socket that dials it
+    reads its own handshake: what the kernel gives a socket it has connected
+    to itself (a connect to a local port nothing listens on, retried until
+    the port itself comes up as the source port). Yields its address."""
+    import socket
+    import threading
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(0.1)
+    done = threading.Event()
+
+    def reflect(conn):
+        with conn:
+            try:
+                while data := conn.recv(4096):
+                    conn.sendall(data)
+            except OSError:
+                pass
+
+    def accept():
+        while not done.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            conn.settimeout(None)
+            threading.Thread(target=reflect, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    try:
+        yield f"tcp://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        done.set()
+        thread.join(timeout=5)
+        listener.close()
+
+
+def test_a_metrics_socket_that_read_its_own_handshake_takes_no_more_sends(reflecting_peer):
+    """The stall, without an engine: once the socket has read its own
+    handshake libzmq ends the session and does not reconnect, so a send has
+    nowhere to go. The engine's send is blocking; it would wait forever."""
+    import time
+
+    import zmq
+
+    context = zmq.Context()
+    try:
+        left_open = _metrics_socket_as_the_engine_opens_it(context, reflecting_peer)
+        refused = 0
+        deadline = time.monotonic() + 10
+        while refused < 5 and time.monotonic() < deadline:
+            try:
+                left_open.send(b"kv-metrics", zmq.NOBLOCK)
+                refused = 0
+            except zmq.Again:
+                refused += 1
+            time.sleep(0.02)
+        assert refused == 5, "a socket that read its own handshake kept taking sends"
+    finally:
+        context.destroy(linger=0)
+
+
+def test_every_rank_closes_the_metrics_socket_nothing_reads(monkeypatch, reflecting_peer):
+    """Behind the plugin a rank closes the socket when its channels are built,
+    whichever rank it is and whichever servicer spawned it, and the engine's
+    own guard then skips the send: nothing is left to stall on."""
+    import zmq
+
+    context = zmq.Context()
+    try:
+        for hook, is_rank_zero, engine_sees in (
+            # Under the handshake: a rank that owns no request I/O keeps the
+            # engine's channels; the rank that does gets the plugin's senders
+            # (and asks the engine for non-rank-zero channels).
+            (zmq_plugin.create_channels, False, False),
+            (zmq_plugin.create_channels, True, False),
+            # Without it (the Python servicer's ranks): the engine's channels.
+            (zmq_plugin.create_engine_channels, False, False),
+            (zmq_plugin.create_engine_channels, True, True),
+        ):
+            seen = []
+            create = _create_with_metrics(context, reflecting_peer, seen)
+            channels = hook(create, object, is_rank_zero=is_rank_zero)
+            assert seen == [engine_sees]
+            socket = channels.send_metrics_from_scheduler
+            assert socket.closed, f"{hook.__name__}(is_rank_zero={is_rank_zero}) left it open"
+            assert _emit_as_the_engine_does(socket) is False
+        # Channels of a release without the field, or with none in it (metrics
+        # off), come back as they were.
+        bare = zmq_plugin.create_engine_channels(_original_create, object, is_rank_zero=False)
+        assert bare.send_to_tokenizer == "null-sender"
+        off = _MetricsChannels(
+            recv_from_tokenizer=None,
+            recv_from_rpc=None,
+            send_to_tokenizer="null-sender",
+            send_to_detokenizer="null-sender",
+            send_metrics_from_scheduler=None,
+        )
+        assert zmq_plugin.close_unread_metrics(off) is off
+    finally:
+        context.destroy(linger=0)
+        if zmq_plugin._state.context is not None:
+            zmq_plugin._state.context.term()
+
+
+def test_the_close_registers_with_or_without_the_handshake(monkeypatch):
+    """One hook on channel creation in every rank a servicer spawned: the
+    handshake's under the handshake, the close alone under the Python
+    servicer's marker, none in a plain engine launch."""
+    import sys
+
+    from smg_grpc_servicer.sglang import mm_broadcast
+
+    registered = []
+    registry = SimpleNamespace(register=lambda *args: registered.append(args))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.plugins.hook_registry",
+        SimpleNamespace(HookRegistry=registry, HookType=SimpleNamespace(AROUND=1, AFTER=2)),
+    )
+    monkeypatch.setattr(zmq_plugin, "_resolves", lambda target: False)
+    monkeypatch.setattr(mm_broadcast, "enabled", lambda: False)
+    target = f"{zmq_plugin._CHANNELS}.create"
+
+    zmq_plugin.register()
+    assert registered == []
+
+    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "1")
+    zmq_plugin.register()
+    assert registered == [(target, zmq_plugin.create_engine_channels, 1)]
+
+    registered.clear()
+    monkeypatch.setenv(zmq_plugin.HANDSHAKE_ENV, "tcp://127.0.0.1:1")
+    zmq_plugin.register()
+    assert [entry[1] for entry in registered if entry[0] == target] == [zmq_plugin.create_channels]
+
+
 def test_idle_sleeper_waits_for_the_handshake_only_on_the_io_rank():
     scheduler = SimpleNamespace(idle_sleeper="unset")
     calls = []
@@ -469,6 +661,55 @@ def test_hooks_follow_the_registry_calling_convention(monkeypatch):
         HookRegistry.reset()
         if zmq_plugin._state.context is not None:
             zmq_plugin._state.context.term()
+
+
+def test_the_close_follows_the_registry_calling_convention(monkeypatch):
+    """Without the handshake the close is the one hook on channel creation;
+    pin it against the real registry on a stand-in class, whose ``create``
+    builds the metrics socket as the engine does."""
+    pytest.importorskip("sglang")
+    import sys
+    import types
+
+    import zmq
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    context = zmq.Context()
+    asked = []
+
+    class Channels:
+        @classmethod
+        def create(cls, *, is_rank_zero, **_kwargs):
+            asked.append(is_rank_zero)
+            return _MetricsChannels(
+                recv_from_tokenizer=None,
+                recv_from_rpc=None,
+                send_to_tokenizer="null",
+                send_to_detokenizer="null",
+                send_metrics_from_scheduler=_metrics_socket_as_the_engine_opens_it(
+                    context, "tcp://127.0.0.1:1"
+                ),
+            )
+
+    mod = types.ModuleType("smg_zmq_plugin_metrics_contract")
+    mod.Channels = Channels
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(zmq_plugin, "_CHANNELS", f"{mod.__name__}.Channels")
+    monkeypatch.setattr(zmq_plugin, "register_grammar_attribution", lambda: None)
+    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "1")
+    HookRegistry.reset()
+    try:
+        zmq_plugin.register()
+        HookRegistry.apply_hooks()
+
+        channels = Channels.create(is_rank_zero=True)
+        assert asked == [True], "the engine's own channels, as it asked for them"
+        assert channels.send_to_tokenizer == "null"
+        assert channels.send_metrics_from_scheduler.closed
+        assert _emit_as_the_engine_does(channels.send_metrics_from_scheduler) is False
+    finally:
+        HookRegistry.reset()
+        context.destroy(linger=0)
 
 
 def test_signal_handler_interrupts_startup_and_only_flags_afterwards():

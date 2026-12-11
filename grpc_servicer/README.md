@@ -1356,6 +1356,15 @@ workers that share a host do not collide; an explicit configuration is kept as
 given, its endpoint and off included, and `SMG_SGLANG_SERVICER_KV_EVENTS=0`
 leaves the publisher off.
 
+With `--enable-metrics` and KV events on, a SGLang scheduler rank also sends a
+`KvMetrics` object to an internal address (`PortArgs.metrics_ipc_name`) after
+each stats report. SGLang binds no reader there, and neither servicer needs
+one: the load reports and the KV-event relay carry the same facts. Under
+either implementation the scheduler ranks therefore close that socket when
+they start. Left open under attention data parallelism, it could connect to
+itself and block the rank that sends on it, with the other ranks waiting for
+that one.
+
 Both SGLang servicers advertise the engine's `--limit-mm-data-per-request` as
 the flat `mm_item_limits` label (`image=1,video=1`) in `GetServerInfo`'s
 `server_args`, so a router that preprocesses media itself holds requests to

@@ -37,7 +37,8 @@ HANDSHAKE_ENV = "SMG_SGLANG_ZMQ_HANDSHAKE"
 ENGINE_INDEX_ENV = "SMG_SGLANG_ZMQ_ENGINE_INDEX"
 # The Python servicer sets this for the scheduler ranks it spawns, so the
 # plugin's grammar-attribution hooks register without the ZMQ handshake (the
-# headless launcher's HANDSHAKE_ENV implies them).
+# headless launcher's HANDSHAKE_ENV implies them). Under it the plugin also
+# closes the scheduler's unread metrics socket in those ranks.
 GRAMMAR_ATTRIBUTION_ENV = "SMG_SGLANG_ATTRIBUTE_GRAMMAR_ABORTS"
 # The `err_type` the plugin stamps on the scheduler's abort of a request whose
 # grammar rejected a sampled token (the scheduler leaves that finish a bare
