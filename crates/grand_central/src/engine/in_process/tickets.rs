@@ -65,7 +65,7 @@ use tracing::info;
 use self::{
     best_fit::BestFit,
     first_fit::FirstFit,
-    order::{Asks, Chooses, Look, Order, Starved},
+    order::{Asks, Chooses, Look, Move, Order, Starved},
     smallest_first::SmallestFirst,
     tenant_fair::TenantFair,
 };
@@ -2662,15 +2662,8 @@ impl Tickets {
     /// whose end was counted, keep their state. `file` is held by the caller ([`Self::pushing`]).
     fn applied(file: &mut File, rooms: &impl Rooms, now: Instant) {
         file.under = file.under.max(rooms.number());
-        // A moved ticket reads its tenant's place in the ring it joins: the rings drop the
-        // tickets that wait no more ahead of the moves.
-        for order in file
-            .held
-            .values_mut()
-            .flat_map(|held| held.orders.values_mut())
-        {
-            order.keep_lined();
-        }
+        // The waiting tickets that change bands, by their orders: each order takes its own at once.
+        let mut moves: FxHashMap<(Arc<str>, Arc<str>), Vec<Move>> = FxHashMap::default();
         for (&id, ticket) in &mut file.tickets {
             if ticket.stands == Stands::Closed {
                 continue;
@@ -2686,12 +2679,8 @@ impl Tickets {
                 // stands there by its arrival.
                 let queue = room.entries().queue_of(ticket.stated);
                 if queue != ticket.band && ticket.stands == Stands::Waiting {
-                    let held = file.held.get_mut(&*ticket.admission);
-                    let order = held.and_then(|held| held.orders.get_mut(&*ticket.model));
-                    debug_assert!(order.is_some(), "a waiting ticket's order stands");
-                    if let Some(order) = order {
-                        order.refiled(&(Reverse(ticket.band), id), ticket, queue);
-                    }
+                    let order = moves.entry((ticket.admission.clone(), ticket.model.clone()));
+                    order.or_default().push((ticket.band, id, queue));
                     ticket.band = queue;
                 }
                 continue;
@@ -2704,6 +2693,14 @@ impl Tickets {
             if ticket.stands == Stands::Waiting {
                 ticket.turn(now, None);
                 File::tell(&mut file.turned, ticket, id);
+            }
+        }
+        for ((admission, model), moves) in moves {
+            let held = file.held.get_mut(&admission);
+            let order = held.and_then(|held| held.orders.get_mut(&model));
+            debug_assert!(order.is_some(), "a waiting ticket's order stands");
+            if let Some(order) = order {
+                order.refiled(moves, &file.tickets);
             }
         }
         let tickets = &file.tickets;
