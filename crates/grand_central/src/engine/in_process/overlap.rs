@@ -400,8 +400,9 @@ pub trait CacheIndexes: Send + Sync {
     /// a profile that reads its holders in a tree alone (a scorer reads sent
     /// prefixes, no stage reads holders from cache events), the index is
     /// still asked for its workers' numbers and sizes over a list that holds
-    /// a worker, [`CacheIndex::deepest_into`] is never called, and that
-    /// profile's token tree is asked for beside it.
+    /// a worker, its naming never calls [`CacheIndex::deepest_into`] (an
+    /// estimate of uncached tokens still does), and that profile's token
+    /// tree is asked for beside it.
     fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>>;
 
     /// The size of one cache block of `model` in tokens, as its workers'
@@ -438,12 +439,11 @@ pub trait CacheIndexes: Send + Sync {
     /// reads the record, as both do under a host that lends none.
     ///
     /// The entry is asked for once per decision, at the page size of the
-    /// first side that holds a tree, prefills first
-    /// ([`RequestMaker::token_key`]), so a host makes both trees with one
-    /// page size: otherwise the side asked second reads the record. A host
-    /// lends a side's tree from its start: where a list's earlier table was
-    /// lent none, the decision that reads the first table lent one still
-    /// reads the record.
+    /// first side that holds a tree, prefills first ([`RequestMaker::token_key`]),
+    /// so a host makes both trees with one page size: otherwise the side asked
+    /// second reads the record. A host lends a side's tree from its start:
+    /// where a list's earlier table was lent none, the decision that reads the
+    /// first table lent one still reads the record.
     ///
     /// # A decision handed its column whole
     ///
@@ -540,8 +540,8 @@ pub struct Affinity {
     /// under. Locked by a table's read, a membership change, the registry's
     /// follow ([`Self::unstated`], [`Self::let_go`]), the sweep,
     /// [`Self::left_out`] and `Debug`; never by a naming or a write, which
-    /// reach the record through the
-    /// table, or through a kept write ([`Waiting`]).
+    /// reach the record through the table, or through a kept write
+    /// ([`Waiting`]).
     records: Mutex<FxHashMap<Box<str>, Arc<PrefixRecord>>>,
     /// How many times a table took a record ([`Self::record_of`]). Written
     /// under the map's mutex.
@@ -759,7 +759,7 @@ struct PrefixRecord {
     /// or `None` for one key per block. A table keyed the other way takes a
     /// record of its own ([`Affinity::record_of`]).
     boundaries: Option<Box<[u32]>>,
-    /// The bound the last table set: a table's read takes the shared write
+    /// The bound the last table set: a table's read takes the record's write
     /// lock only where it changed.
     bound: AtomicUsize,
     /// The block sizes lists asked with. Once a list read the record from
@@ -908,9 +908,8 @@ struct RecordRead {
     reader: Reader,
 }
 
-/// The decision clock in ms, as writes stamp and reads ask by it; a block
-/// keeps its low 31 bits, so both wrap alike
-/// ([`PrefixPredictor::record_stamped`]).
+/// The decision clock in ms, as writes stamp and reads ask by it; a block keeps
+/// its low 31 bits, so both wrap alike ([`PrefixPredictor::record_stamped`]).
 const fn stamp_of(now_micros: u64) -> u32 {
     (now_micros / 1_000) as u32
 }
@@ -1166,9 +1165,8 @@ struct Table {
     cap: usize,
     /// Whether a lent tree's draw that fills the cap is left to the draw of a
     /// decision that may be asked again ([`Cap::Filled`]): the profile's draw
-    /// asks its filters about the holders named
-    /// ([`Engine::affinity_rows_join`]), and the naming is read past where it
-    /// refuses ([`Self::sent_drawn`]). Not
+    /// asks its filters about the holders named ([`Engine::affinity_rows_join`]),
+    /// and the naming is read past where it refuses ([`Self::sent_drawn`]). Not
     /// under another picker, a list too short to draw from, or a later set's
     /// table: there a full naming is tested before its decision, as for a
     /// caller that cannot be asked again ([`Again`]).
