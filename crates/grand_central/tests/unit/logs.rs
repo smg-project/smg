@@ -1,6 +1,6 @@
 //! A test's own log lines, kept by a subscriber of this thread alone.
 
-use std::thread;
+use std::{env, process::Command, thread};
 
 use tracing::{
     subscriber::{self, DefaultGuard, NoSubscriber},
@@ -52,12 +52,34 @@ impl CapturedLogs {
     }
 }
 
+/// Runs in a process of its own: a parallel test's live dispatcher would
+/// stand in for the helper's second one and hide its loss.
 #[test]
 fn a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
+    const NAME: &str =
+        "tests::logs::a_line_is_kept_though_another_thread_with_no_subscriber_met_it_first";
+    const ALONE: &str = "SMG_POLICY_LOGS_ALONE";
     const LINE: &str = "a line another thread met first";
     fn say() {
         tracing::info!("{LINE}");
     }
+
+    if env::var_os(ALONE).is_none() {
+        let this = env::current_exe().expect("this executable");
+        let child = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
     let logs = CapturedLogs::start();
     thread::spawn(say).join().expect("the other thread ends");
     say();
