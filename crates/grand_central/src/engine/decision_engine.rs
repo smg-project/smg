@@ -205,9 +205,10 @@ pub trait RequestMaker {
     }
 
     /// Whether the caller sends to the encoder at `position` of its encoders' list, one an
-    /// encode request's decision placed an item on. A caller that cannot sends the request to no
-    /// target of that pick: after a `false` the prompt is stored for no target and no further
-    /// encoder is asked. Asked where [`Self::sends_to`] is, before it; `true` by default.
+    /// encode request's decision placed an item on. A caller that cannot send to it sends the
+    /// request to no target of that pick: after a `false` the prompt is stored for no target and
+    /// no further encoder is asked. Asked where [`Self::sends_to`] is, before it; `true` by
+    /// default.
     #[cfg(feature = "in-process")]
     fn sends_to_encoder(&self, position: u32) -> bool {
         let _ = position;

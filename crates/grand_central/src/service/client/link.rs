@@ -193,7 +193,9 @@ impl Link {
     }
 
     /// Whether a frame states its request's later decode (`later`): only where the welcome
-    /// chose protocol 2 or a later offered version, as an older controller may not know it.
+    /// chose protocol 2 or a later offered version, as an older controller may not know it. Read
+    /// outside the lock the frame is queued under, unlike a demand: a controller that predates the
+    /// word issues both sides, and the answer is read for either shape.
     pub(crate) fn states_later(&self, later: bool) -> bool {
         later && reads_demands(self.shared.state().welcome.protocol)
     }
@@ -209,7 +211,8 @@ impl Link {
         self.shared.state().ended.clone()
     }
 
-    /// Waits for the end of the open session, or of one not yet welcomed, if there is one.
+    /// Waits for the end of the open session, or of one not yet welcomed; returns at once where
+    /// there is neither.
     pub async fn closed(&self) {
         let mut stopped = self.shared.state().stopped.clone();
         let _ = stopped.changed().await;
@@ -284,9 +287,9 @@ impl Link {
     /// is. The mark is spent with its frame, even where the controller answers it busy before a
     /// decider takes it, and kept where the ask is [`DecisionUnavailable::Unsent`]. Two requests
     /// under one id read as one: a mark one left can end the other's lease while that lease waits
-    /// for its dispatch. A request the controller's range check refuses
-    /// is refused here unsent, as it would end the shared stream; so are demands and decode calls
-    /// outside a welcome of protocol 2 to the newest offered; below 3 a named profile is dropped.
+    /// for its dispatch. A request the controller's range check refuses is refused here unsent, as
+    /// it would end the shared stream; so are demands and decode calls outside a welcome of
+    /// protocol 2 to the newest offered, and a named profile is dropped outside 3 to the newest.
     pub async fn ask(
         &self,
         request: DecideRequest,
