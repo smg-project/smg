@@ -2,8 +2,10 @@
 
 import sys
 import types
+from unittest.mock import MagicMock, patch
 
 import pytest
+from smg.launch_router import launch_router, parse_router_args
 
 
 @pytest.fixture
@@ -34,3 +36,25 @@ def test_cli_rejects_removed_server_subcommand(cli_module, capsys):
 
     assert exc_info.value.code == 1
     assert "server" not in capsys.readouterr().out
+
+
+UNDER_A_CONTROLLER = ["--grand-central", "on", "--grand-central-address", "127.0.0.1:30100"]
+
+
+@pytest.mark.parametrize(
+    "extra_args,igw_expected",
+    [
+        ([], True),
+        (["--enable-igw"], True),
+        (["--epd-disaggregation", "--backend", "sglang"], False),
+    ],
+)
+def test_launch_under_a_controller_mounts_every_router_family(extra_args, igw_expected):
+    """Under a controller IGW turns on, except for the native SGLang EPD pipeline."""
+    router_args = parse_router_args(UNDER_A_CONTROLLER + extra_args)
+    with patch("smg.launch_router.Router") as router:
+        router.from_args = MagicMock()
+        launch_router(router_args)
+
+    (launched,) = router.from_args.call_args.args
+    assert launched.enable_igw is igw_expected
