@@ -13,9 +13,12 @@
 //! a list from the holder of the worker objects, so none carries a
 //! recorder handle and a decision writes no series. The engine's shadow
 //! counts are read from the store's engine at each render too, and each
-//! series is added what its count grew by.
+//! series is added what its count grew by. Each held worker's load and the
+//! overloaded count are read from the objects and the load snapshot at each
+//! render, onto a recorder of that render's own.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -27,8 +30,14 @@ use metrics::{Counter, Gauge, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
 use smg_worker::{
-    load::counts::{FailureTotals, PollTotals},
+    identity::basic::Worker,
+    load::{
+        counts::{FailureTotals, PollTotals},
+        state::LoadSnapshot,
+    },
+    metrics::writers::registered_engine_role,
     metrics_labels::{CB_FAILURE, CB_SUCCESS},
+    registry::worker_model_ids,
     worker::WorkerType,
 };
 
@@ -200,6 +209,17 @@ pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisi
 /// renders it. A replica counts the probes of the terms it leads. A pair
 /// of labels joins the render at its first probe, as it does on a gateway.
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
+/// Running requests of each rank of the load report this replica holds for
+/// a worker it holds, by `worker`, `model`, `dp_rank` and `role`: the
+/// gateway's series of that name, with its description and labels. Read at
+/// each scrape, so a worker that left, or holds no report, renders none.
+pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
+/// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
+pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
+/// The held workers whose overload verdict is on, by `model`: the gateway's
+/// series of that name. Each model a held worker serves has its series,
+/// at 0 too; a worker counts under each model it serves.
+pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
 
 /// The controller's series and the handle that renders them.
 pub(crate) struct Metrics {
@@ -236,6 +256,81 @@ pub(crate) struct Metrics {
     recorder: PrometheusRecorder,
     /// The spec's series and the generations it reads, once bound.
     spec: OnceLock<SpecSeries>,
+    /// The reader of the held workers and their loads, once bound.
+    held_loads: OnceLock<Box<HeldLoadsReader>>,
+}
+
+type HeldLoadsReader = dyn Fn() -> HeldLoads + Send + Sync;
+
+/// What a scrape reads of the workers: the objects this replica holds,
+/// which carry the overload verdicts, and the load snapshot its decisions
+/// read.
+pub(crate) struct HeldLoads {
+    pub(crate) workers: Vec<Arc<dyn Worker>>,
+    pub(crate) loads: Arc<LoadSnapshot>,
+}
+
+impl HeldLoads {
+    /// Appends to `page` the running and waiting counts of each rank of
+    /// each held worker's report, under each model it serves, and the
+    /// overloaded workers by model.
+    fn render(&self, page: &mut String) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let descriptions = [
+            (
+                ENGINE_RUNNING_REQUESTS,
+                "Engine-reported running requests by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_WAITING_REQUESTS,
+                "Engine-reported waiting requests by worker, model, dp_rank, role",
+            ),
+            (
+                WORKERS_OVERLOADED,
+                "Workers currently flagged overloaded and excluded from routing, by model",
+            ),
+        ];
+        for (name, description) in descriptions {
+            recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
+        }
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        let gauge = |name: &'static str, labels: Vec<Label>, value: f64| {
+            recorder
+                .register_gauge(&Key::from_parts(name, labels), &metadata)
+                .set(value);
+        };
+        let mut overloaded: BTreeMap<String, u32> = BTreeMap::new();
+        for worker in &self.workers {
+            let models = worker_model_ids(worker);
+            let flagged = u32::from(worker.is_overloaded());
+            for model in &models {
+                *overloaded.entry(model.clone()).or_default() += flagged;
+            }
+            let Some((report, _)) = self.loads.report_or_kept(worker.url()) else {
+                continue;
+            };
+            let role = registered_engine_role(*worker.worker_type());
+            for model in &models {
+                for rank in &report.loads {
+                    let labels = vec![
+                        Label::new("worker", worker.url().to_owned()),
+                        Label::new("model", model.clone()),
+                        Label::new("dp_rank", rank.dp_rank.to_string()),
+                        Label::new("role", role),
+                    ];
+                    let running = f64::from(rank.num_running_reqs);
+                    gauge(ENGINE_RUNNING_REQUESTS, labels.clone(), running);
+                    let waiting = f64::from(rank.num_waiting_reqs);
+                    gauge(ENGINE_WAITING_REQUESTS, labels, waiting);
+                }
+            }
+        }
+        for (model, count) in overloaded {
+            let labels = vec![Label::new("model", model)];
+            gauge(WORKERS_OVERLOADED, labels, f64::from(count));
+        }
+        page.push_str(&recorder.handle().render());
+    }
 }
 
 /// The spec's series, set from the generations at each render.
@@ -575,6 +670,7 @@ impl Metrics {
             scrape: Mutex::new(ShadowsRead::default()),
             recorder,
             spec: OnceLock::new(),
+            held_loads: OnceLock::new(),
         };
         metrics.set_state(State::Starting);
         metrics
@@ -621,6 +717,12 @@ impl Metrics {
         });
     }
 
+    /// Renders the workers and loads `read` gives from here on, read at
+    /// each render. Bound once, at the serve's start.
+    pub(crate) fn worker_loads(&self, read: impl Fn() -> HeldLoads + Send + Sync + 'static) {
+        let _ = self.held_loads.set(Box::new(read));
+    }
+
     /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
     /// lease and follows no leader. Written once, at the serve's start.
     pub(crate) fn replication_off(&self, off: bool) {
@@ -659,7 +761,11 @@ impl Metrics {
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);
-        self.handle.render()
+        let mut page = self.handle.render();
+        if let Some(read) = self.held_loads.get() {
+            read().render(&mut page);
+        }
+        page
     }
 
     /// Sets the decide counters from the deciders' and the streams' atomics.

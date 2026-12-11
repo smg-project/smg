@@ -987,3 +987,141 @@ fn an_engine_in_its_hosts_own_process_writes_the_controllers_two_names() {
         assert_eq!(page.matches(&head).count(), 1, "{head}: {page}");
     }
 }
+
+mod worker_loads {
+    use std::sync::Arc;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::{
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        metrics::writers::{describe_series, registered_engine_role, Metrics as WorkerSeries},
+        model_card::ModelCard,
+        worker::{WorkerLoadResponse, WorkerType},
+    };
+
+    use super::super::{
+        HeldLoads, Metrics, ENGINE_RUNNING_REQUESTS, ENGINE_WAITING_REQUESTS, WORKERS_OVERLOADED,
+    };
+    use crate::{
+        service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
+        store::StoreStats,
+    };
+
+    fn worker(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(worker_type)
+                .model(ModelCard::new("m"))
+                .build(),
+        )
+    }
+
+    fn report(running: i32, waiting: i32) -> WorkerLoadResponse {
+        let mut report = one_rank_load_reqs_only(waiting, 0.5, 1.0);
+        report.loads[0].num_running_reqs = running;
+        report
+    }
+
+    fn page(workers: Vec<Arc<dyn Worker>>, loads: Arc<LoadSnapshot>) -> String {
+        let metrics = Metrics::new();
+        metrics.worker_loads(move || HeldLoads {
+            workers: workers.clone(),
+            loads: Arc::clone(&loads),
+        });
+        metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    /// Two held workers with a report each, one judged overloaded.
+    #[test]
+    fn the_page_shows_each_workers_running_and_waiting_counts_and_the_overloaded_count() {
+        let (calm, busy) = (
+            worker("http://w:1", WorkerType::Regular),
+            worker("http://w:2", WorkerType::Decode),
+        );
+        busy.set_overloaded(true);
+        let loads = LoadSnapshot::from_loads_for_test(vec![
+            ("http://w:1".to_owned(), report(3, 1)),
+            ("http://w:2".to_owned(), report(9, 40)),
+        ]);
+        let rendered = page(vec![calm, busy], loads);
+        for line in [
+            "smg_engine_running_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+            "smg_engine_waiting_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1",
+            "smg_engine_running_requests{worker=\"http://w:2\",model=\"m\",dp_rank=\"0\",role=\"decode\"} 9",
+            "smg_engine_waiting_requests{worker=\"http://w:2\",model=\"m\",dp_rank=\"0\",role=\"decode\"} 40",
+            "smg_workers_overloaded{model=\"m\"} 1",
+        ] {
+            assert!(rendered.contains(&format!("{line}\n")), "{line}\n{rendered}");
+        }
+    }
+
+    /// A report of a worker that left renders no series, a held worker with
+    /// no report renders no load, and a model none of whose workers is
+    /// overloaded reads 0.
+    #[test]
+    fn only_held_workers_render_and_a_worker_with_no_report_renders_no_load() {
+        let loads =
+            LoadSnapshot::from_loads_for_test(vec![("http://left:1".to_owned(), report(5, 5))]);
+        let rendered = page(vec![worker("http://w:1", WorkerType::Regular)], loads);
+        assert!(!rendered.contains("http://left:1"), "{rendered}");
+        assert!(!rendered.contains(ENGINE_RUNNING_REQUESTS), "{rendered}");
+        assert!(!rendered.contains(ENGINE_WAITING_REQUESTS), "{rendered}");
+        assert!(
+            rendered.contains("smg_workers_overloaded{model=\"m\"} 0\n"),
+            "{rendered}"
+        );
+
+        let rendered = page(Vec::new(), LoadSnapshot::from_loads_for_test(Vec::new()));
+        assert!(!rendered.contains(WORKERS_OVERLOADED), "{rendered}");
+    }
+
+    /// The three families read as the worker crate's own writes on a
+    /// gateway: name, description, type, labels and their order.
+    #[test]
+    fn the_load_series_read_as_the_worker_crates_own_writes() {
+        let busy = worker("http://w:2", WorkerType::Prefill);
+        busy.set_overloaded(true);
+        let response = report(9, 40);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            let role = registered_engine_role(*busy.worker_type());
+            WorkerSeries::record_engine_load(busy.as_ref(), "m", role, &response);
+            WorkerSeries::set_workers_overloaded("m", 1);
+        });
+        let loads = LoadSnapshot::from_loads_for_test(vec![("http://w:2".to_owned(), response)]);
+        let rendered = page(vec![busy], loads);
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    [
+                        ENGINE_RUNNING_REQUESTS,
+                        ENGINE_WAITING_REQUESTS,
+                        WORKERS_OVERLOADED,
+                    ]
+                    .iter()
+                    .any(|name| {
+                        line.contains(&format!("{name} ")) || line.contains(&format!("{name}{{"))
+                    })
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let own = of(&recorder.handle().render());
+        assert_eq!(
+            own.len(),
+            9,
+            "three descriptions, three types and three series: {own:?}"
+        );
+        assert_eq!(of(&rendered), own);
+    }
+}

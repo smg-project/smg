@@ -120,6 +120,9 @@ A spec source adds the three spec series.
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
+| `smg_engine_running_requests` | Running requests in the load report the controller holds for each worker, by `worker`, `model`, `dp_rank` and `role`, as a gateway labels them. |
+| `smg_engine_waiting_requests` | Waiting requests in that report, with the same labels. A worker that left or has no report has no series. |
+| `smg_workers_overloaded` | Workers the controller judges overloaded, by `model`. Each model of a worker it holds has a series, at 0 too. |
 
 **`smg_worker_health_checks_total`.**
 This is the series a gateway publishes for its own probes, under the same name, description and labels.
