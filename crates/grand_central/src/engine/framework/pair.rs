@@ -1129,6 +1129,13 @@ impl Engine {
         let PairDrawn {
             profiles: [prefill_index, decode_index],
         } = drawn;
+        // A side held wholly refused is the whole pass's before any draw.
+        let wholly_refused = |(fixed, .., held): &DrawnSide<'_>| {
+            held.is_some_and(|held| held.count() as usize >= fixed.len())
+        };
+        if !PASS && (wholly_refused(&prefills) || wholly_refused(&decodes)) {
+            return false;
+        }
         scratch.shed_over = None;
         scratch.single.no_lift();
         // One copy of the request's facts serves both sides, each behind
@@ -1142,16 +1149,13 @@ impl Engine {
         side_facts.decode_ring_positions = None;
         // One copy of the side's function a kind of side: the prefills'
         // hand out one target where their draw is their pass's.
-        let (fixed, rows, write) = prefills;
         let mut prefill_room = undecided();
         let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
             prefill_index,
             &side_facts,
             pool,
-            fixed,
-            rows,
-            write,
+            prefills,
             cx,
             &mut scratch.single,
             &mut prefill_room,
@@ -1168,15 +1172,12 @@ impl Engine {
         side_facts.phase = Phase::Decode;
         side_facts.seed = Draw::new(facts.seed).next_u64();
         side_facts.ring_positions = facts.decode_ring_positions.unwrap_or(facts.ring_positions);
-        let (fixed, rows, write) = decodes;
         let paired = run_side_drawn_written::<PASS, false>(
             self,
             decode_index,
             &side_facts,
             pool,
-            fixed,
-            rows,
-            write,
+            decodes,
             cx,
             &mut scratch.decode,
             room,

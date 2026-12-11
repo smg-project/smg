@@ -65,6 +65,10 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `rate-limit-refused` | A request that a rate limit sheds. |
 | `pair` | A prefill and a decode, under a host that keeps no gate. |
 | `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
+| `has-capacity-set` | That host, keeping each list's refused places as a set: a side whose set holds none is open. |
+| `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
+| `half-full`, `all-but-one-full` | That pair with half the decodes full, or all but the first. |
+| `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |
 | `all-overloaded` | A decision over a pool whose every worker is overloaded. |
 | `admitted` | A request with room under an admission in `enforce`. |
 | `ticket` | A request that finds its load limit full, takes a ticket and gives it up. |
@@ -75,7 +79,7 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
-`has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
+`has-capacity` beside `pair` is what the host's gate adds, `half-full` beside `pair-two` what full places add, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
 The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
 Both sides read a cell beside the control that the head's table names.
 Where the head's table drops the control of a cell it keeps, the base reads the cell beside its own still: the figure is then missing on the head, and a gate on it fails.

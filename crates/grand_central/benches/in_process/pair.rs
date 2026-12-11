@@ -87,7 +87,8 @@
 //! decodes of the cell with no room at their host's gate ([`Rooms`]): every
 //! other place stays open, and each pair goes to a decode that has one.
 //! `--live-gates 1` gives the cell a host that reads each place's worker at
-//! every answer of its gate ([`Gates`]), with `--no-room N` or without it.
+//! every answer of its gate ([`Gates`]), with `--no-room N` or without it,
+//! and `--refused-set 1` one that keeps its refused places too ([`KeptGates`]).
 //! `--classes 2` pairs each prefill with the decodes of its own parity:
 //! two partner classes a side, where every other run holds one.
 //! The result's `conversions=` counts the two lists together.
@@ -110,8 +111,8 @@ use smg_grand_central::{
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
-        PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, Request, RequestMaker,
-        ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
+        PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, RefusedPlaces, Request,
+        RequestMaker, ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::GatewayId,
@@ -410,6 +411,83 @@ impl PairAdmission for Gates {
                     worker.pd_admitted() + worker.pd_waiting_rooms() < usize::from(window)
                 })
             })
+    }
+}
+
+/// [`Gates`] keeping each list's refused places: a side whose set holds
+/// none is open. `flips` flips a prefill twice at each read of the sets.
+#[derive(Debug)]
+struct KeptGates {
+    gates: Gates,
+    refused: [RefusedPlaces; 2],
+    flips: bool,
+}
+
+impl KeptGates {
+    fn new(gates: Gates, flips: bool) -> Self {
+        let full = RefusedPlaces::new(gates.decodes.len());
+        for place in gates.rooms..gates.decodes.len() {
+            full.refuse(place);
+        }
+        let refused = [RefusedPlaces::new(gates.prefills.len()), full];
+        Self {
+            gates,
+            refused,
+            flips,
+        }
+    }
+}
+
+impl PairAdmission for KeptGates {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.gates.has_capacity(prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.gates.has_room(decode)
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        let [prefills, decodes] = &self.refused;
+        (prefills.count() == 0, decodes.count() == 0)
+    }
+
+    fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+        let [prefills, decodes] = &self.refused;
+        if self.flips {
+            let last = self.gates.prefills.len() - 1;
+            black_box(prefills.refuse(last));
+            black_box(prefills.open(last));
+        }
+        (Some(prefills), Some(decodes))
+    }
+}
+
+/// Which decodes of a pair's cell have no room (`--no-room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoRoom {
+    Last(usize),
+    Half,
+    AllButOne,
+}
+
+impl NoRoom {
+    /// What `--no-room` names.
+    pub(super) fn named(name: &str) -> Self {
+        match name {
+            "half" => Self::Half,
+            "all-but-one" => Self::AllButOne,
+            count => Self::Last(count.parse().expect("a number, half or all-but-one")),
+        }
+    }
+
+    /// How many of `decodes` have no room.
+    fn of(self, decodes: usize) -> usize {
+        match self {
+            Self::Last(count) => count,
+            Self::Half => decodes / 2,
+            Self::AllButOne => decodes - 1,
+        }
     }
 }
 
@@ -985,23 +1063,28 @@ pub(super) fn runs(run: &Run) -> bool {
     // The sessions rule of the pair's binding, where its document states one.
     let rule = document.bindings.first();
     let rule = rule.and_then(|binding| document.sessions.get(binding.sessions.as_ref()?));
+    assert!(
+        run.live_gates || !(run.refused_set || run.flips),
+        "--refused-set and --flips: a host with live gates (--live-gates 1)"
+    );
     let decode_side = Decodes {
         classes: PartnerClasses::number(decodes.len(), every),
         list: published(&decodes),
         admission: if run.refused == Refused::Limit {
             &Full
-        } else if run.live_gates || run.no_room != 0 {
-            assert!(
-                run.no_room < decodes.len(),
-                "a pair needs a decode with a room"
-            );
-            let rooms = decodes.len() - run.no_room;
-            if run.live_gates {
-                Box::leak(Box::new(Gates {
-                    prefills: Arc::clone(&prefills),
-                    decodes: Arc::clone(&decodes),
-                    rooms,
-                }))
+        } else if run.live_gates || run.no_room != NoRoom::Last(0) {
+            let no_room = run.no_room.of(decodes.len());
+            assert!(no_room < decodes.len(), "a pair needs a decode with a room");
+            let rooms = decodes.len() - no_room;
+            let gates = Gates {
+                prefills: Arc::clone(&prefills),
+                decodes: Arc::clone(&decodes),
+                rooms,
+            };
+            if run.refused_set {
+                Box::leak(Box::new(KeptGates::new(gates, run.flips)))
+            } else if run.live_gates {
+                Box::leak(Box::new(gates))
             } else {
                 Box::leak(Box::new(Rooms(rooms)))
             }

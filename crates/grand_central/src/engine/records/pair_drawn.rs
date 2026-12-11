@@ -18,7 +18,7 @@ use super::{Live, PoolRecords, Singly};
 use crate::engine::{
     decision::Decision,
     framework::{pair_classes::PartnerClasses, Engine, Scratch},
-    view::{Candidate, Constraints, RequestFacts},
+    view::{Candidate, Constraints, RefusedPlaces, RequestFacts},
 };
 
 /// How long a prefill list's pairs are decided whole behind draws that
@@ -38,11 +38,13 @@ const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 /// draw asks about them: the workers its list was made from, how they
 /// are read, and the stamp a pair writes on a record beside a single's.
 /// The stamp asks the pair's host of the record's place and answers
-/// whether the host admits it. The side's records stand beside them.
+/// whether the host admits it, then the host's refused places. The side's
+/// records stand beside them.
 type DrawnWorkers<'a> = (
     &'a [Arc<dyn Worker>],
     &'a Live<'a>,
     &'a mut dyn FnMut(&mut Candidate) -> bool,
+    Option<&'a RefusedPlaces>,
 );
 
 impl PoolRecords {
@@ -118,7 +120,7 @@ impl PoolRecords {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) -> bool {
-        let [(_, (_, prefill_live, _)), _] = &lists;
+        let [(_, (_, prefill_live, ..)), _] = &lists;
         if prefill_live.rest {
             Self::pair_drawn_in::<true>(engine, facts, cx, lists, rows, scratch, room)
         } else {
@@ -142,8 +144,8 @@ impl PoolRecords {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) -> bool {
-        let (prefills, (prefill_workers, prefill_live, prefill_stamp)) = prefills;
-        let (decodes, (decode_workers, decode_live, decode_stamp)) = decodes;
+        let (prefills, (prefill_workers, prefill_live, prefill_stamp, prefill_refused)) = prefills;
+        let (decodes, (decode_workers, decode_live, decode_stamp, decode_refused)) = decodes;
         if prefills.has_ranks() || decodes.has_ranks() {
             return false;
         }
@@ -213,11 +215,13 @@ impl PoolRecords {
                 &prefills.fixed,
                 &mut prefill_rows[..prefills.len()],
                 &mut write_prefill,
+                prefill_refused,
             ),
             (
                 &decodes.fixed,
                 &mut decode_rows[..decodes.len()],
                 &mut write_decode,
+                decode_refused,
             ),
             cx,
             scratch,

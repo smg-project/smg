@@ -7,7 +7,7 @@
 //! into the spec's declared lists (zones, engine kinds, labels, headers) are
 //! the same positions here.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1984,6 +1984,103 @@ pub struct PoolFacts<'a> {
     /// such a picker finds its rotation by the pool's name, with
     /// [`Self::reach`] in it. In-process only.
     pub word: Option<&'a AtomicU64>,
+}
+
+/// The places of one list its host holds refused, a bit each, with their
+/// count. A decision still asks the gate of every place it draws.
+///
+/// Every access is relaxed: a reader may see a bit without its count. A
+/// count of zero draws as with no set, a lagging bit costs a refused draw
+/// or an undrawn place, and a count of the whole list is the whole pass's.
+#[derive(Debug)]
+pub struct RefusedPlaces {
+    words: Box<[AtomicU64]>,
+    count: AtomicU32,
+}
+
+impl RefusedPlaces {
+    /// A set of `places` places, none refused.
+    #[must_use]
+    pub fn new(places: usize) -> Self {
+        Self {
+            words: (0..places.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            count: AtomicU32::new(0),
+        }
+    }
+
+    /// Holds `place` refused; `false` where that changed nothing.
+    pub fn refuse(&self, place: usize) -> bool {
+        let Some(word) = self.words.get(place / 64) else {
+            return false;
+        };
+        let bit = 1 << (place % 64);
+        let changed = word.fetch_or(bit, Ordering::Relaxed) & bit == 0;
+        if changed {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// Holds `place` open; `false` where that changed nothing.
+    pub fn open(&self, place: usize) -> bool {
+        let Some(word) = self.words.get(place / 64) else {
+            return false;
+        };
+        let bit = 1 << (place % 64);
+        let changed = word.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+        if changed {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// How many places are held refused: it may lag the bits for an instant.
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// The open place of rank `rank` among the first `places`, with `except`
+    /// refused: `None` where fewer are open.
+    pub(crate) fn open_at(
+        &self,
+        places: usize,
+        except: Option<usize>,
+        mut rank: usize,
+    ) -> Option<usize> {
+        for start in (0..places).step_by(64) {
+            let word = self.words.get(start / 64);
+            let mut open = !word.map_or(0, |word| word.load(Ordering::Relaxed));
+            if places - start < 64 {
+                open &= (1 << (places - start)) - 1;
+            }
+            if let Some(except) = except.filter(|&at| at / 64 == start / 64) {
+                open &= !(1 << (except % 64));
+            }
+            let here = open.count_ones() as usize;
+            if rank < here {
+                return Some(start + nth_set_bit(open, rank as u32));
+            }
+            rank -= here;
+        }
+        None
+    }
+}
+
+/// The set bit of rank `rank` in `word`, which holds more than `rank`.
+fn nth_set_bit(mut word: u64, mut rank: u32) -> usize {
+    let mut at = 0;
+    for width in [32, 16, 8, 4, 2, 1] {
+        let low = (word & ((1 << width) - 1)).count_ones();
+        if rank >= low {
+            rank -= low;
+            word >>= width;
+            at += width;
+        }
+    }
+    at
 }
 
 #[cfg(test)]

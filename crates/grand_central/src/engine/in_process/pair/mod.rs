@@ -182,8 +182,8 @@ use crate::{
         records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
-            AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
-            Session, SessionCountedUnder, WireModes, WorkerId,
+            AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RefusedPlaces,
+            RequestFacts, Role, Session, SessionCountedUnder, WireModes, WorkerId,
         },
         TokenKey,
     },
@@ -234,6 +234,14 @@ pub trait PairAdmission: fmt::Debug {
     /// neither side, and every place is asked.
     fn open_sides(&self) -> (bool, bool) {
         (false, false)
+    }
+
+    /// Each list's places the host holds refused, where it keeps them: a
+    /// pick of two draws among the others. The host flips a place where its
+    /// counter crosses the limit, then reads the counter again; a host that
+    /// answers [`Self::open_sides`] from a count of zero owns that lag.
+    fn refused_places(&self) -> (Option<&RefusedPlaces>, Option<&RefusedPlaces>) {
+        (None, None)
     }
 }
 
@@ -1328,15 +1336,24 @@ impl<'a> PairLists<'a> {
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
                     row.has_room
                 };
+                let (prefills_refused, decodes_refused) = admission.refused_places();
                 let drawn = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
                     cx,
                     [
-                        (prefill_records, (workers, &live, &mut prefill_stamp)),
+                        (
+                            prefill_records,
+                            (workers, &live, &mut prefill_stamp, prefills_refused),
+                        ),
                         (
                             decode_records,
-                            (decode_workers, &decode_live, &mut decode_stamp),
+                            (
+                                decode_workers,
+                                &decode_live,
+                                &mut decode_stamp,
+                                decodes_refused,
+                            ),
                         ),
                     ],
                     [prefills.taken(), decodes.taken()],
