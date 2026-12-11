@@ -45,8 +45,8 @@ use crate::{
 /// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
 /// Where a method says when it is asked, that is the in-process engine (`InProcess`).
 pub trait RequestMaker {
-    /// The request's model: the one the request [`RequestMaker::make`] makes names. The engine
-    /// finds the model's binding by this, before the request is made.
+    /// The model of the request returned by [`RequestMaker::make`]. Where the model and phase
+    /// determine the binding, the engine can find it by this before the request is made.
     fn model(&self) -> &str;
 
     /// The request, made under the spec its decision runs under.
