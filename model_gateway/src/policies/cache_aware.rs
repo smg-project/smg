@@ -143,6 +143,10 @@ use crate::{
 /// recomputing it costs less than keeping a returned worker idle.
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
 
+/// Monotonic instance identifier source for [`CacheAwarePolicy`] so mesh repair
+/// can detect when a model's policy instance is replaced mid-sync.
+static NEXT_POLICY_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A hit whose best overlap is at most this share of the request is a
 /// shallow one: diverting it to a thin worker recomputes little, so these go
 /// first (see [`CacheAwarePolicy::warmup_divert`]).
@@ -284,6 +288,13 @@ pub struct CacheAwarePolicy {
     /// at startup); `None` when mesh is disabled, in which case
     /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
+    /// `(model_id, tree_kind)` trees that have completed a cold-start full
+    /// mesh repair into this policy instance. Lives on the policy so replacing
+    /// or re-registering the policy automatically clears seeded state.
+    seeded_trees: RwLock<HashSet<(String, TreeKind)>>,
+    /// Unique identifier for this policy instance, used to detect mid-sync
+    /// policy replacement before marking a tree seeded.
+    instance_id: u64,
     /// Hash-mode placement index (`cache_index = hash`): model →
     /// (boundary, head hash) → live holders, in the index crate's store
     /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
@@ -442,8 +453,16 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
+            seeded_trees: RwLock::new(HashSet::new()),
+            instance_id: NEXT_POLICY_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             placement_index,
         }
+    }
+
+    /// Unique identifier for this policy instance, used by mesh wiring to
+    /// detect mid-repair policy replacement.
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Test-only: the mesh flag without an adapter, so tests of the hashed
@@ -844,6 +863,22 @@ pub enum TreeKind {
     Token,
 }
 
+/// Local seeding status for a `(model_id, tree_kind)` tree in a [`TreeHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSeedState {
+    /// No local cache-aware policy serves this model (for example a Random or
+    /// RoundRobin policy); repair requests should be skipped rather than
+    /// pulling pages that nothing can apply.
+    NoPolicy,
+    /// At least one local cache-aware policy serves this model and has not yet
+    /// completed a cold-start full repair. Carries the current policy-set
+    /// generation token so mid-sync policy replacement can be detected.
+    Unseeded(u64),
+    /// Every local cache-aware policy serving this model has completed a
+    /// cold-start full repair.
+    Seeded(u64),
+}
+
 /// Handle the policy exposes so mesh-adjacent consumers can apply
 /// remote tenant inserts against the local tree without reaching
 /// into private fields. Defined here (not in the adapter) to keep
@@ -868,6 +903,33 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         node_hash: u64,
         worker_url: &str,
     ) -> bool;
+
+    /// Inspect whether a local cache-aware policy exists for `(model_id,
+    /// tree_kind)` and whether its tree instance has completed a cold-start
+    /// full repair. Defaults to [`TreeSeedState::Unseeded`] with generation `1`
+    /// so mock handles without policy lifecycle tracking still exercise full
+    /// syncs.
+    fn tree_seed_state(&self, _model_id: &str, _tree_kind: TreeKind) -> TreeSeedState {
+        TreeSeedState::Unseeded(1)
+    }
+
+    /// Record that the local `(model_id, tree_kind)` tree instance has
+    /// completed a cold-start full repair, provided its current policy-set
+    /// generation still matches `expected_generation`.
+    fn mark_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind, _expected_generation: u64) {}
+
+    /// Look up one [`RepairEntry`] by its `node_hash` in O(1) without walking
+    /// the tree. Implementations without a hash index (or tests with canned
+    /// full streams) inherit the `None` default, signaling the adapter to fall
+    /// back to [`Self::open_repair_stream`].
+    fn lookup_repair_entry(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+        _node_hash: u64,
+    ) -> Option<RepairEntry> {
+        None
+    }
 
     /// Open a stream of `RepairEntry` for one `(model_id,
     /// tree_kind)`, in the deterministic pre-order produced by
@@ -912,6 +974,49 @@ impl TreeHandle for CacheAwarePolicy {
             TreeKind::Token => {
                 let tree = self.trees.token_tree(model_id);
                 tree.is_some_and(|tree| tree.insert_tenant_by_hash(node_hash, worker_url))
+            }
+        }
+    }
+
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        let model_id = normalize_model_key(model_id);
+        if self
+            .seeded_trees
+            .read()
+            .contains(&(model_id.to_owned(), tree_kind))
+        {
+            TreeSeedState::Seeded(self.instance_id)
+        } else {
+            TreeSeedState::Unseeded(self.instance_id)
+        }
+    }
+
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
+        if expected_generation != self.instance_id {
+            return;
+        }
+        let model_id = normalize_model_key(model_id);
+        self.seeded_trees
+            .write()
+            .insert((model_id.to_owned(), tree_kind));
+    }
+
+    fn lookup_repair_entry(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => {
+                let (path, tenants) = self.trees.string_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::String { path, tenants })
+            }
+            TreeKind::Token => {
+                let (tokens, tenants) =
+                    self.trees.token_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::Token { tokens, tenants })
             }
         }
     }
