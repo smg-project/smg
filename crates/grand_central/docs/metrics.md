@@ -115,6 +115,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
+| `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -135,6 +136,12 @@ This is the series a gateway publishes for its own probes, under the same name, 
 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
+
+**`smg_grand_central_decide_seconds`.**
+The histogram includes queue time and has bounds from 10 µs to 100 ms.
+The decider's answer sets `outcome` to `decision` or `busy`.
+The stream can answer `Busy` before a request reaches a decider or replace a decision if the term or dispatch check fails.
+Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without increasing the histogram's `busy` count.
 
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.

@@ -78,11 +78,9 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// One decider's part of the counts that every decision can move, on cache
-/// lines of its own. Where a fleet's gateways speak fewer wires than its
-/// members, each decision counts the candidates it lost; where a host
-/// hashes past what its generation reads, each counts its request. One
-/// count for every decider would be a line they all write.
+/// Deciders count candidates excluded by gateway wires, requests with cut hashes and
+/// the time of every answer, including a `Busy` after a panic. Each part has its own
+/// cache lines so deciders with separate parts never write to the same line.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub(crate) struct Part {
@@ -92,6 +90,109 @@ pub(crate) struct Part {
     /// Requests that carried more block hashes than their generation
     /// reads of them.
     pub(crate) hashes_cut: AtomicU64,
+    /// Answer times in the order of [`DecideStats::OUTCOMES`].
+    answer_times: [AnswerTimes; 2],
+}
+
+/// Inclusive upper bounds. The last bucket holds times beyond them all.
+pub(crate) const ANSWER_TIME_BOUNDS: [Duration; 13] = [
+    Duration::from_micros(10),
+    Duration::from_micros(25),
+    Duration::from_micros(50),
+    Duration::from_micros(100),
+    Duration::from_micros(250),
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_micros(2_500),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+];
+const ANSWER_BUCKETS: usize = ANSWER_TIME_BOUNDS.len() + 1;
+
+#[derive(Debug, Default)]
+struct AnswerTimes {
+    /// The low bit selects the batch. The other bits count reservations in it.
+    active: AtomicU64,
+    batches: [AnswerBatch; 2],
+}
+
+#[derive(Debug, Default)]
+struct AnswerBatch {
+    buckets: [AtomicU64; ANSWER_BUCKETS],
+    nanos: AtomicU64,
+    carries: AtomicU64,
+}
+
+impl AnswerTimes {
+    /// The bucket publishes both words of the sum, even when deciders share this part.
+    fn record(&self, took: Duration) {
+        self.add_time(took).fetch_add(1, Ordering::Release);
+    }
+
+    #[must_use = "increment the bucket with release ordering to publish the answer"]
+    fn add_time(&self, took: Duration) -> &AtomicU64 {
+        let bucket = ANSWER_TIME_BOUNDS.partition_point(|bound| *bound < took);
+        let nanos = took.as_nanos();
+        let active = self.active.fetch_add(2, Ordering::Acquire);
+        let batch = &self.batches[(active & 1) as usize];
+        let before = batch.nanos.fetch_add(nanos as u64, Ordering::Relaxed);
+        let carries = (u128::from(before) + nanos) >> u64::BITS;
+        if carries != 0 {
+            batch.carries.fetch_add(carries as u64, Ordering::Relaxed);
+        }
+        &batch.buckets[bucket]
+    }
+}
+
+#[derive(Debug, Default)]
+struct AnswerTotals {
+    pending: [u64; PARTS],
+    buckets: [u64; ANSWER_BUCKETS],
+    nanos: u128,
+}
+
+impl AnswerTotals {
+    /// A scrape adds a closed batch only when every reservation has a bucket.
+    /// Until then it leaves both batches in place and deciders keep writing to the active one.
+    fn collect(&mut self, index: usize, times: &AnswerTimes) {
+        let state = times.active.load(Ordering::Relaxed);
+        let active = (state & 1) as usize;
+        let next = active ^ 1;
+        let pending = self.pending[index];
+        if pending != 0 && !self.drain(&times.batches[next], pending) {
+            return;
+        }
+        self.pending[index] = 0;
+        if state >> 1 == 0 {
+            return;
+        }
+        // A decider reserving the next batch must see its counters cleared.
+        let count = times.active.swap(next as u64, Ordering::Release) >> 1;
+        if !self.drain(&times.batches[active], count) {
+            self.pending[index] = count;
+        }
+    }
+
+    fn drain(&mut self, batch: &AnswerBatch, count: u64) -> bool {
+        let buckets = batch
+            .buckets
+            .each_ref()
+            .map(|bucket| bucket.load(Ordering::Acquire));
+        if buckets.iter().sum::<u64>() != count {
+            return false;
+        }
+        for (index, answers) in buckets.into_iter().enumerate() {
+            self.buckets[index] += answers;
+            batch.buckets[index].store(0, Ordering::Relaxed);
+        }
+        let low = batch.nanos.swap(0, Ordering::Relaxed);
+        let high = batch.carries.swap(0, Ordering::Relaxed);
+        self.nanos += (u128::from(high) << u64::BITS) | u128::from(low);
+        true
+    }
 }
 
 /// One of the parts' counts, summed over `parts`.
@@ -149,9 +250,8 @@ pub(crate) fn decider_of(model: &str, deciders: usize) -> usize {
 /// build has no decision for by cause, the requests whose block hashes
 /// were cut, the answers no stream took, the candidates a gateway's wires
 /// took from its decisions, and the decisions cut at their last read with
-/// their budget or their lease's dispatch span all but gone. A request that
-/// is decided inside both, with its hashes inside the cap and every
-/// candidate one its gateway can dial, moves none of them.
+/// their budget or their lease's dispatch span all but gone. Each decider
+/// also counts the time of every answer ([`DecideStats::answer_times`]).
 #[derive(Debug, Default)]
 pub(crate) struct DecideStats {
     /// `Busy` answers, each at its reason's number on the wire.
@@ -171,9 +271,10 @@ pub(crate) struct DecideStats {
     /// Answers whose stream had ended: at their decider's send, or with
     /// them still in its queue.
     pub(crate) dropped_gone: AtomicU64,
-    /// What a made decision may count, a part per decider: read whole by
-    /// [`DecideStats::undialed`] and [`DecideStats::hashes_cut`].
+    /// [`Self::undialed`], [`Self::hashes_cut`] and [`Self::answer_times`] sum these parts.
     parts: [Part; PARTS],
+    /// Only scrapes take these locks.
+    totals: [Mutex<AnswerTotals>; 2],
     /// Decisions cut at their last read, with under 1 µs of budget or 1 ms of dispatch span
     /// left: `Busy` under the reason a late arrival is told, and this count is of them alone.
     pub(crate) outlasted: AtomicU64,
@@ -191,8 +292,7 @@ pub(crate) struct DecideStats {
     pub(crate) again: [AtomicU64; 2],
 }
 
-/// The parts a made decision's counts are kept in. A decider adds to the
-/// one at its index, and deciders past this many share one.
+/// Decision counts and answer times have multiple writers when deciders outnumber parts.
 const PARTS: usize = 16;
 
 impl DecideStats {
@@ -227,6 +327,18 @@ impl DecideStats {
     /// One of a part's counts, summed over the parts.
     fn whole(&self, count: impl Fn(&Part) -> &AtomicU64) -> u64 {
         summed(&self.parts, count)
+    }
+
+    /// The decider's answer, before the stream checks the term and dispatch span again.
+    pub(crate) const OUTCOMES: [&'static str; 2] = ["decision", "busy"];
+
+    /// Each bucket's own count and the total nanoseconds of those same answers.
+    pub(crate) fn answer_times(&self, outcome: usize) -> ([u64; ANSWER_BUCKETS], u128) {
+        let mut totals = self.totals[outcome].lock();
+        for (index, part) in self.parts.iter().enumerate() {
+            totals.collect(index, &part.answer_times[outcome]);
+        }
+        (totals.buckets, totals.nanos)
     }
 }
 
@@ -752,11 +864,13 @@ impl Deciding {
         gateway: GatewayId,
         received: Instant,
     ) -> wire::Decided {
+        // A panic leaves the last completed clock read, or zero elapsed time before the first.
+        let mut last_read = received;
         // `AssertUnwindSafe` holds: a decision writes no fence; it writes the store at its lease's
         // issue and, at a failed last read, its release, each whole or not at all under a lock no
         // panic poisons; the engine closes an open scope as it unwinds; faults' buffers drop below.
         let decided = catch_unwind(AssertUnwindSafe(|| {
-            self.decide(&request, gateway, received)
+            self.decide(&request, gateway, received, &mut last_read)
         }));
         // The amount a `count-only` rate limit had no room for, left with this thread by the
         // request's charge: taken behind every frame, so the next frame finds none. A decision
@@ -812,6 +926,13 @@ impl Deciding {
             }
         };
         self.faulted = faulted;
+        let outcome = match &answer {
+            wire::Decided::Decision { .. } => 0,
+            wire::Decided::Frame(_) => 1,
+        };
+        let took = last_read.saturating_duration_since(received);
+        let part = self.reads.counts.part(self.index);
+        part.answer_times[outcome].record(took);
         answer
     }
 
@@ -898,15 +1019,25 @@ impl Deciding {
     /// and what is left of its dispatch span; or the reason its answer is `Busy`. A shed that
     /// leaves is counted on the engine's page by its reason and the name it was shed under; a
     /// decode call's shed is not, as it refuses no request.
-    fn decide(&mut self, request: &Checked, gateway: GatewayId, received: Instant) -> Answered {
+    fn decide(
+        &mut self,
+        request: &Checked,
+        gateway: GatewayId,
+        received: Instant,
+        last_read: &mut Instant,
+    ) -> Answered {
         let Reads {
             store,
             objects,
             lead,
-            clock,
+            clock: read,
             counts,
             ..
         } = &self.reads;
+        let mut clock = || {
+            *last_read = read();
+            *last_read
+        };
         let now = clock();
         let judged = self.judged(request, gateway, received, now);
         // What the sessions handed is applied where the turn is free, whatever was judged: before
@@ -944,28 +1075,35 @@ impl Deciding {
             // The lease, for a pick: filed under the first read's term and at its instant, and the
             // stages notified, before the read that lets the answer leave, so it judges both.
             // A pair's decode side is filed beside it; a decode call's pick under the pair's lease.
-            let (decision, filed, beside) = match entry {
+            let engine = match entry {
                 Entry::Single => {
                     let decided =
                         frame_decision::decide(store, world, objects, &taken, frames, loads, own);
-                    let (decision, booked) = made(decided, caught)?;
-                    let filed =
-                        frame_decision::issue(store, world, &taken, term, &decision, booked);
-                    (decision, filed, FiledBeside::Alone)
+                    made(decided, caught).map(|(decision, booked)| {
+                        let filed =
+                            frame_decision::issue(store, world, &taken, term, &decision, booked);
+                        (decision, filed, FiledBeside::Alone)
+                    })
                 }
                 Entry::Prefill => {
                     let theirs = (&mut *frames, loads, own);
-                    prefill(store, world, objects, &taken, term, theirs, caught)?
+                    prefill(store, world, objects, &taken, term, theirs, caught)
                 }
                 Entry::Decode(lease) => {
                     let theirs = (&mut *frames, loads, own);
-                    decode_call(store, world, objects, &taken, lease, theirs, caught)?
+                    decode_call(store, world, objects, &taken, lease, theirs, caught)
                 }
                 Entry::DecodeAlone => {
                     let theirs = (&mut *frames, loads, own, counts.as_ref());
-                    decode_alone(store, world, objects, &taken, term, theirs, caught)?
+                    decode_alone(store, world, objects, &taken, term, theirs, caught)
                 }
             };
+            // The fence and the budget again, at one clock read with only the sample and the
+            // hand-over behind it: the answer leaves under the term it was made under, or `Busy`
+            // does. A decision late by this clock is late at its gateway, whose clock ran first.
+            // Read before propagating an engine refusal so its time includes the engine.
+            let handed = clock();
+            let (decision, filed, beside) = engine?;
             // No pick where the store's generation holds no document (no spec source, an empty
             // spec store, or a start that waits for the first lead): a shed would say a document
             // refused the request. Its gateway decides it. Read behind no booking, and there alone.
@@ -973,10 +1111,6 @@ impl Deciding {
                 counts.awaited.fetch_add(1, Ordering::Relaxed);
                 return Err(Reason::Unspecified);
             }
-            // The fence and the budget again, at one clock read with only the sample and the
-            // hand-over behind it: the answer leaves under the term it was made under, or `Busy`
-            // does. A decision late by this clock is late at its gateway, whose clock ran first.
-            let handed = clock();
             // One difference of the two reads judges the budget and the lease's dispatch span. The
             // span counts from the first read; the answer tells the gateway what is left of it, and
             // under a millisecond left is none to hand over.
