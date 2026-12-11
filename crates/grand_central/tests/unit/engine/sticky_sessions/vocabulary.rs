@@ -1,5 +1,5 @@
-//! Only identifiers in code count. A watched member's declaration and explicit
-//! paths must name its owning type in the module and its tests.
+//! Watched names in code need their owner in declarations and paths, including grouped imports.
+//! A test may bind `held` regardless of where `#[test]` appears among its attributes.
 
 use std::collections::BTreeSet;
 
@@ -135,9 +135,30 @@ fn words(identifier: &str) -> Vec<String> {
 #[derive(PartialEq, Eq)]
 enum Scope<'a> {
     Impl(&'a str),
-    Enum(&'a str),
+    Variants(&'a str),
     Test,
     Block,
+}
+
+impl<'a> Scope<'a> {
+    fn at_brace(before: &[&'a str]) -> Self {
+        let mut attributes = match before {
+            [.., "impl" | "for", item] => return Self::Impl(item),
+            [.., "enum", item] | [.., item, "::"] => return Self::Variants(item),
+            [attributes @ .., "fn", _, "(", ")"] => attributes,
+            _ => return Self::Block,
+        };
+        while attributes.ends_with(&["]"]) {
+            let Some(start) = attributes.iter().rposition(|&token| token == "#") else {
+                break;
+            };
+            if attributes[start..] == ["#", "[", "test", "]"] {
+                return Self::Test;
+            }
+            attributes = &attributes[..start];
+        }
+        Self::Block
+    }
 }
 
 enum Member {
@@ -173,7 +194,7 @@ fn permitted(name: &str, before: &[&str], next: Option<&str>, scopes: &[Scope<'_
                 && (*receiver != "self" || enclosing_impl == Some(owner))
         }
         [.., "{" | "," | "]"] if matches!(kind, Member::Variant) => {
-            scopes.last() == Some(&Scope::Enum(owner))
+            scopes.last() == Some(&Scope::Variants(owner))
         }
         _ => name == "held" && scopes.contains(&Scope::Test),
     }
@@ -186,12 +207,7 @@ fn strays(source: &str) -> BTreeSet<&str> {
     for (index, &name) in tokens.iter().enumerate() {
         let before = &tokens[..index];
         match name {
-            "{" => scopes.push(match before {
-                [.., "impl" | "for", item] => Scope::Impl(item),
-                [.., "enum", item] => Scope::Enum(item),
-                [.., "[", "test", "]", "fn", _, "(", ")"] => Scope::Test,
-                _ => Scope::Block,
-            }),
+            "{" => scopes.push(Scope::at_brace(before)),
             "}" => {
                 scopes.pop();
             }
@@ -235,10 +251,28 @@ fn only_identifiers_in_code_get_checked_against_their_owner() {
         ("enum Claim { Made, Standing(u8) }", &[]),
         ("enum Pin { Standing }", &["Standing"]),
         ("Pin::Standing; Spec::Told", &["Standing", "Told"]),
+        ("use Claim::{Made, Standing};", &[]),
+        ("use Pin::{Standing};", &["Standing"]),
+        ("use crate::{Claim::{Standing}, RulePlaced::{Told}};", &[]),
+        ("use {Claim::{Made}, Pin::{Standing}};", &["Standing"]),
         ("impl Entry { fn holds(&self) {} }", &[]),
         ("impl Lock { fn held(&self) {} }", &["held"]),
         ("impl Claim { fn told_under(&self) {} }", &["told_under"]),
         ("#[test] fn f() { let held = table.held(key); }", &[]),
+        (
+            r#"#[test] #[should_panic(expected = "pin")] fn f() { let held = table.held(key); }"#,
+            &[],
+        ),
+        ("#[ignore] #[test] fn f() { let held = 1; }", &[]),
+        (
+            "#[test] #[ignore] #[should_panic] fn f() { let held = 1; }",
+            &[],
+        ),
+        ("#[cfg(test)] fn f() { let held = 1; }", &["held"]),
+        (
+            "#[test] fn f() {} #[inline] fn g() { let held = 1; }",
+            &["held"],
+        ),
         ("struct Lock { held: bool }", &["held"]),
         (r#"f("https://worker", told);"#, &["told"]),
         ("/* stood */", &[]),
