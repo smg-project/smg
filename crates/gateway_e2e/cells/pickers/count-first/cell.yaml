@@ -1,0 +1,33 @@
+shows: Under a count-first profile a worker with a request in flight is passed over whatever its score, and the score decides among the workers with none.
+
+workers:
+  # Answers each request after a minute: what it takes stays in flight
+  # for the cell's whole length.
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # `slow` reports no queue, `a` a short one and `b` a long one.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      gateway_reads: { worker: a, waiting: 1 }
+  - until:
+      gateway_reads: { worker: b, waiting: 2 }
+  # No worker holds a request yet, so the score sends this one to `slow`.
+  - send: { as: hold, count: 1, open: true }
+  - send: { as: burst, count: 20 }
+
+expect:
+  # The `best` picker would send the burst to `slow`, the shortest wait.
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 20 }
+  - received: { slow: 1, a: 20, b: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: fewest }
+      is: 21

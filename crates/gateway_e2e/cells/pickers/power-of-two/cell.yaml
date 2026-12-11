@@ -1,0 +1,35 @@
+shows: Under a power-of-two profile each request goes to the one of two workers drawn with the better score, so the most loaded worker serves none and the middle one serves a third.
+
+workers:
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+    args: [--gen-ms, "60000"]
+  - name: c
+    args: [--gen-ms, "60000"]
+
+script:
+  # Queues of none, one and two million tokens. A send no report shows yet
+  # counts 1,024 tokens, so the order a, b, c holds for the whole cell.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: c, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      gateway_reads: { worker: b, waiting: 1 }
+  - until:
+      gateway_reads: { worker: c, waiting: 2 }
+  # All at once and kept open: the counts in flight grow apart.
+  - send: { as: draws, count: 120, open: true }
+
+expect:
+  # `a` wins both pairs it is drawn in, `b` wins against `c`, and `c`
+  # wins none: 80, 40 and 0 of 120. The bounds lie over four standard
+  # deviations off. A picker that reads the counts in flight first sends
+  # `c` a share once `a` and `b` hold more.
+  - received: { a: { min: 58 }, b: { min: 18 }, c: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 120
