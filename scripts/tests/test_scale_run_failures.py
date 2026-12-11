@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import http.server
+import json
 import os
 import re
 import shutil
@@ -50,8 +51,8 @@ if os.environ["STUB_SENT"] == "none":
     sys.exit("no summary")
 summary = {key: 0 for key in ("achieved_rps", "output_tps", "ttft_ms_p50", "ttft_ms_p90",
     "ttft_ms_p99", "itl_ms_p50", "e2e_ms_p50", "e2e_ms_p99")}
-summary.update(label=argv[argv.index("--label") + 1], sent=int(os.environ["STUB_SENT"]),
-    ok=int(os.environ["STUB_OK"]), err=int(os.environ["STUB_ERR"]))
+sent, ok = int(os.environ["STUB_SENT"]), int(os.environ["STUB_OK"])
+summary.update(label=argv[argv.index("--label") + 1], sent=sent, ok=ok, err=sent - ok)
 json.dump(summary, open(argv[argv.index("--json") + 1], "w"))
 if summary["ok"] == 0:
     sys.exit("no request succeeded")
@@ -120,6 +121,40 @@ def test_scale_load_passes_a_run_with_a_success():
     assert "err=0" in result.stdout, result.stdout
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
+        # urllib raises on this status line, so the request's task raises.
+        b"NOT HTTP\r\n\r\n",
+    ],
+)
+def test_sim_load_counts_every_request_sent_without_success_as_an_error(tmp_path, answer):
+    class Answer(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            self.wfile.write(answer)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    summary_path = tmp_path / "summary.json"
+    url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+    command = [sys.executable, str(ROOT / "scripts" / "sim_load.py"), "--url", url]
+    command += ["--rps", "5", "--duration", "1", "--json", str(summary_path)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    finally:
+        server.shutdown()
+    summary = json.loads(summary_path.read_text())
+    assert summary["sent"] > 0, result
+    assert summary["err"] == summary["sent"] - summary["ok"], summary
+    assert f"err={summary['err']} " in result.stdout, result.stdout
+
+
 def run_with_stubs(tmp_path, script, load_name, load_stub, args, env=None):
     """Run a copy of `script` beside `load_stub` with a stub gateway and mock workers."""
     scripts = tmp_path / "scripts"
@@ -181,25 +216,23 @@ def run_sim_ab(tmp_path, load_stub, share, env=None):
 
 
 @pytest.mark.parametrize(
-    "sent,ok,err,share,passes",
+    "sent,ok,share,passes",
     [
-        (100, 99, 1, None, True),
-        (100, 98, 2, None, False),
-        (0, 0, 0, None, False),
-        (100, 90, 10, "0.1", True),
-        (100, 89, 11, "0.1", False),
-        (5, 0, 5, "1", True),
+        (100, 99, None, True),
+        (100, 98, None, False),
+        (0, 0, None, False),
+        (100, 90, "0.1", True),
+        (100, 89, "0.1", False),
+        (5, 0, "1", True),
         # A float would round this share up to 1.
-        (10, 0, 10, "0.99999999999999999", False),
-        # Nine requests raised before they were counted as ok or err.
-        (10, 1, 0, None, False),
-        ("none", 0, 0, "1", False),
+        (10, 0, "0.99999999999999999", False),
+        ("none", 0, "1", False),
     ],
 )
 def test_sim_ab_fails_a_policy_whose_failed_share_of_sent_requests_is_too_large(
-    tmp_path, sent, ok, err, share, passes
+    tmp_path, sent, ok, share, passes
 ):
-    env = {"STUB_SENT": str(sent), "STUB_OK": str(ok), "STUB_ERR": str(err)}
+    env = {"STUB_SENT": str(sent), "STUB_OK": str(ok)}
     result = run_sim_ab(tmp_path, STUB_SIM_LOAD, share, env)
     if sent != "none":
         assert re.search(rf"^random +{ok} +{sent - ok} ", result.stdout, re.M), result.stdout
