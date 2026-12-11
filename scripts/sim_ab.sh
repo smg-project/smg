@@ -148,7 +148,7 @@ wait_for_gateway() {
   exit 1
 }
 
-GW_PID=""; MOCK_PID=""
+GW_PID=""; MOCK_PID=""; FAILED=""
 cleanup() {
   # A second signal must not cut the teardown short.
   trap '' INT TERM HUP
@@ -233,7 +233,9 @@ run_policy() {
     --url "http://127.0.0.1:$GW_PORT/v1/completions" --endpoint completions --model "$MODEL" \
     --rps "$RPS" --duration "$DURATION" --output-tokens "$OUTPUT_TOKENS" \
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
-    --label "$policy" --json "$RESULTS/$policy.json" || true
+    --label "$policy" --json "$RESULTS/$policy.json" || FAILED="$FAILED $policy"
+  require_running "$GW_PID" "$LOGDIR/gateway-$policy.log"
+  require_running "$MOCK_PID" "$LOGDIR/mock.log"
 
   stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
   sleep 2
@@ -253,7 +255,7 @@ for path in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
     with open(path) as f:
         rows.append(json.load(f))
 if not rows:
-    print("no results"); sys.exit(0)
+    print("no results"); sys.exit(1)
 hdr = ["policy", "ok", "err", "rps", "out_tps",
        "TTFT_p50", "TTFT_p90", "TTFT_p99", "ITL_p50", "E2E_p50", "E2E_p99"]
 print("{:<14}{:>7}{:>6}{:>7}{:>9}{:>10}{:>10}{:>10}{:>9}{:>10}{:>10}".format(*hdr))
@@ -265,4 +267,8 @@ for r in rows:
 print("\n(ms unless noted; lower TTFT/ITL/E2E is better; cache_aware should win")
 print(" TTFT on shared-prefix workloads, least_load should tighten the tail.)")
 PY
+if [[ -n "$FAILED" ]]; then
+  echo "the load generator failed for:$FAILED" >&2
+  exit 1
+fi
 echo "==> done"

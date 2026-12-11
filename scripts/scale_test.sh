@@ -192,26 +192,34 @@ fi
 
 echo "==> waiting for workers to become Ready"
 EXPECT=$((HTTP + GRPC))
+# Accept ~95%: a few ports may collide and a couple of workflows lag.
+NEED=$((EXPECT * 95 / 100))
+if [[ "$NEED" -lt 1 ]]; then NEED=1; fi
 n=0
 deadline=$((SECONDS + 120))
 while ((SECONDS < deadline)); do
   body=$(curl -sf --max-time 20 "http://127.0.0.1:$GW_PORT/workers" 2>/dev/null || true)
   n=$(printf '%s' "$body" | grep -o '"url"' | wc -l | tr -d ' ' || true)
   n=${n:-0}
-  # Accept ~95%: a few ports may collide and a couple of workflows lag.
-  [[ "$n" -ge $((EXPECT * 95 / 100)) ]] && break
+  [[ "$n" -ge "$NEED" ]] && break
   sleep 1
 done
-echo "    registered ~${n:-0} / $EXPECT workers"
+if [[ "${n:-0}" -lt "$NEED" ]]; then
+  echo "only ${n:-0} of $EXPECT workers registered in 120 s (need $NEED); see $LOGDIR/gateway.log" >&2
+  exit 1
+fi
+echo "    registered $n / $EXPECT workers"
 
 # ---- sample gateway CPU + /health latency ----
 sample() {
   local label="$1" secs="$2"
   echo "==> [$label] sampling gateway PID $GW_PID for ${secs}s"
   for _ in $(seq 1 "$secs"); do
+    require_running "$GW_PID" "$LOGDIR/gateway.log"
+    require_running "$MOCK_PID" "$LOGDIR/mock.log"
     cpu=$(ps -p "$GW_PID" -o pcpu= 2>/dev/null | tr -d ' ' || true)
     rss=$(ps -p "$GW_PID" -o rss= 2>/dev/null | tr -d ' ' || true)
-    hl=$(curl -so /dev/null --max-time 2 -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null || echo NA)
+    hl=$(curl -so /dev/null --max-time 10 -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null) || hl="${hl}(failed)"
     echo "    [$label] cpu=${cpu:-NA}% rss_kb=${rss:-NA} health_s=${hl}"
     sleep 1
   done
@@ -227,7 +235,10 @@ if [[ "$RPS" -gt 0 ]]; then
     --model "$MODEL" --rps "$RPS" --duration "$DURATION" &
   LOAD_PID=$!
   sample "load" "$DURATION"
-  wait "$LOAD_PID" 2>/dev/null || true
+  if ! wait "$LOAD_PID"; then
+    echo "the load generator failed" >&2
+    exit 1
+  fi
 fi
 
 echo "==> done (gateway pid $GW_PID, mock pid $MOCK_PID); tearing down"
