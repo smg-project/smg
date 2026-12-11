@@ -42,6 +42,10 @@ providers = ["provider-openai", "provider-anthropic", "provider-gemini"]
 # And the Grand Central crate's: the reference index's cases read its lookup over
 # holders a caller scored.
 test-util = ["smg-worker/test-util", "smg-service-discovery/test-util", "smg-grand-central/test-util"]
+# The post-quantum hybrid key exchange (X25519MLKEM768) on the connections
+# under the peer rules: the grpcs:// workers. It builds those connections on
+# aws-lc-rs; every other TLS connection of the gateway stays on ring.
+post-quantum = ["smg-peer-tls/post-quantum"]
 
 vendored-openssl = ["openssl/vendored"]
 
@@ -112,6 +116,9 @@ smg-rl.workspace = true
 smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower"] }
 smg-gateway-api = { workspace = true, optional = true }
 smg-grpc-client.workspace = true
+# The rules a grpcs:// worker's certificate passes by, and the files they
+# are read from.
+smg-peer-tls.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true
 
@@ -177,6 +184,11 @@ smg = { path = ".", default-features = false, features = ["test-util"] }
 # doubles, its test readers and hooks, the root-store child runs and the lazy
 # client's observation.
 smg-worker = { workspace = true, features = ["test-util"] }
+# The TLS crate's test support: an authority that issues test certificates,
+# and the files of each side of a connection under the peer rules.
+smg-peer-tls = { workspace = true, features = ["test-util"] }
+# The client's end of a handshake with the HTTPS listener under the peer rules.
+tokio-rustls = { version = "0.26", default-features = false }
 # The gateway's test harness (the mock workers, app builders and launch helpers the
 # integration tests share): a workspace member for tests only, compiled once.
 smg-test-harness = { path = "test_harness" }

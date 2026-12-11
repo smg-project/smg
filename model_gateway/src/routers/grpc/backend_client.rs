@@ -16,7 +16,10 @@ use std::{
     any::Any,
     collections::HashMap,
     future::Future,
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, PoisonError,
+    },
     time::Duration,
 };
 
@@ -38,6 +41,7 @@ use smg_grpc_client::{
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
+use smg_peer_tls::Refusal;
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
@@ -421,6 +425,21 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    /// The gRPC channel's answer: a `grpcs://` engine is dialled under the
+    /// rules for its certificate. A ZMQ connection is under no such rules.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Grpc(client) => client.channel().tls_refusal().map(Refusal::code),
+            Self::Zmq(_) => None,
+        }
+    }
+
+    fn bind_models(&self, models: &[&str]) {
+        if let Self::Grpc(client) = self {
+            client.channel().bind_models(models.iter().copied());
+        }
+    }
+
     /// The client's own health read, whole, in the worker's words. The
     /// inherent method answers the client's reply, so this path cannot come
     /// back here: without that method the reply has no fields to take.
@@ -640,6 +659,10 @@ async fn connect_stock_grpc(base_url: &str, runtime: RuntimeType) -> Result<Back
 pub struct Fronted {
     front: Arc<dyn EngineConnection>,
     back: Back,
+    /// The models the worker of this connection is registered for, once it
+    /// said ([`EngineConnection::bind_models`]): a back made later is bound
+    /// to them as it is made.
+    models: Mutex<Option<Vec<String>>>,
 }
 
 /// The gateway's client behind a front.
@@ -669,7 +692,11 @@ impl Fronted {
             return Err(NOT_A_BACK.to_string());
         };
         let back = Back::Handed(back);
-        Ok(Arc::new(Self { front, back }))
+        Ok(Arc::new(Self {
+            front,
+            back,
+            models: Mutex::default(),
+        }))
     }
 
     /// The gateway's own front around `front`, the connection a host made
@@ -682,7 +709,24 @@ impl Fronted {
             client: OnceCell::new(),
             failed: FailedConnects::default(),
         };
-        Self { front, back }
+        Self {
+            front,
+            back,
+            models: Mutex::default(),
+        }
+    }
+
+    /// Binds `back` to the models the worker said, if it said any.
+    fn bind(&self, back: &BackendClient) {
+        let models = self
+            .models
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(models) = models {
+            let models: Vec<&str> = models.iter().map(String::as_str).collect();
+            back.bind_models(&models);
+        }
     }
 
     /// The host's connection, for a host that reads its own type back.
@@ -718,10 +762,12 @@ impl Fronted {
             return Ok(self.standing().flatten());
         };
         let failed_before = failed.count();
+        let made_here = AtomicBool::new(false);
         let made = client.get_or_try_init(|| async {
             if let Some(reason) = failed.since(failed_before) {
                 return Err(reason);
             }
+            made_here.store(true, Ordering::Relaxed);
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
@@ -731,6 +777,9 @@ impl Fronted {
                 Ok(stock) => stock,
                 Err(reason) => return Err(failed.record(reason)),
             };
+            // The ask below is the back's first dial: bound first, the back
+            // refuses an engine named for another model there.
+            self.bind(&stock);
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
@@ -743,7 +792,13 @@ impl Fronted {
                 Asked::Lost(reason) => Err(failed.record(reason)),
             }
         });
-        made.await.cloned()
+        let made = made.await.cloned()?;
+        // A worker that said its models while this call made the back found
+        // no back to bind: it is bound again here, once it stands.
+        if let (true, Some(back)) = (made_here.load(Ordering::Relaxed), &made) {
+            self.bind(back);
+        }
+        Ok(made)
     }
 }
 
@@ -797,6 +852,27 @@ impl EngineConnection for Fronted {
 
     fn is_alive(&self) -> bool {
         self.front.is_alive()
+    }
+
+    /// The front's refusal, else the back's: the requests go through the
+    /// back, on a channel of its own under the same rules.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        self.front.peer_refusal().or_else(|| {
+            self.standing()
+                .flatten()
+                .and_then(|back| back.peer_refusal())
+        })
+    }
+
+    /// Both connections are bound: the front, and the back, as it stands
+    /// or as it is made.
+    fn bind_models(&self, models: &[&str]) {
+        self.front.bind_models(models);
+        *self.models.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(models.iter().map(|model| (*model).to_string()).collect());
+        if let Some(Some(back)) = self.standing() {
+            back.bind_models(models);
+        }
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
@@ -1320,6 +1396,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
+    use openai_protocol::model_card::ModelCard;
     use smg_worker::{
         identity::basic::ConnectionMode,
         test_support::{no_health_check, NoEngine},
@@ -1484,6 +1561,38 @@ mod tests {
         let fronted = slot.and_then(|connection| connection.downcast_arc::<Fronted>());
         let front = Arc::clone(fronted.expect("the gateway's front").front());
         assert!(front.downcast_arc::<NoEngine>().is_some());
+        engine.abort();
+    }
+
+    /// A worker says its models as it connects, and on a host's connection
+    /// that is ahead of the gateway's client behind the front. That client
+    /// is bound to them as it is made, so the rule that reads a model from
+    /// an engine's certificate holds for the requests too. A word of the
+    /// worker's after that binds the client that stands.
+    #[tokio::test]
+    async fn the_client_behind_a_front_is_bound_to_the_workers_models() {
+        let (url, engine) = mock_engine("m").await;
+        let worker = BasicWorkerBuilder::new(url.replacen("http://", "grpc://", 1))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .engine_connector(Fronting::around(Arc::new(Hosts)))
+            .build();
+        let bound = |client: &BackendClient| match client {
+            BackendClient::Grpc(client) => client.channel().bound_models(),
+            BackendClient::Zmq(_) => None,
+        };
+
+        let front = worker.engine_connection().await.unwrap().expect("a front");
+        let client = get_backend_client(&worker).await.unwrap().unwrap();
+        assert_eq!(bound(&client).as_deref(), Some(&["m".to_string()][..]));
+
+        front.bind_models(&["m", "another"]);
+        assert_eq!(
+            bound(&client).as_deref(),
+            Some(&["m".to_string(), "another".to_string()][..])
+        );
         engine.abort();
     }
 
@@ -1795,7 +1904,7 @@ mod tests {
     /// A host's connection that tells each call it takes, and answers as a
     /// connection with no engine does.
     #[derive(Default)]
-    struct Told(std::sync::Mutex<Vec<&'static str>>);
+    struct Told(Mutex<Vec<&'static str>>);
 
     impl Told {
         fn tell(&self, call: &'static str) {
@@ -1813,6 +1922,15 @@ mod tests {
         fn is_alive(&self) -> bool {
             self.tell("is_alive");
             true
+        }
+
+        fn peer_refusal(&self) -> Option<&'static str> {
+            self.tell("peer_refusal");
+            Some("denied")
+        }
+
+        fn bind_models(&self, _models: &[&str]) {
+            self.tell("bind_models");
         }
 
         async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
@@ -1879,8 +1997,8 @@ mod tests {
         }
     }
 
-    /// Each of the worker runtime's thirteen calls on a front reaches the
-    /// host's connection, the two provided ones as themselves. A call the
+    /// Each of the worker runtime's fifteen calls on a front reaches the
+    /// host's connection, the provided ones as themselves. A call the
     /// trait gains later with a default body is not forwarded until the
     /// front forwards it: this case is its guard.
     #[tokio::test]
@@ -1891,6 +2009,8 @@ mod tests {
 
         fronted.carries_admin_calls();
         fronted.is_alive();
+        assert_eq!(fronted.peer_refusal(), Some("denied"));
+        fronted.bind_models(&["model"]);
         fronted.health_answer().await.ok();
         fronted.health_check().await.ok();
         fronted.get_loads().await.ok();
@@ -1907,6 +2027,8 @@ mod tests {
             [
                 "carries_admin_calls",
                 "is_alive",
+                "peer_refusal",
+                "bind_models",
                 "health_answer",
                 "health_check",
                 "get_loads",

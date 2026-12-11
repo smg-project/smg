@@ -1,0 +1,498 @@
+//! Routing under the rules of `grpcs://` workers. A worker whose
+//! certificate the gateway comes to refuse is never chosen, not by a policy
+//! and not by the fallback for a pool whose every worker is vetoed; it is
+//! chosen again once a health probe's handshake passes; an engine whose
+//! certificate names another model never serves; and a model left with no
+//! worker for this reason answers 503 `no_trusted_workers`.
+//!
+//! The dial of `grpcs://` workers is the process's, set once: every case
+//! here shares one set of rules (one authority, the gateway's files), and
+//! each has engines of its own under it, with serial numbers of their own.
+//! A change of the lists is written and read under one lock, so two cases
+//! never write the files across each other, and the read is the case's own
+//! call: no case waits for a file watch.
+//!
+//! Each engine is the mock engine on a loopback port, behind a listener
+//! that takes the gateway's connections by the peer rules and relays their
+//! bytes: HTTP/2 reads the same under TLS and without it.
+
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
+
+use axum::{body::to_bytes, response::Response};
+use openai_protocol::{
+    completion::CompletionRequest,
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, WorkerStatus},
+};
+use smg::{
+    config::{RouterConfig, RoutingMode},
+    middleware::TenantRequestMeta,
+    routers::{
+        common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder, RouterFactory,
+        RouterTrait,
+    },
+    tenant::TenantKey,
+    worker_peer_tls,
+};
+use smg_grpc_client::{set_tls_dial, TLS_ALPN};
+use smg_peer_tls::{
+    testing::{lines, Authority, Issued, PlainFiles, H2, ROUTER},
+    Acceptor, Names, PeerTrust,
+};
+use smg_worker::{
+    health::manager::{WorkerManager, WorkerManagerConfig},
+    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::common::{
+    self,
+    grpc_harness::{serve_canned_worker, Canned},
+    metrics_capture,
+};
+
+const MODEL: &str = "peer-rule-model";
+
+/// The names the gateway takes of its workers: an engine, and the model it
+/// is an engine of.
+const ENGINE_NAMES: &str = "spiffe://example/engine/{model}";
+
+/// A probe's cadence and bound: a promotion is one passing probe away.
+const PROBE: Duration = Duration::from_secs(1);
+/// How long a promotion may take: a few probes, on a loaded machine.
+const PROMOTION_BOUND: Duration = Duration::from_secs(20);
+/// How long a worker that must stay out is watched: three probes.
+const WATCHED: Duration = Duration::from_secs(3);
+
+/// The serial numbers the gateway's two lists hold.
+#[derive(Default)]
+struct Lists {
+    allowed: BTreeSet<String>,
+    denied: BTreeSet<String>,
+}
+
+/// The rules of `grpcs://` workers this process dials by.
+struct Rules {
+    authority: Authority,
+    gateway: Issued,
+    files: PlainFiles,
+    trust: PeerTrust,
+    lists: Mutex<Lists>,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture: rules that do not build fail every case"
+)]
+fn rules() -> &'static Rules {
+    static RULES: OnceLock<Rules> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let authority = Authority::new();
+        let gateway = authority.issue(ROUTER);
+        let files = PlainFiles::new(&authority, &gateway, &[]);
+        let trust = files.trust();
+        let dial = trust
+            .connector(
+                Names::one_of([ENGINE_NAMES]).expect("a name rule"),
+                TLS_ALPN,
+            )
+            .expect("a dial");
+        set_tls_dial(dial).expect("the one TLS dial of this process");
+        Rules {
+            authority,
+            gateway,
+            files,
+            trust,
+            lists: Mutex::default(),
+        }
+    })
+}
+
+impl Rules {
+    /// Changes the lists, writes both files and reads them: the change is
+    /// in force, and every worker it refuses is out of service, when this
+    /// returns.
+    fn change(&self, change: impl FnOnce(&mut Lists)) {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut lists);
+        let file = |serials: &BTreeSet<String>| {
+            lines(&serials.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        self.files.put("allow.txt", &file(&lists.allowed));
+        self.files.put("deny.txt", &file(&lists.denied));
+        self.trust.reload();
+    }
+
+    fn deny(&self, engine: &Engine) {
+        self.change(|lists| {
+            lists.denied.insert(engine.issued.serial.clone());
+        });
+    }
+
+    fn deny_no_more(&self, engine: &Engine) {
+        self.change(|lists| {
+            lists.denied.remove(&engine.issued.serial);
+        });
+    }
+}
+
+/// A mock engine of [`MODEL`] behind a TLS listener of its own.
+struct Engine {
+    port: u16,
+    issued: Issued,
+    /// The engine's own files, for as long as it serves.
+    _files: PlainFiles,
+}
+
+impl Engine {
+    /// An engine whose certificate names the model `named_for`, on the
+    /// gateway's allow list.
+    async fn start(named_for: &str) -> Self {
+        Self::start_answering(named_for, 3).await
+    }
+
+    /// [`Self::start`] for an engine that answers every request with
+    /// `output_tokens` tokens: the answer's usage says which engine served.
+    #[expect(
+        clippy::expect_used,
+        clippy::disallowed_methods,
+        reason = "test fixture: the listener's task serves for the test process's lifetime"
+    )]
+    async fn start_answering(named_for: &str, output_tokens: u32) -> Self {
+        let rules = rules();
+        let issued = rules
+            .authority
+            .issue(&format!("spiffe://example/engine/{named_for}"));
+        let files = PlainFiles::new(
+            &rules.authority,
+            &issued,
+            &[&rules.gateway.serial, &issued.serial],
+        );
+        let acceptor = files
+            .trust()
+            .acceptor(Names::one_of([ROUTER]).expect("a name rule"), H2)
+            .expect("an acceptor");
+        let engine = serve_canned_worker(Canned {
+            model: MODEL,
+            gen_delay: Duration::ZERO,
+            output_tokens,
+        })
+        .await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("the port").port();
+        tokio::spawn(relay(listener, acceptor, engine));
+        rules.change(|lists| {
+            lists.allowed.insert(issued.serial.clone());
+        });
+        Self {
+            port,
+            issued,
+            _files: files,
+        }
+    }
+
+    /// The gateway's record of the engine as a worker of [`MODEL`]: one
+    /// probe that passes promotes it, one that fails demotes it.
+    fn worker(&self) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{}", self.port))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    timeout_secs: PROBE.as_secs(),
+                    check_interval_secs: PROBE.as_secs(),
+                    success_threshold: 1,
+                    failure_threshold: 1,
+                    disable_health_check: false,
+                    drain_settle_secs: 0,
+                })
+                .build(),
+        )
+    }
+}
+
+/// Takes each connection to `listener` by the peer rules of `acceptor` and
+/// relays its bytes to the plain engine on `engine`, until either side
+/// ends or the engine's own rules come to refuse the peer.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: one task per connection, ended with the connection"
+)]
+async fn relay(listener: TcpListener, acceptor: Acceptor, engine: u16) {
+    while let Ok((tcp, _)) = listener.accept().await {
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let Ok((mut tls, live)) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let Ok(mut plain) = TcpStream::connect(("127.0.0.1", engine)).await else {
+                return;
+            };
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut tls, &mut plain) => {}
+                _ = live.refused() => {}
+            }
+        });
+    }
+}
+
+/// A gRPC router over `workers` under round robin and no retry, the health
+/// probes running, the workers following the rules. The manager is the
+/// probes: the case holds it.
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture: a router that does not build fails the case"
+)]
+async fn router_over(
+    workers: &[Arc<dyn Worker>],
+) -> (Box<dyn RouterTrait>, Arc<WorkerRegistry>, WorkerManager) {
+    let mut config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .grpc_connection()
+        .round_robin_policy()
+        .host("127.0.0.1")
+        .port(0)
+        .max_payload_size(1024 * 1024)
+        .disable_retries()
+        .build_unchecked();
+    config.health_check.disable_health_check = false;
+    let app_context = common::create_test_context_with_mock_tokenizer(config, MODEL).await;
+    let registry = Arc::clone(&app_context.worker_registry);
+    worker_peer_tls::follow(&rules().trust, &registry);
+    for worker in workers {
+        registry
+            .register(Arc::clone(worker))
+            .expect("register the worker");
+    }
+    let manager = WorkerManager::start(
+        Arc::clone(&registry),
+        WorkerManagerConfig {
+            default_check_interval_secs: PROBE.as_secs(),
+            remove_unhealthy: smg::config::UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    let router = RouterFactory::create_router(&app_context)
+        .await
+        .expect("a gRPC router");
+    (router, registry, manager)
+}
+
+async fn promoted(worker: &Arc<dyn Worker>) {
+    common::wait_until("the worker's promotion", PROMOTION_BOUND, || {
+        worker.status() == WorkerStatus::Ready
+    })
+    .await;
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a malformed fixture request fails the case"
+)]
+async fn request(router: &dyn RouterTrait) -> Response {
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": MODEL,
+        "prompt": "Hello world",
+        "max_tokens": 4,
+        "stream": false,
+    }))
+    .expect("a completion request");
+    let tenant = TenantRequestMeta::new(TenantKey::new("peer-rule-tenant"));
+    router.route_completion(None, &tenant, request, MODEL).await
+}
+
+async fn status_of(router: &dyn RouterTrait) -> u16 {
+    request(router).await.status().as_u16()
+}
+
+/// The completion tokens of a request `router` answers 200: the count the
+/// engine that served it answers every request with.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: an answer that does not read fails the case"
+)]
+async fn served_by(router: &dyn RouterTrait) -> u64 {
+    let response = request(router).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("the answer's body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON answer");
+    body["usage"]["completion_tokens"]
+        .as_u64()
+        .expect("the answer's usage")
+}
+
+/// The status of `response`, its `Retry-After` and its error code.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: an answer that does not read fails the case"
+)]
+async fn refusal_of(response: Response) -> (u16, Option<String>, String) {
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("the answer's body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON answer");
+    let code = body["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    (status, retry_after, code)
+}
+
+/// Two engines serve a model. The gateway's deny list takes one: from the
+/// read of the list on, every request is served by the other, and none is
+/// lost to the one refused. With the other over its overload threshold,
+/// the fallback for a pool whose every worker is vetoed steers to it, and
+/// never to the one refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_no_longer_passes_is_never_chosen() {
+    const REFUSED: u64 = 2;
+    const KEPT: u64 = 3;
+    let (refused, kept) = (
+        Engine::start_answering(MODEL, 2).await,
+        Engine::start_answering(MODEL, 3).await,
+    );
+    let (refused_worker, kept_worker) = (refused.worker(), kept.worker());
+    let (router, registry, _probes) =
+        router_over(&[Arc::clone(&refused_worker), Arc::clone(&kept_worker)]).await;
+    promoted(&refused_worker).await;
+    promoted(&kept_worker).await;
+    let mut served = BTreeSet::new();
+    for _ in 0..4 {
+        served.insert(served_by(router.as_ref()).await);
+    }
+    assert_eq!(
+        served,
+        BTreeSet::from([REFUSED, KEPT]),
+        "round robin serves by both while both pass"
+    );
+
+    rules().deny(&refused);
+    assert_eq!(
+        refused_worker.status(),
+        WorkerStatus::NotReady,
+        "the read of the list takes the worker out before it returns"
+    );
+    assert_eq!(refused_worker.peer_refusal(), Some("denied"));
+    assert_eq!(kept_worker.peer_refusal(), None);
+    for _ in 0..20 {
+        assert_eq!(
+            served_by(router.as_ref()).await,
+            KEPT,
+            "the refused worker served a request"
+        );
+    }
+
+    // The fallback routes to a worker over its thresholds when every
+    // routable worker is. The refused worker is not among them.
+    assert!(registry.set_worker_overloaded(&kept_worker, true));
+    for _ in 0..10 {
+        assert_eq!(
+            served_by(router.as_ref()).await,
+            KEPT,
+            "the fallback chose the refused worker"
+        );
+    }
+    assert_eq!(
+        refused_worker.status(),
+        WorkerStatus::NotReady,
+        "a probe promoted a worker whose certificate is refused"
+    );
+}
+
+/// A worker taken off the deny list is chosen again: its next health probe
+/// dials, the handshake passes, and the worker is promoted. Until then its
+/// probes fail by the rule, and it stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
+    let engine = Engine::start(MODEL).await;
+    let worker = engine.worker();
+    let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+    promoted(&worker).await;
+    assert_eq!(status_of(router.as_ref()).await, 200);
+
+    rules().deny(&engine);
+    let watched = tokio::time::Instant::now();
+    while watched.elapsed() < WATCHED {
+        assert_ne!(
+            worker.status(),
+            WorkerStatus::Ready,
+            "a probe promoted a worker whose certificate is refused"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(worker.peer_refusal(), Some("denied"));
+    assert_eq!(status_of(router.as_ref()).await, 503);
+
+    rules().deny_no_more(&engine);
+    promoted(&worker).await;
+    assert_eq!(worker.peer_refusal(), None);
+    assert_eq!(status_of(router.as_ref()).await, 200);
+}
+
+/// An engine whose certificate passes every rule but names another model
+/// never serves the worker's model: each dial of the worker is refused for
+/// the name, so no probe passes and the worker is never ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_named_for_another_model_is_refused() {
+    let engine = Engine::start("another-model").await;
+    let worker = engine.worker();
+    let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+
+    let watched = tokio::time::Instant::now();
+    while watched.elapsed() < WATCHED {
+        assert_ne!(worker.status(), WorkerStatus::Ready);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(worker.peer_refusal(), Some("wrong_name"));
+    let (status, _, code) = refusal_of(request(router.as_ref()).await).await;
+    assert_eq!((status, code.as_str()), (503, "no_trusted_workers"));
+}
+
+/// The one engine of a model goes on the deny list: the next request is
+/// answered 503 `no_trusted_workers`, paced by a `Retry-After`, and the
+/// router's error counter counts it under that reason.
+#[test]
+fn revoking_the_last_engine_gives_503_no_trusted_workers() {
+    let rendered = metrics_capture::render_after(|| async {
+        let engine = Engine::start(MODEL).await;
+        let worker = engine.worker();
+        let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+        promoted(&worker).await;
+        assert_eq!(status_of(router.as_ref()).await, 200);
+
+        rules().deny(&engine);
+        let (status, retry_after, code) = refusal_of(request(router.as_ref()).await).await;
+        assert_eq!((status, code.as_str()), (503, "no_trusted_workers"));
+        assert_eq!(retry_after.as_deref(), Some("1"));
+    });
+    let counted: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert!(
+        counted.iter().any(|line| {
+            line.contains("reason=\"no_trusted_workers\"")
+                && line.contains("error_type=\"unavailable\"")
+                && line.ends_with(" 1")
+        }),
+        "the refusal is not counted under its reason: {counted:?}"
+    );
+}

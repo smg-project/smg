@@ -109,6 +109,7 @@ impl RouterConfig {
             overload_defaults: self.worker_overload_thresholds(),
             health: self.health_check.to_protocol_config(),
             health_endpoint: self.health_check.endpoint.clone(),
+            tls_only: self.require_peer_tls,
             zmq_startup_timeout_secs: self.zmq_startup_timeout_secs,
             request_timeout_secs: self.request_timeout_secs,
         }

@@ -1420,6 +1420,11 @@ impl CliArgs {
                 self.integrations.client_key_path.as_ref(),
             )
             .add_ca_certificates(self.integrations.ca_cert_paths.clone())
+            .worker_peer_rules(
+                self.integrations.worker_peer_names.clone(),
+                self.integrations.worker_deny_list_path.as_ref(),
+                self.integrations.worker_allow_list_path.as_ref(),
+            )
             .maybe_server_cert_and_key(
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
@@ -1431,7 +1436,13 @@ impl CliArgs {
                     .as_deref()
                     .map(str::parse)
                     .transpose()?,
-            );
+            )
+            .server_peer_rules(
+                self.integrations.tls_client_peer_names.clone(),
+                self.integrations.tls_client_deny_list_path.as_ref(),
+                self.integrations.tls_client_allow_list_path.as_ref(),
+            )
+            .require_peer_tls(self.integrations.require_peer_tls);
         #[cfg(feature = "gateway-api")]
         let builder = builder.gateway_api(self.gateway_api.to_config());
 

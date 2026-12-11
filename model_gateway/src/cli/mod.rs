@@ -1957,6 +1957,30 @@ struct IntegrationArgs {
     )]
     tls_client_auth: Option<String>,
 
+    /// URI names an inbound client's certificate may carry: an exact name,
+    /// a name that ends in `*` (any name with that start), or a pattern
+    /// with `{model}`. Several per flag, and the flag repeats. With
+    /// --tls-cert-path, --tls-key-path and --tls-client-ca-paths it puts the
+    /// HTTPS listener under the peer rules: TLS 1.3 alone, a certificate
+    /// from every client, and a client that passes no more loses its
+    /// connection
+    #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
+    tls_client_peer_names: Vec<String>,
+
+    /// File of certificate serial numbers, one per line in lowercase
+    /// hexadecimal, that no inbound client may present. Read again when it
+    /// changes; a client on it loses its connection. With
+    /// --tls-client-peer-names
+    #[arg(long, help_heading = "TLS/mTLS Security")]
+    tls_client_deny_list_path: Option<String>,
+
+    /// File of certificate serial numbers, one per line in lowercase
+    /// hexadecimal: an inbound client presents one of them or is refused.
+    /// An empty file admits no client. Read again when it changes. With
+    /// --tls-client-peer-names
+    #[arg(long, help_heading = "TLS/mTLS Security")]
+    tls_client_allow_list_path: Option<String>,
+
     /// Client certificate (PEM) presented to workers for mTLS; with
     /// --client-key-path, both or neither
     #[arg(long, help_heading = "TLS/mTLS Security")]
@@ -1970,6 +1994,39 @@ struct IntegrationArgs {
     /// against; several paths per flag, and the flag repeats
     #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
     ca_cert_paths: Vec<String>,
+
+    /// Require TLS under the peer rules at both ends, and nothing beside
+    /// it. The gateway starts only with the rules of its HTTPS listener
+    /// (--tls-cert-path, --tls-key-path, --tls-client-ca-paths,
+    /// --tls-client-peer-names) and of its workers (--client-cert-path,
+    /// --client-key-path, --ca-cert-paths, --worker-peer-names). It takes
+    /// grpcs:// workers and no other, sends no cache-trace header, and
+    /// refuses to start with a feature that carries request text outside
+    /// these connections: the mesh, an external provider, MCP servers, a
+    /// history backend other than memory or none, and a media transport
+    /// other than inline
+    #[arg(long, default_value_t = false, help_heading = "TLS/mTLS Security")]
+    require_peer_tls: bool,
+
+    /// URI names a grpcs:// worker's certificate may carry: an exact name,
+    /// a name that ends in `*` (any name with that start), or a pattern
+    /// with `{model}` (the worker's model at that place). Several per flag,
+    /// and the flag repeats. With --client-cert-path, --client-key-path and
+    /// --ca-cert-paths it turns on grpcs:// workers
+    #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
+    worker_peer_names: Vec<String>,
+
+    /// File of certificate serial numbers, one per line in lowercase
+    /// hexadecimal, that no grpcs:// worker may present. Read again when it
+    /// changes; a worker on it loses its connection
+    #[arg(long, help_heading = "TLS/mTLS Security")]
+    worker_deny_list_path: Option<String>,
+
+    /// File of certificate serial numbers, one per line in lowercase
+    /// hexadecimal: a grpcs:// worker presents one of them or is refused.
+    /// An empty file admits no worker. Read again when it changes
+    #[arg(long, help_heading = "TLS/mTLS Security")]
+    worker_allow_list_path: Option<String>,
 
     // ==================== Tracing (OpenTelemetry) ====================
     /// Enable OpenTelemetry tracing
@@ -3390,6 +3447,202 @@ mod tests {
             "no flags, no client identity"
         );
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
+    }
+
+    /// The rules of `grpcs://` workers reach the config beside the three
+    /// worker TLS files, and with all of them a `grpcs://` worker passes the
+    /// start-up validation. Without a name there is no dial, and a rule
+    /// without what it stands on is refused by the names of what is missing.
+    #[test]
+    fn worker_peer_rule_flags_reach_the_config() {
+        let [ca, cert, key] = worker_tls_files("peer-rules");
+        let [deny, allow, _] = tls_files("worker", ["deny.txt", "allow.txt", "-"], "peer-rules");
+        let files = [
+            "--client-cert-path",
+            &cert,
+            "--client-key-path",
+            &key,
+            "--ca-cert-paths",
+            &ca,
+        ];
+        let with = |more: &[&str]| cli_args_from(&[&files[..], more].concat());
+
+        let args = with(&[
+            "--worker-peer-names",
+            "spiffe://example/engine/{model}",
+            "spiffe://example/encoder",
+            "--worker-deny-list-path",
+            &deny,
+            "--worker-allow-list-path",
+            &allow,
+            "--worker-urls",
+            "grpcs://worker:50051",
+        ]);
+        let config = args.to_router_config(vec![], vec![]).unwrap();
+        let dial = config.worker_peer_tls().expect("every part of the dial");
+        assert_eq!(
+            dial.names,
+            [
+                "spiffe://example/engine/{model}",
+                "spiffe://example/encoder"
+            ]
+        );
+        assert_eq!(dial.files.cert_chain.to_str(), Some(cert.as_str()));
+        assert_eq!(dial.files.private_key.to_str(), Some(key.as_str()));
+        assert_eq!(dial.files.roots.len(), 1);
+        assert_eq!(dial.files.roots[0].to_str(), Some(ca.as_str()));
+        assert_eq!(
+            dial.files
+                .deny_list
+                .as_deref()
+                .and_then(|path| path.to_str()),
+            Some(deny.as_str())
+        );
+        assert_eq!(
+            dial.files
+                .allow_list
+                .as_deref()
+                .and_then(|path| path.to_str()),
+            Some(allow.as_str())
+        );
+
+        // The three files alone are the HTTP workers' mTLS, as before.
+        let plain = with(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(plain.worker_peer_tls().is_none());
+        let err = with(&["--worker-urls", "grpcs://worker:50051"])
+            .to_router_config(vec![], vec![])
+            .expect_err("a grpcs:// worker without a name to hold it to");
+        assert!(err.to_string().contains("--worker-peer-names"), "{err}");
+
+        for (given, missing) in [
+            (
+                vec!["--worker-peer-names", "spiffe://example/engine/*"],
+                "--client-cert-path, --client-key-path, --ca-cert-paths",
+            ),
+            (
+                [&files[..], &["--worker-deny-list-path", &deny]].concat(),
+                "also need --worker-peer-names",
+            ),
+            (
+                [
+                    &files[..4],
+                    &["--worker-peer-names", "spiffe://example/router"],
+                ]
+                .concat(),
+                "also need --ca-cert-paths",
+            ),
+        ] {
+            let err = cli_args_from(&given)
+                .to_router_config(vec![], vec![])
+                .expect_err("a rule without what it stands on");
+            assert!(err.to_string().contains(missing), "{given:?}: {err}");
+        }
+
+        let err = with(&["--worker-peer-names", "spiffe://example/*/engine"])
+            .to_router_config(vec![], vec![])
+            .expect_err("a name that is no rule");
+        assert!(err.to_string().contains("worker_peer_names"), "{err}");
+    }
+
+    /// The rules of the HTTPS listener's clients reach the config beside
+    /// the listener's three TLS files, and a rule without what it stands on
+    /// is refused by the names of what is missing.
+    #[test]
+    fn listener_peer_rule_flags_reach_the_config() {
+        let [ca, cert, key] = tls_files(
+            "listener",
+            ["ca.pem", "server.pem", "server-key.pem"],
+            "peer-rules",
+        );
+        let [deny, allow, _] = tls_files("listener", ["deny.txt", "allow.txt", "-"], "peer-rules");
+        let files = [
+            "--tls-cert-path",
+            &cert,
+            "--tls-key-path",
+            &key,
+            "--tls-client-ca-paths",
+            &ca,
+        ];
+        let with = |more: &[&str]| cli_args_from(&[&files[..], more].concat());
+
+        let config = with(&[
+            "--tls-client-peer-names",
+            "spiffe://example/gateway",
+            "--tls-client-deny-list-path",
+            &deny,
+            "--tls-client-allow-list-path",
+            &allow,
+        ])
+        .to_router_config(vec![], vec![])
+        .unwrap();
+        let listener = config.listener_peer_tls().expect("every part of the rules");
+        assert_eq!(listener.names, ["spiffe://example/gateway"]);
+        assert_eq!(listener.files.cert_chain.to_str(), Some(cert.as_str()));
+        assert_eq!(listener.files.private_key.to_str(), Some(key.as_str()));
+        assert_eq!(listener.files.roots.len(), 1);
+        assert_eq!(listener.files.roots[0].to_str(), Some(ca.as_str()));
+        assert_eq!(
+            listener
+                .files
+                .deny_list
+                .as_deref()
+                .and_then(|path| path.to_str()),
+            Some(deny.as_str())
+        );
+        assert_eq!(
+            listener
+                .files
+                .allow_list
+                .as_deref()
+                .and_then(|path| path.to_str()),
+            Some(allow.as_str())
+        );
+
+        // The three files alone are the listener's mTLS as before.
+        let plain = with(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(plain.listener_peer_tls().is_none());
+
+        for (given, missing) in [
+            (
+                vec!["--tls-client-peer-names", "spiffe://example/gateway"],
+                "also need --tls-cert-path, --tls-key-path, --tls-client-ca-paths",
+            ),
+            (
+                [&files[..], &["--tls-client-allow-list-path", &allow]].concat(),
+                "also need --tls-client-peer-names",
+            ),
+            (
+                [
+                    &files[..4],
+                    &["--tls-client-peer-names", "spiffe://example/gateway"],
+                ]
+                .concat(),
+                "also need --tls-client-ca-paths",
+            ),
+            (
+                [
+                    &files[..],
+                    &[
+                        "--tls-client-peer-names",
+                        "spiffe://example/gateway",
+                        "--tls-client-auth",
+                        "optional",
+                    ],
+                ]
+                .concat(),
+                "--tls-client-auth optional cannot be set with --tls-client-peer-names",
+            ),
+        ] {
+            let err = cli_args_from(&given)
+                .to_router_config(vec![], vec![])
+                .expect_err("a rule without what it stands on");
+            assert!(err.to_string().contains(missing), "{given:?}: {err}");
+        }
+
+        let err = with(&["--tls-client-peer-names", "spiffe://example/*/gateway"])
+            .to_router_config(vec![], vec![])
+            .expect_err("a name that is no rule");
+        assert!(err.to_string().contains("tls_client_peer_names"), "{err}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use openai_protocol::{
     messages::CreateMessageRequest, worker::WorkerLoadResponse,
 };
 use smg_grpc_client::{
+    channel::Channel,
     common_proto,
     engine_labels::{ModelInfo, ServerInfo},
     mlx_proto, sglang_proto, tokenizer_bundle,
@@ -76,6 +77,17 @@ impl GrpcClient {
         match self {
             Self::TokenSpeed(client) => client,
             _ => panic!("Expected TokenSpeed client"),
+        }
+    }
+
+    /// The channel every call of the client goes over.
+    pub fn channel(&self) -> &Channel {
+        match self {
+            Self::Sglang(client) => client.channel(),
+            Self::Vllm(client) => client.channel(),
+            Self::Trtllm(client) => client.channel(),
+            Self::Mlx(client) => client.channel(),
+            Self::TokenSpeed(client) => client.channel(),
         }
     }
 

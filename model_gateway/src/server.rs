@@ -49,6 +49,7 @@ use smg_mesh::{
     ClusterState, MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler,
     PreparedMeshServer,
 };
+use smg_peer_tls::PeerTrust;
 use smg_worker::metrics::series as worker_series;
 use tokio::{signal, spawn};
 use tracing::{debug, error, info, warn, Level};
@@ -133,6 +134,7 @@ use crate::{
     },
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
+    worker_peer_tls::WorkerPeerRules,
     worker_tls_reload::{start_worker_tls_auto_reload, WorkerTlsReloader},
     workflow::{
         job_queue::{JobQueue, JobQueueConfig},
@@ -2864,6 +2866,11 @@ pub(crate) async fn startup_with_metrics_handle(
     .await
 }
 
+/// Why a gateway that requires peer TLS does not start with the mesh.
+const MESH_BESIDE_PEER_TLS: &str = "Incompatible configuration: --require-peer-tls: the gateway \
+     cannot start with the mesh (--enable-mesh), which carries request text outside the \
+     connections under the peer rules";
+
 async fn startup_with_inner(
     config: ServerConfig,
     extensions: Extensions,
@@ -2886,6 +2893,18 @@ async fn startup_with_inner(
     if config.secrets_auto_reload {
         WorkerTlsReloader::validate_router_config(&config.router_config)?;
     }
+    // A gateway that requires peer TLS does not start with the mesh, which
+    // replicates between gateways outside the peer rules. The mesh
+    // configuration is not part of `RouterConfig`, out of the validator's
+    // sight, so it is refused here, the one place every caller passes.
+    if config.router_config.require_peer_tls && config.mesh_server_config.is_some() {
+        return Err(MESH_BESIDE_PEER_TLS.into());
+    }
+    // The dial of `grpcs://` workers, where the configuration holds one:
+    // files that do not read refuse the start here, before any listener is
+    // bound. The rules are held, and their files watched, until the server
+    // stops.
+    let worker_peer_rules = WorkerPeerRules::start(&config.router_config)?;
     // A gateway under a controller follows the controller's worker list, and
     // nothing else writes its registry. The discovery's runtime settings and
     // the mesh, which shares each gateway's workers with its peers, stand
@@ -2914,13 +2933,20 @@ async fn startup_with_inner(
     // The TLS material (and optional inbound client CA bundle) is parsed
     // before anything binds: a certificate, key, or client CA file the gateway
     // could read but not use fails here, before any listener comes up.
-    let (tls_state, tls_reloader) =
+    let (tls_state, tls_reloader, listener_peer_trust) =
         match tls::build_rustls_config_from_router(&config.router_config)
             .map_err(|e| format!("Failed to create TLS config: {e}"))?
         {
-            Some(prepared) => (Some(prepared.listener), prepared.reloader),
-            None => (None, None),
+            Some(prepared) => (
+                Some(prepared.listener),
+                prepared.reloader,
+                prepared.peer_trust,
+            ),
+            None => (None, None, None),
         };
+    // The files of the listener's peer rules are watched until the server
+    // stops.
+    let _listener_peer_watch = listener_peer_trust.as_ref().map(PeerTrust::watch);
 
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -3023,9 +3049,12 @@ async fn startup_with_inner(
         enforce_jpeg_decoder_policy, init_mm_settings, init_mm_transport_defaults,
         report_jpeg_decoder, spawn_buffer_pool_trim, MultimodalSettings,
     };
+    // A gateway that requires peer TLS keeps every tensor on its gRPC
+    // connections: a worker's own spec moves none to shared memory.
     init_mm_transport_defaults(
         config.router_config.multimodal_tensor_transport,
         config.router_config.multimodal_shm_min_bytes,
+        config.router_config.require_peer_tls,
     );
     // Flag > env > default, resolved once; an unreadable env value stops
     // startup here rather than at router creation.
@@ -3094,6 +3123,11 @@ async fn startup_with_inner(
     );
 
     let app_context = build_app_context(&config, extensions).await?;
+    // A worker the rules of grpcs:// workers come to refuse leaves service
+    // at the read of the files that refuses it.
+    if let Some(rules) = &worker_peer_rules {
+        rules.follow(&app_context.worker_registry);
+    }
     // Said behind the spec's taking: a start that refuses its spec ended
     // above, and says none of it.
     if let Some(line) = start_line_engine(&config.router_config) {
