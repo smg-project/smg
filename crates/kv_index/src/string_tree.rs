@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -13,7 +13,10 @@ use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{
+        ensure_tenant_row, evict_in_passes, intern_tenant, BoundedEviction, MatchResult, Pass,
+        TenantId, CANCEL_CHECK_EVERY, MATCHED_TENANTS_CAP,
+    },
     RadixTree,
 };
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
@@ -399,6 +402,10 @@ pub struct Tree {
     /// named: the empty text ends there, every tenant holds it, and a
     /// repair page carries it as its first entry.
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
+    /// Whether the last eviction to end stopped before its hash sweep:
+    /// the next one sweeps, whether it finishes or stops too, so a sweep is
+    /// put off for one eviction in a row at most.
+    sweep_owed: AtomicBool,
 }
 
 // For the heap
@@ -565,6 +572,7 @@ impl Tree {
             ),
             total_char_count: AtomicUsize::new(0),
             hashed: DashMap::with_hasher(FxBuildHasher),
+            sweep_owed: AtomicBool::new(false),
         }
     }
 
@@ -1451,15 +1459,120 @@ impl Tree {
     /// on the tree-wide total (no single tenant has to exceed anything) and
     /// removes leaves in LRU order across tenants, least recently used first.
     pub fn evict_tenant_by_size(&self, max_size: usize) {
-        if self.total_char_size() <= max_size {
-            return;
-        }
+        self.evict_tenant_by_size_until(max_size, &|| true);
+    }
 
+    /// [`Self::evict_tenant_by_size`] that stops early once `keep_going`
+    /// says so, asked once before it starts and every [`CANCEL_CHECK_EVERY`]
+    /// nodes walked or entries taken off its heap; whether it was stopped.
+    ///
+    /// `keep_going` must not insert into or evict from this tree. This walk
+    /// holds no node guard when it asks, but the token tree's does, and the
+    /// two share one contract. Reads are fine.
+    pub fn evict_tenant_by_size_until(
+        &self,
+        max_size: usize,
+        keep_going: &dyn Fn() -> bool,
+    ) -> bool {
+        if self.total_char_size() <= max_size {
+            super::common::pay_owed_sweep(&self.hashed, &self.sweep_owed);
+            return false;
+        }
+        if !keep_going() {
+            return true;
+        }
+        let cancelled = self.evict_pass(max_size, None, keep_going).cancelled;
+        self.after_eviction(cancelled);
+        cancelled
+    }
+
+    /// [`Self::evict_tenant_by_size`] holding at most `max_entries` leaf
+    /// entries at once: each pass walks the tree keeping only the
+    /// `max_entries` least recently used leaves, evicts from them, and the
+    /// tree is walked again while it is over budget and a pass made progress,
+    /// up to a limit the first walk sets. `keep_going` is asked before every
+    /// pass and every [`CANCEL_CHECK_EVERY`] nodes walked or entries taken off
+    /// the heap within one. The order is the same LRU order, up to ties
+    /// between equal timestamps.
+    ///
+    /// A pass's heap holds at most `max_entries` entries instead of the tree's
+    /// (tenant, leaf) count (an entry leaves it as it is evicted, a promoted
+    /// parent taking its place). Its walk's stack holds a node handle (`Arc`)
+    /// for each sibling still to visit, so peak memory in a pass is
+    /// `max_entries` entries plus the tree's frontier of handles: the leaf
+    /// entries' weight (a tenant name and its node, per leaf) is what the
+    /// bound removes, not the walk's own holds. `max_entries` 0 is taken as 1.
+    /// Each pass is a whole walk, so an eviction costs about the tree's size for
+    /// every `max_entries` entries it evicts: pick `max_entries` near the
+    /// expected eviction count, and bound the time with `keep_going`. This
+    /// path holds no node guard when it asks `keep_going`; the rule of
+    /// [`Self::evict_tenant_by_size_until`] (no writes to this tree) applies
+    /// all the same, so a callback is valid for either.
+    pub fn evict_tenant_by_size_bounded(
+        &self,
+        max_size: usize,
+        max_entries: usize,
+        keep_going: &dyn Fn() -> bool,
+    ) -> BoundedEviction {
+        if self.total_char_size() <= max_size {
+            super::common::pay_owed_sweep(&self.hashed, &self.sweep_owed);
+            return BoundedEviction::default();
+        }
+        let max_entries = max_entries.max(1);
+        let done = evict_in_passes(
+            max_entries,
+            keep_going,
+            || self.total_char_size() > max_size,
+            || self.evict_pass(max_size, Some(max_entries), keep_going),
+        );
+        // A call stopped before its first pass walked nothing: as with
+        // `_until`'s stop at entry, the sweep is skipped.
+        if done.passes > 0 {
+            self.after_eviction(done.cancelled);
+        }
+        done
+    }
+
+    /// Once per eviction, after its passes (and their holds on the nodes)
+    /// are gone; `cancelled` when `keep_going` stopped it.
+    fn after_eviction(&self, cancelled: bool) {
+        // An entry whose node left without passing `forget_hash` (a record
+        // that crossed the node's detach) leaves here. A stopped eviction
+        // puts the sweep (a pass over the whole map) off so the stop lands at
+        // once, but one in a row at most, and an eviction call that finds the
+        // tree under budget pays a debt left standing. `common` holds the
+        // claim and says what it guarantees.
+        if cancelled {
+            super::common::defer_or_pay_sweep(&self.hashed, &self.sweep_owed);
+        } else {
+            super::common::sweep_after_eviction(&self.hashed, &self.sweep_owed);
+        }
+    }
+
+    /// One eviction pass, what it did ([`Pass`]); `keep_going` is asked every
+    /// [`CANCEL_CHECK_EVERY`] nodes walked or entries taken off the heap.
+    fn evict_pass(
+        &self,
+        max_size: usize,
+        max_entries: Option<usize>,
+        keep_going: &dyn Fn() -> bool,
+    ) -> Pass {
+        let mut pass = Pass::default();
         // Collect leaves across all tenants
         let mut stack = vec![Arc::clone(&self.root)];
+        let mut walked = 0usize;
         let mut pq = BinaryHeap::new();
+        // A bounded pass keeps the `max_entries` oldest leaves: a max-heap,
+        // the most recently used on top, popped past the bound.
+        let mut oldest = BinaryHeap::new();
+        let mut leaves = 0usize;
 
         while let Some(curr) = stack.pop() {
+            walked += 1;
+            if walked.is_multiple_of(CANCEL_CHECK_EVERY) && !keep_going() {
+                pass.cancelled = true;
+                return pass;
+            }
             for child in &curr.children {
                 stack.push(Arc::clone(child.value()));
             }
@@ -1469,23 +1582,63 @@ impl Tree {
                 continue;
             }
 
+            if max_entries.is_some() {
+                pass.pairs += curr.tenant_last_access_time.len();
+            }
             // Add leaves to priority queue
             for tenant in Tree::leaf_of(&curr) {
                 if let Some(timestamp) = curr.tenant_last_access_time.get(tenant.as_ref()) {
-                    pq.push(Reverse(EvictionEntry {
-                        timestamp: *timestamp,
+                    let timestamp = *timestamp;
+                    leaves += 1;
+                    // A full bounded heap would pop a leaf newer than its
+                    // newest right back off: it is left out unbuilt.
+                    if max_entries.is_some_and(|bound| oldest.len() >= bound)
+                        && oldest
+                            .peek()
+                            .is_some_and(|newest: &EvictionEntry| timestamp > newest.timestamp)
+                    {
+                        continue;
+                    }
+                    let entry = EvictionEntry {
+                        timestamp,
                         tenant: Arc::clone(&tenant),
                         node: Arc::clone(&curr),
-                    }));
+                    };
+                    match max_entries {
+                        None => pq.push(Reverse(entry)),
+                        Some(bound) => {
+                            oldest.push(entry);
+                            if oldest.len() > bound {
+                                oldest.pop();
+                            }
+                        }
+                    }
                 }
             }
         }
+        pass.truncated = max_entries.is_some_and(|bound| leaves > bound);
+        // A bounded pass that left leaves out evicts nothing newer than the
+        // newest it kept: a parent promoted past that waits for the next
+        // pass, behind the older leaves left out of this one.
+        let cutoff = pass
+            .truncated
+            .then(|| oldest.peek().map(|entry| entry.timestamp))
+            .flatten();
+        if max_entries.is_some() {
+            pq = oldest.into_iter().map(Reverse).collect();
+        }
 
         // Process eviction until the tree-wide total obeys the budget
+        let mut popped = 0usize;
         while self.total_char_size() > max_size {
             let Some(Reverse(entry)) = pq.pop() else {
                 break;
             };
+            popped += 1;
+            if popped.is_multiple_of(CANCEL_CHECK_EVERY) && !keep_going() {
+                pass.cancelled = true;
+                break;
+            }
             let EvictionEntry { tenant, node, .. } = entry;
 
             // Root is never eligible for eviction (re-enters via promotion)
@@ -1503,12 +1656,21 @@ impl Tree {
                         .contains_key(tenant.as_ref())
                 });
             if !is_still_leaf {
+                pass.stale += 1;
                 continue;
             }
 
-            // Remove tenant from node, and decrement by what it held there
+            // Removed and its chars read under one `text` read guard (the
+            // helper's), so the chars subtracted are the ones this removal
+            // took. 0 means another removal beat this one to the tenant: that
+            // one has been counted already.
             let node_len = self.remove_tenant_from_node(&node, &tenant);
+            if node_len == 0 {
+                pass.stale += 1;
+                continue;
+            }
             self.sub_tenant_chars(&tenant, node_len);
+            pass.evicted += 1;
 
             // Get parent reference outside of the borrow scope
             // Use Weak::upgrade() to get a strong reference if the parent still exists
@@ -1535,7 +1697,10 @@ impl Tree {
 
                     if !has_child_with_tenant {
                         // Add parent to priority queue as new leaf
-                        if let Some(timestamp) = parent.tenant_last_access_time.get(tenant.as_ref())
+                        if let Some(timestamp) = parent
+                            .tenant_last_access_time
+                            .get(tenant.as_ref())
+                            .filter(|timestamp| cutoff.is_none_or(|cutoff| **timestamp <= cutoff))
                         {
                             pq.push(Reverse(EvictionEntry {
                                 timestamp: *timestamp,
@@ -1547,11 +1712,9 @@ impl Tree {
                 }
             }
         }
-
-        // An entry whose node left without passing `forget_hash` (a record
-        // that crossed the node's detach) leaves here, so the map never
-        // outgrows the tree's hashed nodes by more than one eviction pass.
-        self.hashed.retain(|_, node| node.strong_count() > 0);
+        // The sweep main runs here moved to `after_eviction`, which can put
+        // it off (once in a row) when this pass is stopped.
+        pass
     }
 
     pub fn get_tenant_char_count(&self) -> HashMap<String, usize> {
@@ -1913,6 +2076,8 @@ impl Tree {
         self.tenant_char_count.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // The cleared map owes nothing.
+        self.sweep_owed.store(false, Ordering::Relaxed);
         // Reset root text
         *self.root.text.write() = NodeText::new(String::new());
     }
