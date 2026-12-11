@@ -1063,3 +1063,88 @@ async fn a_wait_for_a_report_ends_at_once_where_an_open_request_failed() {
         "`queued`: open request 1 ended with status 429"
     );
 }
+
+/// A metrics page of the held gauge and the count of requests ever held:
+/// `gauge` and `held` by the read's number, from 0.
+fn held_and_gauge(gauge: u32, held: u32) -> String {
+    let body = format!(
+        "smg_policy_admission_held{{admission=\"gate\"}} {gauge}\n\
+         smg_policy_admission_requests_total{{admission=\"gate\",band=\"0\",result=\"held\"}} {held}\n"
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn a_page_that_shows_the_request_held_is_not_read_for_the_wait_itself() {
+    // The gauge is read before the counts: the first page caught the
+    // request between them, so it counts it held and shows no queue yet.
+    let mut bed = bed();
+    let page = |read: usize| {
+        if read == 0 {
+            held_and_gauge(0, 1)
+        } else {
+            held_and_gauge(1, 1)
+        }
+    };
+    bed.metrics = format!("{}/metrics", writing(page));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let empty: Metric = serde_yaml::from_str(
+        "{ name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }",
+    )
+    .unwrap();
+    let waited = until_metric(&empty, 500, Some((0.0, 1)), &mut bed, &client, &mut open).await;
+    assert!(waited.is_err(), "the queue holds the request");
+}
+
+#[tokio::test]
+async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    // One request is held already and eight were ever held. The held send's
+    // request is counted at the fifth read of the page.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let page = move |read: usize| {
+        counted.fetch_max(read + 1, Ordering::SeqCst);
+        if read < 4 {
+            held_and_gauge(1, 8)
+        } else {
+            held_and_gauge(1, 9)
+        }
+    };
+    let mut bed = bed_of(&[]);
+    bed.metrics = format!("{}/metrics", writing(page));
+    // The gateway holds the request: it never answers.
+    bed.gateway = writing(|_| {
+        std::thread::sleep(Duration::from_secs(30));
+        String::new()
+    });
+    let cell = crate::cell::parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: queued, open: true, held: true }
+  - until: { metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 } }
+expect:
+  - metric: { name: smg_policy_admission_held, is: 1 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    run(&cell, &mut bed, &client).await.unwrap();
+    // The baseline, four reads short of the rise, a fresh read for the
+    // gauge, and the script's end.
+    assert!(
+        reads.load(Ordering::SeqCst) >= 7,
+        "{} reads",
+        reads.load(Ordering::SeqCst)
+    );
+}

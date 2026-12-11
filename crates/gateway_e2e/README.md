@@ -167,7 +167,8 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 A send states `body` or `prompt_tokens`, not both.
 
 A held request reaches a worker when the gateway lets it, at any later step.
-So the `until` behind a held send ends when the value it names holds and the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, has risen by the send's requests since before the send.
+So the `until` behind a held send first waits for the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, to rise by the send's requests since before the send.
+It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
 And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
 A `metric` behind a held send, in an `until` or in `expect`, may read what a request does at its hold: the held gauge, the count of held requests, a refusal.
@@ -205,7 +206,7 @@ The condition is one of `gateway_reads`, a load report the gateway has read, and
 | `within_ms` | How long the script waits. | `10000` |
 
 A `gateway_reads` names `running`, `waiting` or both.
-An open request that fails while an `until` of a metric waits fails the step.
+An open request that fails while an `until` waits fails the step.
 
 **`state_load`** makes a worker state a load in its reports from the step on, in the place of its own counts: `state_load: { worker: a, load: { num_waiting_reqs: 8 } }`.
 The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its README lists: a field it does not take refuses the cell.

@@ -795,13 +795,14 @@ async fn page_beside(
 }
 
 /// Waits until a series of the gateway's metrics page holds the value the
-/// step names and, behind a held send, [`EVER_HELD`] has risen by the send's
-/// requests from what it read before them (`rise`). An open request that
-/// has failed fails the step at once.
+/// step names. Behind a held send it first waits for [`EVER_HELD`] to rise
+/// by the send's requests from what it read before them (`rise`), and reads
+/// the series on later pages alone. An open request that has failed fails
+/// the step at once.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
-    rise: Option<(f64, u64)>,
+    mut rise: Option<(f64, u64)>,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
@@ -812,18 +813,25 @@ async fn until_metric(
     let reads = async {
         loop {
             let page = page_beside(open, client, bed).await?;
-            last = metrics::series(want, &page, &|text| fill(text, None, bed));
-            if let Some((before, held)) = rise.filter(|_| last.is_none()) {
+            // A page renders the held gauge before the counts, so the page
+            // that first counts the requests held may show them in no queue
+            // yet: the condition is read on later pages alone.
+            if let Some((before, held)) = rise {
                 let now = held_so_far(&page);
-                if now < before + held as f64 {
-                    last = Some(format!(
-                        "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
-                         requests of the step before, and {now} now"
-                    ));
+                if now >= before + held as f64 {
+                    rise = None;
+                    last = None;
+                    continue;
                 }
-            }
-            if last.is_none() && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+                last = Some(format!(
+                    "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
+                     requests of the step before, and {now} now"
+                ));
+            } else {
+                last = metrics::series(want, &page, &|text| fill(text, None, bed));
+                if last.is_none() && Instant::now() < deadline {
+                    return Ok::<(), anyhow::Error>(());
+                }
             }
             bed.all_alive()?;
             beside_open(open, sleep(POLL)).await?;
