@@ -2525,7 +2525,7 @@ async fn pending_queue_overflow_preserves_each_contributing_producer() {
 
     let alive = vec!["router-0".to_string(), "router-2".to_string()];
     let mut drained = Vec::new();
-    while let Some(item) = pending.pop_next(&alive) {
+    while let Some(item) = pending.pop_next(&alive, Some(1)) {
         drained.push(item);
     }
     assert_eq!(
@@ -2553,7 +2553,7 @@ async fn pending_queue_peer_cap_sweeps_65th_producer_after_drain() {
     assert!(pending.peer_overflow_full_sync);
 
     let mut full_synced_peers = HashSet::new();
-    while let Some((peer, work)) = pending.pop_next(&alive) {
+    while let Some((peer, work)) = pending.pop_next(&alive, Some(1)) {
         if work == PendingPeerWork::FullSync {
             if let Some(p) = peer {
                 full_synced_peers.insert(p);
@@ -3072,10 +3072,10 @@ async fn repeated_overflow_bursts_dedup_sweep_and_resweep_resubmitted_peer() {
     }
     // Pop the oldest peer (router-0) and record its completed full sync in
     // `overflow_synced_peers`.
-    let first = pending.pop_next(&alive).expect("first peer");
+    let first = pending.pop_next(&alive, Some(1)).expect("first peer");
     let popped_peer = first.0.clone().expect("named peer");
     assert_eq!(popped_peer, "router-0");
-    pending.record_full_sync_completed(&popped_peer);
+    pending.record_full_sync_completed(&popped_peer, 1);
 
     // Refill to 64 slots and overflow again with `popped_peer` so its fresh
     // work invalidates its earlier synced marker.
@@ -3087,7 +3087,7 @@ async fn repeated_overflow_bursts_dedup_sweep_and_resweep_resubmitted_peer() {
     // while `overflow_sweep` still has entries.
     let mut swept = Vec::new();
     let mut triggered_second_burst = false;
-    while let Some((peer, work)) = pending.pop_next(&alive) {
+    while let Some((peer, work)) = pending.pop_next(&alive, Some(1)) {
         if work == PendingPeerWork::FullSync {
             if let Some(p) = peer {
                 swept.push(p);
@@ -3105,9 +3105,9 @@ async fn repeated_overflow_bursts_dedup_sweep_and_resweep_resubmitted_peer() {
             // Drain the new by_peer back to sweep and verify overflow_sweep
             // stays bounded by alive.len() without duplicating pending entries.
             while !pending.by_peer.is_empty() {
-                let _ = pending.pop_next(&alive);
+                let _ = pending.pop_next(&alive, Some(1));
             }
-            let _ = pending.pop_next(&alive);
+            let _ = pending.pop_next(&alive, Some(1));
             let unique_sweep: HashSet<&String> = pending.overflow_sweep.iter().collect();
             assert_eq!(
                 unique_sweep.len(),
@@ -3398,7 +3398,9 @@ async fn pending_repair_dispatches_older_origins_fifo_without_starvation() {
     // Coalescing another hash for peer-c keeps peer-c at the front.
     pending.push(&[102], false, Some("peer-c"));
 
-    let first = pending.pop_next(&alive).expect("first queued origin");
+    let first = pending
+        .pop_next(&alive, Some(1))
+        .expect("first queued origin");
     assert_eq!(
         first,
         (
@@ -3408,7 +3410,9 @@ async fn pending_repair_dispatches_older_origins_fifo_without_starvation() {
         "older queued origin peer-c must dispatch before newly queued peer-b"
     );
 
-    let second = pending.pop_next(&alive).expect("second queued origin");
+    let second = pending
+        .pop_next(&alive, Some(1))
+        .expect("second queued origin");
     assert_eq!(
         second,
         (Some("peer-b".into()), PendingPeerWork::Hashes(vec![201]))
@@ -3535,10 +3539,18 @@ async fn superseded_responder_cannot_overwrite_newer_parked_walk() {
     );
     adapter.park_paused_walk(walk_key.clone(), stale_cursor, stale_pager, &|| false);
 
+    // A superseded responder attempting to take the parked walk must leave it intact.
+    assert!(
+        adapter
+            .take_paused_walk(&walk_key, Some(&newer_cursor), &|| false)
+            .is_none(),
+        "superseded responder must not remove newer task's parked walk"
+    );
+
     // Newer parked walk must remain intact and match its cursor.
     assert!(
         adapter
-            .take_paused_walk(&walk_key, Some(&newer_cursor))
+            .take_paused_walk(&walk_key, Some(&newer_cursor), &|| true)
             .is_some(),
         "superseded responder must not overwrite newer task's parked walk"
     );
@@ -3831,5 +3843,125 @@ async fn out_of_range_targeted_cursor_offset_is_rejected_without_acknowledgment(
     assert!(
         drain_page_publishes(&mesh).is_empty(),
         "out-of-range targeted offset must be rejected without sending a page"
+    );
+}
+
+#[tokio::test]
+async fn targeted_fallback_recomputes_full_cursor_ceiling_for_borderline_entry() {
+    // Entry sized between the 256-hash Targeted non-terminal ceiling and the
+    // smaller Full non-terminal ceiling must NOT be dropped when a targeted
+    // miss switches the pager to Full mode.
+    let hashes: Vec<u64> = (1..=MAX_TARGETED_REPAIR_HASHES as u64).collect();
+    let targeted_mode = RepairStreamMode::Targeted(hashes.clone());
+    let targeted_overhead =
+        page_envelope_overhead("model-1", CursorOverheadSample::V2(&targeted_mode))
+            .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+    let full_overhead =
+        page_envelope_overhead("model-1", CursorOverheadSample::V2(&RepairStreamMode::Full))
+            .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+    assert!(targeted_overhead > full_overhead + 1024);
+
+    let targeted_ceiling = TREE_REPAIR_PAGE_HARD_CEILING - targeted_overhead;
+    let full_ceiling = TREE_REPAIR_PAGE_HARD_CEILING - full_overhead;
+    let target_entry_size = targeted_ceiling + 512;
+    assert!(target_entry_size < full_ceiling);
+
+    let probe = string_entry("", &[("http://p0", 1)]);
+    let base_size = repair_entry_size(&probe);
+    let borderline = string_entry(
+        &"a".repeat(target_entry_size - base_size),
+        &[("http://p0", 1)],
+    );
+    let actual_size = repair_entry_size(&borderline);
+    assert!(actual_size > targeted_ceiling && actual_size <= full_ceiling);
+
+    let tree = empty_handle();
+    tree.streams.insert(
+        ("model-1".into(), TreeKind::String),
+        vec![
+            borderline.clone(),
+            string_entry("tail-entry", &[("http://p0", 1)]),
+        ],
+    );
+    let mesh = MeshKV::new("router-0".into());
+    let adapter = adapter_over(&mesh, tree, empty_peers());
+
+    let req = TreeRepairRequest {
+        session_id: Uuid::now_v7(),
+        requester_peer_id: "router-1".into(),
+        target_peer_id: "router-0".into(),
+        model_id: "model-1".into(),
+        tree_kind: TreeKind::String,
+        cursor: Some(encode_v2_cursor(0, &targeted_mode)),
+        reason: RepairReason::UnknownHash(1),
+    };
+    let pager = adapter
+        .open_pager_for_request(&req, TREE_REPAIR_WINDOW_MAX_BYTES, &|| true)
+        .expect("valid targeted request opens pager");
+    let pages: Vec<TreeRepairPage> = pager.collect();
+    assert_eq!(
+        pages.len(),
+        2,
+        "borderline fallback entry and tail must ship as 2 pages"
+    );
+    assert_eq!(pages[0].entries.len(), 1);
+    assert_eq!(pages[0].entries[0], borderline);
+    assert_eq!(
+        parse_cursor(pages[0].next_cursor.as_deref()),
+        ParsedCursor::V2 {
+            offset: 1,
+            mode: RepairStreamMode::Full,
+        },
+        "continuation cursor must switch to Full mode"
+    );
+    assert!(
+        bincode::serialized_size(&pages[0]).unwrap() as usize <= TREE_REPAIR_PAGE_HARD_CEILING,
+        "serialized page with Full cursor must stay under wire ceiling"
+    );
+    assert_eq!(pages[1].entries.len(), 1);
+    assert!(pages[1].is_last);
+    assert!(pages[1].next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn overflow_sweep_respects_policy_generation_and_interleaves_under_steady_arrivals() {
+    let mut pending = PendingRepair::default();
+    let alive: Vec<String> = (0..=MAX_PENDING_REPAIR_PEERS)
+        .map(|i| format!("router-{i}"))
+        .collect();
+    for peer in &alive {
+        pending.push(&[1], false, Some(peer));
+    }
+    // Peer router-0 completed a valid full sync for generation 1.
+    pending.record_full_sync_completed("router-0", 1);
+
+    // Steady arrivals keep `by_peer` non-empty on every dispatch; overflow
+    // sweep must still run within MAX_PENDING_REPAIR_PEERS dispatches, and
+    // because policy generation changed to 2, router-0 must NOT be skipped.
+    let mut swept_router_0 = false;
+    let mut saw_sweep_before_drain = false;
+    for step in 0..=(MAX_PENDING_REPAIR_PEERS * 2) {
+        let (peer, work) = pending
+            .pop_next(&alive, Some(2))
+            .expect("work remains under steady arrivals");
+        if work == PendingPeerWork::FullSync {
+            if !pending.by_peer.is_empty() {
+                saw_sweep_before_drain = true;
+            }
+            if peer.as_deref() == Some("router-0") {
+                swept_router_0 = true;
+            }
+        }
+        // Re-enqueue a fresh miss so `by_peer` never drains.
+        let origin = format!("router-{}", step % MAX_PENDING_REPAIR_PEERS);
+        pending.push(&[(step as u64) + 100], false, Some(&origin));
+    }
+    assert!(
+        saw_sweep_before_drain,
+        "overflow sweep must interleave after bounded ordinary dispatches even if by_peer never drains"
+    );
+    assert!(
+        swept_router_0,
+        "coverage recorded for generation 1 must not exclude router-0 under generation 2"
     );
 }

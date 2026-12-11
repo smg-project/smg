@@ -313,18 +313,21 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        // Return the first non-empty stream in the chain: the
-        // returned iterator is self-contained (underlying tree is
-        // Arc-shared) so the policy borrow can end when the closure
-        // returns.
-        let mut stream: Option<Box<dyn Iterator<Item = RepairEntry> + Send>> = None;
+        // Chain every cache-aware policy's stream for `model_id` so PD/EPD
+        // deployments stream both prefill and decode trees (matching
+        // `lookup_repair_entry`). Each returned iterator owns an Arc to its
+        // tree so the policy borrow ends when the closure returns.
+        let mut streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>> = Vec::new();
         self.for_each_cache_aware(model_id, |policy| {
-            if stream.is_some() {
-                return;
+            if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
+                streams.push(stream);
             }
-            stream = policy.open_repair_stream(model_id, tree_kind);
         });
-        stream
+        if streams.is_empty() {
+            None
+        } else {
+            Some(Box::new(streams.into_iter().flatten()))
+        }
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {

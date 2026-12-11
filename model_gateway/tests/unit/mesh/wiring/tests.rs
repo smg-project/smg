@@ -523,3 +523,76 @@ async fn bridge_seeded_state_clears_when_policy_is_replaced() {
         "stale generation from replaced policy must not mark replacement seeded"
     );
 }
+
+#[tokio::test]
+async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    let prefill_tokens: Vec<u32> = (0..32).collect();
+    let decode_only_tokens: Vec<u32> = (100..132).collect();
+    let decode_only_hash = hash_token_path(&decode_only_tokens);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: prefill_tokens.clone(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: decode_only_tokens.clone(),
+                tenants: vec![(Arc::from("http://d0:8000"), 2)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    // Targeted lookup hits decode-only entry; full fallback stream must also
+    // include entries from both prefill and decode policies.
+    assert!(handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, decode_only_hash)
+        .is_some());
+    let streamed: Vec<Vec<u32>> = handle
+        .open_repair_stream("glm-5", TreeKind::Token)
+        .expect("chained stream across prefill and decode policies")
+        .filter_map(|e| match e {
+            RepairEntry::Token { tokens, .. } => Some(tokens),
+            RepairEntry::String { .. } => None,
+        })
+        .collect();
+    assert!(
+        streamed.contains(&prefill_tokens),
+        "open_repair_stream must include prefill policy entries"
+    );
+    assert!(
+        streamed.contains(&decode_only_tokens),
+        "open_repair_stream must include decode-only policy entries"
+    );
+}

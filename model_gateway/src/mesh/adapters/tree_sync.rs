@@ -656,6 +656,13 @@ impl PagingIter {
             return Some(item);
         }
 
+        // Recompute envelope budgets for the smaller `Full` cursor before
+        // checking `entry_hard_ceiling` so a non-terminal fallback entry near
+        // the wire limit is never dropped against the larger targeted cursor.
+        if item.switched_to_full {
+            self.switch_to_full_mode();
+        }
+
         let effective_ceiling = if entries.is_empty() && self.stream.peek().is_none() {
             self.terminal_entry_hard_ceiling
         } else {
@@ -696,9 +703,26 @@ impl PagingIter {
         None
     }
 
+    /// Switch cursor mode from `Targeted` to `Full` and recompute envelope
+    /// overhead, entry budget, and non-terminal wire ceiling for the smaller
+    /// `Full` cursor.
+    fn switch_to_full_mode(&mut self) {
+        let mode = RepairStreamMode::Full;
+        let header_overhead =
+            page_envelope_overhead(&self.model_id, CursorOverheadSample::V2(&mode))
+                .max(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
+        self.header_overhead = header_overhead;
+        self.entry_budget = self.byte_cap.saturating_sub(header_overhead);
+        self.entry_hard_ceiling = TREE_REPAIR_PAGE_HARD_CEILING.saturating_sub(header_overhead);
+        self.window_max_bytes = self
+            .window_max_bytes
+            .max(self.entry_budget.saturating_add(header_overhead));
+        self.v2_cursor_mode = Some(mode);
+    }
+
     fn advance_consumed(&mut self, next_offset: Option<u64>, switched_to_full: bool) {
         if switched_to_full {
-            self.v2_cursor_mode = Some(RepairStreamMode::Full);
+            self.switch_to_full_mode();
             self.cumulative_consumed = 1;
             return;
         }
@@ -877,10 +901,11 @@ struct RepairProgress {
     /// iterator expired and restarted from offset 0). Bounded by
     /// `TREE_REPAIR_MAX_RETRIES`.
     window_restarts: u32,
-    /// Number of times this logical repair has switched responders (on timeout
-    /// failover or mid-window peer loss). Never reset across the logical
-    /// repair, bounding peer ping-pong even when replacement peers deliver
-    /// partial prefixes before stalling.
+    /// Number of consecutive responder switches without advancing past
+    /// `max_offset_reached` (on timeout failover or mid-window peer loss).
+    /// Resets when a window makes genuine progress past `max_offset_reached`,
+    /// so long multi-window syncs can survive routine peer churn while
+    /// non-advancing peer ping-pong remains strictly bounded.
     failover_count: u32,
     /// `true` if `target_peer_id` emitted a delta that overflowed `by_peer`
     /// while this full sync was in flight, so completing this older walk must
@@ -1057,8 +1082,11 @@ impl RepairProgress {
         }
         if next_offset > self.max_offset_reached {
             // Genuine new progress past the logical high-water mark: reset
-            // restart and retry budgets while keeping `failover_count`.
-            return (next_offset, 0, 0, self.failover_count);
+            // restart, retry, and failover budgets. `max_offset_reached`
+            // survives peer switches, so replaying a known prefix on a
+            // replacement peer never reaches this branch and ping-pong stays
+            // bounded.
+            return (next_offset, 0, 0, 0);
         }
         if prev_offset > 0 && next_offset <= prev_offset {
             // Responder restarted from offset 0 (parked walk evicted/expired):
@@ -1105,9 +1133,13 @@ struct PendingRepair {
     peer_overflow_full_sync: bool,
     /// Remaining live peers queued by a post-drain overflow sweep.
     overflow_sweep: VecDeque<String>,
-    /// Peers that completed a full sync cleanly while `peer_overflow_full_sync`
-    /// was set so the post-drain sweep avoids repeating them.
-    overflow_synced_peers: HashSet<String>,
+    /// Peers that completed a valid full sync while `peer_overflow_full_sync`
+    /// was set, keyed to the policy-set generation that received every page so
+    /// a replacement policy generation never skips them.
+    overflow_synced_peers: HashMap<String, u64>,
+    /// Ordinary `by_peer` dispatches served while overflow work is pending;
+    /// bounds latency of overflow sweeps even under continuous arrivals.
+    dispatches_since_overflow_sweep: usize,
 }
 
 impl PendingRepair {
@@ -1125,9 +1157,9 @@ impl PendingRepair {
                 if self.by_peer.len() >= MAX_PENDING_REPAIR_PEERS {
                     // Keep `by_peer` strictly bounded at 64 while recording
                     // that an overflow sweep across live peers must run once
-                    // the queued peers drain. Also invalidate any earlier
-                    // synced marker for `source_peer` so its new delta is
-                    // covered by the sweep.
+                    // the queued peers drain (or after a bounded number of
+                    // ordinary dispatches). Also invalidate any earlier synced
+                    // marker for `source_peer` so its new delta is covered.
                     self.peer_overflow_full_sync = true;
                     if let Some(peer) = source_peer {
                         self.overflow_synced_peers.remove(peer);
@@ -1169,12 +1201,13 @@ impl PendingRepair {
         false
     }
 
-    /// Record that `peer_id` completed a full sync cleanly so a pending
-    /// post-drain overflow sweep does not repeat it (unless a later overflowed
-    /// delta invalidates the marker).
-    fn record_full_sync_completed(&mut self, peer_id: &str) {
+    /// Record that `peer_id` completed a valid full sync for policy
+    /// `generation` so a pending overflow sweep for the same generation does
+    /// not repeat it (unless a later overflowed delta invalidates the marker).
+    fn record_full_sync_completed(&mut self, peer_id: &str, generation: u64) {
         if self.peer_overflow_full_sync && !peer_id.is_empty() {
-            self.overflow_synced_peers.insert(peer_id.to_owned());
+            self.overflow_synced_peers
+                .insert(peer_id.to_owned(), generation);
         }
     }
 
@@ -1183,17 +1216,35 @@ impl PendingRepair {
     }
 
     /// Pop the oldest queued `(origin_peer, work)` in FIFO order so newly
-    /// queued origins cannot starve older ones, expanding any
+    /// queued origins cannot starve older ones. Expands any pending
     /// `peer_overflow_full_sync` sweep across `alive_peers` once `by_peer`
-    /// drains.
-    fn pop_next(&mut self, alive_peers: &[String]) -> Option<(Option<String>, PendingPeerWork)> {
-        if let Some((peer, work)) = self.by_peer.pop_front() {
-            return Some((peer, work));
+    /// drains or after `MAX_PENDING_REPAIR_PEERS` ordinary dispatches so
+    /// continuous arrivals cannot starve overflowed origins indefinitely.
+    fn pop_next(
+        &mut self,
+        alive_peers: &[String],
+        current_generation: Option<u64>,
+    ) -> Option<(Option<String>, PendingPeerWork)> {
+        let has_overflow = self.peer_overflow_full_sync || !self.overflow_sweep.is_empty();
+        let force_overflow =
+            has_overflow && self.dispatches_since_overflow_sweep >= MAX_PENDING_REPAIR_PEERS;
+        if !force_overflow {
+            if let Some((peer, work)) = self.by_peer.pop_front() {
+                if has_overflow {
+                    self.dispatches_since_overflow_sweep =
+                        self.dispatches_since_overflow_sweep.saturating_add(1);
+                }
+                return Some((peer, work));
+            }
         }
 
         if self.peer_overflow_full_sync {
             self.peer_overflow_full_sync = false;
-            let mut seen = std::mem::take(&mut self.overflow_synced_peers);
+            let mut seen: HashSet<String> = std::mem::take(&mut self.overflow_synced_peers)
+                .into_iter()
+                .filter(|(_, gen)| current_generation == Some(*gen))
+                .map(|(peer, _)| peer)
+                .collect();
             for existing in &self.overflow_sweep {
                 seen.insert(existing.clone());
             }
@@ -1204,9 +1255,11 @@ impl PendingRepair {
             }
         }
 
-        self.overflow_sweep
-            .pop_front()
-            .map(|peer| (Some(peer), PendingPeerWork::FullSync))
+        self.dispatches_since_overflow_sweep = 0;
+        if let Some(peer) = self.overflow_sweep.pop_front() {
+            return Some((Some(peer), PendingPeerWork::FullSync));
+        }
+        self.by_peer.pop_front()
     }
 }
 
@@ -1822,7 +1875,7 @@ impl TreeSyncAdapter {
             .clamp(TREE_REPAIR_PAGE_BYTE_CAP, TREE_REPAIR_WINDOW_MAX_BYTES);
 
         let mut pager = if let Some(mut parked) =
-            self.take_paused_walk(&walk_key, request.cursor.as_deref())
+            self.take_paused_walk(&walk_key, request.cursor.as_deref(), &holds_key)
         {
             parked.resume_window(
                 request.session_id,
@@ -1994,14 +2047,23 @@ impl TreeSyncAdapter {
         }
     }
 
-    /// Take a parked iterator if its `expected_cursor` matches `cursor` and it
-    /// has not expired. Always removes any stale entry for `walk_key`.
+    /// Atomically verify walk ownership and take a parked iterator if its
+    /// `expected_cursor` matches `cursor` and it has not expired. Only the
+    /// current walk owner removes the entry for `walk_key`, so a superseded
+    /// responder cannot evict a newer task's parked walk.
     fn take_paused_walk(
         &self,
         walk_key: &(String, String, TreeKind),
         cursor: Option<&[u8]>,
+        holds_key: &impl Fn() -> bool,
     ) -> Option<PagingIter> {
-        let paused = self.paused_walks.lock().remove(walk_key)?;
+        let paused = {
+            let mut walks = self.paused_walks.lock();
+            if !holds_key() {
+                return None;
+            }
+            walks.remove(walk_key)?
+        };
         let expected = cursor?;
         if paused.expected_cursor.as_slice() != expected {
             return None;
@@ -2291,10 +2353,13 @@ impl TreeSyncAdapter {
             return NextPendingOutcome::Empty;
         }
         let seed_state = self.tree.tree_seed_state(&key.0, key.1);
-        if matches!(seed_state, TreeSeedState::NoPolicy) {
-            *pending = PendingRepair::default();
-            return NextPendingOutcome::Empty;
-        }
+        let current_generation = match seed_state {
+            TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
+            TreeSeedState::NoPolicy => {
+                *pending = PendingRepair::default();
+                return NextPendingOutcome::Empty;
+            }
+        };
         let alive_peers = self.peers.alive_peers();
         if alive_peers.is_empty() {
             debug!(
@@ -2304,7 +2369,7 @@ impl TreeSyncAdapter {
             );
             return NextPendingOutcome::Deferred;
         }
-        while let Some((source_peer, work)) = pending.pop_next(&alive_peers) {
+        while let Some((source_peer, work)) = pending.pop_next(&alive_peers, current_generation) {
             let (mode, trigger_hash) = match work {
                 PendingPeerWork::FullSync => (RepairStreamMode::Full, 0),
                 PendingPeerWork::Hashes(hashes) if hashes.is_empty() => continue,
@@ -2594,15 +2659,14 @@ impl TreeSyncAdapter {
                         );
                     } else {
                         if entry.is_full_sync {
-                            if !entry.target_overflowed_during_sync
-                                && !matches!(after_state, Some(TreeSeedState::NoPolicy))
-                            {
-                                entry
-                                    .pending
-                                    .record_full_sync_completed(&entry.target_peer_id);
-                            }
-                            if entry.applied_entries > 0 {
-                                if let SeedGeneration::Valid(generation) = entry.seed_generation {
+                            if let SeedGeneration::Valid(generation) = entry.seed_generation {
+                                if !entry.target_overflowed_during_sync {
+                                    entry.pending.record_full_sync_completed(
+                                        &entry.target_peer_id,
+                                        generation,
+                                    );
+                                }
+                                if entry.applied_entries > 0 {
                                     self.tree.mark_tree_seeded(&key.0, key.1, generation);
                                 }
                             }
