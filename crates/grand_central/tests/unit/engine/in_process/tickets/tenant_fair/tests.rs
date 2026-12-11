@@ -298,14 +298,14 @@ fn a_line_files_a_batch_in_number_order_in_its_own_buffer() {
         (&[5, 8, 9], &[2, 6, 12], &[2, 5, 6, 8, 9, 12]),
     ];
     for (held, filed, expected) in cases {
-        let mut rest = VecDeque::<u64>::with_capacity(64);
+        let mut rest = Vec::<u64>::with_capacity(64);
         rest.extend(&held[1..]);
-        let start = rest.as_slices().0.as_ptr().addr();
+        let start = rest.as_ptr().addr();
         let buffer = start..start + rest.capacity() * size_of::<u64>();
         let mut line = Line {
             tenant: A,
             first: held[0],
-            rest,
+            rest: VecDeque::from(rest),
         };
         line.file_all(filed);
         let tickets: Vec<u64> = std::iter::once(line.first)
