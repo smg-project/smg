@@ -29,11 +29,10 @@ fn ring_of(n: u64) -> Ring {
     ring
 }
 
-/// The owner of a key: the first member clockwise from its position.
+/// The first entry clockwise from the key must name the owner. Only an empty walk returns `None`.
 fn owner_of(ring: &Ring, key: u64) -> Option<WorkerId> {
-    ring.walk(key, |member| match ring.member_id(member) {
-        Some(id) => WalkStep::Take(id),
-        None => WalkStep::Skip,
+    ring.walk(key, |member| {
+        WalkStep::Take(ring.member_id(member).expect("a walk names a member"))
     })
 }
 
@@ -216,6 +215,22 @@ fn an_empty_ring_owns_nothing() {
     let ring = Ring::new();
     assert!(ring.is_empty());
     assert_eq!(owner_of(&ring, 7), None);
+}
+
+#[test]
+fn the_first_entry_must_name_the_owner() {
+    let mut ring = ring_of(2);
+    let key = 7;
+    for (first, next, expected) in [
+        (1, 0, Ok(Some(WorkerId(1_001)))),
+        (0, 2, Ok(Some(WorkerId(1_000)))),
+        (2, 0, Err(())),
+        (u32::MAX, 2, Err(())),
+    ] {
+        ring.entries = vec![(key_position(key), first), (u64::MAX, next)];
+        let found = std::panic::catch_unwind(|| owner_of(&ring, key)).map_err(|_| ());
+        assert_eq!(found, expected, "first {first}, next {next}");
+    }
 }
 
 fn candidate(position: u32, in_flight: u32) -> Candidate {
