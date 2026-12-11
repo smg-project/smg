@@ -2,14 +2,16 @@
 
 scripts/scale_load.py runs against a port nothing listens on, or a local server that
 answers. The scale_test.sh and sim_ab.sh tests copy the script beside a stub load
-generator, so the run ends with the counts the test gives it; the gateway is a stub
-that answers every request with 200.
+generator, so the run ends with the counts the test gives it, or beside the real
+sim_load.py; the gateway is a stub that answers every request with 200.
 """
 
 from __future__ import annotations
 
+import errno
 import http.server
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -44,11 +46,15 @@ open(sys.argv[0] + ".args", "w").write(" ".join(sys.argv[1:]))
 
 STUB_SIM_LOAD = """import json, os, sys
 argv = sys.argv[1:]
+if os.environ["STUB_SENT"] == "none":
+    sys.exit("no summary")
 summary = {key: 0 for key in ("achieved_rps", "output_tps", "ttft_ms_p50", "ttft_ms_p90",
     "ttft_ms_p99", "itl_ms_p50", "e2e_ms_p50", "e2e_ms_p99")}
-summary.update(label=argv[argv.index("--label") + 1],
+summary.update(label=argv[argv.index("--label") + 1], sent=int(os.environ["STUB_SENT"]),
     ok=int(os.environ["STUB_OK"]), err=int(os.environ["STUB_ERR"]))
 json.dump(summary, open(argv[argv.index("--json") + 1], "w"))
+if summary["ok"] == 0:
+    sys.exit("no request succeeded")
 """
 
 
@@ -60,6 +66,13 @@ def free_ports(count):
     for sock in sockets:
         sock.close()
     return ports
+
+
+def port_is_free(port):
+    """The scripts' rule: only a refused connection counts as free."""
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        return probe.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
 
 
 def run_load(*args):
@@ -122,7 +135,7 @@ def run_with_stubs(tmp_path, script, load_name, load_stub, args, env=None):
     gw, metrics, http_base, grpc_base = free_ports(4)
     ports = ("--gw-port", str(gw), "--metrics-port", str(metrics))
     ports += ("--http-base-port", str(http_base), "--grpc-base-port", str(grpc_base))
-    return subprocess.run(
+    result = subprocess.run(
         ["bash", str(scripts / script), "--no-build", *ports, *args],
         env={
             **os.environ,
@@ -134,10 +147,23 @@ def run_with_stubs(tmp_path, script, load_name, load_stub, args, env=None):
         text=True,
         timeout=120,
     )
+    busy = re.search(r"port (\d+) is in use", result.stderr)
+    if busy:
+        if port_is_free(int(busy.group(1))):
+            pytest.fail(f"a free port was reported busy: {result.stderr}")
+        pytest.skip(result.stderr.strip())
+    return result
 
 
-@pytest.mark.parametrize("workers,expected", [(("--grpc", "1"), True), (("--http", "1"), False)])
-def test_scale_test_expects_failures_only_when_grpc_workers_have_no_tokenizer(
+@pytest.mark.parametrize(
+    "workers,expected",
+    [
+        (("--grpc", "1"), True),
+        (("--http", "1"), False),
+        (("--http", "1", "--grpc", "1"), False),
+    ],
+)
+def test_scale_test_expects_failures_only_when_no_worker_can_answer(
     tmp_path, workers, expected
 ):
     args = (*workers, "--rps", "1", "--duration", "1")
@@ -147,34 +173,46 @@ def test_scale_test_expects_failures_only_when_grpc_workers_have_no_tokenizer(
     assert ("--failures-expected" in load_args) == expected, load_args
 
 
-@pytest.mark.parametrize(
-    "ok,err,share,passes",
-    [
-        (99, 1, None, True),
-        (98, 2, None, False),
-        (0, 0, None, False),
-        (90, 10, "0.1", True),
-        (89, 11, "0.1", False),
-        (0, 5, "1", True),
-    ],
-)
-def test_sim_ab_fails_a_policy_with_more_errors_than_its_share(tmp_path, ok, err, share, passes):
+def run_sim_ab(tmp_path, load_stub, share, env=None):
     args = ("--mode", "http", "--workers", "1", "--policies", "random", "--duration", "1")
     if share is not None:
         args += ("--max-error-share", share)
-    result = run_with_stubs(
-        tmp_path,
-        "sim_ab.sh",
-        "sim_load.py",
-        STUB_SIM_LOAD,
-        args,
-        env={"STUB_OK": str(ok), "STUB_ERR": str(err)},
-    )
+    return run_with_stubs(tmp_path, "sim_ab.sh", "sim_load.py", load_stub, args, env=env)
+
+
+@pytest.mark.parametrize(
+    "sent,ok,err,share,passes",
+    [
+        (100, 99, 1, None, True),
+        (100, 98, 2, None, False),
+        (0, 0, 0, None, False),
+        (100, 90, 10, "0.1", True),
+        (100, 89, 11, "0.1", False),
+        (5, 0, 5, "1", True),
+        # Nine requests raised before they were counted as ok or err.
+        (10, 1, 0, None, False),
+        ("none", 0, 0, "1", False),
+    ],
+)
+def test_sim_ab_fails_a_policy_whose_failed_share_of_sent_requests_is_too_large(
+    tmp_path, sent, ok, err, share, passes
+):
+    env = {"STUB_SENT": str(sent), "STUB_OK": str(ok), "STUB_ERR": str(err)}
+    result = run_sim_ab(tmp_path, STUB_SIM_LOAD, share, env)
     if passes:
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode == 1, result.stderr
-        assert "the load generator failed for: random" in result.stderr, result.stderr
+        assert "random: " in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("share,passes", [("1", True), (None, False)])
+def test_sim_ab_judges_the_real_generators_all_failed_run_by_the_share(tmp_path, share, passes):
+    """The stub gateway answers without a stream, so every request fails."""
+    load = (ROOT / "scripts" / "sim_load.py").read_text()
+    result = run_sim_ab(tmp_path, load, share)
+    assert result.returncode == (0 if passes else 1), result.stderr
+    assert ("policies that failed: random" in result.stderr) != passes, result.stderr
 
 
 @pytest.mark.parametrize("share", ["1.5", "-0.1", "abc", "", "0.1.2"])

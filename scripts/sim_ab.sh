@@ -192,16 +192,22 @@ for port in sys.argv[1:]:
   fi
 }
 
-# Exit non-zero unless the load summary $1 has a request and at most
-# $MAX_ERROR_SHARE of its requests failed.
-errors_within_share() {
-  python3 -I - "$1" "$MAX_ERROR_SHARE" <<'PY'
+# Exit non-zero unless policy $1's load summary shows a request sent and at
+# most $MAX_ERROR_SHARE of the requests sent did not succeed. The generator's
+# exit status is not consulted: it is non-zero whenever nothing succeeded.
+policy_passed() {
+  python3 -I - "$1" "$RESULTS/$1.json" "$MAX_ERROR_SHARE" <<'PY'
 import json, sys
-with open(sys.argv[1]) as f:
-    summary = json.load(f)
-total = summary["ok"] + summary["err"]
-if total == 0 or summary["err"] / total > float(sys.argv[2]):
-    sys.exit(f"{summary['err']} of {total} requests failed; --max-error-share is {sys.argv[2]}")
+policy, path, share = sys.argv[1:]
+try:
+    with open(path) as f:
+        summary = json.load(f)
+except (OSError, ValueError):
+    sys.exit(f"{policy}: the load generator wrote no summary")
+sent = summary["sent"]
+failed = sent - summary["ok"]
+if sent == 0 or failed / sent > float(share):
+    sys.exit(f"{policy}: {failed} of {sent} requests failed; --max-error-share is {share}")
 PY
 }
 
@@ -319,12 +325,13 @@ run_policy() {
     echo "    response: ${warm:0:200}" >&2
   fi
 
+  rm -f "$RESULTS/$policy.json"
   python3 "$ROOT/scripts/sim_load.py" \
     --url "http://127.0.0.1:$GW_PORT/v1/completions" --endpoint completions --model "$MODEL" \
     --rps "$RPS" --duration "$DURATION" --output-tokens "$OUTPUT_TOKENS" \
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
-    --label "$policy" --json "$RESULTS/$policy.json" &&
-    errors_within_share "$RESULTS/$policy.json" || FAILED="$FAILED $policy"
+    --label "$policy" --json "$RESULTS/$policy.json" || true
+  policy_passed "$policy" || FAILED="$FAILED $policy"
   require_children
 
   stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
@@ -358,7 +365,7 @@ print("\n(ms unless noted; lower TTFT/ITL/E2E is better; cache_aware should win"
 print(" TTFT on shared-prefix workloads, least_load should tighten the tail.)")
 PY
 if [[ -n "$FAILED" ]]; then
-  echo "the load generator failed for:$FAILED" >&2
+  echo "policies that failed:$FAILED" >&2
   exit 1
 fi
 echo "==> done"

@@ -299,8 +299,8 @@ if [[ "$RPS" -gt 0 ]]; then
   echo "==> load: ${RPS} rps for ${DURATION}s against /v1/chat/completions"
   LOAD_ARGS=(--url "http://127.0.0.1:$GW_PORT/v1/chat/completions"
     --model "$MODEL" --rps "$RPS" --duration "$DURATION")
-  # Without a tokenizer, requests routed to gRPC workers fail.
-  ((GRPC > 0)) && LOAD_ARGS+=(--failures-expected)
+  # Without a tokenizer, a gRPC-only fleet has no request that can succeed.
+  ((GRPC > 0 && HTTP == 0)) && LOAD_ARGS+=(--failures-expected)
   python3 "$ROOT/scripts/scale_load.py" "${LOAD_ARGS[@]}" &
   LOAD_PID=$!
   sample "load" "$DURATION"
