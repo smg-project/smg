@@ -442,8 +442,9 @@ pub trait CacheIndexes: Send + Sync {
     /// side that holds a tree, prefills first ([`RequestMaker::token_key`]),
     /// so a host makes both trees with one page size: otherwise the side asked
     /// second reads the record. A host lends a side's tree from its start:
-    /// where a list's earlier table was lent none, the decision that reads the
-    /// first table lent one still reads the record.
+    /// where both lists' earlier tables were lent none, the decision that
+    /// reads a first table lent one still reads the record
+    /// (`PoolAffinity::sides_may_walk`).
     ///
     /// # A decision handed its column whole
     ///
