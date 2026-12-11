@@ -272,23 +272,50 @@ jobs:
             https://github.com/smg-project/smg-dev-guide.git
 
       # The action succeeds whenever Claude stops, also when it stopped before the verdict.
-      # Step 6d of the prompt marks the tracking comment once the verdict step is done.
+      # Its `conclusion` output is set only once Claude ran; a skipped action leaves it empty.
       - name: Check the review gave its verdict
-        if: steps.gate.outputs.allowed == 'true' && steps.claude-review.outcome == 'success'
+        if: >-
+          steps.gate.outputs.allowed == 'true'
+          && steps.claude-review.outcome == 'success'
+          && steps.claude-review.outputs.conclusion == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_START: ${{ steps.run-start.outputs.timestamp }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
         run: |
-          # One line per finished tracking comment of this run: true if it lacks the marker.
-          # None when the action skipped, as it does on a pull request that edits this file.
-          if ! UNMARKED=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
-            --jq ".[] | select(.user.login == \"claude[bot]\" and .created_at >= \"${RUN_START}\" and (.body | contains(\"/actions/runs/${GITHUB_RUN_ID})\")) and (.body | contains(\"Claude finished\"))) | .body | contains(\"<!-- claude-review-verdict -->\") | not"); then
-            echo "::warning::Could not read the tracking comment, so the verdict was not checked."
-            exit 0
-          fi
-          if grep -qx true <<< "$UNMARKED"; then
-            echo "::error::Claude's review ended before its verdict. Re-run this job."
-            exit 1
+          fail() { echo "::error::$1 Re-run this job."; exit 1; }
+          # One JSON object per line; three tries, five seconds apart.
+          fetch() {
+            local out
+            for _ in 1 2 3; do
+              if out=$(gh api "$1" --paginate --jq '.[]'); then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          COMMENTS=$(fetch "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments") \
+            || fail "Could not read the tracking comment, so the verdict was not checked."
+          # Step 6d: this run's tracking comment has the marker as a line of its own.
+          MARKED=$(jq -s --arg run "/actions/runs/${GITHUB_RUN_ID})" --arg start "$RUN_START" '
+            any(.[]; .user.login == "claude[bot]" and .created_at >= $start
+              and (.body | contains($run))
+              and (.body | split("\n") | map(rtrimstr("\r"))
+                | any(. == "<!-- claude-review-verdict -->")))' <<< "$COMMENTS")
+          [ "$MARKED" = true ] || fail "Claude's review ended before its verdict."
+          # Steps 6a and 6b: a full review ends in an approval or a change request (DISMISSED
+          # once a later run lifts it).
+          if [ "$REVIEW_EVENT" != synchronize ]; then
+            REVIEWS=$(fetch "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews") \
+              || fail "Could not read the reviews, so the verdict was not checked."
+            RECORDED=$(jq -s --arg head "$HEAD_SHA" --arg start "$RUN_START" '
+              any(.[]; .user.login == "claude[bot]" and .commit_id == $head
+                and .submitted_at >= $start
+                and (.state | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED")))' <<< "$REVIEWS")
+            [ "$RECORDED" = true ] \
+              || fail "Claude's full review recorded no approval or change request on the head."
           fi
 
       - name: Annotate on failure
