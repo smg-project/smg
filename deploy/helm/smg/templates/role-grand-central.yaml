@@ -1,8 +1,9 @@
-{{- if and (.Values.grandCentral).enabled (include "smg.grandCentralElection" .) }}
-{{- /* What the election calls and no more: a read and a replace of the one
-     Lease this chart renders. No create (a create cannot be held to a
-     name: the Lease is the release's object), no list and no watch (the
-     controller polls). */}}
+{{- if and (.Values.grandCentral).enabled (include "smg.grandCentralAccount" .) }}
+{{- /* What the controller calls and no more. The election: a read and a
+     replace of the one Lease this chart renders, with no create (a create
+     cannot be held to a name: the Lease is the release's object), and no
+     list and no watch of it (the controller polls). Discovery: a read, list
+     and watch of the pods of this namespace. */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -11,8 +12,15 @@ metadata:
     {{- include "smg.labels" . | nindent 4 }}
     app.kubernetes.io/component: grand-central
 rules:
+  {{- if include "smg.grandCentralElection" . }}
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     resourceNames: [{{ include "smg.grandCentralLeaseName" . | quote }}]
     verbs: ["get", "update"]
+  {{- end }}
+  {{- if include "smg.grandCentralDiscovery" . }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
 {{- end }}

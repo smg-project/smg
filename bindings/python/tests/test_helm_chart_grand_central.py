@@ -77,6 +77,20 @@ ELECTION = "grandCentral.election.enabled=true"
 ELECTED = (*ON, ELECTION)
 # The spellings of an election that is off.
 OFF = ((), ("grandCentral.election.enabled=false",), ("grandCentral.election=null",))
+# The block with Kubernetes discovery turned on, for regular workers.
+DISCOVERY = (
+    *ON,
+    "grandCentral.discovery.enabled=true",
+    "grandCentral.discovery.selector=app=engine",
+)
+# The election's grant, and discovery's.
+LEASE_RULE = {
+    "apiGroups": ["coordination.k8s.io"],
+    "resources": ["leases"],
+    "resourceNames": [NAME],
+    "verbs": ["get", "update"],
+}
+POD_RULE = {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}
 # The strategy of a controller on a document with the election off: no pod
 # more at a time, so the old pod is told to stop before the new one is made.
 # The type is the rolling update's, as with the election on. A controller on
@@ -1226,6 +1240,176 @@ def test_turning_the_election_off_takes_the_account_off_the_live_pod_template():
 
 
 @needs_helm
+def test_discovery_passes_the_kubernetes_flags_and_grants_reading_the_namespaces_pods():
+    """On, the controller is passed the Kubernetes provider and each value of
+    the block, held to the release's namespace, ahead of the extra arguments.
+    It runs under its own account, whose Role reads pods there and nothing
+    else; every other object of the release is the same as with it off."""
+    off, on = render(*ON, namespace="serving"), render(*DISCOVERY, namespace="serving")
+    assert rest(on) == rest(off)
+    args = container(on)["args"]
+    start = args.index("--discovery-provider")
+    assert args[:start] == controller_args()
+    assert args[start:] == [
+        "--discovery-provider",
+        "kubernetes",
+        "--selector",
+        "app=engine",
+        "--service-discovery-port",
+        "80",
+        "--service-discovery-namespace",
+        "serving",
+        "--kv-connector-annotation",
+        "smg.ai/kv-connector",
+        "--kv-engine-id-annotation",
+        "smg.ai/kv-engine-id",
+        "--pairing-protocol-label",
+        "smg.ai/pairing-protocol",
+    ]
+    assert sorted(document["kind"] for document in of_the_controller(on)) == [
+        "ConfigMap",
+        "Deployment",
+        "Role",
+        "RoleBinding",
+        "Service",
+        "ServiceAccount",
+    ]
+    assert one(on, "Role")["rules"] == [POD_RULE]
+    binding = one(on, "RoleBinding")
+    assert binding["roleRef"]["name"] == NAME
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": NAME, "namespace": "serving"}]
+    pod = one(on, "Deployment")["spec"]["template"]["spec"]
+    assert pod["serviceAccountName"] == pod["serviceAccount"] == NAME
+    assert pod["automountServiceAccountToken"] is True
+    # With the election on, one Role holds both grants.
+    assert one(render(*DISCOVERY, ELECTION), "Role")["rules"] == [LEASE_RULE, POD_RULE]
+    # Every value of the block, the role selectors in place of the regular
+    # one, and the extra arguments last.
+    every = render(
+        *ON,
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.prefillSelector=role=prefill",
+        "grandCentral.discovery.decodeSelector=role=decode",
+        "grandCentral.discovery.encodeSelector=role=encode",
+        "grandCentral.discovery.port=8000",
+        "grandCentral.discovery.modelIdFrom=label:model",
+        "grandCentral.discovery.kvConnectorAnnotation=example.com/kv-connector",
+        "grandCentral.discovery.kvEngineIdAnnotation=example.com/kv-engine-id",
+        "grandCentral.discovery.pairingProtocolLabel=example.com/pairing",
+        "grandCentral.extraArgs={--worker-startup-timeout-secs,600}",
+    )
+    args = container(every)["args"]
+    assert args[args.index("--discovery-provider") :] == [
+        "--discovery-provider",
+        "kubernetes",
+        "--encode-selector",
+        "role=encode",
+        "--prefill-selector",
+        "role=prefill",
+        "--decode-selector",
+        "role=decode",
+        "--service-discovery-port",
+        "8000",
+        "--service-discovery-namespace",
+        "default",
+        "--kv-connector-annotation",
+        "example.com/kv-connector",
+        "--kv-engine-id-annotation",
+        "example.com/kv-engine-id",
+        "--pairing-protocol-label",
+        "example.com/pairing",
+        "--model-id-from",
+        "label:model",
+        "--worker-startup-timeout-secs",
+        "600",
+    ]
+
+
+@needs_helm
+def test_with_discovery_off_the_controller_reads_no_pod():
+    """Off, in each spelling and whatever the block's other values hold, the
+    release renders what it renders with no discovery, byte for byte: no
+    flag of it, and no account unless the election grants its Lease."""
+    default = helm_template(ON)
+    elected = helm_template((*ON, ELECTION))
+    assert default.returncode == 0 and elected.returncode == 0
+    spellings = (
+        (),
+        ("grandCentral.discovery.enabled=false",),
+        ("grandCentral.discovery.enabled=null",),
+    )
+    for off in spellings:
+        valued = (
+            *off,
+            "grandCentral.discovery.selector=app=engine",
+            "grandCentral.discovery.port=8000",
+        )
+        assert helm_template((*ON, *valued)).stdout == default.stdout, off
+        assert helm_template((*ON, ELECTION, *valued)).stdout == elected.stdout, off
+    documents = render(*ON)
+    assert "--discovery-provider" not in container(documents)["args"]
+    kinds = {document["kind"] for document in of_the_controller(documents)}
+    assert not kinds & {"Role", "RoleBinding", "ServiceAccount"}
+    assert one(render(*ON, ELECTION), "Role")["rules"] == [LEASE_RULE]
+
+
+@needs_helm
+def test_a_discovery_the_controller_refuses_is_refused_at_render():
+    """A discovery that selects no pod, and an encode selector beside one of
+    the prefill and decode selectors alone: the controller refuses both at
+    its start. An encode selector beside neither, which it would not read,
+    is refused too. Each of the prefill and decode selectors alone is a
+    discovery it takes."""
+    on = (*ON, "grandCentral.discovery.enabled=true")
+    for selectors in ((), ("grandCentral.discovery.encodeSelector=role=encode",)):
+        assert "grandCentral.discovery selects no pod" in render_error(*on, *selectors)
+    for role in ("prefill", "decode"):
+        alone = f"grandCentral.discovery.{role}Selector=role={role}"
+        render(*on, alone)
+        assert "grandCentral.discovery.encodeSelector needs" in render_error(
+            *on, alone, "grandCentral.discovery.encodeSelector=role=encode"
+        )
+    assert "grandCentral.discovery.encodeSelector needs" in render_error(
+        *DISCOVERY, "grandCentral.discovery.encodeSelector=role=encode"
+    )
+    # The schema refuses a port the controller refuses, a name it refuses and
+    # a source of the model's name it does not read.
+    for setting in (
+        "grandCentral.discovery.port=0",
+        "grandCentral.discovery.kvConnectorAnnotation=smg.ai/kv-connector ",
+        "grandCentral.discovery.modelIdFrom=label:",
+    ):
+        name = setting.partition("=")[0]
+        assert name in render_error(*DISCOVERY, setting), setting
+
+
+@needs_helm
+def test_with_discovery_on_a_flag_of_the_block_in_the_extra_arguments_is_refused():
+    """On, the block alone gives its flags: the controller refuses a second
+    port or namespace and adds a second selector's labels to the first. Off,
+    the extra arguments carry them as before."""
+    for flag in (
+        "--discovery-provider,kubernetes",
+        "--service-discovery",
+        "--selector,app=other",
+        "--selector=app=other",
+        "--prefill-selector,role=prefill",
+        "--service-discovery-port,8000",
+        "--service-discovery-namespace=other",
+        "--kv-connector-annotation,example.com/kv",
+        "--model-id-from,namespace",
+    ):
+        name = flag.partition(",")[0].partition("=")[0]
+        error = render_error(*DISCOVERY, f"grandCentral.extraArgs={{{flag}}}")
+        assert f"grandCentral.extraArgs names {name}" in error, flag
+    # A flag of discovery the block does not hold is taken.
+    render(*DISCOVERY, "grandCentral.extraArgs={--worker-startup-timeout-secs,600}")
+    by_hand = ("--discovery-provider", "kubernetes", "--selector", "app=engine")
+    off = render(*ON, f"grandCentral.extraArgs={{{','.join(by_hand)}}}")
+    assert container(off)["args"] == [*controller_args(), *by_hand]
+
+
+@needs_helm
 def test_a_name_yaml_reads_as_a_number_a_boolean_or_null_stays_text(tmp_path):
     """A Lease may be named 123, true or null, and so may a namespace: text
     the cluster admits, which YAML reads as a number, a boolean or null
@@ -1582,6 +1766,13 @@ SAME_AS_THE_DEFAULT = {
     "election.leaseName",
     # No spec store: the document's form.
     "specStoreClaim",
+    # Discovery off, and no selector or source of the model's name.
+    "discovery.enabled",
+    "discovery.selector",
+    "discovery.prefillSelector",
+    "discovery.decodeSelector",
+    "discovery.encodeSelector",
+    "discovery.modelIdFrom",
 }
 # These are legal too: each is a switch, and its null turns it off.
 SWITCHED_OFF_BY_A_NULL = {
@@ -1722,6 +1913,17 @@ ARGUMENT_SETS = {
         "grandCentral.election.leaseName=routing",
         "grandCentral.extraArgs={--lease-duration-ms,2000,--lease-renew-period-ms,500,"
         "--lease-renew-deadline-ms,1250}",
+    ),
+    "kubernetes-discovery": (
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.selector=app=engine",
+    ),
+    "role-discovery": (
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.prefillSelector=role=prefill",
+        "grandCentral.discovery.decodeSelector=role=decode",
+        "grandCentral.discovery.encodeSelector=role=encode",
+        "grandCentral.discovery.modelIdFrom=label:model",
     ),
 }
 
@@ -1966,6 +2168,17 @@ def test_the_binary_refuses_at_start_what_the_chart_refuses_at_render(binary, tm
         ],
     )
     assert 'no listener is named "admin"' in unknown
+    # A Kubernetes discovery that selects no pod, and an encode selector
+    # beside a prefill selector alone.
+    unselected = refusal(binary, [*source, "--discovery-provider", "kubernetes"])
+    assert "requires a non-empty selector" in unselected
+    encode = ["--encode-selector", "role=encode", "--prefill-selector", "role=prefill"]
+    partial = refusal(binary, [*source, "--discovery-provider", "kubernetes", *encode])
+    assert "EPD mode with service discovery requires" in partial
+    # A flag of the block said again, as in the extra arguments.
+    selected = [*source, "--discovery-provider", "kubernetes", "--selector", "app=engine"]
+    twice = ["--service-discovery-port", "80", "--service-discovery-port", "8000"]
+    assert "cannot be used multiple times" in refusal(binary, [*selected, *twice])
 
 
 def first_ready(process: subprocess.Popen, url: str) -> dict | None:

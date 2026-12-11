@@ -1076,6 +1076,23 @@ is set; empty when it is not, and over values that hold no election block.
 {{- end }}
 
 {{/*
+Grand Central discovery -- "true" when grandCentral.discovery.enabled
+is set; empty when it is not, and over values that hold no discovery block.
+*/}}
+{{- define "smg.grandCentralDiscovery" -}}
+{{- if ((.Values.grandCentral).discovery).enabled -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Grand Central account -- "true" when the controller calls the Kubernetes
+API: the election or discovery is on. Its own ServiceAccount, Role and
+RoleBinding are rendered then, and its pods mount the token.
+*/}}
+{{- define "smg.grandCentralAccount" -}}
+{{- if or (include "smg.grandCentralElection" .) (include "smg.grandCentralDiscovery" .) -}}true{{- end -}}
+{{- end }}
+
+{{/*
 Grand Central Lease name -- grandCentral.election.leaseName, or the
 controller's full name when it is empty: two releases in one namespace never
 share a Lease. No revision is in it: a name that moved at an upgrade would
@@ -1233,7 +1250,8 @@ the holder of the Lease is named by an address the others can dial. The
 spec file named is the one the Deployment mounts the document as: the one
 key of the document's ConfigMap, under the mount's directory. Where a spec
 store's claim is named the store's directory is passed in the file's
-place: the claim's mount.
+place: the claim's mount. Discovery watches the release's namespace alone,
+the one its Role reads.
 */}}
 {{- define "smg.grandCentralArgs" -}}
 {{- $controller := .Values.grandCentral -}}
@@ -1311,6 +1329,56 @@ place: the claim's mount.
 {{- else }}
 - "--spec-file"
 - "/etc/smg/policy-spec/spec.yaml"
+{{- end }}
+{{- if include "smg.grandCentralDiscovery" . }}
+{{- with $controller.discovery }}
+{{- $roles := or .prefillSelector .decodeSelector }}
+{{- if not (or $roles .selector) -}}
+{{- fail "grandCentral.discovery selects no pod: set grandCentral.discovery.selector, or prefillSelector or decodeSelector. The controller refuses a Kubernetes discovery with no selector" -}}
+{{- end }}
+{{- if and .encodeSelector (not (and .prefillSelector .decodeSelector)) -}}
+{{- fail "grandCentral.discovery.encodeSelector needs both prefillSelector and decodeSelector: the controller reads an encode selector only beside both, and refuses one beside either alone" -}}
+{{- end }}
+{{- $owned := list "--discovery-provider" "--service-discovery" "--selector" "--encode-selector" "--prefill-selector" "--decode-selector" "--service-discovery-port" "--service-discovery-namespace" "--kv-connector-annotation" "--kv-engine-id-annotation" "--pairing-protocol-label" "--model-id-from" }}
+{{- range $controller.extraArgs }}
+{{- $flag := first (splitList "=" (toString .)) }}
+{{- if has $flag $owned -}}
+{{- fail (printf "grandCentral.extraArgs names %s: with grandCentral.discovery on, its flags are given in the block alone. The controller refuses a second port or namespace, and adds a second selector's labels to the first" $flag) -}}
+{{- end }}
+{{- end }}
+- "--discovery-provider"
+- "kubernetes"
+{{- if .selector }}
+- "--selector"
+- {{ .selector | quote }}
+{{- end }}
+{{- if .encodeSelector }}
+- "--encode-selector"
+- {{ .encodeSelector | quote }}
+{{- end }}
+{{- if .prefillSelector }}
+- "--prefill-selector"
+- {{ .prefillSelector | quote }}
+{{- end }}
+{{- if .decodeSelector }}
+- "--decode-selector"
+- {{ .decodeSelector | quote }}
+{{- end }}
+- "--service-discovery-port"
+- {{ .port | quote }}
+- "--service-discovery-namespace"
+- {{ $.Release.Namespace | quote }}
+- "--kv-connector-annotation"
+- {{ .kvConnectorAnnotation | quote }}
+- "--kv-engine-id-annotation"
+- {{ .kvEngineIdAnnotation | quote }}
+- "--pairing-protocol-label"
+- {{ .pairingProtocolLabel | quote }}
+{{- if .modelIdFrom }}
+- "--model-id-from"
+- {{ .modelIdFrom | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- range $controller.extraArgs }}
 - {{ . | quote }}

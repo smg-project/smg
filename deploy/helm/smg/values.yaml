@@ -500,7 +500,8 @@ grandCentral:
   #    alone, and a Role and RoleBinding that grant get and update on that one
   #    Lease; the controller is passed --lease-name, and its pod's address as
   #    --advertise-address. The Deployment then rolls one pod more at a time
-  #    with none unavailable. Off, none of this is rendered.
+  #    with none unavailable. Off, none of this is rendered, except the
+  #    account and its grant where discovery, below, is on.
   #    leaseName "" is the controller's full name. A name of your own is
   #    unique to one controller: two controllers handed one name in one
   #    namespace elect one leader between two stores.
@@ -541,6 +542,30 @@ grandCentral:
   election:
     enabled: false
     leaseName: ""
+
+  # -- Worker discovery through the Kubernetes API: the controller finds its
+  #    workers among the pods of the release's namespace, and no other. On
+  #    passes --discovery-provider kubernetes, the values below as their
+  #    flags and the release's namespace as --service-discovery-namespace.
+  #    It renders the controller's own ServiceAccount, Role and RoleBinding,
+  #    as the election does: the Role grants get, list and watch on pods in
+  #    that namespace. A selector is key=value pairs between spaces. The
+  #    prefill and decode selectors take the place of selector, and
+  #    encodeSelector needs both. A discovery that selects no pod is refused
+  #    at render: the controller refuses it at start. So is a flag of this
+  #    block in extraArgs while it is on: the controller refuses a second
+  #    port, and adds a second selector to the first.
+  discovery:
+    enabled: false
+    selector: ""         # the regular workers' pods, e.g. "app=sglang-worker"
+    prefillSelector: ""
+    decodeSelector: ""
+    encodeSelector: ""
+    port: 80             # for pods without a smg.ai/worker-ports annotation
+    modelIdFrom: ""      # "namespace", "label:<key>" or "annotation:<key>"
+    kvConnectorAnnotation: smg.ai/kv-connector
+    kvEngineIdAnnotation: smg.ai/kv-engine-id
+    pairingProtocolLabel: smg.ai/pairing-protocol
 
   # -- The policy spec document the controller runs, as a map: a document of
   #    apiVersion smg.policy/v1. With the controller on it is required,
