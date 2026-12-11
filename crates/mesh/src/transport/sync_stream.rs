@@ -127,7 +127,7 @@ pub fn dispatch_stream_batch(
             // multi-chunk assembly for the same (peer, key); drop the
             // stale fragments so they don't wait for GC.
             mesh_kv.chunk_assembler().drop_pending(peer_id, &entry.key);
-            mesh_kv.notify_subscribers(&entry.key, Some(vec![data]));
+            mesh_kv.notify_subscribers_from(peer_id, &entry.key, Some(vec![data]));
         } else {
             let key = entry.key.clone();
             if let Some(fragments) = mesh_kv.chunk_assembler().receive_chunk(
@@ -138,7 +138,7 @@ pub fn dispatch_stream_batch(
                 entry.total_chunks,
                 data,
             ) {
-                mesh_kv.notify_subscribers(&key, Some(fragments));
+                mesh_kv.notify_subscribers_from(peer_id, &key, Some(fragments));
             }
         }
     }

@@ -311,3 +311,37 @@ fn test_duplicate_drain_registration_panics() {
     let _h1 = ns.register_drain(Box::new(Vec::new));
     let _h2 = ns.register_drain(Box::new(Vec::new)); // panics
 }
+
+#[tokio::test]
+async fn test_subscribe_with_sender_delivers_remote_peer_id() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+    assert_eq!(ns.max_buffer_bytes(), 2048);
+
+    let mut plain = ns.subscribe("");
+    let mut with_sender = ns.subscribe_with_sender("");
+
+    kv.notify_subscribers_from("router-0", "td:m1", Some(vec![Bytes::from_static(b"p1")]));
+    kv.notify_subscribers_from("", "td:m2", Some(vec![Bytes::from_static(b"p2")]));
+
+    let (k1, v1) = plain.receiver.try_recv().expect("plain event 1");
+    assert_eq!(k1, "td:m1");
+    assert_eq!(v1, Some(vec![Bytes::from_static(b"p1")]));
+    let (k2, _) = plain.receiver.try_recv().expect("plain event 2");
+    assert_eq!(k2, "td:m2");
+
+    let (peer1, pk1, pv1) = with_sender.receiver.try_recv().expect("peer event 1");
+    assert_eq!(peer1.as_deref(), Some("router-0"));
+    assert_eq!(pk1, "td:m1");
+    assert_eq!(pv1, Some(vec![Bytes::from_static(b"p1")]));
+
+    let (peer2, pk2, _) = with_sender.receiver.try_recv().expect("peer event 2");
+    assert_eq!(peer2, None);
+    assert_eq!(pk2, "td:m2");
+}
