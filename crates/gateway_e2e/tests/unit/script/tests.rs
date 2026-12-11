@@ -1098,22 +1098,28 @@ async fn a_page_that_shows_the_request_held_is_not_read_for_the_wait_itself() {
     )
     .unwrap();
     let waited = until_metric(&empty, 500, Some((0.0, 1)), &mut bed, &client, &mut open).await;
-    assert!(waited.is_err(), "the queue holds the request");
+    assert_eq!(
+        format!("{:#}", waited.unwrap_err()),
+        "within 500 ms smg_policy_admission_held{admission=\"gate\"} reads 1, where the cell \
+         expects 0"
+    );
 }
 
 #[tokio::test]
 async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own() {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     // One request is held already and eight were ever held. The held send's
-    // request is counted at the fifth read of the page.
+    // request is counted from the fifth read of the page after it arrived.
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
+    let arrived = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&arrived);
     let page = move |read: usize| {
         counted.fetch_max(read + 1, Ordering::SeqCst);
-        if read < 4 {
+        if read < 4 || !seen.load(Ordering::SeqCst) {
             held_and_gauge(1, 8)
         } else {
             held_and_gauge(1, 9)
@@ -1122,7 +1128,8 @@ async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own()
     let mut bed = bed_of(&[]);
     bed.metrics = format!("{}/metrics", writing(page));
     // The gateway holds the request: it never answers.
-    bed.gateway = writing(|_| {
+    bed.gateway = writing(move |_| {
+        arrived.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(30));
         String::new()
     });

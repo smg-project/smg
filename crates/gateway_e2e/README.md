@@ -172,7 +172,7 @@ It then waits for the value it names, read on pages scraped after that rise: the
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
 And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
 A `metric` behind a held send, in an `until` or in `expect`, may read what a request does at its hold: the held gauge, the count of held requests, a refusal.
-A total of what a request does once placed or answered, as `smg_router_request_body_path_total`, depends on timing until an `until` has waited for every held request's turn: the harness does not check this.
+A total of what a request does once placed, as `smg_router_request_body_path_total`, is counted after the request's turn: wait on the total itself with an `until`, as a turn does not order it. The harness does not check this.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
 So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.

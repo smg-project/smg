@@ -1,0 +1,58 @@
+shows: With eight requests held, a ninth is refused at once with 429 and a Retry-After; once a held request is placed, the next request is held again.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  - until:
+      gateway_reads: { worker: a, running: 0 }
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      gateway_reads: { worker: a, running: 1 }
+  - send:
+      as: queued
+      count: 8
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }
+  - send: { as: ninth }
+  # `ahead` ends, and the first held request takes its turn.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, end: turn }
+        is: 1
+  - send:
+      as: tenth
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }
+
+expect:
+  - answers:
+      of: ninth
+      status: 429
+      code: policy_hold_full
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { max: 3000 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, result: held }
+      is: 9
+  # The ninth is counted once, on the streamed body path too.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, result: full }
+      is: 1
+  # No body-path total: a request's path is counted when it is placed, and
+  # eight requests are still held when the script ends.

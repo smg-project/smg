@@ -1,0 +1,39 @@
+shows: A tenant over its own budget of requests a minute is refused with 429, while another tenant is still served.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: first-within, count: 2, headers: { x-smg-tenant-id: first } }
+  - send: { as: first-over, headers: { x-smg-tenant-id: first } }
+  - send: { as: second, count: 2, headers: { x-smg-tenant-id: second } }
+
+expect:
+  - answers:
+      of: first-within
+      status: 200
+  - answers:
+      of: first-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        # Two a minute frees one request each 30 seconds; at 4 a minute
+        # it would be 15.
+        retry-after: { min: 20, max: 30 }
+  - answers:
+      of: second
+      status: 200
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused }
+      is: 1
+  # No request stays open, so the gateway reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5

@@ -1,0 +1,54 @@
+shows: A request that finds the load limit crossed and its queue full is refused at once with 429 policy_hold_full and a Retry-After, and counted once, on the buffered body path.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # The admission counts a worker once the gateway has read its first load
+  # report: until then the limit counts no worker and holds every request.
+  - until:
+      gateway_reads: { worker: a, running: 0 }
+  # Three requests at once: one is placed, one is held behind it, and one
+  # finds the queue full.
+  - send:
+      as: three
+      count: 3
+      at_once: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Decision #11274: a full queue answers 429 with Retry-After.
+  - answers:
+      of: three
+      status: { 200: 2, 429: 1 }
+      worker: { a: 2 }
+  # The refusal names no worker, and comes within 3 seconds: the two that
+  # are served take 6 and 12 seconds.
+  - answers:
+      of: three
+      only: 429
+      status: 429
+      code: policy_hold_full
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { max: 3000 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, result: full }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, result: passed }
+      is: 1
+  # No request stays open, so the gateway reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 3
