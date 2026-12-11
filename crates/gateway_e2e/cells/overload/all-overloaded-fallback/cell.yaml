@@ -1,34 +1,41 @@
-shows: Without shed_when_all_vetoed, a request that finds every worker overloaded is still served, on the buffered body path.
+shows: Without shed_when_all_vetoed, a request that finds every worker overloaded is still served, by the worker with the fewest requests in flight.
 
 workers:
+  # A slow engine: the request it is sent stays open for the cell's whole length.
   - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "30000"]
   - name: b
 
 script:
   # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests: each worker states it is overloaded.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  # --worker-overload-waiting-requests: `b` states it is overloaded, so the
+  # not-overloaded veto leaves `a` alone to take the open request.
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: b, running: 1, waiting: 8 }
+  - send: { as: held-on-a, open: true }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 8 }
   - until:
-      gateway_reads: { worker: b, running: 1, waiting: 8 }
-  - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
-  - send: { as: over }
+  - send: { as: over, count: 4 }
 
 expect:
-  # The fallback picks by the requests in flight, which tie at none here:
-  # either worker may serve it.
+  # The fallback picks by the requests in flight: `a` holds one, `b` none.
+  # Round robin with no veto would send two of the four to `a`.
   - answers:
       of: over
       status: 200
+      worker: { b: 4 }
+  - received: { a: 1, b: 4 }
   - metric:
       name: smg_worker_selection_total
-      is: 1
+      is: 5
   # #11648: under a spec, smg_worker_overload_fallback_total stays 0. Once
-  # fixed, expect it at 1 here: that tells the fallback from no veto at all.
+  # fixed, expect it at 4 here.
+  # An open request turns the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total
-      labels: { path: buffered }
-      is: 1
+      labels: { path: streamed }
+      is: 5
