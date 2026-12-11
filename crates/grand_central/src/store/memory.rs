@@ -2,7 +2,7 @@
 //! store, a gateway watcher's copy of the controller's workers, and the
 //! double the contract tests run over. A controller's decision takes its
 //! candidates from worker objects and its spec and vetoes from the world
-//! the store publishes ([`MemoryStore::snapshot`]); its lease is filed here.
+//! the store publishes ([`MemoryStore::deciding`]); its lease is filed here.
 
 use std::{
     collections::{HashMap, VecDeque},
