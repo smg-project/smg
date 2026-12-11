@@ -2457,3 +2457,114 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
         }
     }
 }
+
+/// Auto (`at_least_one: false`) triggered-tags grammars for formats whose block admits a prior
+/// thought or response close must accept plain answers that cross those closing markers without
+/// forcing a trailing tool call block, while still accepting tool calls and rejecting plain
+/// answers when `at_least_one: true`.
+#[test]
+fn auto_turns_accept_plain_answers_across_region_closes_without_tool_calls() {
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(
+                json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+            ),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    let options = |at_least_one, reasoning_open, start| Options {
+        at_least_one,
+        reasoning_open,
+        thought_closed: false,
+        one_call: false,
+        start,
+    };
+
+    let kimi_k3 = symphony::formats::kimi_k3();
+    for (reasoning_open, start) in [
+        (false, GrammarStart::Unknown),
+        (true, GrammarStart::Unknown),
+        (false, GrammarStart::AfterReasoning),
+        (true, GrammarStart::AfterReasoning),
+    ] {
+        let auto = kimi_k3
+            .grammar_for(&tools, options(false, reasoning_open, start))
+            .expect("auto kimi_k3 grammar");
+        let forced = kimi_k3
+            .grammar_for(&tools, options(true, reasoning_open, start))
+            .expect("forced kimi_k3 grammar");
+        let answer_only = "<|close|>think<|sep|><|open|>response<|sep|>SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        let direct_response = "SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        assert!(
+            accepts(&auto, answer_only),
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept closed think+response"
+        );
+        assert!(
+            accepts(&auto, direct_response),
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept closed response"
+        );
+        assert!(
+            !accepts(&forced, answer_only),
+            "kimi_k3 forced ({reasoning_open}, {start:?}) must reject plain answer after think"
+        );
+        assert!(
+            !accepts(&forced, direct_response),
+            "kimi_k3 forced ({reasoning_open}, {start:?}) must reject plain answer"
+        );
+    }
+
+    let deepseek_v3_call = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+    let deepseek_v3_1_call = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+    for (name, format, with_call) in [
+        (
+            "deepseek_v3",
+            symphony::formats::deepseek_v3(),
+            Some(deepseek_v3_call),
+        ),
+        (
+            "deepseek_v3.1",
+            symphony::formats::deepseek_v3_1(),
+            Some(deepseek_v3_1_call),
+        ),
+        ("kimi_k2", symphony::formats::kimi_k2(), None),
+        ("kimi", symphony::formats::kimi(), None),
+    ] {
+        for (reasoning_open, start) in [
+            (false, GrammarStart::Unknown),
+            (true, GrammarStart::Unknown),
+            (false, GrammarStart::AfterReasoning),
+            (true, GrammarStart::AfterReasoning),
+        ] {
+            let auto = format
+                .grammar_for(&tools, options(false, reasoning_open, start))
+                .expect("auto grammar");
+            let forced = format
+                .grammar_for(&tools, options(true, reasoning_open, start))
+                .expect("forced grammar");
+            let plain_after_think = "I thought about it.</think>It is sunny.";
+            let close_only = "Done.</think>";
+            assert!(
+                accepts(&auto, plain_after_think),
+                "{name} auto ({reasoning_open}, {start:?}) must accept plain answer after </think>"
+            );
+            assert!(
+                accepts(&auto, close_only),
+                "{name} auto ({reasoning_open}, {start:?}) must accept </think> without tool call"
+            );
+            assert!(
+                !accepts(&forced, plain_after_think),
+                "{name} forced ({reasoning_open}, {start:?}) must reject plain answer after </think>"
+            );
+            if let Some(call_text) = with_call {
+                assert!(
+                    accepts(&auto, &format!("Thinking.</think>{call_text}")),
+                    "{name} auto ({reasoning_open}, {start:?}) must still accept tool call after </think>"
+                );
+            }
+        }
+    }
+}
