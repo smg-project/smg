@@ -6,6 +6,8 @@ use std::{
     thread,
 };
 
+use serde_json::json;
+
 use super::*;
 
 /// A bed of named workers at the given addresses, with no program behind
@@ -45,7 +47,11 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
 /// connection. It serves until the test's process ends. Its address is
 /// returned.
 pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
-    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    writing_on(TcpListener::bind((HOST, 0)).unwrap(), answer)
+}
+
+/// As `writing`, on a listener the test bound.
+fn writing_on(listener: TcpListener, answer: impl Fn(usize) -> String + Send + 'static) -> String {
     let address = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
         for (number, stream) in listener.incoming().enumerate() {
@@ -63,14 +69,25 @@ pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> Stri
 /// A server that answers every request with status 200 and the JSON body
 /// `answer` gives for the request's number, from 0.
 pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
-    writing(move |number| {
-        let body = answer(number).to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        )
+    writing(move |number| json_answer(&answer(number)))
+}
+
+/// A server on loopback port `port` that answers every request with status
+/// 200 and `body`.
+fn serving_on(port: u16, body: Value) -> String {
+    writing_on(TcpListener::bind((HOST, port)).unwrap(), move |_| {
+        json_answer(&body)
     })
+}
+
+/// An answer of status 200 with the JSON `body`.
+fn json_answer(body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// A server that writes `answer` to every request and hangs up. With no
@@ -673,6 +690,126 @@ fn a_start_is_tried_again_for_a_taken_port_while_its_time_lasts() {
     assert!(!try_again(&taken, START_TRIES, later));
     assert!(!try_again(&anyhow!("worker-a ended"), 1, later));
     assert!(!try_again(&taken, 1, Instant::now()));
+}
+
+/// A program file of the test's own that runs the shell `script`.
+fn script_file(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = dir.join("stand-in");
+    fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// The port that follows `flag` among a program's words.
+fn port_after(words: &str, flag: &str) -> u16 {
+    let mut words = words.split_whitespace();
+    words.find(|word| *word == flag).unwrap();
+    words.next().unwrap().parse().unwrap()
+}
+
+/// Another process takes the worker's port before the worker binds it: the
+/// bind fails, and the bed starts again on new ports.
+#[tokio::test]
+async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_second_try() {
+    use tokio::sync::mpsc;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    // Each program sends its words to a pipe and lives on: the test plays its
+    // part on the ports those words name.
+    let started = root.path().join("started");
+    let made = std::process::Command::new("mkfifo").arg(&started).status();
+    assert!(made.unwrap().success());
+    let script = format!("echo \"$*\" >> '{}'\nexec sleep 60", started.display());
+    let stand_in = script_file(root.path(), &script);
+    let programs = Programs {
+        gateway: stand_in.clone(),
+        mock_worker: stand_in,
+    };
+    let (sent, mut words) = mpsc::unbounded_channel();
+    thread::spawn(move || {
+        while let Ok(text) = fs::read_to_string(&started) {
+            for line in text.lines() {
+                let _ = sent.send(line.to_string());
+            }
+        }
+    });
+    let log = dir.join("worker-only.log");
+    let play = async {
+        let first = words.recv().await.unwrap();
+        let taken_port = port_after(&first, "--http-base-port");
+        let taken = TcpListener::bind((HOST, taken_port)).unwrap();
+        let refused = TcpListener::bind((HOST, taken_port)).unwrap_err();
+        let mut worker_log = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(
+            worker_log,
+            "http bind {HOST}:{taken_port} failed: {refused}"
+        )
+        .unwrap();
+        let second = words.recv().await.unwrap();
+        let port = port_after(&second, "--http-base-port");
+        serving_on(port_after(&second, "--admin-port"), json!({}));
+        serving_on(port, json!({}));
+        let gateway = words.recv().await.unwrap();
+        let url = format!("http://{HOST}:{port}");
+        let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
+        serving_on(port_after(&gateway, "--port"), list);
+        (taken, url)
+    };
+    let client = http::client().unwrap();
+    let start = Bed::start(&only, &programs, &dir, &client);
+    tokio::pin!(start);
+    let (taken, url) = tokio::select! {
+        biased;
+        played = play => played,
+        ended = &mut start => match ended {
+            Ok(_) => panic!("the bed came up on its first try"),
+            Err(error) => panic!("{error:#}"),
+        },
+    };
+    let bed = start.await.unwrap();
+    assert_eq!(bed.workers[0].url, url);
+    assert_ne!(url, format!("http://{}", taken.local_addr().unwrap()));
+    bed.stop().await;
+}
+
+/// A worker that ended of a taken port, its log running on past what a
+/// failure's text quotes, is started again all the same.
+#[tokio::test]
+async fn a_program_that_ended_of_a_taken_port_is_started_again_however_long_its_log_ran_on() {
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let tries = root.path().join("tries");
+    let script = format!(
+        "echo try >> '{}'\necho 'http bind {HOST}:1 failed: {PORT_TAKEN} (os error 98)'\n\
+         seq 30\nexit 1",
+        tries.display()
+    );
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: script_file(root.path(), &script),
+    };
+    let client = http::client().unwrap();
+    let dir = root.path().join("run");
+    let Err(ended) = Bed::start(&only, &programs, &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    let ended = format!("{ended:#}");
+    assert!(
+        ended.starts_with("worker-only found a port taken"),
+        "{ended}"
+    );
+    let tried = fs::read_to_string(&tries).unwrap().lines().count();
+    assert_eq!(tried, START_TRIES as usize);
 }
 
 /// A publish writes through a file of its own: a file at any other name

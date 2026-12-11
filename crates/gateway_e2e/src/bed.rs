@@ -203,8 +203,7 @@ impl Bed {
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
         // the ports it was given.
-        bed.all_alive()?;
-        bed.on_their_ports()?;
+        bed.standing()?;
         Ok(bed)
     }
 
@@ -247,10 +246,7 @@ impl Bed {
                         return Ok(());
                     }
                 }
-                self.all_alive()?;
-                // A program can live on without a port it could not bind. The
-                // bed is then started again at once, as for one that ended.
-                self.on_their_ports()?;
+                self.standing()?;
                 sleep(POLL).await;
             }
         })
@@ -263,6 +259,14 @@ impl Bed {
                 logs.join("\n")
             )
         })
+    }
+
+    /// Fails where a program has ended or found a port taken. The logs are
+    /// read after the look at the programs and name a taken port first.
+    fn standing(&mut self) -> Result<()> {
+        let alive = self.all_alive();
+        self.on_their_ports()?;
+        alive
     }
 
     /// Fails where a program's log says that a port it was given was taken.
