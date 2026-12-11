@@ -835,6 +835,23 @@ fn a_counted_runs_error_beside_the_plain_runs_names_its_cell() {
     assert!(error.contains("/plain/4/r1"), "{error}");
 }
 
+#[test]
+fn a_counted_run_of_another_length_fails_naming_its_cell() {
+    let made_seven = |_: &[String]| -> Result<(f64, Ran)> {
+        let ran = Ran {
+            words: [("decisions".to_string(), "7".to_string())].into(),
+            memory: Memory::default(),
+            seconds: 0.0,
+        };
+        Ok((1.0, ran))
+    };
+    let error = owed_count([999, 1500]).run_by(made_seven).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "cell base/plain/4/r1: the run says `decisions=7`, asked 999"
+    );
+}
+
 /// A run refuses a bar only where the bar reads instructions of a cell the head runs,
 /// counted in fewer repeats than the run's.
 #[test]

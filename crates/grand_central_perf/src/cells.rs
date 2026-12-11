@@ -360,15 +360,21 @@ pub struct Count {
 }
 
 impl Count {
-    /// The two counted runs, one after the other, each in `scratch`. An error names the
-    /// cell, wherever the runs ran.
+    /// The two counted runs, one after the other, each in `scratch`.
     fn run(&self, cores: Option<&str>, scratch: &Path) -> Result<(Executed, f64)> {
+        self.run_by(|line| run::counted(self.counter, &self.exe, line, cores, scratch))
+    }
+
+    /// The two counted runs, each line run by `count`. An error names the cell, wherever they ran.
+    fn run_by(
+        &self,
+        mut count: impl FnMut(&[String]) -> Result<(f64, Ran)>,
+    ) -> Result<(Executed, f64)> {
         let cell = || format!("cell {}", self.name);
         let mut instructions = [0.0; 2];
         let mut seconds = 0.0;
         for ((slot, line), length) in instructions.iter_mut().zip(&self.lines).zip(self.lengths) {
-            let (counted, ran) =
-                run::counted(self.counter, &self.exe, line, cores, scratch).with_context(cell)?;
+            let (counted, ran) = count(line).with_context(cell)?;
             said(&ran, &self.counted, length).with_context(cell)?;
             seconds += ran.seconds;
             *slot = counted;
