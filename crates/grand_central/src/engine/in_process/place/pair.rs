@@ -10,9 +10,9 @@
 //!   ([`again`]). Not behind a shed over the encoders, nor behind the shed of a call held to
 //!   its rule's workers of both lists: those stand. A pair held to the two workers it names
 //!   is asked no second time.
-//! - Where a picker that may decide a side takes turns, the rule is asked of both lists ahead
-//!   of the first decision too ([`Ahead`]): the request's turn of a list it narrows goes
-//!   among the workers it takes.
+//! - Where a profile that may decide a side holds the pair, the rule is asked of both lists
+//!   ahead of the first decision too ([`Ahead`]): the request's turn of a list it narrows goes
+//!   among the workers it takes, and a scorer that orders the side by its rows is handed them.
 //! - A pair's own request that states a hard demand is held as one that states none, its rule
 //!   asked among the workers that meet the demand ([`meeting`]). An encode request that states
 //!   one is held to the part of each list its encode door hands it ([`demands_alone`]).
@@ -321,8 +321,8 @@ pub(super) fn sides<const RULE: bool>(
 }
 
 /// The asks of one call for a pair over `lists` ([`asks`]), held ahead of the first
-/// ([`held_first`]) where the request states a rule ([`PlaceRequest::admits`]) and a picker
-/// takes turns ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// ([`held_first`]) where the request states a rule ([`PlaceRequest::admits`]) and a profile
+/// holds a pair ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)).
 /// A request with no rule is asked by the instance that asks none ([`sides`]).
 ///
 /// # Errors
@@ -337,7 +337,7 @@ pub(super) fn place<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        if engine.document.spec.engine().some_take_turns() {
+        if engine.document.spec.engine().some_hold_a_pair() {
             if request.admits_kept.is_some() {
                 return held_first::<true>(engine, request, lists, call);
             }
@@ -349,7 +349,7 @@ pub(super) fn place<'a>(
 }
 
 /// The asks of one call for a pair that states a route's rule ([`asks`]), behind the hold of
-/// a picker that takes turns ([`Ahead`], or under `LENT` the cell the request lends with its
+/// a profile that holds a pair ([`Ahead`], or under `LENT` the cell the request lends with its
 /// rule, [`kept_held`]). Where the rule takes a worker of each list the call is marked
 /// [`Named::ByRule`](super::Named), and an ask's shed or wait answers it.
 ///
@@ -537,9 +537,9 @@ pub(super) fn nobody_named(
 }
 
 /// What a route's rule takes of a pair's two lists (an encode request's
-/// pair's too), asked ahead of the call's first ask where a picker that may
-/// decide a side takes turns ([`Engine::pair_turns_for`](crate::engine::Engine::pair_turns_for)):
-/// one decision of a pair turns both lists. With no such picker the rule is
+/// pair's too), asked ahead of the call's first ask where a profile that may
+/// decide a side holds it ([`Engine::pair_held_for`](crate::engine::Engine::pair_held_for)):
+/// one decision of a pair turns both lists. With no such profile the rule is
 /// asked of a decision's targets, and of the two lists where none holds
 /// ([`again`]). It is asked of the prefills, then the decodes, among the
 /// places the caller states ([`taken_ahead`]), of each such worker once, ready or not.
@@ -613,7 +613,7 @@ impl Ahead {
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
         let spec = engine.document.spec.engine();
-        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+        if !spec.pair_held_for(request.model) || nothing_pairs(lists) {
             return Ok(Self::default());
         }
         if demanding_alone(request) {
@@ -788,7 +788,7 @@ fn begun_kept<'w>(
     // The two tests ahead of the rule, as the reader makes them: where one
     // of them answers the hold, nothing is asked and no clock is read.
     let spec = engine.document.spec.engine();
-    if !holds_both(cell) && spec.pair_turns_for(request.model) && !nothing_pairs(lists) {
+    if !holds_both(cell) && spec.pair_held_for(request.model) && !nothing_pairs(lists) {
         call.begin(request);
     }
     read_kept(engine, request, lists, cell, call)
@@ -807,7 +807,7 @@ fn read_kept<'w>(
     call: &mut Call,
 ) -> Kept<'w> {
     let spec = engine.document.spec.engine();
-    if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+    if !spec.pair_held_for(request.model) || nothing_pairs(lists) {
         return Kept::default();
     }
     let nobody = || Kept {
