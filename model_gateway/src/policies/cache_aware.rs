@@ -328,15 +328,16 @@ fn fresh_rank_load(
 }
 
 /// Fresh DP-rank load summary for `worker` within [`SPILL_REPORT_MAX_AGE`] of
-/// `now`; `None` when absent or when every contributing rank is stale.
+/// `now`; `None` when absent, from a replaced incarnation, or when every
+/// contributing rank is stale.
 #[inline]
 fn fresh_rank_load_for(
     loads: Option<&LoadSnapshot>,
-    worker: &dyn Worker,
+    worker: &Arc<dyn Worker>,
     now: Option<Instant>,
 ) -> Option<FreshRankLoad> {
     let now = now?;
-    let (report, sampled_at, local_at_sample) = loads?.report_with_local(worker.url())?;
+    let (report, sampled_at, local_at_sample) = loads?.report_for_worker(worker)?;
     fresh_rank_load(
         report,
         local_at_sample,
@@ -1786,8 +1787,8 @@ impl CacheAwarePolicy {
                 if eligible {
                     healthy_indices.push(idx);
                     local_sum += state.load;
-                    if let Some(fresh) = fresh_rank_load_for(loads_ref, worker.as_ref(), now)
-                        .filter(|fresh| fresh.all_fresh)
+                    if let Some(fresh) =
+                        fresh_rank_load_for(loads_ref, worker, now).filter(|fresh| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh));
                         min_backlog = min_backlog.min(worker_backlog(state.load, fresh));
@@ -1933,7 +1934,7 @@ impl CacheAwarePolicy {
                     sample[sampled] = idx;
                     sampled += 1;
                     local_sum += state.load;
-                    if let Some(fresh) = fresh_rank_load_for(loads_ref, workers[idx].as_ref(), now)
+                    if let Some(fresh) = fresh_rank_load_for(loads_ref, &workers[idx], now)
                         .filter(|fresh| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh));
@@ -2379,7 +2380,7 @@ impl CacheAwarePolicy {
         held_tokens: f64,
         price_held: bool,
     ) -> bool {
-        let worker = workers[idx].as_ref();
+        let worker = &workers[idx];
         let local = worker.load();
         let priced_held = if price_held { held_tokens } else { 0.0 };
         if spill.loads.is_none() {
@@ -2419,7 +2420,7 @@ impl CacheAwarePolicy {
         held_tokens: f64,
         price_held: bool,
     ) -> bool {
-        let worker = workers[selected].as_ref();
+        let worker = &workers[selected];
         let local = worker.load();
         let priced_held = if price_held { held_tokens } else { 0.0 };
         if spill.loads.is_none() && !cache_trace::enabled() {
@@ -2707,7 +2708,7 @@ impl CacheAwarePolicy {
             // would have spilled every safe holder.
             if priced
                 && safe_affinity.iter().all(|&idx| {
-                    let worker = workers[idx].as_ref();
+                    let worker = &workers[idx];
                     let report = fresh_rank_load_for(spill.loads, worker, spill.now);
                     self.over_dual_count_gate(worker.load(), report, spill, 0.0)
                 })
