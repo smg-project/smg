@@ -63,10 +63,11 @@ pub struct Subscription {
     pub receiver: mpsc::Receiver<SubscriptionEvent>,
 }
 
-/// A stream subscription that also carries the reported sender peer name when
-/// delivered over a peer `sync_stream`. `None` means no peer name was supplied
-/// (e.g. local notifications or an unnamed sender); `Some` is routing metadata
-/// reported by the inbound stream, not an authentication result.
+/// A stream subscription that also carries the sender peer name for
+/// deliveries over a peer `sync_stream` (the validated connection peer on the
+/// acceptor and the dialed peer on the dialer). `None` means no peer name was
+/// supplied (e.g. local notifications or an unnamed sender); `Some` is shared
+/// `Arc<str>` routing metadata, not a cryptographic authentication result.
 pub struct PeerSubscription {
     /// Receives `(source_peer, key, value)` triples.
     pub receiver: mpsc::Receiver<PeerSubscriptionEvent>,
@@ -104,12 +105,21 @@ impl Drop for DrainHandle {
 /// near-cap multi-chunk value completes.
 type SubscriptionEvent = (String, Option<Vec<Bytes>>);
 
-/// A single subscription event carrying the originating peer name when known.
-type PeerSubscriptionEvent = (Option<String>, String, Option<Vec<Bytes>>);
+/// A single subscription event carrying the shared sender peer name when known.
+pub type PeerSubscriptionEvent = (Option<Arc<str>>, String, Option<Vec<Bytes>>);
 
 enum SubscriberTx {
     Plain(mpsc::Sender<SubscriptionEvent>),
     WithPeer(mpsc::Sender<PeerSubscriptionEvent>),
+}
+
+impl SubscriberTx {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(tx) => tx.is_closed(),
+            Self::WithPeer(tx) => tx.is_closed(),
+        }
+    }
 }
 
 /// Tracks all active subscriptions by prefix.
@@ -147,29 +157,51 @@ impl SubscriberRegistry {
     }
 
     /// Notify all subscribers whose prefix matches `key`, attributing delivery
-    /// to `source_peer` when delivered from a remote peer stream.
-    fn notify_from(&self, source_peer: Option<&str>, key: &str, value: Option<Vec<Bytes>>) {
+    /// to `source_peer` when delivered from a remote peer stream. Shares one
+    /// `Arc<str>` across all matching events and prunes closed senders lazily.
+    fn notify_from(&self, source_peer: Option<&Arc<str>>, key: &str, value: Option<Vec<Bytes>>) {
+        let mut stale_prefixes: Vec<String> = Vec::new();
         for entry in &self.subscribers {
             let prefix = entry.key();
             if key.starts_with(prefix.as_str()) {
                 // try_send: never block. If full, entry is dropped.
                 // For CRDT: watermark not advanced, resent next round.
                 // For Stream: dropped permanently (ephemeral).
+                let mut saw_closed = false;
                 for tx in entry.value() {
-                    match tx {
-                        SubscriberTx::Plain(tx) => {
-                            let _ = tx.try_send((key.to_string(), value.clone()));
-                        }
-                        SubscriberTx::WithPeer(tx) => {
-                            let _ = tx.try_send((
-                                source_peer.map(str::to_owned),
+                    if tx.is_closed() {
+                        saw_closed = true;
+                        continue;
+                    }
+                    let closed = match tx {
+                        SubscriberTx::Plain(tx) => matches!(
+                            tx.try_send((key.to_string(), value.clone())),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ),
+                        SubscriberTx::WithPeer(tx) => matches!(
+                            tx.try_send((
+                                source_peer.map(Arc::clone),
                                 key.to_string(),
                                 value.clone(),
-                            ));
-                        }
+                            )),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ),
+                    };
+                    if closed {
+                        saw_closed = true;
                     }
                 }
+                if saw_closed {
+                    stale_prefixes.push(prefix.clone());
+                }
             }
+        }
+        for prefix in stale_prefixes {
+            if let Some(mut entry) = self.subscribers.get_mut(&prefix) {
+                entry.retain(|tx| !tx.is_closed());
+            }
+            self.subscribers
+                .remove_if(&prefix, |_, senders| senders.is_empty());
         }
     }
 }
@@ -544,18 +576,18 @@ impl MeshKV {
     }
 
     /// Fire subscribers whose prefix matches `key`, attributing delivery to
-    /// `peer_id` when non-empty. Used by the gossip receive path when a chunked
-    /// value completes (or a single-chunk entry arrives), so handlers can
-    /// deliver into adapter-owned mpsc channels without reaching into internal
-    /// registries.
+    /// `source_peer` when present. Used by the gossip receive path when a
+    /// chunked value completes (or a single-chunk entry arrives), so handlers
+    /// can deliver into adapter-owned mpsc channels without reaching into
+    /// internal registries.
     pub(crate) fn notify_subscribers_from(
         &self,
-        peer_id: &str,
+        source_peer: Option<&Arc<str>>,
         key: &str,
         value: Option<Vec<Bytes>>,
     ) {
-        let source = (!peer_id.is_empty()).then_some(peer_id);
-        self.subscriber_registry.notify_from(source, key, value);
+        self.subscriber_registry
+            .notify_from(source_peer, key, value);
     }
 
     /// Derive replica_id from server_name using blake3 hash truncated to u64.

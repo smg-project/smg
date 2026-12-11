@@ -224,10 +224,7 @@ pub(crate) async fn handle_frame<S: StreamSink>(
 ) -> Frame {
     let kind = msg.message_type();
     let StreamMessage {
-        payload,
-        sequence,
-        peer_id,
-        ..
+        payload, sequence, ..
     } = msg;
     match kind {
         StreamMessageType::Heartbeat => {
@@ -244,7 +241,7 @@ pub(crate) async fn handle_frame<S: StreamSink>(
         StreamMessageType::Nack => Frame::Nack { sequence },
         StreamMessageType::StreamBatch => {
             if let (Some(mesh_kv), Some(StreamPayload::StreamBatch(batch))) = (mesh_kv, payload) {
-                dispatch_stream_batch(mesh_kv, &peer_id, batch.entries);
+                dispatch_stream_batch(mesh_kv, peer, batch.entries);
             }
             Frame::Continue
         }

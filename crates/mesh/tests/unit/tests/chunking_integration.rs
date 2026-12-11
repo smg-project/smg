@@ -93,6 +93,7 @@ fn receiver_with_td_stream() -> (MeshKV, Arc<StreamNamespace>) {
 async fn round_trip_single_chunk_fires_subscriber() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("model-1");
+    let mut peer_sub = ns.subscribe_with_sender("model-1");
 
     let value = Bytes::from_static(b"hello-tenant-delta");
     let entries = chunk_value(
@@ -114,6 +115,18 @@ async fn round_trip_single_chunk_fires_subscriber() {
     assert_eq!(key, "td:model-1");
     let fragments = payload.expect("non-delete publish");
     assert_eq!(flatten_payload(&fragments), value.to_vec());
+
+    let (sender, peer_key, peer_payload) = peer_sub
+        .receiver
+        .recv()
+        .await
+        .expect("peer subscriber should yield event");
+    assert_eq!(sender.as_deref(), Some("sender"));
+    assert_eq!(peer_key, "td:model-1");
+    assert_eq!(
+        flatten_payload(&peer_payload.expect("non-delete publish")),
+        value.to_vec()
+    );
     assert_eq!(
         mesh_kv.chunk_assembler().in_flight(),
         0,
@@ -342,6 +355,7 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
 async fn same_key_from_two_peers_reassembles_independently() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("shared-key");
+    let mut peer_sub = ns.subscribe_with_sender("shared-key");
 
     // Both senders publish DIFFERENT payloads under the SAME key. The
     // assembler scopes in-flight state by (peer_id, key), so neither
@@ -378,11 +392,35 @@ async fn same_key_from_two_peers_reassembles_independently() {
         payloads.push(flatten_payload(&frag.expect("non-delete")));
     }
     payloads.sort();
-    let mut expected = vec![value_from_a, value_from_b];
+    let mut expected = vec![value_from_a.clone(), value_from_b.clone()];
     expected.sort();
     assert_eq!(
         payloads, expected,
         "both payloads delivered without collision"
+    );
+
+    // Sender-attributed subscriber must pair each reassembled payload with its
+    // exact sender peer.
+    let mut attributed: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    for _ in 0..2 {
+        let (peer, _k, frag) = peer_sub
+            .receiver
+            .recv()
+            .await
+            .expect("peer subscriber receives both assemblies");
+        attributed.push((
+            peer.map(|p| p.to_string()),
+            flatten_payload(&frag.expect("non-delete")),
+        ));
+    }
+    attributed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        attributed,
+        vec![
+            (Some("peer-A".to_string()), value_from_a),
+            (Some("peer-B".to_string()), value_from_b),
+        ],
+        "reassembled payloads must stay attributed to their originating peers"
     );
     assert_eq!(mesh_kv.chunk_assembler().in_flight(), 0);
 }

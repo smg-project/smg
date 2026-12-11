@@ -18,6 +18,8 @@
 //! [`crate::transport::chunking`]; this module composes it into
 //! the message layer.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::{
@@ -120,6 +122,9 @@ pub fn dispatch_stream_batch(
     peer_id: &str,
     entries: impl IntoIterator<Item = StreamEntry>,
 ) {
+    // Share one Arc<str> across every entry and matching subscriber in this
+    // batch so queued events never retain duplicate copies of the peer name.
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for entry in entries {
         let data = Bytes::copy_from_slice(&entry.data);
         if entry.total_chunks == 1 {
@@ -127,7 +132,7 @@ pub fn dispatch_stream_batch(
             // multi-chunk assembly for the same (peer, key); drop the
             // stale fragments so they don't wait for GC.
             mesh_kv.chunk_assembler().drop_pending(peer_id, &entry.key);
-            mesh_kv.notify_subscribers_from(peer_id, &entry.key, Some(vec![data]));
+            mesh_kv.notify_subscribers_from(source_peer.as_ref(), &entry.key, Some(vec![data]));
         } else {
             let key = entry.key.clone();
             if let Some(fragments) = mesh_kv.chunk_assembler().receive_chunk(
@@ -138,7 +143,7 @@ pub fn dispatch_stream_batch(
                 entry.total_chunks,
                 data,
             ) {
-                mesh_kv.notify_subscribers_from(peer_id, &key, Some(fragments));
+                mesh_kv.notify_subscribers_from(source_peer.as_ref(), &key, Some(fragments));
             }
         }
     }
