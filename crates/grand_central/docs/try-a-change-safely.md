@@ -139,7 +139,8 @@ So until a gateway runs the controller's spec, a `header` canary can read anothe
 
 ### What a canary does not change
 
-- The binding's [sessions rule](policy-spec.md#sessions), its pins, its [`overload` block](policy-spec.md#overload) and its `routing_key` apply to both profiles.
+- The binding's [sessions rule](policy-spec.md#sessions), its pins and its [`overload` block](policy-spec.md#overload) apply to both profiles.
+  So does the spec's [`view.routing_key`](policy-spec.md#the-requests-key).
 - A request that names another profile under `override: allowed` is decided by that profile, and the canary decides no such request.
 - Under a sessions rule, a request of a pinned session follows its pin where it can, whichever profile decides.
 - A pin does not place every request: [Sessions](policy-spec.md#sessions) says what can send one elsewhere.
@@ -168,7 +169,7 @@ With a shadow on the binding, `percent` must stay under 100, or the spec is refu
 A canary profile that reads which workers hold the prompt in their cache must read the same cache data as the binding's own profile.
 So the `least_load` preset's profile can be a canary where the binding's own profile is the `cache_aware` preset's, but not the other way round.
 
-Under a `pd-pair` or `epd` plan, a canary names a profile for `prefill`, for `decode` or for both, as in `canary: { profiles: { prefill: next-p, decode: next-d }, percent: 5 }`.
+Under a `pd-pair` or `epd` plan, a canary names a profile for `prefill`, for `decode` or for both, as in `canary: { profile: { prefill: next-p, decode: next-d }, percent: 5 }`.
 Under `epd`, it can also name a profile for `encode`, which picks the encode worker for each item of a request that the canary decides.
 
 Each pair then goes to the canary as a whole, or not at all.
@@ -198,7 +199,7 @@ A *generation* is the number that a spec runs under.
 - An audit is refused where it changes the profile of a binding that already names a shadow, at `bindings[N].shadow`.
   The shadow example above is such a spec: remove its `shadow` before an audit of `current`.
 - Under a `pd-pair` or `epd` plan, a binding is audited side by side.
-  An `encode` profile that differs is refused, at `bindings[N].profiles.encode`: the encode side has no shadow.
+  An `encode` profile that differs is refused, at `bindings[N].profile.encode`: the encode side has no shadow.
 - Read the result in the shadow counts, under the `binding` number of the running spec's binding.
   From the sixteenth binding on, that label reads `15`, and its counts add up the shadows of every such binding.
 - The counts carry no label for an audit or a generation.
