@@ -1475,8 +1475,19 @@ impl PolicyRegistry {
         if !self.classic {
             return;
         }
-        self.policy_for_worker(worker)
-            .reconcile_in_flight(worker.url(), worker.load());
+        let in_flight = worker.load();
+        let policy = self.policy_for_worker(worker);
+        policy.reconcile_in_flight(worker.url(), in_flight);
+        // A regular worker whose model has its own policy is reconciled on
+        // the default policy too: a request that names no model is placed by
+        // the default policy over every worker, and its end reaches only the
+        // worker's own.
+        if matches!(worker.worker_type(), WorkerType::Regular)
+            && !Arc::ptr_eq(&policy, &self.default_policy)
+        {
+            self.default_policy
+                .reconcile_in_flight(worker.url(), in_flight);
+        }
     }
 
     /// The policy for `model_id`'s requests: built for the model's first
@@ -4277,6 +4288,78 @@ mod tests {
         assert_eq!(prefill_policy.completed.lock().unwrap().len(), 1);
     }
 
+    /// A request that names no model is placed by the default policy over
+    /// every worker, while its end and the load poll reach the worker's model
+    /// policy. The poll reconciles the default policy there too, and only once
+    /// on a worker whose model shares it, so a pick still waiting for its
+    /// guard survives one poll on both and leaves at the second.
+    #[test]
+    fn the_load_poll_reconciles_the_default_policy_once_on_every_regular_worker() {
+        let registry = PolicyRegistry::new(PolicyConfig::LeastLoad {
+            kv_pressure_weight: 0.4,
+            mean_prefill_tokens: 2048,
+            default_throughput: 555.0,
+        });
+        registry.on_worker_added("llama-3", Some("least_load"));
+        registry.on_worker_added("plain", None);
+        let default = registry.get_default_policy();
+        let least_load = default.as_any().downcast_ref::<LeastLoadPolicy>().unwrap();
+        for model in ["llama-3", "plain"] {
+            let workers = [
+                ready_worker(&format!("http://{model}-a:8000"), model),
+                ready_worker(&format!("http://{model}-b:8000"), model),
+            ];
+            let _held = WorkerLoadGuard::with_key(Arc::clone(&workers[1]), None);
+            assert_eq!(
+                default.select_worker(&workers, &SelectWorkerInfo::default()),
+                Some(0)
+            );
+            for picked in [1, 0] {
+                registry.reconcile_in_flight(workers[0].as_ref());
+                assert_eq!(
+                    least_load.picked_for_test(workers[0].url()),
+                    picked,
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    /// A request that names no model and runs to its end: the end reaches the
+    /// worker's model policy, so the default policy still counts the pick
+    /// until the polls clear it, at the second with nothing in flight.
+    #[test]
+    fn a_finished_request_with_no_model_leaves_the_default_policy_at_the_second_poll() {
+        let registry = Arc::new(PolicyRegistry::new(PolicyConfig::LeastLoad {
+            kv_pressure_weight: 0.4,
+            mean_prefill_tokens: 2048,
+            default_throughput: 555.0,
+        }));
+        registry.on_worker_added("llama-3", Some("least_load"));
+        let workers = [
+            ready_worker("http://a:8000", "llama-3"),
+            ready_worker("http://b:8000", "llama-3"),
+        ];
+        let sink = registry.completion_sink();
+        for worker in &workers {
+            worker.set_completion_sink(Some(Arc::clone(&sink)));
+        }
+        let held = WorkerLoadGuard::with_key(Arc::clone(&workers[1]), None);
+        let default = registry.get_default_policy();
+        let least_load = default.as_any().downcast_ref::<LeastLoadPolicy>().unwrap();
+        assert_eq!(
+            default.select_worker(&workers, &SelectWorkerInfo::default()),
+            Some(0)
+        );
+        drop(WorkerLoadGuard::with_key(Arc::clone(&workers[0]), None));
+        drop(held);
+        assert_eq!(least_load.picked_for_test(workers[0].url()), 1);
+        for picked in [1, 0] {
+            registry.reconcile_in_flight(workers[0].as_ref());
+            assert_eq!(least_load.picked_for_test(workers[0].url()), picked);
+        }
+    }
+
     /// A [`CompletionRecorder`] that says it hears no request's end.
     #[derive(Debug, Default)]
     struct SaysNo(CompletionRecorder);
@@ -4353,36 +4436,37 @@ mod tests {
         );
     }
 
-    /// Of the stock policies cache_aware alone hears a request's end, and
-    /// only while it books dispatches (`selection_accounting_ttl_ms` above
-    /// 0). A policy that hears is noted on every road it enters the registry
-    /// by: as the default, for a model's hint and on each side.
+    /// Of the stock policies least_load hears a request's end, its picks
+    /// counting until their requests end, and so do power_of_two and
+    /// cache_aware, which place their requests through a least_load scorer.
+    /// A policy that hears is noted on every road it enters the registry by:
+    /// as the default, for a model's hint and on each side.
     #[test]
     fn a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
         let heard = |registry: &PolicyRegistry| registry.completion_heard.load(Ordering::Acquire);
         let quiet = || PolicyRegistry::new(PolicyConfig::Random);
 
-        for name in [
-            "random",
-            "round_robin",
-            "passthrough",
-            "power_of_two",
-            "least_load",
-            "bucket",
-            "manual",
-            "consistent_hashing",
-            "prefix_hash",
-            "cache_aware",
+        for (name, hears) in [
+            ("random", false),
+            ("round_robin", false),
+            ("passthrough", false),
+            ("power_of_two", true),
+            ("least_load", true),
+            ("bucket", false),
+            ("manual", false),
+            ("consistent_hashing", false),
+            ("prefix_hash", false),
+            ("cache_aware", true),
         ] {
             let registry = quiet();
             let policy = registry.on_worker_added("model", Some(name));
             assert_eq!(policy.name(), name);
-            assert!(!heard(&registry), "{name}");
+            assert_eq!(heard(&registry), hears, "{name}");
         }
 
-        // A cache_aware that books nothing, the default, is the tenth that
-        // does not hear.
-        assert!(!heard(&PolicyRegistry::new(cache_aware_config())));
+        // A cache_aware that books nothing, the default, hears through its
+        // least_load scorer, as the default policy too.
+        assert!(heard(&PolicyRegistry::new(cache_aware_config())));
 
         let booking = || {
             let mut config = cache_aware_config();
