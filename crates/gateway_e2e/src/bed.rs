@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{
@@ -28,7 +28,7 @@ use tokio::{
 
 use crate::{
     cell::{self, Loaded, ATTEMPTS, SPEC_FILE},
-    http,
+    http, suite,
 };
 
 /// Every program listens on loopback alone.
@@ -194,8 +194,11 @@ pub struct Bed {
 impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
     /// waits until the gateway reads every worker as healthy. A start that
-    /// fails leaves no program behind.
-    pub async fn start(
+    /// fails leaves no program behind. Only a run starts a bed, behind its
+    /// checks of every run folder. A run folder whose spec is the cell's own
+    /// is still refused here before any file is removed: the copy would
+    /// remove the only spec of the cell.
+    pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
@@ -203,6 +206,12 @@ impl Bed {
     ) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let spec = dir.join(SPEC_FILE);
+        ensure!(
+            !suite::same(&spec, &cell.spec())?,
+            "the run folder {} holds the spec of the cell {} itself",
+            dir.display(),
+            cell.name
+        );
         make_way(&spec)?;
         fs::copy(cell.spec(), &spec)
             .with_context(|| format!("copying the spec of {}", cell.name))?;

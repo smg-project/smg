@@ -10,9 +10,8 @@
 use std::{
     env,
     path::{Path, PathBuf},
-    process::{self, ExitCode},
+    process::ExitCode,
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
@@ -128,10 +127,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     };
     let out = match args.out {
         Some(out) => out,
-        None => {
-            let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            env::temp_dir().join(format!("gateway-e2e-{seconds}-{}", process::id()))
-        }
+        None => suite::new_run_folder()?,
     };
     // The run folder as the run writes to it. The path given may go through
     // a folder that does not stand: no reader of the first line could follow

@@ -567,6 +567,67 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert!(refusal.contains("plans/single/cell.yaml"), "{refusal}");
 }
 
+/// A cell file that stands but is no file to read fails the search by its
+/// path: a link that leads to nothing, and a folder of that name. Left out,
+/// its cell would be missing from a run of every cell, and the run would
+/// pass.
+#[cfg(unix)]
+#[test]
+fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let broken = root.path().join("plans/broken");
+    fs::create_dir_all(&broken).unwrap();
+    symlink(root.path().join("nowhere.yaml"), broken.join(CELL_FILE)).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    let file = broken.join(CELL_FILE);
+    assert!(
+        refusal.starts_with(&format!("reading {}: ", file.display())),
+        "{refusal}"
+    );
+
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert_eq!(
+        refusal,
+        format!("the cell file {} is no file", file.display())
+    );
+
+    // With the folder gone, nothing stands there: the folder holds no cell.
+    fs::remove_dir(&file).unwrap();
+    assert!(find(root.path()).unwrap().is_empty());
+}
+
+/// A link to a folder above it would have the search find the same cells
+/// again and again: the search fails and names the folder.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let single = root.path().join("plans/single");
+    fs::create_dir_all(&single).unwrap();
+    fs::write(single.join(CELL_FILE), "shows: A cell.\n").unwrap();
+    let back = root.path().join("plans/back");
+    symlink(root.path(), &back).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert_eq!(
+        refusal,
+        format!(
+            "the folder {} is a folder above it: a link on its path leads back",
+            back.display()
+        )
+    );
+
+    // A link to a folder beside its path is no cycle: the search ends.
+    fs::remove_file(&back).unwrap();
+    symlink(&single, root.path().join("again")).unwrap();
+    assert_eq!(find(root.path()).unwrap().len(), 2);
+}
+
 #[test]
 fn a_cells_folder_that_is_itself_a_cell_names_the_cell_by_the_folder() {
     let root = tempfile::tempdir().unwrap();

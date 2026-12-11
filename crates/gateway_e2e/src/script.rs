@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use reqwest::{Client, RequestBuilder};
+use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
@@ -192,14 +192,30 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 /// answer, with a status that is no success, with its answer cut, or with
 /// an event that states an error or is longer than is kept, is an error
 /// that names it: a request that was refused or that failed did not stand
-/// open, and no entry reads its answer.
+/// open, and no entry reads its answer. An answer whose body is JSON is
+/// one whole answer, not a stream: it is read up to `EVENT_KEPT` bytes and
+/// held to the same error fields as an event.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let mut response = request.send().await.with_context(|| ended("no answer"))?;
     let status = response.status();
     ensure!(status.is_success(), ended(&format!("status {status}")));
-    let mut line = Vec::new();
     let cut = || ended("its answer cut");
+    if is_json(&response) {
+        let mut body = Vec::new();
+        while let Some(part) = response.chunk().await.with_context(cut)? {
+            ensure!(
+                body.len() + part.len() <= EVENT_KEPT,
+                ended("an answer over 64 KiB")
+            );
+            body.extend_from_slice(&part);
+        }
+        let answer: Value =
+            serde_json::from_slice(&body).with_context(|| ended("an answer that is no JSON"))?;
+        ensure!(!fails(&answer), ended("an error answer"));
+        return Ok(());
+    }
+    let mut line = Vec::new();
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
             if byte == b'\n' {
@@ -223,14 +239,31 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
 /// error of its generation says so in the third.
 fn states_error(line: &[u8]) -> bool {
     let event = line.strip_prefix(EVENT);
-    let Some(event) = event.and_then(|event| serde_json::from_slice::<Value>(event).ok()) else {
-        return false;
-    };
+    event
+        .and_then(|event| serde_json::from_slice::<Value>(event).ok())
+        .is_some_and(|event| fails(&event))
+}
+
+/// Whether an event, or a whole answer, states an error: it is of the type
+/// `error`, holds an `error` that is not null, or holds a choice whose
+/// finish reason is `error`.
+fn fails(answer: &Value) -> bool {
     let failed = |choice: &Value| choice["finish_reason"] == "error";
-    let choices = event["choices"].as_array();
-    event["type"] == "error"
-        || !event["error"].is_null()
+    let choices = answer["choices"].as_array();
+    answer["type"] == "error"
+        || !answer["error"].is_null()
         || choices.is_some_and(|choices| choices.iter().any(failed))
+}
+
+/// Whether an answer's body is JSON, by its content type.
+fn is_json(response: &Response) -> bool {
+    let kind = response.headers().get(CONTENT_TYPE);
+    kind.and_then(|kind| kind.to_str().ok())
+        .is_some_and(|kind| {
+            kind.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
 }
 
 /// Ends the requests that are still open, and fails for one that had ended
@@ -341,16 +374,26 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         None => bed.gateway.as_str(),
     };
     let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
+    // A send that names its own content type sends that one alone: the
+    // gateway reads the first value of a header that is written twice.
+    let typed = send
+        .headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
     let requests = (0..send.count)
         .map(|number| {
             let body = match &send.body {
                 Some(body) => filled(body, number, bed),
                 None => chat(send.prompt_tokens),
             };
-            send.headers.iter().fold(
-                http::with_json(client.post(&url), &body),
-                |request, (name, value)| request.header(name, fill(value, Some(number), bed)),
-            )
+            let request = if typed {
+                client.post(&url).body(body.to_string())
+            } else {
+                http::with_json(client.post(&url), &body)
+            };
+            send.headers.iter().fold(request, |request, (name, value)| {
+                request.header(name, fill(value, Some(number), bed))
+            })
         })
         .collect();
     Ok(requests)

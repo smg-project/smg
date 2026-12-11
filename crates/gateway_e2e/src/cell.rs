@@ -20,6 +20,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -27,6 +28,8 @@ use anyhow::{bail, ensure, Context, Result};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+use crate::suite;
 
 /// The file of a cell's workers, script and expected answers.
 pub const CELL_FILE: &str = "cell.yaml";
@@ -474,12 +477,26 @@ pub fn parse(text: &str) -> Result<Cell> {
 }
 
 /// Every cell folder under `root`, in name order: a folder that holds a cell
-/// file, at any depth. A cell folder holds no cell folder.
+/// file, at any depth. A cell folder holds no cell folder. A cell file that
+/// stands but cannot be read as a file, as a link that leads to nothing,
+/// fails the search with its path: a run would leave its cell out. So does a
+/// folder that is one of the folders above it, which a link can make: the
+/// search would find the same cells again and again.
 pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    let mut open = vec![root.to_path_buf()];
-    while let Some(dir) = open.pop() {
-        if dir.join(CELL_FILE).is_file() {
+    // Each folder to read, with the folders on its path from `root`, by what
+    // each is on the file system.
+    let mut open = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, mut above)) = open.pop() {
+        let own = suite::identity(&dir)?;
+        let own = own.with_context(|| format!("the folder {} does not stand", dir.display()))?;
+        ensure!(
+            !above.contains(&own),
+            "the folder {} is a folder above it: a link on its path leads back",
+            dir.display()
+        );
+        above.push(own);
+        if is_cell(&dir)? {
             found.push(dir);
             continue;
         }
@@ -487,12 +504,27 @@ pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
         for entry in entries {
             let path = entry?.path();
             if path.is_dir() {
-                open.push(path);
+                open.push((path, above.clone()));
             }
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether `dir` holds a cell file. Nothing at its path is no cell file. A
+/// file is one, and anything else that stands there is an error that names
+/// the path.
+fn is_cell(dir: &Path) -> Result<bool> {
+    let file = dir.join(CELL_FILE);
+    match fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    }
+    let is = fs::metadata(&file).with_context(|| format!("reading {}", file.display()))?;
+    ensure!(is.is_file(), "the cell file {} is no file", file.display());
+    Ok(true)
 }
 
 /// The names a text's placeholders hold: each `${name}` of it, in order.

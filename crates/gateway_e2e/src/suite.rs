@@ -3,12 +3,16 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    env, fs,
     hash::Hash,
-    io::{self, ErrorKind::NotFound},
+    io::{
+        self,
+        ErrorKind::{AlreadyExists, NotFound},
+    },
     path::{self, Component, Path, PathBuf},
+    process,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -29,6 +33,8 @@ const SEEN_FILE: &str = "seen.json";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
+/// How many names a new run folder is tried at before the run gives up.
+const NEW_FOLDER_TRIES: u32 = 16;
 /// The exit code of a run in which every cell passed.
 pub const ALL_PASSED: u8 = 0;
 /// The exit code of a run in which a cell failed.
@@ -110,7 +116,7 @@ fn within(path: &Path, folder: &Path) -> Result<bool> {
 }
 
 /// Whether two paths name one file or folder that stands.
-fn same(one: &Path, other: &Path) -> Result<bool> {
+pub(crate) fn same(one: &Path, other: &Path) -> Result<bool> {
     let (one, other) = (identity(one)?, identity(other)?);
     Ok(one.is_some() && one == other)
 }
@@ -118,7 +124,7 @@ fn same(one: &Path, other: &Path) -> Result<bool> {
 /// What stands at `path`, by what it is on the file system and under
 /// whatever name, or none where nothing stands there: its device and its
 /// file number, or its whole path where the system gives no other name.
-fn identity(path: &Path) -> Result<Option<impl Eq + Hash>> {
+pub(crate) fn identity(path: &Path) -> Result<Option<impl Clone + Eq + Hash>> {
     #[cfg(unix)]
     let read = {
         use std::os::unix::fs::MetadataExt;
@@ -277,6 +283,45 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(whole)
+}
+
+/// A new run folder under the system's temporary folder, made for this run
+/// alone, open to its owner alone, and kept after the run. Its name holds
+/// the time and the process, and it is made where nothing stands yet.
+pub fn new_run_folder() -> Result<PathBuf> {
+    let names = (0..NEW_FOLDER_TRIES).map(|_| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let (seconds, nanos) = (now.as_secs(), now.subsec_nanos());
+        format!("gateway-e2e-{seconds}-{}-{nanos}", process::id())
+    });
+    new_folder(&env::temp_dir(), names)
+}
+
+/// The first of `names` that a folder could be made at under `under`, made
+/// there, open to its owner alone. A name where anything stands already is
+/// passed over: the folder is made by this call, and no folder that stood
+/// before it, of another user or another run, is taken for it.
+fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let maker = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut maker = fs::DirBuilder::new();
+        maker.mode(0o700);
+        maker
+    };
+    #[cfg(not(unix))]
+    let maker = fs::DirBuilder::new();
+    for name in names {
+        let dir = under.join(name);
+        match maker.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("no new run folder could be made under {}", under.display())
 }
 
 /// Whether `names` name the cell: where they name none, every cell is named.

@@ -284,6 +284,47 @@ async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
     make_way(&dir.join("spec.yaml")).unwrap();
 }
 
+/// A bed started in its cell's own folder would remove the cell's only spec
+/// to copy it there: the start is refused first, and the spec is whole.
+#[tokio::test]
+async fn a_bed_started_in_its_cells_own_folder_leaves_the_cells_spec_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("plans/only");
+    fs::create_dir_all(&own).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    fs::write(own.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+    let only = cell::load(root.path(), &own).unwrap();
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    for dir in [own.clone(), root.path().join("plans/../plans/only")] {
+        let Err(refused) = Bed::start(&only, &programs, &dir, &client).await else {
+            panic!("{}: the start was not refused", dir.display());
+        };
+        let refused = format!("{refused:#}");
+        assert_eq!(
+            refused,
+            format!(
+                "the run folder {} holds the spec of the cell plans/only itself",
+                dir.display()
+            )
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+    assert!(!own.join("worker-only.log").exists());
+}
+
 #[tokio::test]
 async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let dir = tempfile::tempdir().unwrap();

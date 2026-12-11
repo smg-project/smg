@@ -97,6 +97,22 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     assert!(requests(&send("{ as: lost, to: gone }"), &bed, &client).is_err());
 }
 
+/// A send that names its own content type, in any case, sends that value
+/// alone: the gateway reads the first value of a header written twice.
+#[test]
+fn a_send_that_names_its_content_type_sends_that_one_alone() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
+        let text = format!("{{ as: plain, headers: {{ {name}: text/plain }} }}");
+        let send: SendStep = serde_yaml::from_str(&text).unwrap();
+        let built = requests(&send, &bed, &client).unwrap();
+        let request = built.into_iter().next().unwrap().build().unwrap();
+        let kinds: Vec<_> = request.headers().get_all(CONTENT_TYPE).iter().collect();
+        assert_eq!(kinds, ["text/plain"], "{name}");
+    }
+}
+
 #[test]
 fn an_answer_names_its_worker_by_the_gateways_header_or_by_where_it_was_sent() {
     let bed = bed();
@@ -261,6 +277,48 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
         let ended = format!("{:#}", end_of(requests).await.unwrap_err());
         assert!(ended.starts_with(said), "{ended}");
     }
+}
+
+/// An open request that is no stream is answered with one JSON body. A
+/// worker can answer it with status 200 and a choice that ends on an error
+/// of its generation: that request did not stand open either.
+#[tokio::test]
+async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an_error() {
+    let client = http::client().unwrap();
+    let held = |answer: Value| {
+        let request = client.post(serving(move |_| answer.clone()));
+        held_open("backlog".to_string(), 0, request)
+    };
+    held(json!({ "choices": [{ "index": 0, "finish_reason": "stop" }], "error": null }))
+        .await
+        .unwrap();
+    for answer in [
+        json!({ "choices": [{ "index": 0, "finish_reason": "error" }] }),
+        json!({ "error": { "message": "injected", "type": "fault" } }),
+        json!({ "type": "error" }),
+    ] {
+        let ended = format!("{:#}", held(answer.clone()).await.unwrap_err());
+        assert_eq!(
+            ended, "`backlog`: open request 1 ended with an error answer",
+            "{answer}"
+        );
+    }
+    // The read is bounded, and a body that is no JSON states nothing it
+    // can be held to.
+    let long = json!({ "text": "x".repeat(EVENT_KEPT) });
+    let ended = format!("{:#}", held(long).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with an answer over 64 KiB"
+    );
+    let typed = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: 3\r\n\r\nnot";
+    let ended = held_open("backlog".to_string(), 0, client.post(hanging_up(typed))).await;
+    let ended = format!("{:#}", ended.unwrap_err());
+    assert!(
+        ended.starts_with("`backlog`: open request 1 ended with an answer that is no JSON: "),
+        "{ended}"
+    );
 }
 
 #[tokio::test]

@@ -103,6 +103,54 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     );
 }
 
+/// A new run folder is made by the run itself: a folder that stands at a
+/// name already, of another user or an earlier run, is passed over and kept
+/// as it is. The folder is open to its owner alone, and stays after the
+/// run.
+#[test]
+fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let taken = root.path().join("run-0");
+    fs::create_dir(&taken).unwrap();
+    fs::write(taken.join(SEEN_FILE), "kept").unwrap();
+    let names = || (0..3).map(|n| format!("run-{n}"));
+    let made = new_folder(root.path(), names()).unwrap();
+    assert_eq!(made, root.path().join("run-1"));
+    assert_eq!(
+        new_folder(root.path(), names()).unwrap(),
+        root.path().join("run-2")
+    );
+    assert_eq!(fs::read_to_string(taken.join(SEEN_FILE)).unwrap(), "kept");
+    // With every name taken, no folder is made and the run is refused.
+    let refused = format!("{:#}", new_folder(root.path(), names()).unwrap_err());
+    assert_eq!(
+        refused,
+        format!(
+            "no new run folder could be made under {}",
+            root.path().display()
+        )
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    // The default stands under the system's temporary folder, and two runs
+    // get two folders.
+    let (one, other) = (new_run_folder().unwrap(), new_run_folder().unwrap());
+    assert_ne!(one, other);
+    for dir in [one, other] {
+        assert!(
+            dir.starts_with(env::temp_dir()) && dir.is_dir(),
+            "{}",
+            dir.display()
+        );
+        fs::remove_dir(&dir).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     let root = tempfile::tempdir().unwrap();
