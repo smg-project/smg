@@ -376,7 +376,10 @@ mod tests {
         assert_eq!(code(&large_top_logprobs), None);
         // Structural and cross-field rules are not profile-scoped.
         let overflow_top_logprobs = generic(json!({"logprobs": true, "top_logprobs": 2_147_483_648_u32}));
-        assert!(code(&overflow_top_logprobs).is_some_and(|e| e.contains("range")));
+        assert!(
+            code(&overflow_top_logprobs)
+                .is_some_and(|e| e.contains("integer_above_max_value") && e.contains("2147483647"))
+        );
         let top_logprobs_without_flag = generic(json!({"top_logprobs": 63}));
         assert!(
             code(&top_logprobs_without_flag)
@@ -395,7 +398,7 @@ mod tests {
             let ok = request(json!({"logprobs": true, "top_logprobs": k}));
             assert_eq!(code(&ok), None, "top_logprobs {k}");
         }
-        for k in [21, 63] {
+        for k in [21, 63, 2_147_483_648_u32] {
             let bad = request(json!({"logprobs": true, "top_logprobs": k}));
             let err = code(&bad).expect("top_logprobs > 20 must be refused for OpenAI models");
             assert!(
