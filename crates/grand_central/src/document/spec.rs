@@ -2926,6 +2926,10 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -2994,6 +2998,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
             Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),

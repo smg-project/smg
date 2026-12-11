@@ -349,6 +349,8 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
+A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
+
 ### `bindings[].canary`
 
 | Field | Type | Bounds | Default | Meaning |
