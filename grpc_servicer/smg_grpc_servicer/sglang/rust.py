@@ -48,22 +48,34 @@ Python servicer refuses them by name).
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import ipaddress
 import json
 import logging
 import multiprocessing
 import os
 import signal
+import tempfile
 import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.constrained_decoding import (
     grammar_backend_entry,
     grammar_start_labels,
     sglang_constrained_decoding_start,
     sglang_grammar_backend,
     structural_tag_vocabulary_entry,
+)
+from smg_grpc_servicer.hostport import (
+    host_flags,
+    host_port,
+    hostname_resolves_only_loopback,
+    overlaps_ipv4_loopback,
+    parse_tcp_port,
+    split_tcp_host_port,
 )
 from smg_grpc_servicer.mm_item_limits import MM_ITEM_LIMITS_KEY, sglang_item_limits
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
@@ -86,11 +98,20 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     ServicerConfigError,
     apply_kv_events_default,
     ensure_spawn_start_method,
+    env_float,
+    env_port,
     on_fault_signal,
     servicer_switch,
+    shutdown_signal_handler,
+    terminate_engine,
 )
-from smg_grpc_servicer.sglang import METRICS_HOST_ENV, METRICS_PORT_ENV
-from smg_grpc_servicer.sglang.compat import redact_engine_secrets
+from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, METRICS_HOST_ENV, METRICS_PORT_ENV
+from smg_grpc_servicer.sglang.compat import (
+    kv_events_supports_bind,
+    parse_kv_bind,
+    redact_engine_secrets,
+    resolved_server_args,
+)
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
 from smg_grpc_servicer.sglang.model_artifacts import (
@@ -119,6 +140,479 @@ PREFILL_TOKENS_PER_SEC_ENV = "SMG_SGLANG_SERVICER_PREFILL_TOKENS_PER_SEC"
 # Set to 0/false/no/off to keep SGLang's KV event publisher off when the
 # launcher was given no --kv-events-config (see `default_kv_events_config`).
 KV_EVENTS_ENV = "SMG_SGLANG_SERVICER_KV_EVENTS"
+
+# Deterministic TCP handshake port offset from `--dist-init-addr`'s port so
+# leader (node_rank=0) and follower (node_rank>=1) nodes agree without extra
+# CLI flags. SGLang reserves dist_init_port + 0..6 (or -7..-2 on overflow) in
+# `PortArgs.init_new` and dist_init_port + 13 for `DataParallelController`'s
+# worker-port broadcast, so +29 (or -29 on overflow) stays clear of all of them.
+MULTINODE_HANDSHAKE_PORT_DELTA = 29
+SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA = 13
+SGLANG_DIST_DERIVED_PORT_COUNT = 6
+_FOLLOWER_POLL_SECS = 0.5
+_UNSET: Any = object()
+
+
+@dataclasses.dataclass(frozen=True)
+class MultinodePlan:
+    """Resolved multi-node SGLang layout behind one leader Rust gRPC servicer.
+
+    For multi-node attention DP (``uses_tcp_transport=True``), node 0 binds its
+    ZMQ handshake and data plane on ``dist_init_host`` over TCP and follower
+    nodes (``node_rank >= 1``) run only their local scheduler ranks dialing that
+    TCP handshake. For multi-node pure TP/PP (``uses_tcp_transport=False``),
+    node 0 keeps its same-host ``ipc://`` transport and follower nodes launch
+    their local scheduler ranks without a gRPC servicer.
+    """
+
+    nnodes: int
+    node_rank: int
+    dist_init_host: str
+    dist_init_port: int
+    handshake_port: int
+    uses_tcp_transport: bool
+
+    @property
+    def handshake_address(self) -> str | None:
+        """TCP handshake URL shared by all nodes, or ``None`` for pure TP/PP."""
+        if not self.uses_tcp_transport:
+            return None
+        return f"tcp://{host_port(self.dist_init_host, self.handshake_port)}"
+
+
+def _parse_dist_init_addr(raw: Any) -> tuple[str, int]:
+    """Validate and parse SGLang's ``--dist-init-addr`` as ``(bare_host, port)``."""
+    address = str(raw or "").strip()
+    if not address:
+        raise ServicerConfigError(
+            "multi-node SGLang (--nnodes > 1) requires --dist-init-addr <host>:<port>"
+        )
+    if "@" in address or "://" in address or "/" in address or any(ch.isspace() for ch in address):
+        raise ServicerConfigError(
+            "--dist-init-addr must be <host>:<port> without scheme, credentials, or path"
+        )
+    host, raw_port = split_tcp_host_port(f"tcp://{address}")
+    port = parse_tcp_port(raw_port)
+    if address.startswith("["):
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as error:
+            raise ServicerConfigError(
+                f"--dist-init-addr bracketed host must be a valid IPv6 literal, got {address!r}"
+            ) from error
+    elif ":" in host:
+        raise ServicerConfigError(
+            f"--dist-init-addr IPv6 literal must be bracketed as [addr]:port, got {address!r}"
+        )
+    if not host or port is None:
+        raise ServicerConfigError(
+            f"--dist-init-addr must be <host>:<port> with port 1..65535, got {address!r}"
+        )
+    if not address.startswith("[") and host != "*":
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            try:
+                if host == ".":
+                    raise UnicodeError("empty label")
+                host.encode("idna")
+            except UnicodeError as error:
+                raise ServicerConfigError(
+                    f"--dist-init-addr has invalid hostname {host!r} in {address!r}"
+                ) from error
+    return host, port
+
+
+def _sglang_dist_reserved_ports(
+    dist_init_port: int, nccl_port: int | None, *, include_dp_broadcast: bool = True
+) -> set[int]:
+    """Ports SGLang itself reserves around ``dist_init_port`` on multi-node launches."""
+    port_base = (
+        dist_init_port - SGLANG_DIST_DERIVED_PORT_COUNT - 1
+        if dist_init_port + SGLANG_DIST_DERIVED_PORT_COUNT > 65535
+        else dist_init_port + 1
+    )
+    reserved = {dist_init_port, *range(port_base, port_base + SGLANG_DIST_DERIVED_PORT_COUNT)}
+    if include_dp_broadcast and dist_init_port + SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA <= 65535:
+        reserved.add(dist_init_port + SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA)
+    if nccl_port is not None:
+        reserved.add(nccl_port)
+    return reserved
+
+
+def _derive_multinode_handshake_port(dist_init_port: int) -> int:
+    """Derive the shared multi-node TCP handshake port from ``dist_init_port``."""
+    candidate = dist_init_port + MULTINODE_HANDSHAKE_PORT_DELTA
+    return candidate if candidate <= 65535 else dist_init_port - MULTINODE_HANDSHAKE_PORT_DELTA
+
+
+def _kv_publisher_ranks_by_node(
+    *, nnodes: int, tp_size: int, pp_size: int, attn_dp_size: int
+) -> list[list[int]]:
+    """DP ranks that bind KV-event publishers on each node (``pp_rank == 0``)."""
+    nnodes_per_pp = max(1, nnodes // pp_size)
+    tp_per_node = max(1, tp_size // nnodes_per_pp)
+    attn_dp = max(1, attn_dp_size)
+    group_size = max(1, tp_size // attn_dp)
+    by_node: list[list[int]] = [[] for _ in range(nnodes)]
+    for node in range(min(nnodes, nnodes_per_pp)):
+        for tp_rank in range(tp_per_node * node, tp_per_node * (node + 1)):
+            if tp_rank % group_size == 0 and (dp_rank := tp_rank // group_size) < attn_dp:
+                by_node[node].append(dp_rank)
+    return by_node
+
+
+def _check_multinode_kv_endpoint(
+    field: str,
+    endpoint: str,
+    *,
+    ranks: int,
+    node_rank: int,
+    ranks_by_node: list[list[int]],
+    explicit_bind: Any,
+    reserved_ports: set[int],
+    leader_reserved_ports: set[int],
+    excluded_ports: tuple[int | None, ...],
+) -> int:
+    """Validate one ``--kv-events-config`` TCP endpoint and return its numeric base port."""
+    guidance = (
+        'use an IPv4 wildcard fixed port such as "tcp://*:5557" (with SGLANG_HOST_IP if needed)'
+    )
+    if "@" in endpoint:
+        raise ServicerConfigError(
+            f"--kv-events-config {field} must not contain userinfo or credentials"
+        )
+    if endpoint != endpoint.strip():
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} must not have surrounding whitespace"
+        )
+    if not endpoint.startswith("tcp://"):
+        raise ServicerConfigError(
+            f"multi-node DP requires a tcp:// --kv-events-config {field}={endpoint!r}; {guidance}"
+        )
+    host, raw_port = split_tcp_host_port(endpoint)
+    base_port = parse_tcp_port(raw_port, allow_zero=True)
+    if not host or base_port is None:
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} must include a port 1..65535; {guidance}"
+        )
+    if base_port == 0:
+        raise ServicerConfigError(
+            f"multi-node SGLang DP cannot use ephemeral port 0 in --kv-events-config "
+            f"{field}={endpoint!r} (SGLang offsets port by dp_rank); {guidance}"
+        )
+    if ":" in host:
+        raise ServicerConfigError(
+            f"multi-node SGLang DP cannot relay IPv6 --kv-events-config {field}={endpoint!r} "
+            f"(SGLang's ZmqEventPublisher does not enable ZMQ_IPV6); {guidance}"
+        )
+    is_loopback, is_unspecified = host_flags(host)
+    if is_loopback or hostname_resolves_only_loopback(host):
+        raise ServicerConfigError(
+            f"multi-node DP cannot relay loopback --kv-events-config {field}={endpoint!r}; "
+            f"{guidance}"
+        )
+    parsed_bind = parse_kv_bind(explicit_bind)
+    supports_bind = kv_events_supports_bind()
+    if field == "endpoint" and parsed_bind is False and supports_bind:
+        raise ServicerConfigError(
+            f"multi-node DP cannot relay --kv-events-config {field}={endpoint!r} with bind=false; "
+            f"{guidance}"
+        )
+    if field == "endpoint" and not is_unspecified:
+        if parsed_bind is not True or not supports_bind:
+            raise ServicerConfigError(
+                f"multi-node DP cannot relay concrete --kv-events-config {field}={endpoint!r} "
+                f"(SGLang connects instead of binding unless bind=true is supported); {guidance}"
+            )
+    span = max(int(ranks), 1)
+    last_port = base_port + span - 1
+    if last_port > 65535:
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} spans ports {base_port}..{last_port}, "
+            f"exceeding 65535; {guidance}"
+        )
+    if overlap := sorted(reserved_ports.intersection(range(base_port, last_port + 1))):
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} conflicts with multi-node distributed/"
+            f"handshake port(s) {overlap}"
+        )
+    leader_ranks = ranks_by_node[0] if ranks_by_node else list(range(span))
+    leader_ports = {base_port + r for r in leader_ranks}
+    if overlap := sorted(leader_reserved_ports.intersection(leader_ports)):
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} conflicts with leader handshake port(s) "
+            f"{overlap}"
+        )
+    local_ranks = (
+        ranks_by_node[node_rank] if 0 <= node_rank < len(ranks_by_node) else list(range(span))
+    )
+    local_ports = {base_port + r for r in local_ranks}
+    if overlap := sorted({p for p in excluded_ports if p}.intersection(local_ports)):
+        raise ServicerConfigError(
+            f"--kv-events-config {field}={endpoint!r} conflicts with local listener port(s) "
+            f"{overlap}"
+        )
+    return base_port
+
+
+def _validate_multinode_kv_events(
+    kv_events_config: Any,
+    *,
+    ranks: int,
+    node_rank: int,
+    ranks_by_node: list[list[int]],
+    reserved_ports: set[int],
+    leader_reserved_ports: set[int],
+    excluded_ports: tuple[int | None, ...],
+) -> None:
+    """Validate an explicit ``--kv-events-config`` on a multi-node DP launch."""
+    if not kv_events_config:
+        return
+    cfg = kv_events_config
+    if isinstance(cfg, str):
+        if not cfg.strip():
+            return
+        try:
+            cfg = json.loads(cfg)
+        except ValueError:
+            return
+    if not isinstance(cfg, Mapping) or cfg.get("publisher", "null") != "zmq":
+        return
+    raw_endpoint = cfg.get("endpoint")
+    endpoint = str(raw_endpoint) if raw_endpoint is not None else "tcp://*:5557"
+    if not endpoint:
+        endpoint = "tcp://*:5557"
+    pub_base = _check_multinode_kv_endpoint(
+        "endpoint",
+        endpoint,
+        ranks=ranks,
+        node_rank=node_rank,
+        ranks_by_node=ranks_by_node,
+        explicit_bind=cfg.get("bind"),
+        reserved_ports=reserved_ports,
+        leader_reserved_ports=leader_reserved_ports,
+        excluded_ports=excluded_ports,
+    )
+    raw_replay = cfg.get("replay_endpoint")
+    replay_endpoint = str(raw_replay) if raw_replay is not None else ""
+    if not replay_endpoint:
+        return
+    replay_base = _check_multinode_kv_endpoint(
+        "replay_endpoint",
+        replay_endpoint,
+        ranks=ranks,
+        node_rank=node_rank,
+        ranks_by_node=ranks_by_node,
+        explicit_bind=True,
+        reserved_ports=reserved_ports,
+        leader_reserved_ports=leader_reserved_ports,
+        excluded_ports=excluded_ports,
+    )
+    for node, node_ranks in enumerate(ranks_by_node):
+        overlap = sorted(
+            {pub_base + r for r in node_ranks}.intersection({replay_base + r for r in node_ranks})
+        )
+        if overlap:
+            raise ServicerConfigError(
+                f"--kv-events-config endpoint={endpoint!r} and "
+                f"replay_endpoint={replay_endpoint!r} overlap on node {node} port(s) {overlap}"
+            )
+
+
+def _is_multinode_dp_args(server_args: Any) -> bool:
+    """Whether ``server_args`` asks for DP scheduler ranks split across hosts."""
+    resolved = resolved_server_args(server_args)
+    nnodes = positive_int(getattr(resolved, "nnodes", None)) or 1
+    return nnodes > 1 and EngineConfigView(resolved).server_args.scheduler_count > 1
+
+
+def resolve_multinode_plan(
+    server_args: Any,
+    *,
+    handshake_port: int | None = None,
+    excluded_ports: tuple[int | None, ...] = (),
+) -> MultinodePlan | None:
+    """Validate multi-node SGLang flags and return a :class:`MultinodePlan` when
+    ``--nnodes > 1``, or ``None`` for a same-host launch."""
+    server_args = resolved_server_args(server_args)
+    raw_nnodes = getattr(server_args, "nnodes", None)
+    if raw_nnodes is None:
+        nnodes = 1
+    else:
+        parsed = positive_int(raw_nnodes)
+        if parsed is None:
+            raise ServicerConfigError(f"--nnodes must be a positive integer, got {raw_nnodes!r}")
+        nnodes = parsed
+
+    raw_node_rank = getattr(server_args, "node_rank", None)
+    if raw_node_rank is None:
+        node_rank = 0
+    elif isinstance(raw_node_rank, bool):
+        raise ServicerConfigError(
+            f"--node-rank must be an integer in 0..{nnodes - 1}, got {raw_node_rank!r}"
+        )
+    else:
+        try:
+            node_rank = int(raw_node_rank)
+        except (TypeError, ValueError) as error:
+            raise ServicerConfigError(
+                f"--node-rank must be an integer in 0..{nnodes - 1}, got {raw_node_rank!r}"
+            ) from error
+    if not 0 <= node_rank < nnodes:
+        raise ServicerConfigError(
+            f"--node-rank must be between 0 and --nnodes - 1 ({nnodes - 1}), got {node_rank}"
+        )
+    if nnodes == 1:
+        return None
+
+    view = EngineConfigView(server_args).server_args
+    tp_size = positive_int(getattr(server_args, "tp_size", None)) or 1
+    pp_size = positive_int(getattr(server_args, "pp_size", None)) or 1
+    nccl_port = positive_int(getattr(server_args, "nccl_port", None))
+    if getattr(server_args, "use_ray", False):
+        raise ServicerConfigError(
+            "multi-node SGLang with the Rust servicer does not support --use-ray"
+        )
+    if (
+        getattr(server_args, "ep_join_mode", None) == "scale"
+        or getattr(server_args, "elastic_ep_backend", None) is not None
+    ):
+        raise ServicerConfigError(
+            "multi-node SGLang with the Rust servicer does not support elastic EP "
+            "(--ep-join-mode scale / --elastic-ep-backend)"
+        )
+    if (positive_int(getattr(server_args, "dwdp_size", None)) or 1) > 1:
+        raise ServicerConfigError(
+            "multi-node SGLang with the Rust servicer does not support DWDP (--dwdp-size) yet"
+        )
+    if view.scheduler_count > 1 and view.attention_dp_width == 1:
+        raise ServicerConfigError(
+            "multi-node SGLang does not support plain data-parallel replicas (--dp-size > 1 "
+            "without attention DP); enable attention DP (--enable-dp-attention / --attn-dp-size)"
+        )
+    if (tp_size * pp_size) % nnodes != 0:
+        raise ServicerConfigError(
+            f"tp_size * pp_size ({tp_size} * {pp_size}) must be evenly divisible by --nnodes "
+            f"({nnodes})"
+        )
+
+    dist_init_addr = getattr(server_args, "dist_init_addr", None)
+    dist_init_host, dist_init_port = _parse_dist_init_addr(dist_init_addr)
+    is_loopback, is_unspecified = host_flags(dist_init_host)
+    if is_loopback or is_unspecified or hostname_resolves_only_loopback(dist_init_host):
+        raise ServicerConfigError(
+            f"multi-node SGLang (--nnodes {nnodes}) requires a routable non-loopback "
+            f"--dist-init-addr host, got {dist_init_addr!r}"
+        )
+
+    uses_tcp_transport = view.scheduler_count > 1
+    leader_excluded = {p for p in excluded_ports if p} if node_rank == 0 else set()
+    sglang_reserved = _sglang_dist_reserved_ports(
+        dist_init_port, nccl_port, include_dp_broadcast=uses_tcp_transport
+    )
+    if overlap := sorted(sglang_reserved.intersection(leader_excluded)):
+        raise ServicerConfigError(
+            f"leader listener port(s) {overlap} conflict with SGLang's distributed ports around "
+            f"--dist-init-addr port {dist_init_port}"
+        )
+    if not uses_tcp_transport:
+        if node_rank == 0:
+            if handshake_port is not None and (
+                handshake_port in sglang_reserved or handshake_port in leader_excluded
+            ):
+                raise ServicerConfigError(
+                    f"leader handshake port {handshake_port} conflicts with distributed or "
+                    f"leader listener ports; set {HANDSHAKE_PORT_ENV} to a distinct port"
+                )
+            raw_kv = view.kv_events_config
+            kv_cfg: Any = raw_kv
+            if isinstance(kv_cfg, str) and kv_cfg.strip():
+                try:
+                    kv_cfg = json.loads(kv_cfg)
+                except ValueError:
+                    kv_cfg = None
+            if isinstance(kv_cfg, Mapping) and kv_cfg.get("publisher", "null") == "zmq":
+                parsed_bind = parse_kv_bind(kv_cfg.get("bind"))
+                supports_bind = kv_events_supports_bind()
+                pub_ep, replay_ep, _ = kv_events_publisher(server_args)
+                for is_pub, ep in ((True, pub_ep), (False, replay_ep)):
+                    if not ep.startswith("tcp://"):
+                        continue
+                    kv_host, raw_p = split_tcp_host_port(ep)
+                    kv_port = parse_tcp_port(raw_p)
+                    if not kv_host or kv_port is None:
+                        continue
+                    _, kv_wildcard = host_flags(kv_host)
+                    pub_binds = (
+                        parsed_bind is True
+                        if (supports_bind and parsed_bind is not None)
+                        else kv_wildcard
+                    )
+                    if is_pub and not pub_binds:
+                        continue
+                    if kv_port in sglang_reserved or (
+                        handshake_port is not None
+                        and kv_port == handshake_port
+                        and overlaps_ipv4_loopback(kv_host)
+                    ):
+                        raise ServicerConfigError(
+                            f"--kv-events-config port {kv_port} conflicts with SGLang's "
+                            "distributed or handshake port"
+                        )
+        return MultinodePlan(
+            nnodes=nnodes,
+            node_rank=node_rank,
+            dist_init_host=dist_init_host,
+            dist_init_port=dist_init_port,
+            handshake_port=handshake_port or 0,
+            uses_tcp_transport=False,
+        )
+
+    if dist_init_port + SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA > 65535:
+        raise ServicerConfigError(
+            f"--dist-init-addr port {dist_init_port} overflows SGLang's attention-DP broadcast "
+            f"port (+{SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA}); choose a port <= "
+            f"{65535 - SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA}"
+        )
+    resolved_port = (
+        handshake_port
+        if handshake_port is not None
+        else _derive_multinode_handshake_port(dist_init_port)
+    )
+    if not 1 <= resolved_port <= 65535:
+        raise ServicerConfigError(
+            f"multi-node handshake port must be 1..65535, got {resolved_port}; "
+            f"set {HANDSHAKE_PORT_ENV} explicitly"
+        )
+    if resolved_port in sglang_reserved or resolved_port in leader_excluded:
+        raise ServicerConfigError(
+            f"multi-node handshake port {resolved_port} conflicts with distributed or leader "
+            f"listener ports; set {HANDSHAKE_PORT_ENV} to a distinct port on all nodes"
+        )
+    ranks_by_node = _kv_publisher_ranks_by_node(
+        nnodes=nnodes, tp_size=tp_size, pp_size=pp_size, attn_dp_size=view.attention_dp_width
+    )
+    broadcast_port = dist_init_port + SGLANG_DP_ATTENTION_HANDSHAKE_PORT_DELTA
+    _validate_multinode_kv_events(
+        view.kv_events_config,
+        ranks=view.scheduler_count,
+        node_rank=node_rank,
+        ranks_by_node=ranks_by_node,
+        reserved_ports=_sglang_dist_reserved_ports(
+            dist_init_port, nccl_port, include_dp_broadcast=False
+        ),
+        leader_reserved_ports={resolved_port, broadcast_port},
+        excluded_ports=excluded_ports,
+    )
+    return MultinodePlan(
+        nnodes=nnodes,
+        node_rank=node_rank,
+        dist_init_host=dist_init_host,
+        dist_init_port=dist_init_port,
+        handshake_port=resolved_port,
+        uses_tcp_transport=True,
+    )
 
 
 def default_kv_events_json(endpoint: str) -> str:
@@ -278,7 +772,17 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         from sglang.version import __version__ as sglang_version
     except ImportError:  # the launcher's unit tests run without SGLang
         sglang_version = ""
-    args = EngineConfigView(server_args).server_args
+    raw_args = EngineConfigView(server_args).server_args
+    resolved_args = EngineConfigView(resolved_server_args(server_args)).server_args
+    if resolved_args.dp_size != raw_args.dp_size and resolved_args.dp_size is not None:
+        args_dict["dp_size"] = resolved_args.dp_size
+    if (
+        resolved_args.attn_dp_size != raw_args.attn_dp_size
+        and resolved_args.attn_dp_size is not None
+    ):
+        args_dict["attn_dp_size"] = resolved_args.attn_dp_size
+    if resolved_args.enable_dp_attention != raw_args.enable_dp_attention:
+        args_dict["enable_dp_attention"] = resolved_args.enable_dp_attention
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
@@ -288,10 +792,10 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         "server_args_json": json.dumps(args_dict, sort_keys=True, allow_nan=False),
         "scheduler_info_json": "{}",
         "sglang_version": str(sglang_version),
-        "max_running_requests": args.max_running_requests or 0,
+        "max_running_requests": raw_args.max_running_requests or 0,
         # The schedulers that dial, on either engine release: the engine count
         # the lifecycle waits for, and the handshake's `data_parallel_size`.
-        "data_parallel_size": args.scheduler_count,
+        "data_parallel_size": resolved_args.scheduler_count,
         "kv_events_endpoint": kv_events_endpoint,
         "kv_events_replay_endpoint": kv_events_replay_endpoint,
         "kv_events_topic": kv_events_topic,
@@ -325,6 +829,8 @@ def default_kv_events_config(
     server_args: Any,
     environ: Mapping[str, str] | None = None,
     exclude: Iterable[int | None] = (),
+    *,
+    skip_multinode: bool = False,
 ) -> str | None:
     """Turn SGLang's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
@@ -332,13 +838,22 @@ def default_kv_events_config(
     :func:`default_kv_events_json` at a free port of this host, one per
     scheduler (each publishes at the port after its predecessor's), clear of
     the gRPC port and of ``exclude``, applied to the server args before the
-    facts and the schedulers are built from them."""
+    facts and the schedulers are built from them. When ``skip_multinode`` is
+    set (the Rust servicer path), multi-node DP launches leave automatic
+    publishing off unless ``--kv-events-config`` is passed explicitly because
+    remote nodes cannot see a port probed on the leader."""
+    unless = (
+        (lambda: "multi-node data-parallel scheduler ranks run on separate hosts")
+        if (skip_multinode and _is_multinode_dp_args(server_args))
+        else None
+    )
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(server_args).server_args.scheduler_count,
+        ranks=EngineConfigView(resolved_server_args(server_args)).server_args.scheduler_count,
+        unless=unless,
         exclude=exclude,
     )
 
@@ -348,23 +863,33 @@ def default_kv_events_config(
 # ---------------------------------------------------------------------------
 
 
-def _run_headless(server_args: Any, handshake_address: str) -> None:
+def _run_headless(server_args: Any, handshake_address: str | None) -> None:
     """Child target: the headless launcher on the already-prepared args."""
     from smg_grpc_servicer.sglang.headless import run
 
     raise SystemExit(run(server_args, handshake_address))
 
 
-def launch_headless_scheduler(server_args: Any, *, handshake_port: int) -> EngineProcess:
+def launch_headless_scheduler(
+    server_args: Any,
+    *,
+    handshake_port: int = 0,
+    handshake_address: str | None = _UNSET,
+) -> EngineProcess:
     """Start this package's headless launcher in a spawned child: a fresh
     interpreter that inherits no Rust thread and never consults the servicer
     switch. Only a caller off the main thread goes this way (see
     :func:`launch_scheduler_ranks`): the child is a second full Python/torch
     process per engine pod."""
+    target_address = (
+        f"tcp://127.0.0.1:{int(handshake_port)}"
+        if handshake_address is _UNSET
+        else handshake_address
+    )
     context = multiprocessing.get_context("spawn")
     process = context.Process(
         target=_run_headless,
-        args=(server_args, f"tcp://127.0.0.1:{int(handshake_port)}"),
+        args=(server_args, target_address),
         name="smg-headless-scheduler",
     )
     process.start()
@@ -372,17 +897,22 @@ def launch_headless_scheduler(server_args: Any, *, handshake_port: int) -> Engin
 
 
 def launch_scheduler_ranks(
-    server_args: Any, *, handshake_port: int, encode_bridge: Any | None = None
+    server_args: Any,
+    *,
+    handshake_port: int = 0,
+    handshake_address: str | None = _UNSET,
+    encode_bridge: Any | None = None,
 ) -> EngineProcessGroup | EngineProcess:
     """Start the scheduler ranks from this process, the way this package's
     headless launcher (:func:`headless.run`) starts them: the server args
     prepared as SGLang's entrypoint prepares them, then SGLang's own spawner
     (``Engine._launch_scheduler_processes``, which knows the running
     version's rank layout), with this package's plugin dialing the servicer's
-    handshake from each rank. This process has already imported SGLang for
-    the servicer's own facts, so hosting the launch here costs no second
-    interpreter, where the spawned launcher was a full Python/torch process
-    per engine pod, idle once the ranks ran.
+    handshake from each rank (when ``handshake_address`` is not ``None``). This
+    process has already imported SGLang for the servicer's own facts, so
+    hosting the launch here costs no second interpreter, where the spawned
+    launcher was a full Python/torch process per engine pod, idle once the
+    ranks ran.
 
     The ranks are spawned (SGLang sets the start method), so they inherit no
     Rust thread. A rank that hits an exception signals its parent (SIGQUIT);
@@ -391,6 +921,11 @@ def launch_scheduler_ranks(
     through :func:`supervise`. Off the main thread, where no handler can be
     installed, the spawned launcher child is kept.
     """
+    target_address = (
+        f"tcp://127.0.0.1:{int(handshake_port)}"
+        if handshake_address is _UNSET
+        else handshake_address
+    )
     if threading.current_thread() is not threading.main_thread():
         logger.info(
             "Scheduler launch left to the headless launcher in a spawned process "
@@ -401,7 +936,11 @@ def launch_scheduler_ranks(
         # runtime context it reads when the spawned launch left none).
         if encode_bridge is not None:
             encode_bridge.start()
-        return launch_headless_scheduler(server_args, handshake_port=handshake_port)
+        if handshake_address is _UNSET:
+            return launch_headless_scheduler(server_args, handshake_port=handshake_port)
+        return launch_headless_scheduler(
+            server_args, handshake_port=handshake_port, handshake_address=target_address
+        )
     from sglang.srt.entrypoints.engine import Engine, _set_envs_and_config
     from sglang.srt.managers.scheduler import run_scheduler_process
     from sglang.srt.plugins import load_plugins
@@ -412,8 +951,12 @@ def launch_scheduler_ranks(
     from smg_grpc_servicer.sglang.zmq_plugin import ENGINE_INDEX_ENV, HANDSHAKE_ENV
 
     # The ranks inherit the environment; the plugin registers its hooks on it.
-    os.environ[HANDSHAKE_ENV] = f"tcp://127.0.0.1:{int(handshake_port)}"
-    os.environ[ENGINE_INDEX_ENV] = "0"
+    if target_address is None:
+        os.environ.pop(HANDSHAKE_ENV, None)
+        os.environ.setdefault(GRAMMAR_ATTRIBUTION_ENV, "1")
+    else:
+        os.environ[HANDSHAKE_ENV] = target_address
+        os.environ[ENGINE_INDEX_ENV] = "0"
     configure_logger(server_args)
     server_args.resolve_once()
     # The gRPC entrypoint may already own the metrics directory. Native setup
@@ -497,7 +1040,7 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
     is refused. So is one with the engine's force-query switch on: the value
     that breaks the shape is the decode side's, which this process cannot
     see, and its own, read as the engine reads it, stands in for it."""
-    args = EngineConfigView(server_args).server_args
+    args = EngineConfigView(resolved_server_args(server_args)).server_args
     if args.encoder_only:
         raise ServicerConfigError(
             "The Rust servicer does not serve an encoder-only worker: the engine's "
@@ -562,10 +1105,15 @@ def start_bootstrap_server(server_args: Any) -> Any | None:
     process that fills the tokenizer manager's role, so the runtime context
     must be published first. The prefill ranks register their KV senders with
     it as they start and the decode ranks' receivers query it by room.
-    ``None`` for every other role (a decode side starts none); otherwise the
-    server, to be held for the ranks' lifetime (it serves on a daemon
-    thread)."""
-    if EngineConfigView(server_args).server_args.disaggregation_mode != "prefill":
+    ``None`` for every other role (a decode side or a multi-node follower node
+    starts none); otherwise the server, to be held for the ranks' lifetime
+    (it serves on a daemon thread)."""
+    resolved = resolved_server_args(server_args)
+    view = EngineConfigView(resolved).server_args
+    raw_node_rank = getattr(resolved, "node_rank", 0)
+    if view.disaggregation_mode != "prefill" or (
+        isinstance(raw_node_rank, int) and not isinstance(raw_node_rank, bool) and raw_node_rank > 0
+    ):
         return None
     from sglang.srt.managers.disagg_service import start_disagg_service
 
@@ -577,6 +1125,120 @@ def start_bootstrap_server(server_args: Any) -> Any | None:
             getattr(server_args, "disaggregation_bootstrap_port", None),
         )
     return bootstrap_server
+
+
+async def serve_follower(
+    server_args: Any,
+    plan: MultinodePlan,
+    *,
+    stop_event: asyncio.Event | None = None,
+    drain_cut: asyncio.Event | None = None,
+    drain_secs: float | None = None,
+    poll_secs: float = _FOLLOWER_POLL_SECS,
+) -> int:
+    """Run a non-leader SGLang node (``--node-rank >= 1``) headless without
+    binding a gRPC servicer.
+
+    Supervises local scheduler processes until SIGTERM/SIGINT or an unsolicited
+    rank exit (which returns exit code 1, matching the leader supervisor). On
+    the first SIGTERM/SIGINT, keeps follower ranks alive for up to
+    ``drain_secs`` so the leader can drain in-flight requests; any local rank
+    exit during shutdown drain (including a nonzero peer-disconnect exit after
+    the leader stops) or a second signal ends the drain cleanly with exit code 0.
+    """
+    drain_budget = (
+        drain_secs
+        if drain_secs is not None
+        else env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, minimum=0.0)
+    )
+    if plan.uses_tcp_transport:
+        logger.info(
+            "SGLang follower node %d/%d: launching local scheduler rank(s) against leader "
+            "handshake %s",
+            plan.node_rank,
+            plan.nnodes,
+            plan.handshake_address,
+        )
+    else:
+        logger.info(
+            "SGLang follower node %d/%d: launching local scheduler rank(s) for multi-node TP/PP "
+            "(no gRPC servicer on follower node)",
+            plan.node_rank,
+            plan.nnodes,
+        )
+    loop = asyncio.get_running_loop()
+    if drain_cut is None:
+        drain_cut = asyncio.Event()
+    if stop_event is None:
+        stop_event = asyncio.Event()
+        if threading.current_thread() is threading.main_thread():
+            on_signal = shutdown_signal_handler(stop_event, drain_cut)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, on_signal)
+    metrics_dir: tempfile.TemporaryDirectory[str] | None = None
+    engine: Any | None = None
+    scheduler_metrics: SchedulerMetricsEndpoint | None = None
+    exit_code = 0
+    try:
+        if (
+            threading.current_thread() is not threading.main_thread()
+            and getattr(server_args, "enable_metrics", False)
+            and not os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        ):
+            metrics_dir = tempfile.TemporaryDirectory(prefix="smg-sglang-metrics-")
+            os.environ["PROMETHEUS_MULTIPROC_DIR"] = metrics_dir.name
+        engine = launch_scheduler_ranks(server_args, handshake_address=plan.handshake_address)
+        scheduler_metrics = serve_scheduler_metrics(server_args)
+        while not stop_event.is_set():
+            rc = engine.poll()
+            if rc is not None:
+                logger.error("Follower scheduler exited unexpectedly with code %s", rc)
+                exit_code = 1
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), poll_secs)
+            except asyncio.TimeoutError:  # noqa: UP041 -- distinct from builtin before 3.11
+                pass
+        if stop_event.is_set() and not drain_cut.is_set() and drain_budget > 0.0:
+            logger.info(
+                "SGLang follower node %d/%d: keeping local scheduler ranks alive up to %.1fs "
+                "for leader drain (send a second signal to stop immediately)",
+                plan.node_rank,
+                plan.nnodes,
+                drain_budget,
+            )
+            deadline = loop.time() + drain_budget
+            while (remaining := deadline - loop.time()) > 0.0 and not drain_cut.is_set():
+                rc = engine.poll()
+                if rc is not None:
+                    logger.info(
+                        "SGLang follower node %d/%d: local scheduler exited (code %s) during "
+                        "shutdown drain; stopping",
+                        plan.node_rank,
+                        plan.nnodes,
+                        rc,
+                    )
+                    break
+                try:
+                    await asyncio.wait_for(drain_cut.wait(), min(poll_secs, remaining))
+                except asyncio.TimeoutError:  # noqa: UP041 -- distinct from builtin before 3.11
+                    pass
+            if drain_cut.is_set():
+                logger.info(
+                    "SGLang follower node %d/%d: second signal received; ending drain immediately",
+                    plan.node_rank,
+                    plan.nnodes,
+                )
+    finally:
+        if scheduler_metrics is not None:
+            scheduler_metrics.close()
+        if engine is not None:
+            terminate_engine(engine)
+        if metrics_dir is not None:
+            if os.environ.get("PROMETHEUS_MULTIPROC_DIR") == metrics_dir.name:
+                os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            metrics_dir.cleanup()
+    return exit_code
 
 
 class SglangLauncher(RustLauncher):
@@ -603,11 +1265,60 @@ class SglangLauncher(RustLauncher):
     without_tokenizer = "GetTokenizer will be unavailable"
     warmup_env = WARMUP_ENV
 
+    def __init__(self) -> None:
+        self.multinode_handshake_address: str | None = None
+
     def prepare(self, args: Any) -> None:
+        resolve_multinode_plan(args, handshake_port=env_port(self.handshake_port_env))
         prepare_model_metadata(args)
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
-        return default_kv_events_config(args, exclude=exclude)
+        extra: tuple[int, ...] = ()
+        plan = resolve_multinode_plan(args, handshake_port=env_port(self.handshake_port_env))
+        if plan is not None and not plan.uses_tcp_transport:
+            nccl_port = positive_int(getattr(resolved_server_args(args), "nccl_port", None))
+            extra = tuple(
+                _sglang_dist_reserved_ports(
+                    plan.dist_init_port, nccl_port, include_dp_broadcast=False
+                )
+            )
+        return default_kv_events_config(args, exclude=(*exclude, *extra), skip_multinode=True)
+
+    def engine_endpoints(
+        self,
+        args: Any,
+        knobs: Any,
+        facts: Mapping[str, Any],
+        *,
+        listener_ports: tuple[int | None, ...],
+    ) -> tuple[str, str, int]:
+        """Resolve multi-node TCP endpoints on the leader when attention DP spans
+        hosts, or fall back to the same-host ``ipc://`` wire."""
+        plan = resolve_multinode_plan(
+            args,
+            handshake_port=knobs.handshake_port,
+            excluded_ports=listener_ports,
+        )
+        if plan is not None and plan.uses_tcp_transport:
+            tcp_addr = plan.handshake_address
+            assert tcp_addr is not None
+            self.multinode_handshake_address = tcp_addr
+            return tcp_addr, tcp_addr, plan.handshake_port
+        self.multinode_handshake_address = None
+        extra_excluded: tuple[int, ...] = ()
+        if plan is not None:
+            nccl_port = positive_int(getattr(resolved_server_args(args), "nccl_port", None))
+            extra_excluded = tuple(
+                _sglang_dist_reserved_ports(
+                    plan.dist_init_port, nccl_port, include_dp_broadcast=False
+                )
+            )
+        return super().engine_endpoints(
+            args,
+            knobs,
+            facts,
+            listener_ports=(*listener_ports, *extra_excluded),
+        )
 
     def listener_ports(self, args: Any) -> tuple[int, ...]:
         # The bootstrap servers ``launch`` starts, and the scheduler metrics
@@ -699,17 +1410,31 @@ class SglangLauncher(RustLauncher):
     scheduler_metrics: SchedulerMetricsEndpoint | None = None
 
     def launch(self, args: Any, handshake_port: int, facts: Mapping[str, Any]) -> Any:
-        if self.encode is None:
-            engine = launch_scheduler_ranks(args, handshake_port=handshake_port)
-        else:
-            engine = launch_scheduler_ranks(
-                args, handshake_port=handshake_port, encode_bridge=self.encode
-            )
+        launch_kwargs: dict[str, Any] = {"handshake_port": handshake_port}
+        if self.multinode_handshake_address is not None:
+            launch_kwargs["handshake_address"] = self.multinode_handshake_address
+        if self.encode is not None:
+            launch_kwargs["encode_bridge"] = self.encode
+        engine = launch_scheduler_ranks(args, **launch_kwargs)
         # After the ranks: their launch sets the metrics directory.
         self.scheduler_metrics = serve_scheduler_metrics(args)
         return engine
 
     async def serve(self, args: Any) -> int:
+        resolved = resolved_server_args(args)
+        is_follower = getattr(resolved, "node_rank", 0) not in (None, 0)
+        excluded: tuple[int | None, ...] = (
+            ((sidecar_port(args),) if getattr(args, "enable_metrics", False) else ())
+            if is_follower
+            else (getattr(args, "port", None), *self.listener_ports(args))
+        )
+        plan = resolve_multinode_plan(
+            args,
+            handshake_port=env_port(self.handshake_port_env),
+            excluded_ports=excluded,
+        )
+        if plan is not None and plan.node_rank > 0:
+            return await serve_follower(args, plan)
         try:
             return await super().serve(args)
         finally:
