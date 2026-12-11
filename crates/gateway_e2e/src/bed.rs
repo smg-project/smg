@@ -1,15 +1,17 @@
-//! The programs of one cell: its mock workers and the gateway in front of
-//! them.
+//! The programs of one cell: its mock workers and the gateways in front of
+//! them, each where the cell's topology places it.
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateway with their addresses and the cell's spec. The bed is up once
-//! the gateway reads every worker as healthy, and every program ends when
-//! the bed is stopped or dropped.
+//! the gateways with their addresses and the cell's spec. The bed is up once
+//! each gateway reads every worker as healthy. A worker stated for later
+//! starts when the bed is told, and every program ends when the bed is
+//! stopped or dropped.
 
 mod gateway;
 mod ports;
 mod run_folder;
+mod topology;
 mod worker;
 
 use std::{
@@ -26,10 +28,15 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-use self::ports::{Ports, HANDED};
 pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
+use self::{
+    gateway::Gateway,
+    ports::{Ports, HANDED},
+    topology::{Topology, WorkerPlace},
+};
+pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
     files::{self, make_way},
@@ -93,28 +100,6 @@ pub fn program(path: &Path) -> Result<PathBuf> {
     })
 }
 
-/// One mock worker of a bed that is up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worker {
-    /// The cell's name of the worker.
-    pub name: String,
-    /// The address the gateway knows the worker by.
-    pub url: String,
-    /// The mock worker's admin API: its scripts and its own counts.
-    admin: String,
-    /// The worker's name in its own process, which the admin API calls it by.
-    listener: String,
-}
-
-/// What a load report counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Load {
-    /// The requests that run.
-    pub running: u64,
-    /// The requests that wait in the worker's own queue.
-    pub waiting: u64,
-}
-
 /// One program of the bed.
 struct Program {
     name: String,
@@ -124,13 +109,18 @@ struct Program {
 
 /// The programs of one cell, up.
 pub struct Bed {
-    /// The gateway's address.
-    pub gateway: String,
-    /// The address of the gateway's metrics page.
-    pub metrics: String,
-    /// The workers, in the cell's order.
+    /// The gateways, the default one first.
+    gateways: Vec<Gateway>,
+    /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
+    /// The workers that start later, each on the ports kept for it.
+    later: Vec<WorkerPlace>,
     programs: Vec<Program>,
+    /// What a later start needs: the programs' files, the run folder and
+    /// the client.
+    paths: Programs,
+    dir: PathBuf,
+    client: Client,
     /// The bed's ports. Nothing reads them: they are held here so that they
     /// go back when the bed is gone.
     _ports: Ports,
@@ -138,7 +128,7 @@ pub struct Bed {
 
 impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
-    /// waits until the gateway reads every worker as healthy. A start that
+    /// waits until each gateway reads every worker as healthy. A start that
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
@@ -157,10 +147,9 @@ impl Bed {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        for worker in &cell.cell.workers {
-            make_way(&dir.join(format!("worker-{}.log", worker.name)))?;
+        for program in Topology::programs(&cell.cell) {
+            make_way(&dir.join(format!("{program}.log")))?;
         }
-        make_way(&dir.join("gateway.log"))?;
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
@@ -182,30 +171,57 @@ impl Bed {
         client: &Client,
         deadline: Instant,
     ) -> Result<Self> {
-        let ports = HANDED.pick(2 * cell.workers.len() + 2)?;
-        let mut numbers = ports.numbers().to_vec().into_iter();
-        let mut port = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
-        let (gateway_port, metrics_port) = (port()?, port()?);
+        let ports = HANDED.pick(Topology::ports(cell))?;
+        let topology = Topology::of(cell, ports.numbers())?;
         let mut bed = Self {
-            gateway: format!("http://{HOST}:{gateway_port}"),
-            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+            gateways: Vec::new(),
             workers: Vec::new(),
+            later: Vec::new(),
             programs: Vec::new(),
+            paths: programs.clone(),
+            dir: dir.to_path_buf(),
+            client: client.clone(),
             _ports: ports,
         };
-        for worker in &cell.workers {
-            bed.start_worker(&programs.mock_worker, worker, dir, (port()?, port()?))?;
-        }
-        bed.until_workers_answer(client, deadline).await?;
-        let ports = (gateway_port, metrics_port);
-        bed.start_gateway(&programs.gateway, cell, dir, ports, client, deadline)
-            .await?;
+        bed.start_topology(topology, cell, deadline).await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on
         // the ports it was given.
         bed.all_alive()?;
         bed.on_their_ports()?;
         Ok(bed)
+    }
+
+    /// Starts the programs of `topology` in the order they need each other:
+    /// the workers, then the controller, then the gateways. The workers
+    /// that start later are kept, each for its `start_later`.
+    async fn start_topology(
+        &mut self,
+        topology: Topology,
+        cell: &cell::Cell,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.later = topology.later;
+        self.start_workers(&topology.workers, deadline).await?;
+        let no_controller = topology.controller.is_none();
+        ensure!(no_controller, "`controller` is not supported yet");
+        for place in &topology.gateways {
+            self.start_gateway(place, cell, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the worker `name`, which the cell states for later, on the
+    /// ports kept for it, as the bed's start starts a worker. No gateway
+    /// is told of it here.
+    pub async fn start_later(&mut self, name: &str) -> Result<()> {
+        let at = self.later.iter().position(|place| place.spec.name == name);
+        let at = at.ok_or_else(|| anyhow!("the bed has no worker `{name}` that starts later"))?;
+        let place = self.later.remove(at);
+        let deadline = Instant::now() + START_TIMEOUT;
+        self.start_workers(&[place], deadline).await?;
+        self.all_alive()?;
+        self.on_their_ports()
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
@@ -287,7 +303,7 @@ impl Bed {
         Ok(())
     }
 
-    /// Ends every program, the gateway first, and waits for each to be gone.
+    /// Ends every program, the last started first, and waits for each to be gone.
     pub async fn stop(mut self) {
         for program in self.programs.iter_mut().rev() {
             // A program that has ended already is no failure of the stop.
@@ -296,24 +312,6 @@ impl Bed {
         for program in &mut self.programs {
             let _ = program.child.wait().await;
         }
-    }
-
-    /// The worker of that name in the cell.
-    pub fn worker(&self, name: &str) -> Result<&Worker> {
-        self.workers
-            .iter()
-            .find(|worker| worker.name == name)
-            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
-    }
-
-    /// The cell's name of the worker the gateway names in an answer's
-    /// routed-worker header.
-    pub fn name_of(&self, routed: &str) -> Option<&str> {
-        let routed = routed.trim_end_matches('/');
-        self.workers
-            .iter()
-            .find(|worker| worker.url == routed)
-            .map(|worker| worker.name.as_str())
     }
 }
 

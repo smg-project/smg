@@ -8,48 +8,69 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, Bed, Worker, HOST};
+use super::{rows, topology::WorkerPlace, Bed, HOST};
 use crate::{cell, http};
 
-impl Bed {
-    /// Starts the cell's `worker` on loopback `ports`, its own and its admin
-    /// API's, with its output in `worker-<name>.log` of the run folder `dir`.
-    pub(super) fn start_worker(
-        &mut self,
-        program: &Path,
-        worker: &cell::Worker,
-        dir: &Path,
-        ports: (u16, u16),
-    ) -> Result<()> {
-        let command = mock_worker(program, worker, ports);
-        self.spawn(format!("worker-{}", worker.name), command, dir)?;
-        let (worker_port, admin_port) = ports;
-        self.workers.push(Worker {
-            name: worker.name.clone(),
-            url: format!("http://{HOST}:{worker_port}"),
-            admin: format!("http://{HOST}:{admin_port}"),
-            listener: format!("http:{worker_port}"),
-        });
-        Ok(())
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    /// The cell's name of the worker.
+    pub name: String,
+    /// The address the gateway knows the worker by.
+    pub url: String,
+    /// The mock worker's admin API: its scripts and its own counts.
+    pub(super) admin: String,
+    /// The worker's name in its own process, which the admin API calls it by.
+    pub(super) listener: String,
+}
 
-    /// Waits by `deadline` until every worker answers on its admin API and
-    /// on its own port.
-    pub(super) async fn until_workers_answer(
+impl Bed {
+    /// Starts the workers at `places` and waits by `deadline` until each of them answers.
+    pub(super) async fn start_workers(
         &mut self,
-        client: &Client,
+        places: &[WorkerPlace],
         deadline: Instant,
     ) -> Result<()> {
-        for worker in self.workers.clone() {
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let mut started = Vec::with_capacity(places.len());
+        for place in places {
+            let command = mock_worker(&self.paths.mock_worker, &place.spec, place.ports);
+            self.spawn(place.program(), command, &dir)?;
+            let (worker_port, admin_port) = place.ports;
+            started.push(Worker {
+                name: place.spec.name.clone(),
+                url: format!("http://{HOST}:{worker_port}"),
+                admin: format!("http://{HOST}:{admin_port}"),
+                listener: format!("http:{worker_port}"),
+            });
+        }
+        self.workers.extend(started.iter().cloned());
+        for worker in started {
             // The admin API answers before the worker's own port does.
             for url in [
                 format!("{}/admin/health", worker.admin),
                 format!("{}/health", worker.url),
             ] {
-                self.until_ready(client, &url, deadline, |_| true).await?;
+                self.until_ready(&client, &url, deadline, |_| true).await?;
             }
         }
         Ok(())
+    }
+
+    /// The worker of that name, once it has started.
+    pub fn worker(&self, name: &str) -> Result<&Worker> {
+        self.workers
+            .iter()
+            .find(|worker| worker.name == name)
+            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
+    }
+
+    /// The cell's name of the worker an answer's routed-worker header names.
+    pub fn name_of(&self, routed: &str) -> Option<&str> {
+        let routed = routed.trim_end_matches('/');
+        self.workers
+            .iter()
+            .find(|worker| worker.url == routed)
+            .map(|worker| worker.name.as_str())
     }
 
     /// Makes a worker state `load` in its reports from now on. The worker

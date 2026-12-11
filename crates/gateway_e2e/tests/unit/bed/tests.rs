@@ -12,8 +12,11 @@ use super::*;
 /// it: what a test of the script's or the checks' own logic needs.
 pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
     Bed {
-        gateway: "http://127.0.0.1:1".to_string(),
-        metrics: "http://127.0.0.1:2/metrics".to_string(),
+        gateways: vec![Gateway {
+            name: "gateway".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
+            metrics: "http://127.0.0.1:2/metrics".to_string(),
+        }],
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -23,9 +26,23 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 listener: String::new(),
             })
             .collect(),
+        later: Vec::new(),
         programs: Vec::new(),
+        paths: stand_ins(),
+        dir: PathBuf::new(),
+        client: http::client().unwrap(),
         _ports: HANDED.pick(0).unwrap(),
     }
+}
+
+/// The address of the bed's default gateway, for a test to set.
+pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
+    &mut bed.gateways[0].url
+}
+
+/// The address of the default gateway's metrics page, for a test to set.
+pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
+    &mut bed.gateways[0].metrics
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -796,4 +813,134 @@ fn a_pipe_that_stands_there_is_not_opened() {
         .open(&pipe)
         .unwrap();
     assert!(woken.is_err(), "the refusal opened the pipe");
+}
+
+/// A cell of these words of its topology, read without the check: it
+/// refuses the ones no cell may write yet.
+fn stating(words: &str) -> Loaded {
+    let text = format!(
+        "shows: A cell.\n{words}\nscript: [{{ send: {{ as: one }} }}]\n\
+         expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+    );
+    Loaded {
+        name: "only".to_string(),
+        dir: PathBuf::from("cells/only"),
+        cell: serde_yaml::from_str(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    }
+}
+
+/// The names of the programs a bed has started, in the order it did.
+fn started(bed: &Bed) -> Vec<&str> {
+    let names = bed.programs.iter();
+    names.map(|program| program.name.as_str()).collect()
+}
+
+/// Each stand-in ends at once, so a start fails at the first program it
+/// waits for, and the logs in its run folder are of the programs it had
+/// started: the workers ahead of the controller, the controller ahead of the
+/// gateways, the gateways in the cell's order, and no worker stated for later.
+#[tokio::test]
+async fn a_bed_starts_its_workers_then_its_controller_then_its_gateways() {
+    let later = "{ name: c, joins: later }";
+    let controller = "controller: { replicas: [lead] }";
+    let cases = [
+        (
+            format!("gateways: [g1, g2]\nworkers: [{{ name: a }}, {later}]"),
+            "worker-a ended: ",
+            vec!["worker-a.log"],
+        ),
+        (
+            format!("{controller}\nworkers: [{{ name: a }}]"),
+            "worker-a ended: ",
+            vec!["worker-a.log"],
+        ),
+        (
+            format!("{controller}\nworkers: [{later}]"),
+            "`controller` is not supported yet",
+            vec![],
+        ),
+        (
+            format!("gateways: [g1, g2]\nworkers: [{later}]"),
+            "g1 ended: ",
+            vec!["g1.log"],
+        ),
+    ];
+    let client = http::client().unwrap();
+    for (words, failure, logs) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("run");
+        let Err(failed) = Bed::start(&stating(&words), &stand_ins(), &dir, &client).await else {
+            panic!("{words}: the stand-ins came up");
+        };
+        let failed = format!("{failed:#}");
+        assert!(failed.starts_with(failure), "{words}: {failed}");
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".log"))
+            .collect();
+        left.sort();
+        assert_eq!(left, logs, "{words}");
+    }
+}
+
+/// A program file of the test's own that lives on, whatever its words.
+fn living(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = dir.join("stand-in");
+    fs::write(&file, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    file
+}
+
+/// Two gateways, a worker and a worker stated for later, as stand-ins that
+/// live on, with servers of the test's own on their ports: the bed is up
+/// with no word of the later worker, and starts it when told.
+#[tokio::test]
+async fn a_bed_of_two_gateways_starts_its_later_worker_when_told() {
+    use std::sync::{Arc, OnceLock};
+
+    let root = tempfile::tempdir().unwrap();
+    let cell =
+        stating("gateways: [g1, g2]\nworkers: [{ name: a }, { name: c, joins: later }]").cell;
+    // Every server answers as a worker's health and as a gateway's worker list.
+    let list = Arc::new(OnceLock::new());
+    let numbers: Vec<u16> = (0..Topology::ports(&cell))
+        .map(|_| {
+            let list = Arc::clone(&list);
+            let address = serving(move |_| list.get().cloned().unwrap_or_default());
+            address.rsplit(':').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    let url = |place: &WorkerPlace| format!("http://{HOST}:{}", place.ports.0);
+    let (a, c) = (url(&topology.workers[0]), url(&topology.later[0]));
+    let healthy = serde_json::json!({ "workers": [{ "url": a, "is_healthy": true }] });
+    list.set(healthy).unwrap();
+    let mut bed = bed_of(&[]);
+    bed.gateways.clear();
+    bed.dir = root.path().to_path_buf();
+    bed.paths.gateway = living(root.path());
+    bed.paths.mock_worker = bed.paths.gateway.clone();
+    let deadline = Instant::now() + START_TIMEOUT;
+    bed.start_topology(topology, &cell, deadline).await.unwrap();
+
+    assert_eq!(started(&bed), ["worker-a", "g1", "g2"]);
+    assert_eq!(bed.gateway(None).unwrap(), bed.gateway(Some("g1")).unwrap());
+    assert_ne!(bed.gateway(None).unwrap(), bed.gateway(Some("g2")).unwrap());
+    assert!(bed.worker("a").is_ok() && bed.worker("c").is_err());
+
+    bed.start_later("c").await.unwrap();
+    assert_eq!(started(&bed), ["worker-a", "g1", "g2", "worker-c"]);
+    assert_eq!(bed.worker("c").unwrap().url, c);
+    assert!(root.path().join("worker-c.log").is_file());
+    // A worker starts later once, and only where the cell states it so.
+    for name in ["c", "a", "gone"] {
+        let refused = bed.start_later(name).await.unwrap_err().to_string();
+        let no_such = format!("the bed has no worker `{name}` that starts later");
+        assert_eq!(refused, no_such);
+    }
+    bed.stop().await;
 }

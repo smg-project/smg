@@ -271,7 +271,7 @@ async fn page_beside(
     client: &Client,
     bed: &Bed,
 ) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, &bed.metrics)).await??;
+    let page = beside_open(open, http::get_text(client, bed.metrics_page(None)?)).await??;
     Ok(metrics::parse(&page))
 }
 

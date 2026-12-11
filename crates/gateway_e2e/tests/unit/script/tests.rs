@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, serving, with_admin, writing};
+use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
 
 pub(crate) fn bed() -> Bed {
     bed_of(&[
@@ -183,9 +183,9 @@ async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own()
         }
     };
     let mut bed = bed_of(&[]);
-    bed.metrics = format!("{}/metrics", writing(page));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(page));
     // The gateway holds the request: it never answers.
-    bed.gateway = writing(move |_| {
+    *gateway_of(&mut bed) = writing(move |_| {
         arrived.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(30));
         String::new()
