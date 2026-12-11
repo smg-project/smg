@@ -620,6 +620,11 @@ impl Files {
     /// names [`DecisionSlot::COUNT`] deciders at most. The notifier and the
     /// fault count of the files `before` carry over.
     pub(super) fn of(deciders: usize, before: &Self, leases: impl Fn() -> Leases) -> Self {
+        debug_assert!(
+            deciders <= DecisionSlot::COUNT,
+            "a host names {} deciders at most, not {deciders}",
+            DecisionSlot::COUNT
+        );
         let names = 0..=u8::MAX;
         let files = names
             .take(deciders.max(1))
