@@ -280,9 +280,9 @@ fn a_source_that_finds_its_document_running_holds_its_bytes() {
     assert_eq!((answer.generation, answer.document), (6, RANDOM.into()));
 }
 
-/// At the last number there is no next one: the mint stays there and
-/// the entry refuses it by name, as it refuses a line below the
-/// standing one. A refusal of the entry leaves the held bytes.
+/// At the last number there is no next one: a document that writes no
+/// line is refused by that, and the entry refuses a line below the
+/// standing one by name. A refusal leaves the held bytes.
 #[test]
 fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
     let (store, generations) = generations();
@@ -291,19 +291,16 @@ fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
         yaml(&generations, last.clone()),
         Ok(ApplyOutcome::Generation(u64::MAX))
     );
-    for (document, offered) in [
-        (RANDOM.as_bytes().to_vec(), u64::MAX),
-        (with_line(RANDOM, 3), 3),
-    ] {
-        let stale = StaleGeneration {
-            standing: u64::MAX,
-            offered,
-        };
-        assert_eq!(
-            yaml(&generations, document),
-            Err(SpecRejected::Stale(stale))
-        );
-    }
+    let none_left = SpecRejected::NoNumberLeft { taken: u64::MAX };
+    assert_eq!(yaml(&generations, RANDOM), Err(none_left));
+    let stale = StaleGeneration {
+        standing: u64::MAX,
+        offered: 3,
+    };
+    assert_eq!(
+        yaml(&generations, with_line(RANDOM, 3)),
+        Err(SpecRejected::Stale(stale))
+    );
     assert_eq!(standing(&store).0, u64::MAX);
     let answer = generations.document(0).expect("the standing document");
     assert_eq!(answer.document, last);

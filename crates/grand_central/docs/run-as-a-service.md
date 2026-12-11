@@ -212,8 +212,10 @@ Until the first `ApplyPolicySpec` call the controller decides no request: it ans
 A start runs the newest stored spec that this build accepts.
 A newer one it refuses, such as one an older build stored under a looser rule, stays on file.
 The start logs it as `policy spec rejected`, with its generation and reason, and counts it in `smg_policy_spec_apply_total{result="rejected"}`.
+Alert on `smg_grand_central_spec_store_refused > 0`: the start counts before the first scrape, so the counter's rate shows nothing.
+
 To replace it, read it with `GetPolicySpec`, fix it, and apply it: the fix takes a number above the refused one.
-Where no stored spec is accepted, the start is refused, naming the newest one and its reason.
+Where no stored spec is accepted, or the newest file cannot be read, the start is refused, naming that one and its reason.
 
 A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
 [Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.

@@ -89,6 +89,13 @@ pub enum SpecRejected {
         /// The number an apply writes.
         next: u64,
     },
+    /// It needs a new number, and none is left above `taken`, the highest
+    /// one taken.
+    #[error("generation: no number is left above generation {taken}")]
+    NoNumberLeft {
+        /// The highest number taken.
+        taken: u64,
+    },
     /// The spec store could not persist it: nothing was applied.
     #[error("not persisted: {0}")]
     Unpersisted(String),
@@ -212,9 +219,10 @@ impl SpecRejected {
             | Self::AuditTooLarge(_) => String::new(),
             Self::Unparsed { path, .. } | Self::Audit { path, .. } => path.clone(),
             Self::Invalid(invalid) => invalid.field_path(),
-            Self::ChangedUnderItsLine { .. } | Self::Stale(_) | Self::NotTheNext { .. } => {
-                "generation".to_owned()
-            }
+            Self::ChangedUnderItsLine { .. }
+            | Self::Stale(_)
+            | Self::NotTheNext { .. }
+            | Self::NoNumberLeft { .. } => "generation".to_owned(),
         }
     }
 

@@ -2,12 +2,14 @@
 //! enforce and its guard, a start, a bind, a generation persisted or
 //! refused, and a rollback.
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{collections::BTreeSet, sync::mpsc};
 
 use super::*;
 use crate::document::operator::spec_store::{
     tests::{name_of, names},
-    RETAINED,
+    LINK_NOT_FOLLOWED, NOT_A_FILE, RETAINED,
 };
 
 const UNKNOWN_FILTER: &str =
@@ -319,6 +321,7 @@ fn a_write_after_refused_generations_is_numbered_above_them() {
         .expect("no guard")
         .would_run
         .map(|(number, _)| number);
+    assert_eq!(generations.refused_above_standing(), 2);
     assert_eq!(dry, Ok(7));
     let refused = enforce(&generations, with_line(RANDOM, 5)).expect_err("5 is on file");
     let not_the_next = SpecRejected::NotTheNext {
@@ -335,6 +338,7 @@ fn a_write_after_refused_generations_is_numbered_above_them() {
         enforce(&generations, RANDOM).map(|(number, _)| number),
         Ok(7)
     );
+    assert_eq!(generations.refused_above_standing(), 0);
 
     let audited = generations
         .audit("", LEAST_LOAD.into(), Format::Yaml)
@@ -405,6 +409,109 @@ fn a_start_lists_a_refused_generation_this_build_does_not_read() {
             Ok(6)
         );
     }
+}
+
+/// A newest generation whose file is not read, a directory or a link
+/// under its name, refuses the start as on main: a fault of the storage
+/// never starts an older generation. Nothing runs and nothing is counted.
+#[cfg(unix)]
+#[test]
+fn a_newest_generation_whose_file_is_not_read_refuses_the_bind() {
+    let outside = tempfile::NamedTempFile::new().expect("a file outside the store");
+    std::fs::write(outside.path(), LEAST_LOAD).expect("the file");
+    for (linked, why) in [(false, NOT_A_FILE), (true, LINK_NOT_FOLLOWED)] {
+        let dir = on_disk(&[4], &[]);
+        let newest = dir.path().join(name_of(5, "yaml"));
+        if linked {
+            symlink(outside.path(), &newest).expect("a link");
+        } else {
+            std::fs::create_dir(&newest).expect("a directory");
+        }
+        let (store, generations) = generations();
+        let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
+        let refused = generations.bind_store(opened, || false);
+        let unread = StoreRefused::Rejected {
+            generation: 5,
+            source: SpecRejected::Unreadable(why.to_owned()),
+        };
+        assert_eq!(refused, Err(unread));
+        assert_eq!(standing(&store), (0, None));
+        assert_eq!(generations.apply_counts(), applied(0, 0));
+    }
+}
+
+/// After a bind, the standing generation is the file it applied: its
+/// number, its digest, the bytes the read of the current generation
+/// answers and the status. A store that runs a generation the file cannot
+/// stand under refuses the bind, whatever file was refused above it: the
+/// case runs over what the store runs, whether generation 5 is refused,
+/// and whether file 4 is the document the store runs.
+#[test]
+fn after_a_bind_the_standing_generation_is_the_file_it_applied() {
+    for runs in [0, 3, 4, 6] {
+        for matches in [true, false] {
+            for refused in [false, true] {
+                let case = format!("runs {runs}, matches {matches}, refused {refused}");
+                let file = if matches { RANDOM } else { LEAST_LOAD };
+                let dir = on_disk(&[], if refused { &[5] } else { &[] });
+                std::fs::write(dir.path().join(name_of(4, "yaml")), file).expect("the file");
+                let (store, before) = generations();
+                if runs > 0 {
+                    yaml(&before, with_line(RANDOM, runs)).expect("it runs");
+                }
+                let door = DocumentManager::new(Arc::clone(&store), stock(), Vec::new());
+                let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
+                let bound = door.bind_store(opened, || false);
+                if runs < 4 || (runs == 4 && matches) {
+                    assert_eq!(bound, Ok(()), "{case}");
+                    let current = door.document(0).expect(&case);
+                    assert_eq!(current.generation, 4, "{case}");
+                    assert_eq!(current.document, file.as_bytes(), "{case}");
+                    assert_eq!(standing(&store), (4, Some(current.digest)), "{case}");
+                    let status = door.status().expect("a source");
+                    assert_eq!(
+                        (status.generation, status.digest),
+                        (4, Some(current.digest)),
+                        "{case}"
+                    );
+                } else {
+                    let stale = StaleGeneration {
+                        standing: runs,
+                        offered: 4,
+                    };
+                    let halted = StoreRefused::Rejected {
+                        generation: 4,
+                        source: SpecRejected::Stale(stale),
+                    };
+                    assert_eq!(bound, Err(halted), "{case}");
+                    assert_eq!(standing(&store).0, runs, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Where the highest number on file is the last one, a write that needs a
+/// number is refused by that, as its dry run is, and nothing is written.
+/// The standing document again needs none, and is no change.
+#[test]
+fn a_write_above_a_refused_last_number_is_refused_as_its_dry_run_is() {
+    let dir = on_disk(&[4], &[u64::MAX]);
+    std::fs::write(dir.path().join(name_of(3, "yaml")), RANDOM).expect("the file");
+    let (_, generations, _) = bound_logging(dir.path());
+    let on_file = names(dir.path());
+    let none_left = || SpecRejected::NoNumberLeft { taken: u64::MAX };
+    let dry = generations
+        .dry_run("", RANDOM.as_bytes(), Format::Yaml)
+        .expect("no guard");
+    assert_eq!(dry.would_run, Err(none_left()));
+    assert_eq!(enforce(&generations, RANDOM), Err(none_left()));
+    assert_eq!(roll_back(&generations, 3), Err(none_left()));
+    assert_eq!(
+        enforce(&generations, LEAST_LOAD).map(|(number, _)| number),
+        Ok(4)
+    );
+    assert_eq!(names(dir.path()), on_file);
 }
 
 /// A store with no generation that validates refuses the start, by the
@@ -844,8 +951,7 @@ fn a_pipe_under_a_generations_name_holds_no_start() {
 }
 
 /// At the last number none is left: an enforce and a rollback are
-/// refused in the entry's words, as their dry run is, before a file is
-/// written.
+/// refused by that, as their dry run is, before a file is written.
 #[test]
 fn a_write_at_the_last_number_is_refused_as_its_dry_run_is() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -856,12 +962,7 @@ fn a_write_at_the_last_number_is_refused_as_its_dry_run_is() {
     bind(&generations, dir.path());
     assert_eq!(standing(&store).0, last);
     let on_file = names(dir.path());
-    let stale = || {
-        SpecRejected::Stale(StaleGeneration {
-            standing: last,
-            offered: last,
-        })
-    };
+    let stale = || SpecRejected::NoNumberLeft { taken: last };
 
     let dry = generations
         .dry_run("", RANDOM.as_bytes(), Format::Yaml)

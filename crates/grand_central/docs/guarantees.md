@@ -746,7 +746,18 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   It does so also where the host's store already runs that spec under a lower number.
 
 - Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
-  Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+  A file does not run where this build cannot parse it, or its validator refuses it.
+
+- Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+  It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
+
+- A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
+  A link under a file's name is not followed, and only a regular file is read.
+
+- After the start, the running spec is the file it applied: its number, digest and bytes.
+  Where the host's store runs a higher number already, the start is refused.
 
 - A refused file stays on file, and the read call answers its bytes as stored.
   Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
@@ -756,6 +767,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
 
 - Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
+
+- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
+  The running spec applied again is no change, and is answered.
 
 **A generation the store refuses behind its write.**
 
@@ -769,7 +783,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A zero or omitted number starts at 1 and increments on change.
   A file can claim a higher number.
-  Behind the largest number a `u64` holds, a change that states none is refused.
+  Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
 - Enforce through the store takes the next number.
 
