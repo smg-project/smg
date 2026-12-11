@@ -658,7 +658,11 @@ fn a_count_lags_after_a_rested_watch_until_the_sweep_or_the_next_hand() {
     assert_eq!(store.watches(), 0);
     assert_eq!(booked(), 3);
     assert!(MemoryStore::expire(&store, now).is_empty());
-    assert_eq!(asked(&store, now), 0);
+    assert_eq!(
+        asked(&store, now),
+        0,
+        "the sweep spent the first lease's ask"
+    );
 
     let deciding = {
         let _acting = DecisionSlot::new(0).enter();
@@ -668,7 +672,11 @@ fn a_count_lags_after_a_rested_watch_until_the_sweep_or_the_next_hand() {
     deciding.apply_waiting();
     assert_eq!(booked(), 3, "the busy filter reads the released lease");
     // The sweep's pass applies it, with no deadline due.
-    assert_eq!(asked(&store, now), 1);
+    assert_eq!(
+        asked(&store, now),
+        1,
+        "the waiting frame alone asks the sweep"
+    );
     assert!(MemoryStore::expire(&store, now).is_empty());
     assert_eq!(booked(), 2);
 
