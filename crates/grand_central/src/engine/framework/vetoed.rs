@@ -861,7 +861,7 @@ impl<'a> Half<'a> {
 ///
 /// # Invariants
 /// - Pairs the overload veto alone refuses come first under a steering binding; liveness is lifted
-///   only where nothing else pairs, under one that sheds with the overload veto as it stands.
+///   only where nothing else pairs, under either binding; one that sheds keeps the overload veto.
 /// - Every pass keeps the host's holds ([`lifted_cx`]), reads the request's own facts,
 ///   and takes a side's workers at the places its host states (`:774-786`, `:1097-1104`).
 /// - No built-in hard filter reads the retry's tried list, so the default takes a
@@ -900,12 +900,12 @@ pub(super) fn paired(
 /// `SHADOW` is read by no line: a copy each for the default and a shadow
 /// ([`shadow_prefill`]) saves the default about 190 instructions (bench `pair_default`).
 /// `None`, the caller's refusal standing, where nothing pairs, or where either:
-/// - a prefill at the places with an open partner stands, limit aside, under the constraints
-///   its profile's run read, the overload veto lifted under a weighing profile ([`Engine::weighs`])
-///   and a steering binding ([`Engine::weighing_lift`], `:1327-1346`): that run's refusal answers;
-/// - a prefill at the places that pairs with a decode anywhere in the pool (`pair_index.rs:99-103`)
-///   and a decode at the places both stand unlifted (the prefill's limit aside): the prefills
-///   fail for want of a partner, and the decode pool is not vetoed on every worker (`:1439-1447`).
+/// - a prefill at the places with an open partner stands, limit aside, under its profile's run's
+///   constraints (overload veto lifted for a weighing profile, [`Engine::weighs`], under a steering
+///   binding, [`Engine::weighing_lift`], `placement.rs:1327-1346`): that run's refusal answers;
+/// - a prefill at the places pairing with a decode anywhere in the pool (`pair_index.rs:99-103`)
+///   and a decode at the places both stand unlifted (the prefill's limit aside): the prefills fail
+///   for want of a partner, the decode pool not vetoed on every worker (`placement.rs:1439-1447`).
 pub(super) fn paired_prefill<const SHADOW: bool>(
     [prefill, decode]: [Half<'_>; 2],
     table: &PairTable<'_>,
