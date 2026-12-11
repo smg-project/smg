@@ -42,7 +42,7 @@ use crate::{
             wrap_crdt_batch,
         },
         limits::{MAX_STREAM_CHUNK_BYTES, STREAM_IDLE_TIMEOUT},
-        sync_stream::{build_peer_stream_batches, dispatch_stream_batch_shared, wrap_stream_batch},
+        sync_stream::{build_peer_stream_batches, dispatch_stream_batch, wrap_stream_batch},
     },
 };
 
@@ -257,7 +257,7 @@ pub(crate) async fn handle_frame<S: StreamSink>(
         StreamMessageType::StreamBatch => {
             if let (Some(mesh_kv), Some(StreamPayload::StreamBatch(batch))) = (mesh_kv, payload) {
                 let source_peer = (!peer.is_empty()).then_some(peer);
-                dispatch_stream_batch_shared(mesh_kv, source_peer, batch.entries);
+                dispatch_stream_batch(mesh_kv, source_peer, batch.entries);
             }
             Frame::Continue
         }

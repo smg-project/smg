@@ -114,23 +114,12 @@ pub fn build_heartbeat(sequence: u64, self_name: &str) -> StreamMessage {
 /// tiny entries into near-`MAX_MESSAGE_SIZE` batches defeat both
 /// `DEFAULT_MAX_ASSEMBLER_BYTES` and subscriber backpressure.
 ///
-/// The chunk assembler scopes in-flight state by `peer_id` so
-/// concurrent chunked values from different senders under the same
-/// key don't collide.
-#[cfg(test)]
-pub fn dispatch_stream_batch(
-    mesh_kv: &MeshKV,
-    peer_id: &str,
-    entries: impl IntoIterator<Item = StreamEntry>,
-) {
-    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
-    dispatch_stream_batch_shared(mesh_kv, source_peer.as_ref(), entries);
-}
-
-/// Same as [`dispatch_stream_batch`], reusing a connection-scoped `Arc<str>`
-/// peer identity across batches so slow subscribers never retain separate
-/// copies of the peer name for every queued batch.
-pub(crate) fn dispatch_stream_batch_shared(
+/// Reuses the connection-scoped `Arc<str>` in `source_peer` across
+/// batches so slow subscribers never retain separate copies of the
+/// peer name per batch. The chunk assembler scopes in-flight state
+/// by `source_peer` so concurrent chunked values from different
+/// senders under the same key don't collide.
+pub(crate) fn dispatch_stream_batch(
     mesh_kv: &MeshKV,
     source_peer: Option<&Arc<str>>,
     entries: impl IntoIterator<Item = StreamEntry>,

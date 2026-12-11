@@ -50,6 +50,16 @@ use crate::{
 /// against this value.
 const TEST_MAX_CHUNK_BYTES: usize = 1024;
 
+/// Test helper wrapping [`dispatch_stream_batch`] with a `&str` peer name.
+fn dispatch_from_peer(
+    mesh_kv: &MeshKV,
+    peer_id: &str,
+    entries: impl IntoIterator<Item = StreamEntry>,
+) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
+    dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries);
+}
+
 /// Drive one or more `StreamBatch`es produced on the sender side into
 /// the receiver's dispatch path, flattening each batch's entries back
 /// into a single dispatch call. This is the simulated wire: in
@@ -57,12 +67,13 @@ const TEST_MAX_CHUNK_BYTES: usize = 1024;
 /// test we bypass prost and feed the `StreamEntry` sequences
 /// directly.
 fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for batch in build_stream_batches(
         entries,
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         MAX_STREAM_CHUNK_BYTES,
     ) {
-        dispatch_stream_batch(mesh_kv, peer_id, batch.entries);
+        dispatch_stream_batch(mesh_kv, source_peer.as_ref(), batch.entries);
     }
 }
 
@@ -379,10 +390,10 @@ async fn same_key_from_two_peers_reassembles_independently() {
     );
 
     // Interleave across the two peers.
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[1].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]);
 
     // Two subscriber fires expected, one per (peer, key) assembly.
     let mut payloads: Vec<Vec<u8>> = Vec::new();
@@ -457,7 +468,7 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     let in_flight_before = mesh_kv.chunk_assembler().in_flight();
     let total_bytes_before = mesh_kv.chunk_assembler().total_bytes();
 
-    dispatch_stream_batch(&mesh_kv, "peer-A", entries);
+    dispatch_from_peer(&mesh_kv, "peer-A", entries);
 
     // Subscriber fires immediately via the fast path.
     let (key, frag) = sub

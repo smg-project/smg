@@ -114,6 +114,7 @@ enum SubscriberTx {
 }
 
 impl SubscriberTx {
+    /// Returns true once the corresponding subscription receiver has been dropped.
     fn is_closed(&self) -> bool {
         match self {
             Self::Plain(tx) => tx.is_closed(),
@@ -135,6 +136,7 @@ impl SubscriberRegistry {
         }
     }
 
+    /// Prune closed subscription senders and drop any prefix buckets that become empty.
     fn prune_closed(&self) {
         self.subscribers.retain(|_, senders| {
             senders.retain(|tx| !tx.is_closed());
@@ -142,6 +144,7 @@ impl SubscriberRegistry {
         });
     }
 
+    /// Register a plain prefix subscriber after pruning closed registrations.
     fn register(&self, prefix: &str, tx: mpsc::Sender<SubscriptionEvent>) {
         self.prune_closed();
         self.subscribers
@@ -150,6 +153,7 @@ impl SubscriberRegistry {
             .push(SubscriberTx::Plain(tx));
     }
 
+    /// Register a sender-attributed prefix subscriber after pruning closed registrations.
     fn register_with_peer(&self, prefix: &str, tx: mpsc::Sender<PeerSubscriptionEvent>) {
         self.prune_closed();
         self.subscribers

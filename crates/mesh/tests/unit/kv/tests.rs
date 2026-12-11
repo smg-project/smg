@@ -367,3 +367,43 @@ async fn test_subscribe_with_sender_delivers_remote_peer_id() {
         "closed subscription sender must be pruned on notify"
     );
 }
+
+#[test]
+fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+
+    // Drop the sole subscriber for `td:stale-a`, then register under another
+    // prefix via `subscribe`: stale bucket must vanish before any notification.
+    let stale_plain = ns.subscribe("stale-a");
+    drop(stale_plain);
+    let live_a = ns.subscribe("live-a");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-a"),
+        "plain register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-a"));
+
+    // Repeat for `subscribe_with_sender` (`register_with_peer`).
+    let stale_peer = ns.subscribe_with_sender("stale-b");
+    drop(stale_peer);
+    let live_b = ns.subscribe_with_sender("live-b");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-b"),
+        "peer register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-b"));
+    assert_eq!(kv.subscriber_registry.subscribers.len(), 2);
+
+    drop((live_a, live_b));
+}
