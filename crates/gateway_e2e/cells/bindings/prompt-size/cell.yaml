@@ -4,10 +4,11 @@ workers:
   - name: a
 
 script:
-  # 8,000 words of four bytes: 32,000 bytes, so 8,000 tokens.
-  - send: { as: long, count: 2, prompt_tokens: 8000 }
-  # A prompt of one word.
-  - send: { as: short, count: 3 }
+  # 4,096 words of four bytes: 16,384 bytes, so 4,096 tokens, the least
+  # the first binding takes.
+  - send: { as: long, count: 2, prompt_tokens: 4096 }
+  # One token short of it.
+  - send: { as: short, count: 3, prompt_tokens: 4095 }
 
 expect:
   - answers: { of: long, status: 200 }

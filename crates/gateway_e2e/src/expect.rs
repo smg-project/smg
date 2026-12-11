@@ -95,6 +95,11 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             by_worker()
         ));
     }
+    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
+        findings.push(format!(
+            "`{of}`: the workers did not serve in turn from answer {answer}"
+        ));
+    }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -103,6 +108,20 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
     }
+}
+
+/// The first answer, counted from 1, that breaks the round: the workers
+/// of the answers, as many as there are, each once and then again in that
+/// order. An answer that names no worker breaks it.
+fn out_of_turn(got: &[Answer]) -> Option<usize> {
+    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+    if let Some(unnamed) = workers.iter().position(Option::is_none) {
+        return Some(unnamed + 1);
+    }
+    let round = tally(workers.iter().copied()).len();
+    (round..workers.len())
+        .find(|&at| workers[at] != workers[at - round])
+        .map(|at| at + 1)
 }
 
 /// One finding for a rule that some answers of a send break: how many break

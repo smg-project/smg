@@ -4,9 +4,11 @@ workers:
   - name: a
 
 script:
+  # Counts of 1, 2, 4 and 8: a value list that took the wrong values would
+  # move a total.
   - send:
       as: gold
-      count: 3
+      count: 1
       headers: { x-tier: gold }
   - send:
       as: silver
@@ -16,9 +18,9 @@ script:
   # binding.
   - send:
       as: bronze
-      count: 3
+      count: 4
       headers: { x-tier: bronze }
-  - send: { as: bare, count: 1 }
+  - send: { as: bare, count: 8 }
 
 expect:
   - answers: { of: gold, status: 200 }
@@ -28,8 +30,8 @@ expect:
   - metric:
       name: smg_worker_selection_total
       labels: { policy: listed }
-      is: 5
+      is: 3
   - metric:
       name: smg_worker_selection_total
       labels: { policy: rest }
-      is: 4
+      is: 12

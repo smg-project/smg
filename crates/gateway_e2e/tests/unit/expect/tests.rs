@@ -314,3 +314,29 @@ fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
         ["the metrics page has no sample of smg_gone_total{worker=\"http://w1\"}"]
     );
 }
+
+/// Answers served in turn repeat one round of distinct workers, from any
+/// worker; a run of one worker, a broken round or an unnamed worker fails.
+#[test]
+fn answers_in_turn_repeat_one_round_of_workers() {
+    let served = |workers: &[Option<&str>]| {
+        let burst = workers
+            .iter()
+            .map(|worker| answer(200, *worker, 2))
+            .collect();
+        findings_of(
+            &seen_of(burst),
+            "  - answers: { of: burst, status: 200, in_turn: true }",
+        )
+    };
+    let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+    assert!(served(&[b, c, a, b, c, a, b]).is_empty());
+    let broken = |answer: usize| {
+        vec![format!(
+            "`burst`: the workers did not serve in turn from answer {answer}"
+        )]
+    };
+    assert_eq!(served(&[a, a, b, b, c, c]), broken(4));
+    assert_eq!(served(&[a, b, c, a, c, b]), broken(5));
+    assert_eq!(served(&[a, b, None, a, b, None]), broken(3));
+}

@@ -6,6 +6,10 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # The admission counts a worker once the gateway has read its first load
+  # report: until then the limit counts no worker and holds every request.
+  - until:
+      gateway_reads: { worker: a, running: 0 }
   # 24 passes of 250 ms: this request runs 6 seconds, and fills the load
   # limit while it runs.
   - send:
