@@ -375,6 +375,8 @@ mod tests {
         let large_top_logprobs = generic(json!({"logprobs": true, "top_logprobs": 63}));
         assert_eq!(code(&large_top_logprobs), None);
         // Structural and cross-field rules are not profile-scoped.
+        let overflow_top_logprobs = generic(json!({"logprobs": true, "top_logprobs": 2_147_483_648_u32}));
+        assert!(code(&overflow_top_logprobs).is_some_and(|e| e.contains("range")));
         let top_logprobs_without_flag = generic(json!({"top_logprobs": 63}));
         assert!(
             code(&top_logprobs_without_flag)

@@ -18,8 +18,8 @@ use crate::{
     channel::Channel,
     framed::{call_with_frames, tokenspeed_frames},
     request_fields::{
-        body_format, completion_constraint, logit_bias_by_token_text, plain_constraint, seed_bits,
-        stop_strings, ConstraintKind, OutputConstraint, PlainSampling,
+        body_format, checked_top_logprobs_i32, completion_constraint, logit_bias_by_token_text,
+        plain_constraint, seed_bits, stop_strings, ConstraintKind, OutputConstraint, PlainSampling,
     },
     BoxedTraceInjector,
 };
@@ -123,7 +123,7 @@ impl TokenSpeedSchedulerClient {
             sampling_params: Some(sampling_params),
             return_logprob: body.logprobs,
             logprob_start_len: Some(-1),
-            top_logprobs_num: body.top_logprobs.unwrap_or(0) as i32,
+            top_logprobs_num: checked_top_logprobs_i32(body.top_logprobs.unwrap_or(0))?,
             stream: body.stream,
             mm_inputs: multimodal_inputs,
             ..Default::default()

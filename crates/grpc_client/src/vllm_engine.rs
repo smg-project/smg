@@ -9,9 +9,9 @@ use crate::{
     channel::Channel,
     framed::{call_with_frames, vllm_frames},
     request_fields::{
-        body_format, completion_constraint, logit_bias_by_token_id, plain_constraint,
-        seeded_folded_i32, seeded_i32, stop_strings, ConstraintKind, OutputConstraint,
-        PlainSampling,
+        body_format, checked_top_logprobs_i32, completion_constraint, logit_bias_by_token_id,
+        plain_constraint, seeded_folded_i32, seeded_i32, stop_strings, ConstraintKind,
+        OutputConstraint, PlainSampling,
     },
     BoxedTraceInjector,
 };
@@ -167,7 +167,7 @@ impl VllmEngineClient {
         // Map logprobs: if request.logprobs is true, use top_logprobs value (or 1 if not specified)
         // OpenAI API only exposes output logprobs, not prompt logprobs, for chat completions
         let logprobs = if request.logprobs {
-            Some(request.top_logprobs.unwrap_or(1).min(20) as i32)
+            Some(checked_top_logprobs_i32(request.top_logprobs.unwrap_or(1))?)
         } else {
             None
         };
@@ -1016,5 +1016,27 @@ mod tests {
             );
         }
         assert_eq!(VllmEngineClient::constraint_of(None), None);
+    }
+
+    #[test]
+    fn chat_sampling_params_preserve_top_logprobs_above_20_and_reject_overflow() {
+        let req = |top_logprobs: u32| ChatCompletionRequest {
+            logprobs: true,
+            top_logprobs: Some(top_logprobs),
+            ..Default::default()
+        };
+        let params = VllmEngineClient::build_grpc_sampling_params_from_chat(
+            &req(63),
+            OutputConstraint::default(),
+        )
+        .expect("top_logprobs=63 should be preserved");
+        assert_eq!(params.logprobs, Some(63));
+
+        let err = VllmEngineClient::build_grpc_sampling_params_from_chat(
+            &req(u32::MAX),
+            OutputConstraint::default(),
+        )
+        .expect_err("top_logprobs > i32::MAX must be rejected");
+        assert!(err.contains("top_logprobs"), "{err}");
     }
 }

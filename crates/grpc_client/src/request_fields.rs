@@ -313,6 +313,18 @@ fn seeded_word(seed: i32) -> i32 {
     }
 }
 
+/// Convert a requested `top_logprobs` count to a signed 32-bit wire field,
+/// returning a parameter error when the count cannot be represented as `i32`.
+pub fn checked_top_logprobs_i32(value: u32) -> Result<i32, String> {
+    i32::try_from(value).map_err(|_| {
+        format!(
+            "Invalid 'top_logprobs': integer above maximum value. Expected an integer <= {}, \
+             but got {value} instead.",
+            i32::MAX
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +580,15 @@ mod seed_tests {
         assert_eq!(seeded_word(-2), -2);
         assert_eq!(seeded_word(i32::MAX.wrapping_add(1)), i32::MIN);
         assert_eq!(seeded_word(0), 0);
+    }
+
+    #[test]
+    fn checked_top_logprobs_i32_preserves_valid_counts_and_refuses_overflow() {
+        assert_eq!(checked_top_logprobs_i32(0), Ok(0));
+        assert_eq!(checked_top_logprobs_i32(20), Ok(20));
+        assert_eq!(checked_top_logprobs_i32(63), Ok(63));
+        assert_eq!(checked_top_logprobs_i32(i32::MAX as u32), Ok(i32::MAX));
+        assert!(checked_top_logprobs_i32(i32::MAX as u32 + 1).is_err());
+        assert!(checked_top_logprobs_i32(u32::MAX).is_err());
     }
 }

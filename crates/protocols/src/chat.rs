@@ -505,9 +505,10 @@ pub struct ChatCompletionRequest {
     // the list once and hands it over (`Self::shared_tool_list`).
     pub tools: Option<Arc<[Tool]>>,
 
-    /// Number of most likely tokens to return at each position (`u32`, non-negative).
+    /// Number of most likely tokens to return at each position (`0..=i32::MAX`).
     /// OpenAI's hosted API caps this at 20 (enforced by [`ProviderProfile::OpenAi`]);
     /// self-hosted engines (e.g. SGLang, vLLM) validate against `vocab_size`.
+    #[validate(range(min = 0, max = 2147483647))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
