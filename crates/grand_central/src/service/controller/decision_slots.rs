@@ -1216,8 +1216,8 @@ enum FiledBeside {
 /// A prefill frame's decision and leases. Under a plan that pairs it, the frame is its pair's one
 /// request ([`frame_decision::decide_pair`]), its pick issued a lease a side; a decode side its
 /// frame asks for later is chosen, not issued. An encode request with items is decided so under any
-/// plan ([`frame_decision::decide_encode`]), with no lease for an encoder, and never stands alone.
-/// Any other stands alone ([`stands_alone`]). Out of line: no single's decision has a pair's part.
+/// plan ([`frame_decision::decide_encode`]), with no lease for an encoder. Any other prefill stands
+/// alone ([`stands_alone`]). Out of line: no single's decision has a pair's part.
 #[inline(never)]
 fn prefill(
     store: &MemoryStore,
@@ -1315,10 +1315,10 @@ fn decode_alone(
 }
 
 /// A decode call's decision and its side's issue under `lease` (`DecideRequest.decode_of`). The
-/// store tests the lease first ([`MemoryStore::held_pair`]), and a call that names its worker
-/// where the decode side reads the number is refused next ([`frame_decision::names_decode`]),
-/// both before any stage; the issue tests the lease again behind the stages. A pick of no member
-/// is issued nothing and goes on with no lease, judged at the last read as a single's is.
+/// store tests the lease first ([`MemoryStore::held_pair`]), and a call that names its worker where
+/// the decode side reads the number is refused next ([`frame_decision::names_decode`]), both before
+/// any stage; the issue tests the lease again behind the stages. A pick of no member goes on with
+/// no lease, judged at the last read as a single's is. Out of line: only a decode call takes it.
 /// # Errors
 ///
 /// The reason the call's answer is `Busy` under: one of its own for each
