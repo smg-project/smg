@@ -653,10 +653,7 @@ fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> 
     }
 }
 
-/// Why the host's own engine places a request that got no answer for
-/// `cause` ([`ByHost`]): `None` is a request the call asks of no
-/// controller by its own rule. Each cause is named: one the link gains
-/// does not build here until it has a reason of its own.
+/// The reason of `cause`; `None` is the call's own rule not to ask.
 fn by_host(cause: Option<&DecisionUnavailable>) -> ByHost {
     match cause {
         None => ByHost::NotAsked,
@@ -788,9 +785,6 @@ fn decided_counted<'a, G: Generation>(
 ///
 /// No controller passed a shed or a queue that is given up: the engine is
 /// asked of such a request as it stands.
-///
-/// A placement the engine makes here is counted under `why`
-/// ([`ByHost`]): the answer was past its deadline, or no target held.
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -1367,6 +1361,13 @@ impl<G: Generation> Asked<'_, G> {
         cause.as_ref()
     }
 
+    /// Why the host's engine places the request: `None` where an answer came.
+    #[must_use]
+    pub fn by_host(&self) -> Option<ByHost> {
+        let (cause, _) = self.answer.as_ref().err()?;
+        Some(by_host(cause.as_ref()))
+    }
+
     /// Whether the controller's answer is its own refusal of the request:
     /// its shed, or its queue. `false` for an answer that picks. `false`
     /// too where the controller gave no answer, as where it left the
@@ -1664,8 +1665,6 @@ impl<G: Generation> Asked<'_, G> {
                     Some(DecisionUnavailable::Ended) => own(engine, request, &named),
                     _ => decided_itself(engine, link, objects, request, &named),
                 };
-                // The host's engine placed the request, or refused it: a
-                // placement is counted by why, and nothing else is.
                 engine.placed_by_host.count(why, &answer);
                 return answer;
             }

@@ -1,5 +1,5 @@
 //! Cases of the count of requests a host under a controller placed by its
-//! own engine (`smg_policy_placed_by_host_total`): one for each reason its
+//! own engine (`smg_policy_placed_without_controller_total`): one for each reason its
 //! asked call hands a request to that engine. A request placed by its
 //! answer, a refusal and a host that asks no controller count nothing.
 
@@ -7,9 +7,10 @@ use super::{
     held_lists::{held_pair, pair_held},
     *,
 };
+use crate::engine::ByHost;
 
 /// The family's name, as the host's page writes it.
-const FAMILY: &str = "smg_policy_placed_by_host_total";
+const FAMILY: &str = "smg_policy_placed_without_controller_total";
 
 /// The host's page, as a scrape reads it.
 fn page(host: &Host) -> String {
@@ -172,6 +173,48 @@ async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     assert!(host.decided_itself(&asked.place(&other).expect("a placement")));
     assert_eq!(by_host(&host, "no-credit"), 1);
     assert!(written(&host, &["no-credit"]));
+}
+
+/// A pair whose prefills are all full counts as its host's engine takes it
+/// to wait for a slot. The engine's own call at the slot counts nothing.
+#[tokio::test(start_paused = true)]
+async fn late_counts_a_pair_that_waits_for_a_prefill_slot_once() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 1, 0, &peer);
+    let full = Gate {
+        full: 0,
+        no_room: usize::MAX,
+        asked: RefCell::default(),
+    };
+    let stated = PairHost::request(ID, pair.lists(&full));
+    let late = timeout(PATIENCE, pair.host.ask(&stated));
+    let asked = late.await.expect("the wait ends the ask");
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+    assert_eq!(asked.place(&stated).err(), Some(Unplaced::PrefillsFull));
+    assert_eq!(by_host(&pair.host, "late"), 1, "taken to wait");
+    let at_the_slot = PairHost::request(ID, pair.lists(&Open));
+    assert!(pair.host.engine.place(&at_the_slot).is_ok());
+    assert_eq!(by_host(&pair.host, "late"), 1, "a pair counts once");
+}
+
+/// A request its host asks of the engine again behind a miss counts under
+/// the miss's reason, in the engine's own call; one that states none counts
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn the_engines_own_call_counts_the_miss_its_request_states() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    assert!(host.engine.place(&host.request()).is_ok());
+    assert!(!page(&host).contains(FAMILY), "no miss stated");
+    let again = PlaceRequest {
+        without_controller: Some(ByHost::NoSession),
+        ..host.request()
+    };
+    assert!(host.engine.place(&again).is_ok());
+    assert_eq!(by_host(&host, "no-session"), 1);
+    assert!(written(&host, &["no-session"]));
 }
 
 /// An ask under an id whose answer is still due counts under `in-flight`.

@@ -476,6 +476,7 @@ fn an_encode_request_counts_its_pairs_two_sides_once() {
                 Some(encode),
                 |placement| encoders = placement.encoders.workers().len(),
                 None,
+                None,
             );
             let verdict = placed.err().map(|failure| failure.verdict);
             let missed = matches!(verdict, Some(PlacementFailure::Unavailable));

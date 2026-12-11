@@ -1605,6 +1605,8 @@ impl InProcess {
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         let placed = self.placed(request);
+        #[cfg(feature = "follower")]
+        self.count_without_controller(request, &placed);
         // The call's answer is final here. A shed's two words are copied
         // out of the answer where it stands, and its count is owed until
         // the answer is handed on. No address of the answer is taken and

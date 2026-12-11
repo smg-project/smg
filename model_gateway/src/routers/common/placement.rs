@@ -30,10 +30,10 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
-        LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, Preemptible, References, Refusal as EngineRefusal, RequestHold as EngineHold,
-        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        Asked, ByHost, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession,
+        LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide,
+        Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
+        RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{KeyRead, Placement, PlacementSide},
@@ -3076,6 +3076,7 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || None,
+                None,
             ),
             Some(asked) => pair_by_engine(
                 engine,
@@ -3088,6 +3089,7 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || Some(asked),
+                None,
             ),
         };
     }
@@ -3181,6 +3183,11 @@ impl AskedPair<'_> {
     /// here as a pick does, and the pair is asked once.
     pub(crate) fn unanswered(&self) -> bool {
         self.0.unavailable().is_some()
+    }
+
+    /// Why the gateway's engine places the pair: `None` where an answer came.
+    pub(crate) fn by_host(&self) -> Option<ByHost> {
+        self.0.by_host()
     }
 }
 
@@ -3754,6 +3761,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
+    without_controller: Option<ByHost>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
@@ -3768,6 +3776,7 @@ fn pair_by_engine<'k>(
         None::<NoEncode>,
         |_| {},
         answer(),
+        without_controller,
     )
 }
 
@@ -3824,6 +3833,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
+    without_controller: Option<ByHost>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     let fail =
         |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
@@ -3856,6 +3866,8 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // request pays nothing for the word; under an answer it is one read of
     // the answer's state.
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
+    // The ask made once more below is counted under the first ask's miss.
+    let by_host = answer.as_ref().and_then(AskedPair::by_host);
     let placed = with_pair_request(
         engine,
         registry,
@@ -3882,6 +3894,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             // the route's hold. Under its handler's watch the request may be
             // put out whole ([`consenting`]), by a call that takes its words
             // by value.
+            request.without_controller = without_controller;
             let request = &*request;
             let answered = consenting(engine, move || match answer {
                 Some(asked) => engine.place_by(request, Some(*asked.0)).0,
@@ -4001,6 +4014,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     inputs,
                     stated_before(stated),
                     no_answer,
+                    by_host,
                 );
             }
             return Err(pair_unplaced(

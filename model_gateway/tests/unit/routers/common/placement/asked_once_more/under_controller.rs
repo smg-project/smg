@@ -76,5 +76,20 @@ async fn a_pair_its_controller_did_not_answer_is_asked_once_more() {
     };
     assert_eq!(pair.prefill.url(), FIRST);
     assert_eq!(sheds(&policies), 0, "a placed call counts no shed");
+    assert_eq!(
+        placed_with_no_session(&policies),
+        1,
+        "the second ask's pair"
+    );
     keeper.stop().await;
+}
+
+/// The engine's count of the pairs it placed by itself under `no-session`.
+fn placed_with_no_session(policies: &PolicyRegistry) -> u64 {
+    let mut page = String::new();
+    let engine = policies.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} ";
+    let count = page.lines().find_map(|line| line.strip_prefix(row));
+    count.map_or(0, |count| count.parse().expect("a count"))
 }

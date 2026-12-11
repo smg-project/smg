@@ -244,7 +244,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
-| — | `smg_policy_placed_by_host_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [What to watch](watch-it.md#series-of-every-gateway-that-runs-grand-central) for the nine reasons. |
+| — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts` | New with the engine: the count of hosts that an admission's `share: auto` divides by. See [The spec's generation](#the-specs-generation). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
@@ -720,3 +720,38 @@ The engine writes it with the admissions' families, under any spec.
 
 - The gateway's own error series keep their names and labels, with a spec or without.
   A classic gateway publishes no such family.
+
+### Requests a gateway placed by itself
+
+A gateway under a controller counts each request that its own engine placed in the controller's stead.
+
+- `smg_policy_placed_without_controller_total{reason}` counts such a request once, and a pair once for its two sides.
+
+- `reason` has nine values:
+
+  | `reason` | When |
+  |---|---|
+  | `not-asked` | The gateway asks no controller about such a request, by the rule of its placing call. |
+  | `no-session`, `late`, `no-credit`, `unsent` | The link failed the ask: no session, no answer in time, no credit, or a send that failed. |
+  | `busy` | The controller answered `Busy` and left the request to the gateway. |
+  | `in-flight` | An ask under the same request id was still out. |
+  | `past-deadline` | The answer came past its dispatch deadline. |
+  | `no-target-held` | The gateway could send to none of the answer's workers. |
+
+- `no-target-held` rises with a healthy controller too.
+  A pair whose picked prefill has no free slot at the gateway gives the pick up, and the gateway places the pair itself.
+  So it rises with prefill queueing.
+
+- A pair whose prefills are all full counts as it starts to wait for a slot.
+  It stays counted if it then times out or is shed.
+
+- A request that the controller placed, or that was refused, counts nothing.
+  A pair's decode asked again counts nothing: with no answer the decode that the controller first picked is sent.
+
+- Routes that never ask count nothing, such as the pair router's health probe and its token count.
+
+- A row shows from its first count, and the family from the first row.
+  A gateway that asks no controller, and a classic gateway, never write it.
+
+- A retried request asks its controller again at each attempt, on HTTP and gRPC routes alike.
+  So each attempt that the gateway places by itself counts again.

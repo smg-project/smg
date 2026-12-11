@@ -148,29 +148,13 @@ const SHEDS: Family = Family {
     kind: "counter",
     help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
 };
-/// The requests a host under a controller placed by its own engine, by
-/// `reason`: why its asked call handed the request to that engine
-/// ([`BY_HOST`]).
+/// The requests a host placed in its controller's stead, by [`crate::engine::ByHost`].
 #[cfg(feature = "follower")]
-const PLACED_BY_HOST: Family = Family {
-    name: "smg_policy_placed_by_host_total",
+const PLACED_WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_placed_without_controller_total",
     kind: "counter",
-    help: "Requests a host under a controller placed by its own engine, by why.",
+    help: "Requests a gateway under a controller placed by itself, by why.",
 };
-/// The reasons of [`PLACED_BY_HOST`], in the order the engine counts them
-/// by: the link's own causes, one for one, and the two answers given up.
-#[cfg(feature = "follower")]
-const BY_HOST: [&str; 9] = [
-    "not-asked",
-    "no-session",
-    "late",
-    "busy",
-    "no-credit",
-    "in-flight",
-    "unsent",
-    "past-deadline",
-    "no-target-held",
-];
 
 /// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
 /// labels read. The contract's own words for a reason stand on the wire and
@@ -240,19 +224,15 @@ impl Engine {
         }
     }
 
-    /// Appends the family of the requests a host under a controller placed
-    /// by its own engine ([`PLACED_BY_HOST`]) to `out`: its two head lines,
-    /// and a row for each reason whose count stands above zero. The counts
-    /// are its caller's, in the order of [`BY_HOST`]. With every count at
-    /// zero `out` is left as it was.
+    /// Appends [`PLACED_WITHOUT_CONTROLLER`]'s rows above zero to `out`.
     #[cfg(feature = "follower")]
-    pub(crate) fn render_placed_by_host(counts: &[u64; BY_HOST.len()], out: &mut String) {
-        if counts.iter().all(|&count| count == 0) {
+    pub(crate) fn render_placed_without_controller(rows: &[(&str, u64)], out: &mut String) {
+        if rows.iter().all(|&(_, count)| count == 0) {
             return;
         }
-        let Family { name, kind, help } = PLACED_BY_HOST;
+        let Family { name, kind, help } = PLACED_WITHOUT_CONTROLLER;
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
-        for (reason, &count) in BY_HOST.iter().zip(counts).filter(|(_, &count)| count > 0) {
+        for &(reason, count) in rows.iter().filter(|&&(_, count)| count > 0) {
             let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
         }
     }

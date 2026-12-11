@@ -4111,6 +4111,7 @@ impl WorkerSelectionStage {
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
                     answer.take(),
+                    None,
                 )?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {

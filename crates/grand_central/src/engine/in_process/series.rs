@@ -4,6 +4,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "follower")]
+use super::request::PlaceRequest;
+#[cfg(feature = "follower")]
+use super::unplaced::Unplaced;
 use super::InProcess;
 use crate::engine::{
     framework::{render_hosts, render_spec},
@@ -36,11 +40,12 @@ impl SpecApplies {
     }
 }
 
-/// Why a host's own engine placed a request that the host's asked call
-/// handed it, as `smg_policy_placed_by_host_total` labels it, in its order.
+/// Why a host's own engine placed a request in its controller's stead: a
+/// cause of an ask with no answer, or an answer given up.
 #[cfg(feature = "follower")]
-#[derive(Clone, Copy)]
-pub(super) enum ByHost {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ByHost {
     NotAsked,
     NoSession,
     Late,
@@ -52,20 +57,92 @@ pub(super) enum ByHost {
     NoTargetHeld,
 }
 
-/// The requests a host's own engine placed for its asked call, by why
-/// ([`ByHost`]). The engine's own, for its life.
+#[cfg(feature = "follower")]
+impl ByHost {
+    const ALL: [Self; 9] = [
+        Self::NotAsked,
+        Self::NoSession,
+        Self::Late,
+        Self::Busy,
+        Self::NoCredit,
+        Self::InFlight,
+        Self::Unsent,
+        Self::PastDeadline,
+        Self::NoTargetHeld,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::NotAsked => "not-asked",
+            Self::NoSession => "no-session",
+            Self::Late => "late",
+            Self::Busy => "busy",
+            Self::NoCredit => "no-credit",
+            Self::InFlight => "in-flight",
+            Self::Unsent => "unsent",
+            Self::PastDeadline => "past-deadline",
+            Self::NoTargetHeld => "no-target-held",
+        }
+    }
+}
+
 #[cfg(feature = "follower")]
 #[derive(Debug, Default)]
-pub(super) struct PlacedByHost([AtomicU64; 9]);
+pub(super) struct PlacedByHost {
+    not_asked: AtomicU64,
+    no_session: AtomicU64,
+    late: AtomicU64,
+    busy: AtomicU64,
+    no_credit: AtomicU64,
+    in_flight: AtomicU64,
+    unsent: AtomicU64,
+    past_deadline: AtomicU64,
+    no_target_held: AtomicU64,
+}
+
+#[cfg(feature = "follower")]
+const _: () = assert!(size_of::<PlacedByHost>() == ByHost::ALL.len() * size_of::<AtomicU64>());
 
 #[cfg(feature = "follower")]
 impl PlacedByHost {
-    /// Counts `answer` under `why` where it is a placement: a refusal and a
-    /// ticket count nothing.
+    /// Counts a placement, or a pair taken to wait for a prefill slot.
     #[inline(always)]
-    pub(super) fn count<T, E>(&self, why: ByHost, answer: &Result<T, E>) {
-        if answer.is_ok() {
-            self.0[why as usize].fetch_add(1, Ordering::Relaxed);
+    pub(super) fn count<T>(&self, why: ByHost, answer: &Result<T, Unplaced>) {
+        if matches!(answer, Ok(_) | Err(Unplaced::PrefillsFull)) {
+            self.of(why).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn of(&self, why: ByHost) -> &AtomicU64 {
+        match why {
+            ByHost::NotAsked => &self.not_asked,
+            ByHost::NoSession => &self.no_session,
+            ByHost::Late => &self.late,
+            ByHost::Busy => &self.busy,
+            ByHost::NoCredit => &self.no_credit,
+            ByHost::InFlight => &self.in_flight,
+            ByHost::Unsent => &self.unsent,
+            ByHost::PastDeadline => &self.past_deadline,
+            ByHost::NoTargetHeld => &self.no_target_held,
+        }
+    }
+
+    fn rows(&self) -> [(&'static str, u64); ByHost::ALL.len()] {
+        ByHost::ALL.map(|why| (why.label(), self.of(why).load(Ordering::Relaxed)))
+    }
+}
+
+#[cfg(feature = "follower")]
+impl InProcess {
+    /// Counts `placed` under [`PlaceRequest::without_controller`].
+    #[inline(always)]
+    pub(super) fn count_without_controller<T>(
+        &self,
+        request: &PlaceRequest<'_>,
+        placed: &Result<T, Unplaced>,
+    ) {
+        if let Some(why) = request.without_controller {
+            self.placed_by_host.count(why, placed);
         }
     }
 }
@@ -260,24 +337,11 @@ impl InProcess {
     ///   the sheds of its own engine, where that engine decides the
     ///   request, and the refusal of a ticket of its own.
     ///
-    /// One more behind the sheds, of a host under a controller (the
-    /// feature `follower`), from its engine's first such placement on:
+    /// One more behind the sheds, of a host under a controller:
     ///
-    /// - `smg_policy_placed_by_host_total{reason}`, a counter: the requests
-    ///   that the host's asked call handed to its own engine and that this
-    ///   engine placed (`Asked::place`). `reason` says why: `not-asked`, a
-    ///   request the call asks of no controller by its own rule;
-    ///   `no-session`, `late`, `busy`, `no-credit`, `in-flight` and
-    ///   `unsent`, the link's cause of an ask with no answer, a `Busy` of
-    ///   any reason among them; `past-deadline` and `no-target-held`, an
-    ///   answer given up. A request is counted once, a pair for its two
-    ///   sides. A placement by the controller's answer, a refusal, a
-    ///   request the host holds or that keeps a ticket, until its engine
-    ///   places it, and a pair's decode asked again count nothing. A row
-    ///   stands from its reason's first count, and the family is not
-    ///   written before the first. A host that asks no controller, and a
-    ///   gateway on classic, never write it. The counts are the engine's
-    ///   own, for its life.
+    /// - `smg_policy_placed_without_controller_total{reason}`, a counter:
+    ///   the requests this engine placed in its controller's stead, by
+    ///   [`ByHost`]. `docs/metrics.md` says what counts.
     ///
     /// The hosts' one, under every document, behind the sheds:
     ///
@@ -334,7 +398,8 @@ impl InProcess {
 
     /// Appends every family of [`Self::render_series`] but the hosts' one
     /// and the spec's two to `out`: the admissions', the tenants' cut, the
-    /// sheds and the host's own placements. With the hosts' one behind it ([`Self::render_hosts`])
+    /// sheds and the placements without a controller. With the hosts' one
+    /// behind it ([`Self::render_hosts`])
     /// it is the page of a host whose recorder writes the spec's two
     /// names itself, as a controller's does of the spec its source keeps:
     /// a family is one writer's on a page. Under a document that asks for
@@ -358,10 +423,7 @@ impl InProcess {
         self.sheds_told(|reason, name, count| sheds.push((reason, name, count)));
         Engine::render_sheds(&sheds, out);
         #[cfg(feature = "follower")]
-        {
-            let counts = self.placed_by_host.0.each_ref();
-            Engine::render_placed_by_host(&counts.map(|count| count.load(Ordering::Relaxed)), out);
-        }
+        Engine::render_placed_without_controller(&self.placed_by_host.rows(), out);
     }
 
     /// Appends the family of the count of hosts to `out`
