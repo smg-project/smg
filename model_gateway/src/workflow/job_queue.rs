@@ -491,18 +491,12 @@ fn update_wait() -> Duration {
     run_bound(&create_worker_update_workflow())
 }
 
-/// The slice of a WASM module registration job's wait for its run: the job
-/// logs a run still going at the end of each and waits on to its end
-/// (`run_workflow_to_its_end`). The component check compiles in one call
-/// its step timeout cannot cut short, so a run can last past this bound.
+/// How often a WASM module registration job logs a run still going.
 fn wasm_registration_wait() -> Duration {
     run_bound(&create_wasm_module_registration_workflow())
 }
 
-/// The slice of an MCP server registration job's wait for its run: the job
-/// logs a run still going at the end of each and waits on to its end
-/// (`run_workflow_to_its_end`). The backoff between the connection's
-/// attempts is not in this bound.
+/// How often an MCP server registration job logs a run still going.
 fn mcp_registration_wait() -> Duration {
     run_bound(&create_mcp_registration_workflow())
 }
@@ -522,9 +516,8 @@ fn run_bound<D: WorkflowData>(workflow: &WorkflowDefinition<D>) -> Duration {
         .sum()
 }
 
-/// Start the `workflow` definition on `engine` with `data` and log the
-/// instance under `label`. `what` names the workflow in the start failure
-/// and in the log line.
+/// Start the `workflow` definition on `engine` with `data` and log the instance
+/// under `label`; `what` names the workflow in the start failure and the log line.
 async fn start_run<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -540,8 +533,7 @@ async fn start_run<D: WorkflowData, S: StateStore<D> + 'static>(
     Ok(instance_id)
 }
 
-/// Start the `workflow` definition on `engine` with `data` (`start_run`)
-/// and wait for it to end within `timeout`.
+/// Start a run (`start_run`) and wait for it to end within `timeout`.
 async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -556,10 +548,9 @@ async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
         .await
 }
 
-/// Start the `workflow` definition on `engine` with `data` (`start_run`)
-/// and wait for it to end, however long that takes: the end the job
-/// reports is the end of its run. A run still going after each `slice` is
-/// logged and waited for again.
+/// Start a run (`start_run`) and wait for its end however long it takes,
+/// logging a run still going after each `slice`. A step's timeout cannot cut
+/// short a call that never yields, such as the WASM component compile.
 async fn run_workflow_to_its_end<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -569,9 +560,7 @@ async fn run_workflow_to_its_end<D: WorkflowData, S: StateStore<D> + 'static>(
     slice: Duration,
 ) -> Result<String, String> {
     let instance_id = start_run(engine, workflow, what, label, data).await?;
-    // The engine's own bound stays out of reach: its timeout takes the state
-    // of a run that has just ended out of the store, and the next slice
-    // would then read no end.
+    // No engine timeout: on one it drops the state of a run that just ended.
     let mut end = pin!(engine.wait_for_terminal_state(instance_id, label, Duration::MAX));
     let mut waited = Duration::ZERO;
     loop {

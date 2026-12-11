@@ -3515,26 +3515,19 @@ fn an_update_job_waits_for_the_bound_of_every_step() {
     assert_eq!(update_wait(), Duration::from_secs(50));
 }
 
-/// A WASM module registration waits for three attempts of each of its six
-/// steps: the descriptor check, the hash, the duplicate check, the load of
-/// the bytes, the component check and the registration, 165 seconds a round.
+/// Three attempts of each of the six steps, 165 seconds a round.
 #[test]
 fn a_wasm_module_job_waits_for_the_bound_of_every_step() {
     assert_eq!(wasm_registration_wait(), Duration::from_secs(3 * 165));
 }
 
-/// An MCP server registration waits for the 100 attempts of two hours of its
-/// connection and the three of one second of its validation.
+/// The connection's 100 attempts of two hours and the validation's three of one second.
 #[test]
 fn an_mcp_server_job_waits_for_the_bound_of_every_step() {
     assert_eq!(mcp_registration_wait(), Duration::from_secs(100 * 7200 + 3));
 }
 
-/// The component check compiles in one call its step timeout cannot cut
-/// short, so a WASM module registration can run past the bound of its
-/// steps. A component check of 600 seconds stands for such a compile: the
-/// job waits past its bound of 495 seconds and reports the registration
-/// the run completed, not a timeout.
+/// A compile of 600 seconds outlasts the 495-second slice, and the job reports the run's end.
 #[tokio::test(start_paused = true)]
 async fn a_wasm_module_job_reports_a_run_that_ends_past_its_bound() {
     use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext};
@@ -3582,11 +3575,7 @@ async fn a_wasm_module_job_reports_a_run_that_ends_past_its_bound() {
     assert!(started.elapsed() >= Duration::from_secs(600));
 }
 
-/// The backoff between the connection's attempts is not in the bound of an
-/// MCP server registration: 99 attempts that time out at two hours each and
-/// 485 seconds of backoff leave the last attempt 6,718 seconds before the
-/// bound. Its connection made at 7,000 seconds, 282 past the bound, the job
-/// reports the registration the run completed, not a timeout.
+/// After 485 seconds of backoff, the last attempt connects 282 seconds past the slice.
 #[tokio::test(start_paused = true)]
 async fn an_mcp_server_job_reports_a_connection_made_past_its_bound() {
     use std::sync::atomic::AtomicU32;
