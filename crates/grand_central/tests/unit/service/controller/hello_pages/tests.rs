@@ -584,7 +584,7 @@ fn a_listed_pin_returns_to_its_key_with_the_idle_time_it_has_left() {
     let read = rule(&store);
     let (told, followed) = store.with_snapshot(|world| {
         let table = world.spec().engine().sessions();
-        let told = table.told_at(key, at);
+        let told = table.pins_and_idle_at(key, at);
         (told, table.lookup(key, at + 10 * SECOND, &read))
     });
     assert_eq!(
@@ -744,6 +744,9 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert_eq!(pins(3), Some([nine, NONE]));
     assert!(table.restored(key(3), seven, 0, now + SECOND, ends));
     assert_eq!(pins(3), Some([seven, NONE]));
+    let _ = table.claim(key(6), [NONE; 2], nine, now, &read);
+    assert!(table.restored(key(6), seven, 0, past, ends));
+    assert_eq!(pins(6), Some([seven, NONE]));
 
     // A decision's read of a stated pin stands as a pin stated at its
     // instant: over one stated for an earlier request. Of a later request,
@@ -771,7 +774,7 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     // No key and no worker name none.
     assert!(!table.restored(key(0), seven, 0, now, ends));
     assert!(!table.restored(key(4), NONE, 0, now, ends));
-    assert_eq!(table.len(), 4);
+    assert_eq!(table.len(), 5);
 }
 
 /// A stated pin's entry gives no room back under a rule with no idle
