@@ -242,7 +242,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
@@ -451,7 +451,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A scheduler of one queue that states its range, its `size` and its `timeout_ms` alone writes no `band-full` row.
 
-- `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` is a load limit's use over its ceiling in one model's pool.
+- `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` is a load limit's use over its ceiling in one model's pool.
   At 1 the load limit is crossed.
   A load limit that counts no worker reads 1.
   An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
@@ -466,7 +466,10 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
-- `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
+- The ratio reads 0 under a limit of `load.max_running` while a worker that the load limit counts states no running window.
+  The load limit holds nobody for that time.
+
+- `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
@@ -586,8 +589,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
-  `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
+  `rate_limit` is the rate limit's place in its list, from 0.
   No label names a tenant.
+
+- `role` is the role the load limit stands under: `single`, `prefill`, `decode` or `encode`.
+  `load_limit` is its index in that role's list, from 0.
+  A load limit added under one role moves no series of another.
 
 - A band has its rows while a queue of the admission takes it.
   Its ticket rows stay behind that where one of its tickets ended.

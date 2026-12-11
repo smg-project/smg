@@ -309,7 +309,7 @@ fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
 /// limit of [`sixty`].
 fn holding_pairs() -> PolicySpec {
     let admission = json!({
-        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }],
+        "load_limits": { "prefill": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
@@ -428,7 +428,7 @@ pub(super) fn band_counts(store: &MemoryStore) -> [u64; 2] {
 #[test]
 fn a_charged_pair_is_judged_behind_its_charge() {
     let admission = json!({
-        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+        "load_limits": { "prefill": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": 0, "size": 8, "timeout_ms": 1000 }],

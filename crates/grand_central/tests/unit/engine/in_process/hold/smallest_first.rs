@@ -8,7 +8,8 @@ use super::*;
 /// queue of its own, which ages and states `order`. Its one load limit
 /// reads the tokens sent: two workers of a hundred tokens each.
 fn ordered(order: &str) -> &'static InProcess {
-    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
     // The queue's own longest wait leaves its threshold far off: no
     // ticket of a case turns starved while the case runs.
     let queues = json!([

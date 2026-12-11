@@ -24,7 +24,8 @@ use crate::{
 /// requests, as a gateway does.
 fn with_the_right() -> InProcess {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] });
     granting(document, &load_limits)
 }
 
@@ -35,10 +36,10 @@ fn later_with_the_right() -> InProcess {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = presets.expect("presets");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 64 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 64 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }],
+    });
     granting(document, &load_limits)
 }
 

@@ -9,7 +9,7 @@
 //! request is placed while a tenant's second one waits.
 //!
 //! Each case runs twice: for a single request, and for a pair on a
-//! `pd-pair` binding whose load limit reads the prefill pool.
+//! `pd-pair` binding whose load limit reads the prefill workers.
 
 use futures::FutureExt;
 
@@ -21,12 +21,13 @@ use crate::routers::common::placement::hold::banded_spec;
 const HELD: Duration = Duration::from_millis(300);
 
 /// `spec` on a `pd-pair` binding: its bindings are the pair's of
-/// [`holding_spec`], and its load limit reads the prefill pool.
+/// [`holding_spec`], and its load limit reads the prefill workers.
 fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
     spec.bindings = holding_spec(60_000, true).bindings;
     let batch = spec.admissions.get_mut("batch");
     let batch = batch.expect("the spec's admission");
-    batch.load_limits[0].pool = Some("prefill".to_owned());
+    let listed = batch.load_limits.remove("single").expect("the single role");
+    batch.load_limits.insert("prefill".to_owned(), listed);
     spec
 }
 
@@ -223,7 +224,8 @@ fn sized_spec(order: &str) -> PolicySpec {
     });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);
+    let sized =
+        serde_json::json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.tokens" }] }] });
     batch["load_limits"] = sized;
     batch["scheduler"]["size"] = 8.into();
     let queues = batch["scheduler"]["queues"].as_array_mut();
@@ -248,7 +250,7 @@ fn sized_spec(order: &str) -> PolicySpec {
 /// still waits. The large one is placed once the other two are let go.
 ///
 /// In the pair mode each request is a pair, and the load limit reads the
-/// prefill pool.
+/// prefill workers.
 async fn first_fit_places_a_small_request_past_a_large_one(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8462"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), mode, urls)).await;
@@ -343,7 +345,7 @@ async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mu
 /// controller, which keeps a line of tickets for each tenant it is told.
 ///
 /// In the pair mode each request is a pair, and the load limit reads the
-/// prefill pool.
+/// prefill workers.
 async fn tenant_fair_turns_another_tenant_past_a_tenants_second(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8449", "grpc://127.0.0.1:8463"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), mode, urls)).await;
@@ -418,7 +420,7 @@ async fn under_tenant_fair_its_controller_places_another_tenants_pair_past_a_ten
 /// left. The first is placed once the other two are let go.
 ///
 /// In the pair mode each request is a pair, and the load limit reads the
-/// prefill pool.
+/// prefill workers.
 async fn best_fit_places_the_request_that_leaves_the_least_room(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8450", "grpc://127.0.0.1:8464"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), mode, urls)).await;

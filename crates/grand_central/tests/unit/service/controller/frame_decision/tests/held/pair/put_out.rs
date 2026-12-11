@@ -33,19 +33,17 @@ fn full_at_two_decodes() -> Bed {
 /// `sends[0]` sends a prefill and `sends[1]` a decode.
 fn full_at(sends: [u32; 2]) -> Bed {
     let presets = PolicySpec::pair_presets(TURNS, TURNS);
-    let load_limits = serde_json::json!([
-        {
-            "pool": "prefill",
-            "used": { "sent.requests": 1 },
-            "capacity_per_worker": sends[0],
-            "reopen": 0.25,
-        },
-        {
-            "pool": "decode",
-            "used": { "sent.requests": 1 },
-            "capacity_per_worker": sends[1],
-        },
-    ]);
+    let load_limits = serde_json::json!({
+        "prefill": [{
+            "limit": sends[0],
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 25,
+        }],
+        "decode": [{
+            "limit": sends[1],
+            "metrics": [{ "name": "sent.requests" }],
+        }],
+    });
     let document = presets.expect("presets of this build");
     pair_bed(granting(document, load_limits, true))
 }

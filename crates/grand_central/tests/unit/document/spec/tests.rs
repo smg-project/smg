@@ -164,7 +164,7 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
 /// a scheduler with the retry range and one queue of the bands under 0,
 /// which states its size and its longest wait.
 pub(in crate::document) fn least_admission() -> Admission {
-    let written = r#"{"load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
+    let written = r#"{"load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
         "scheduler":{"retry_after_s":{"min":1,"max":2},
         "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}"#;
     serde_json::from_str(written).expect("a well-formed admission")

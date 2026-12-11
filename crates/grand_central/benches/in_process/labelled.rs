@@ -35,16 +35,16 @@ use super::{address, MODEL};
 
 /// The label such a run's binding lists, as a worker's registration
 /// carries it: its key and its value.
-const LABEL: (&str, &str) = ("bench", "held");
+pub(super) const LABEL: (&str, &str) = ("bench", "held");
 
-/// The list's worker at `at` with the label in its registration: ready,
+/// The list's worker at `at` with `label` in its registration: ready,
 /// and else as the bench makes every worker of a single request's list.
-pub(super) fn worker(at: usize) -> Arc<dyn Worker> {
+pub(super) fn worker(at: usize, label: (&str, &str)) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::new(address(at))
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .model(ModelCard::new(MODEL))
-        .label(LABEL.0, LABEL.1)
+        .label(label.0, label.1)
         .health_config(no_health_check())
         .build();
     worker.set_status(WorkerStatus::Ready);

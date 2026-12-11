@@ -13,7 +13,7 @@ fn of(tokens: u32) -> Part {
 }
 
 /// A room of one worker under `hold`, with the load limits of `limits` in
-/// their order: each a term and what the worker holds of it at the most.
+/// their order: each a metric and what the worker holds of it at the most.
 /// Its list was asked, so each load limit counts the worker, whose report
 /// states a queue of three.
 fn limited(hold: Hold, limits: &'static [(CostTerm, f64)]) -> Room {
@@ -167,7 +167,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
         "another pool"
     );
 
-    // A load limit of two terms: two for the request, half a token.
+    // A load limit of two metrics: two for the request, half a token.
     let both = Measure {
         room: 100.0,
         request: 2.0,
@@ -214,32 +214,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert_eq!(lifted.left_by(of(2100), FIRST), Some(0.0), "over it");
 
     assert_eq!(Measure::NONE.left_by(of(800), FIRST), Some(0.0));
-}
-
-/// A load term of a negative weight lifts a load limit's room over its
-/// ceiling. A part over the whole ceiling leaves none on such a measure
-/// too: two such tickets tie, and the earliest goes. The look takes each
-/// of them, by the judgment's own rule for a part over the ceiling.
-#[test]
-fn a_part_over_the_whole_ceiling_leaves_none_where_the_room_is_lifted() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rules = move |_: &mut Admitted| {
-        let terms = [(QUEUED, -100.0), (CostTerm::SentTokens, 1.0)];
-        vec![load_limit(&terms, 1000.0, Some(&tally))]
-    };
-    let room = room_holding(COUNT_ONLY, rules, 1);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 3)], start), start);
-    let load_limits = &room.load_limits;
-
-    // The worker's queue of three reads 300 under nothing: 1,300 of room.
-    let measure = load_limits.measure(0);
-    assert_eq!((measure.room, measure.whole), (1300.0, 1000.0));
-    assert_eq!(measure.left_by(of(900), FIRST), Some(400.0));
-    for over in [1100, 1400] {
-        assert_eq!(measure.left_by(of(over), FIRST), Some(0.0), "{over}");
-        assert!(load_limits.candidate(of(over), FIRST), "{over} tokens");
-    }
 }
 
 /// A room of one worker whose one load limit reads `term` by `weight` and

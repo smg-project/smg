@@ -661,10 +661,10 @@ fn a_kept_decode_leaves_the_decodes_load_limit_at_a_hello_that_holds_nothing() {
 fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stated() {
     /// The tokens the decode call states.
     const CALLED: u32 = 512;
-    let load_limits = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.tokens": 1 }, "capacity_per_worker": 4096 },
-    ]);
+    let load_limits = serde_json::json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4096, "metrics": [{ "name": "sent.tokens" }] }],
+    });
     let bed = pair_bed(kept_under(1, load_limits));
     let (store, objects) = (&bed.0, &bed.1);
     let hand = open(store, GATEWAY);

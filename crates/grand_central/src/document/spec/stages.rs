@@ -806,8 +806,8 @@ pub struct HasRoomParams {
     /// What one worker can hold, in the units of `used`: a number above
     /// zero, or a signal the document declares, written `signal.<name>`. A
     /// worker whose capacity reads zero or less has no room. A rule that
-    /// leaves the word out is refused. An admission's load limit states
-    /// its capacity by the same word.
+    /// leaves the word out is refused. An admission's load limit writes
+    /// the same two forms in its `limit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Capacity")]
     pub capacity_per_worker: Option<Capacity>,
@@ -843,13 +843,16 @@ fn room_fields() -> Vec<&'static str> {
 }
 
 /// What a worker can hold: a number above zero in the units of `used`, or
-/// the name of a signal that holds one, written `signal.<name>`. No field
-/// of this build holds a capacity, so any other name is read and refused.
+/// the name of a value that holds one. A declared signal is such a value,
+/// written `signal.<name>`. So is the worker's own running window,
+/// `load.max_running`, as the `limit` of an admission's load limit and
+/// nowhere else. Any other name is read and refused.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Capacity {
     Fixed(f64),
-    /// A name as the document writes it: a declared signal's.
+    /// A name as the document writes it: a declared signal's, or
+    /// `load.max_running` under an admission's load limit.
     Field(String),
 }
 
@@ -870,7 +873,10 @@ impl<'de> Deserialize<'de> for Capacity {
             type Value = Capacity;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number, or a declared signal written signal.<name>")
+                f.write_str(
+                    "a number, a declared signal written signal.<name>, or load.max_running \
+                     under a load limit",
+                )
             }
 
             fn visit_f64<E: de::Error>(self, capacity: f64) -> Result<Capacity, E> {

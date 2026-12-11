@@ -389,7 +389,8 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
         "cached_tokens_per_minute": 1_000,
         "mode": "enforce"
     }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let engine = lent(&limited_by(document, &limits));
     let list = pool(2);
@@ -419,7 +420,8 @@ fn held_under_a_full_load_limit<'a>(
     entry: &'a Entry<'a>,
 ) -> (&'static InProcess, Ticket, Vec<Placement<'a>>) {
     // Two workers of a send and a half each: the load limit's ceiling is three.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let engine = lent(&limited_by(document, &by_kind(12_000)));
     let whole = f64::from(PROMPT);
@@ -515,7 +517,8 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
 /// call makes three.
 #[test]
 fn a_calls_later_ask_settles_against_a_whole_body_behind_an_estimate() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
     let spec = in_order_spec(limited_by(document, &by_kind(12_000)));
     let engine: &'static InProcess = Box::leak(Box::new(lending(spec).0));

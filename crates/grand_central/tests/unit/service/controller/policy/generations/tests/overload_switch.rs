@@ -136,8 +136,8 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
 fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     let admitting = |mode: &str| {
         let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n";
-        let lines = "    load_limits:\n      - used: { sent.requests: 1 }\n";
-        let room = "        capacity_per_worker: 4\n    scheduler:\n";
+        let lines = "    load_limits:\n      single:\n        - limit: 4\n";
+        let room = "          metrics: [{ name: sent.requests }]\n    scheduler:\n";
         let mode = format!("      mode: {mode}\n");
         let hint = "      retry_after_s: { min: 1, max: 2 }\n      queues:\n";
         let queue = "        - priority: -1\n          size: 8\n";

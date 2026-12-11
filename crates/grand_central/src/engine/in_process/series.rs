@@ -72,12 +72,12 @@ impl InProcess {
     ///   admission's hold had room. `full` counts the admission's cap, and
     ///   a request that found both caps reached.
     /// -
-    ///   `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`
+    ///   `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`
     ///   and
-    ///   `smg_policy_admission_load_limit_workers{admission,model,load_limit}`,
+    ///   `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`,
     ///   two gauges: what [`Self::admission_load_limits`] tells.
-    ///   `load_limit` is the load limit's place in its admission's list,
-    ///   from zero. A load limit that counts no worker reads a ratio of 1:
+    ///   `role` is the role it stands under, and `load_limit` its index in
+    ///   that role's list, from zero. A load limit that counts no worker reads a ratio of 1:
     ///   its pool has no room. A load limit of the encoders whose pool
     ///   holds no list with a worker reads 0: it closes nothing. A host
     ///   under a controller writes neither row of a load limit that reads

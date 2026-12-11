@@ -177,8 +177,9 @@ admissions:                        # at most 16
               multiplier: 1        # what one unit of the metric counts; above 0
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
           reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
-                                   # at 100, the default, it has capacity again as soon as its load is under the limit
-          headroom_percent: 0      # the percent of the limit kept free; 0 to under 100
+                                   # at 100, the default, it has capacity again as soon as its load is under the limit;
+                                   # a whole number, 1 to 100
+          headroom_percent: 0      # the percent of the limit kept free; a whole number, 0 to 99
       decode:
         - limit: 800               # 800 thousandths of the KV cache, which is 80 percent
           metrics:
@@ -473,15 +474,10 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
-| `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
-| `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |
 | A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
-| `load_limits[].used`, a map of value name to multiplier | `metrics`, a list of metrics, each a `name` and a `multiplier` | The multiplier has a name, and it is 1 where none is written. |
 | No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | An admission's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
-| `load_limits[].capacity_per_worker` | `limit` | Renamed. It also takes `load.max_running`, the worker's own running window. |
-| `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
-| `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
+| `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
 | `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
 | `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
