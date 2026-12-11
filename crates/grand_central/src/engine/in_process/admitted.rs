@@ -858,15 +858,16 @@ pub(super) fn charge_looking<'d>(
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     // A retry and a call's later ask owe no charge: each takes the word that [`charge_at`] makes
-    // it.
+    // it. A request with no ticket that states no size, or whose profile names no holder, is
+    // tested for its first ask once, by [`charge_at`].
     let first = || facts.attempt == 0 && first_ask(late);
-    let sized = estimated.filter(|_| body_tokens != 0 && first());
+    let sized = estimated.filter(|_| body_tokens != 0);
     let tenant = facts.tenant.hash;
     // The ticket's own turn: its request was charged when it took the
     // ticket, which kept the part that was charged as cached. The part is
     // read ahead of the profile's word: a spec pushed since may have turned
     // the profile, and the part still stands in the cached budget.
-    let turn = sized.zip(late.and_then(Made::ticket));
+    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
         let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
         let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
@@ -875,7 +876,7 @@ pub(super) fn charge_looking<'d>(
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
     }
-    let Some(place) = sized.filter(|_| reads()) else {
+    let Some(place) = sized.filter(|_| reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
