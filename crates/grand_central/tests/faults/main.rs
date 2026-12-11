@@ -1,6 +1,7 @@
 //! Fault tests of controllers, gateways and mock workers run as processes on
-//! Linux. Build `smg` and `mock-worker` first, then run with `--ignored`.
-#![cfg(all(target_os = "linux", feature = "controller"))]
+//! Linux: `cargo build -p smg -p mock-worker`, then
+//! `cargo test -p smg-grand-central --features controller --test faults -- --ignored`.
+#![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,
     reason = "the cases' helpers run inside the test; a failure there is the test's failure"

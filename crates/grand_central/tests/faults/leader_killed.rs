@@ -16,25 +16,30 @@ use crate::{
     replicas::ROOM,
 };
 
-/// The dead leader renewed within one renew period of the kill, and a
-/// standby times the lease from its own first sight of that renewal, at a
-/// look once a renew period: it leads within the duration and one look of
-/// the kill, and no sooner than the duration less one renew period (#11743).
-fn leads_between(lease: ElectionSettings, copies: bool) -> (Duration, Duration) {
+/// A standby times the lease from its own first sight of the dead leader's
+/// last renewal, at a look once a renew period: it leads within the
+/// duration and one look of the kill, or three looks where it copies
+/// nothing, and no sooner than the duration less the time from that
+/// renewal to the kill (#11743).
+fn leads_between(lease: ElectionSettings, copies: bool, at: KillAt) -> (Duration, Duration) {
+    let renewed_before_kill = match at {
+        KillAt::AfterRenewal => Duration::ZERO,
+        KillAt::BeforeRenewal => lease.renew_period,
+    };
     let periods = if copies {
         1
     } else {
         1 + UNSYNCED_EXTRA_PERIODS
     };
     (
-        lease.duration - lease.renew_period - EARLY_ROOM,
+        lease.duration - renewed_before_kill - EARLY_ROOM,
         lease.duration + lease.renew_period * periods,
     )
 }
 
-/// None today: #11600 will make a standby that copies nothing wait two
-/// renew periods more.
-const UNSYNCED_EXTRA_PERIODS: u32 = 0;
+/// A standby out of sync at its first sight of the lease may wait two
+/// renew periods more (#11570).
+const UNSYNCED_EXTRA_PERIODS: u32 = 2;
 
 /// The lower bound's room: the dead leader's loop woken late, and its last
 /// renewal's lock, write and rename.
@@ -144,7 +149,15 @@ async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_before_a_
 async fn killed_under_load(copies: bool, at: KillAt) {
     let case = async {
         let programs = Programs::find().expect("the programs");
-        let dir = tempfile::tempdir().expect("a temp dir");
+        // Kept unless the case passes: a failure's logs stay to be read.
+        let mut dir = tempfile::tempdir().expect("a temp dir");
+        dir.disable_cleanup(true);
+        writeln!(
+            std::io::stdout().lock(),
+            "LEADER_KILLED copies={copies} at={at:?} logs={}",
+            dir.path().display()
+        )
+        .expect("stdout");
         let log = |name: String| -> PathBuf { dir.path().join(format!("{name}.log")) };
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, spec_text()).expect("the spec file");
@@ -198,7 +211,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             .await
             .expect("the load above the fleet's room");
 
-        let (earliest, latest) = leads_between(controllers.election(), copies);
+        let (earliest, latest) = leads_between(controllers.election(), copies, at);
         let before = decisions(&gateways).await;
         let killed = controllers.kill_leader(at).await.expect("the kill");
         let killed_wall = SystemTime::now() - killed.elapsed();
@@ -219,13 +232,13 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             killed.elapsed() + PROVEN_WITHIN + REDIALS_WITHIN
         };
         let mut answered_after: Vec<Option<Duration>> = vec![None; GATEWAYS];
-        let mut alone_during = vec![0; GATEWAYS];
+        let mut at_answer = before.clone();
         while answered_after.iter().any(Option::is_none) {
             let now = decisions(&gateways).await;
             for (n, now) in now.iter().enumerate() {
                 if answered_after[n].is_none() && now.since(at_promotion[n]).by_controller() > 0 {
                     answered_after[n] = Some(killed.elapsed());
-                    alone_during[n] = now.since(before[n]).alone();
+                    at_answer[n] = *now;
                 }
             }
             assert!(
@@ -235,18 +248,25 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             tokio::time::sleep(PACE).await;
         }
         let answered_wall = SystemTime::now();
-        let at_answered = decisions(&gateways).await;
         load.until_answered(OVER_AFTER)
             .await
             .expect("the load above the fleet's room");
         let outcomes = load.stop().await;
         let ended_wall = SystemTime::now();
+        // Each gateway's counts are cut only at its own samples, so every
+        // placement from the kill on falls before or after its first answer.
+        let to_answer: Vec<Decisions> = at_answer
+            .iter()
+            .zip(&before)
+            .map(|(now, then)| now.since(*then))
+            .collect();
         let after: Vec<Decisions> = decisions(&gateways)
             .await
             .iter()
-            .zip(&at_answered)
+            .zip(&at_answer)
             .map(|(now, then)| now.since(*then))
             .collect();
+        let alone_during: Vec<u64> = to_answer.iter().map(|decided| decided.alone()).collect();
         let mut arrivals = Vec::with_capacity(WORKERS);
         for worker in &workers {
             arrivals.push(worker.arrivals().await.expect("a worker's arrivals"));
@@ -355,6 +375,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
              {peak_before} and {peak_after}"
         );
         controllers.check().expect("one leader at a time");
+        dir.disable_cleanup(false);
     };
     tokio::time::timeout(CASE, Box::pin(case))
         .await
@@ -367,4 +388,37 @@ async fn decisions(gateways: &[Gateway]) -> Vec<Decisions> {
         read.push(gateway.decisions().await.expect("a gateway's metrics"));
     }
     read
+}
+
+#[test]
+fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
+    let lease = ElectionSettings::default();
+    for copies in [true, false] {
+        for (at, left) in [
+            (KillAt::AfterRenewal, lease.duration),
+            (KillAt::BeforeRenewal, lease.duration - lease.renew_period),
+        ] {
+            let (earliest, _) = leads_between(lease, copies, at);
+            assert_eq!(
+                earliest,
+                left - EARLY_ROOM,
+                "killed {at:?}, copies={copies}"
+            );
+        }
+    }
+}
+
+#[test]
+fn at_default_lease_settings_a_synced_standby_leads_within_4_s_an_unsynced_one_within_6_s() {
+    let lease = ElectionSettings::default();
+    for at in [KillAt::AfterRenewal, KillAt::BeforeRenewal] {
+        for (copies, within) in [(true, 4), (false, 6)] {
+            let (_, latest) = leads_between(lease, copies, at);
+            assert_eq!(
+                latest,
+                Duration::from_secs(within),
+                "killed {at:?}, copies={copies}"
+            );
+        }
+    }
 }
