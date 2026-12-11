@@ -132,6 +132,50 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
     }
 }
 
+/// An edit in place that leaves the identity as read is read by its bytes.
+#[test]
+fn an_edit_in_place_that_keeps_the_identity_is_read_by_its_bytes() {
+    let edited = padded(RANDOM, 160);
+    let bed = bed(&padded(LEAST_LOAD, 160));
+    let mut file = bed.start();
+    let as_read = look(&bed.path);
+    fs::write(&bed.path, &edited).expect("the edit in place");
+    // A file system with a one-second grain shows the identity as read.
+    let coarse = |_: &Path| as_read.clone();
+    let bytes = |identity: &Identity| Some(Ok(fs::read(&identity.resolved).expect("the file")));
+
+    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
+    assert_eq!(
+        file.poll_reading(coarse, bytes),
+        Look::Read(Ok(ApplyOutcome::Generation(2)))
+    );
+    assert_eq!(bed.answered().2, edited);
+    assert_eq!(file.poll_reading(coarse, bytes), Look::Same);
+}
+
+/// Other bytes under the identity last read wait until they stood for one poll.
+#[test]
+fn other_bytes_under_the_identity_last_read_are_read_once_they_stood() {
+    let first = padded(RANDOM, 160);
+    let mut second = first.clone();
+    second[150] = b'y';
+    let bed = bed(&padded(LEAST_LOAD, 160));
+    let mut file = bed.start();
+    let as_read = look(&bed.path);
+    let coarse = |_: &Path| as_read.clone();
+    let bytes = |identity: &Identity| Some(Ok(fs::read(&identity.resolved).expect("the file")));
+
+    fs::write(&bed.path, &first).expect("the first edit");
+    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
+    fs::write(&bed.path, &second).expect("the second edit");
+    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
+    assert_eq!(
+        file.poll_reading(coarse, bytes),
+        Look::Read(Ok(ApplyOutcome::Generation(2)))
+    );
+    assert_eq!(bed.answered().2, second);
+}
+
 /// The error of an open that finds no descriptor left.
 const NO_DESCRIPTOR: &str = "Too many open files (os error 24)";
 

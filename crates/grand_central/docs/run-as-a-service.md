@@ -214,7 +214,6 @@ A spec store serves one controller only: the start refuses it together with `--l
 
 With a spec file, replace the file in one step: rename a new file over the old one, or swap a link as a mounted ConfigMap does.
 The controller reads a changed file once it has stood still for a second, so it reads no file half written.
-An edit in place that keeps the file's size, in the instant of the controller's last look, is seen only at the file's next change.
 
 To go back to an older spec, write the older spec to the file with no `generation` line, or with a number above the running one.
 A file that states a number under the running one is rejected as stale, and one that states the running number with changed content is rejected too.
