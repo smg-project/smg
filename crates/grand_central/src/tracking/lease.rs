@@ -80,14 +80,14 @@ pub struct Lease {
     /// What the decision did with the session key, copied from its pick, so
     /// the commit moves the key's pins by its own decision alone.
     pub session_verdict: SessionVerdict,
-    /// When the decision was made, in microseconds since the host's origin; `0` states none. A host
-    /// asking `Engine::decide_decode` itself dates that side by that call's `now_micros`, or by 0.
+    /// The decision's instant, micros since the host's origin, 0 for none; in-process only. A host
+    /// calling [`crate::engine::Engine::decide_decode`] dates that side by its `now_micros`, or 0.
     pub issued_micros: u64,
-    /// The prompt size the request stated, in tokens; 0 where it stated none, as for text alone.
-    /// Some readers then estimate it from the text ([`Self::prompt_size`]); the rest do not.
+    /// The prompt size the request stated, in tokens; 0 for none, as for text alone. `least-load`
+    /// and `resident-work` price a 0 at their mean prefill; others read 0 or [`Self::prompt_size`].
     pub tokens: u32,
-    /// The text's length in characters ([`crate::engine::RequestFacts::prompt_chars`]), read by
-    /// `bucket` only: 0 for token ids, no text, or a spec no stage of which reads a request's size.
+    /// Characters of the text ([`crate::engine::RequestFacts::prompt_chars`]), read by `bucket`
+    /// only, where no tokens are stated; 0 for token ids, no text, or a spec reading no size.
     pub chars: u32,
     /// The text's length in bytes ([`crate::engine::RequestFacts::prompt_bytes`]): 0 for token
     /// ids or no text. Stated under any spec, for [`Self::prompt_size`]. In-process only.

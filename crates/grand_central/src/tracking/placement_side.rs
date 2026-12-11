@@ -286,9 +286,9 @@ impl Placement<'static> {
     /// A pair's sides share its one placement under a lease, or where it
     /// still tells its controller a side's end (`Asked::place`); with
     /// neither, they owe the engine nothing. Each side also shares it with
-    /// its handles ([`PlacementSide::side_end`]), one allocation a side,
-    /// where it tells or where the document it was decided under takes an
-    /// end (a stage, a rate limit of tokens, a load limit's count of sends).
+    /// its handles ([`PlacementSide::side_end`]), one allocation a side, where it tells, or
+    /// under a lease where the document it was decided under takes an end (a stage, a rate
+    /// limit of tokens, a load limit's count of sends).
     #[must_use]
     #[inline(always)]
     pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
