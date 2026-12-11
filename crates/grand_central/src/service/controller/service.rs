@@ -80,7 +80,7 @@ use super::{
             Running,
         },
         standby::{Follower, Lag, Lapse},
-        Batches, Replication,
+        Batches, Replication, Wakes,
     },
     session,
     snapshot::{self, SnapshotQuery},
@@ -333,14 +333,15 @@ impl Shared {
         deciders: usize,
     ) -> io::Result<Self> {
         // The sweep's clock carries the pass of the trees the worker objects
-        // were handed.
+        // were handed, and its read of the block sizes in their KV tables.
         let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
         );
-        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
+        let gateways = gateways.keeping(objects.sent_trees());
+        let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.
@@ -379,6 +380,7 @@ impl Shared {
             catalog,
             Arc::clone(&objects),
             place.is_shared().then(|| elector.fence()),
+            Arc::clone(&lag),
         ));
         // The open of a watch and each step of a standby's open watch ask
         // one reader whether this replica follows its leader in sync.
@@ -404,6 +406,7 @@ impl Shared {
                 Arc::clone(&log),
                 elector.fence(),
                 objects,
+                Wakes::new(feed.moved(), role.clone()),
             )
             .telling(Arc::clone(&generations)),
             follows,

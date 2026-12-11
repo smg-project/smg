@@ -22,7 +22,7 @@ fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
         "admissions":{"batch":{
           "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
           "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
-            "queues":[{"priority":{"max":-1},"size":1,"timeout_ms":1000}]}}},
+            "queues":[{"priority":-1,"size":1,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":1200}},"profile":"cold"},
           {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"part",

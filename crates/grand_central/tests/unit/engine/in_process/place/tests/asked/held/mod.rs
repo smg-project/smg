@@ -74,7 +74,7 @@ fn admitting(mode: &str) -> PolicySpec {
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": HINT, "max": HINT },
-            "queues": [{ "priority": { "max": TOP }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": TOP, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("an admission");

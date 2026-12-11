@@ -251,3 +251,143 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
     rings.file(BAND, 5, B);
     assert_eq!(ring(&rings, BAND), [(B, 5)]);
 }
+
+/// A tenant of two rings that a push joins takes the lower of its two
+/// places, whichever of its tickets moves first.
+#[test]
+fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
+    const JOINED: i32 = 100;
+    let mut rings = Rings::default();
+    for (band, id, tenant) in [(BAND, 1, A), (BAND, 2, B), (LOWER, 3, A), (LOWER, 4, B)] {
+        rings.file(band, id, tenant);
+    }
+    for (from, id) in [(LOWER, 3), (BAND, 2), (BAND, 1), (LOWER, 4)] {
+        rings.moved(from, id, JOINED);
+    }
+    assert_eq!(ring(&rings, JOINED), [(A, 1), (B, 2)]);
+    let held = [A, B].map(|tenant| held_by(&rings, JOINED, tenant));
+    assert_eq!(held, [2, 2]);
+    assert!(ring(&rings, BAND).is_empty() && ring(&rings, LOWER).is_empty());
+}
+
+/// Drawn queue priorities over 0 to 7, the lowest first; 7 is one where `all`.
+fn tops(draw: &mut crate::Draw, all: bool) -> Vec<i32> {
+    let mut tops: Vec<i32> = (0..7).filter(|_| draw.below(3) == 0).collect();
+    if all || draw.below(2) == 0 {
+        tops.push(7);
+    }
+    tops
+}
+
+fn queue_of(tops: &[i32], stated: i32) -> Option<i32> {
+    tops.iter().copied().find(|&top| top >= stated)
+}
+
+fn tenants_of(rings: &Rings, band: i32) -> Vec<u64> {
+    let lines = rings.lines.range((band, 0)..=(band, u64::MAX));
+    lines.map(|(_, line)| line.tenant).collect()
+}
+
+/// A push that merges, splits, renumbers or removes queues keeps each
+/// ticket once and shifts a tenant's turn by one round at most: one line a
+/// tenant, and a tenant keeps its lead over every tenant it stood ahead of
+/// in a ring that tenant came from alone. Tenants of two rings and lines a
+/// turn by arrival left stand in the 300 seeded layouts.
+#[test]
+fn a_push_keeps_each_ticket_once_and_each_tenant_within_a_round() {
+    let mut draw = crate::Draw::new(11_578);
+    let (mut of_two, mut by_arrival) = (0, 0);
+    for layout in 0..300 {
+        let (before, after) = (tops(&mut draw, true), tops(&mut draw, false));
+        let held = |stated| queue_of(&before, stated).expect("every number is held");
+        let mut rings = Rings::default();
+        let mut waiting: Vec<(i32, u64, u64)> = Vec::new();
+        for id in 1..=1 + draw.below(48) as u64 {
+            let (stated, tenant) = (draw.below(8) as i32, draw.below(6) as u64);
+            rings.file(held(stated), id, tenant);
+            waiting.push((stated, id, tenant));
+            let at = draw.below(waiting.len());
+            let band = held(waiting[at].0);
+            if id % 5 == 0 {
+                // A turn by arrival tells the rings nothing: its line goes stale.
+                waiting.remove(at);
+                by_arrival += 1;
+            } else if let Some(&(tenant, first)) =
+                ring(&rings, band).first().filter(|_| id % 3 == 0)
+            {
+                turn(&mut rings, band, first, tenant);
+                waiting.retain(|&(_, id, _)| id != first);
+            }
+        }
+        // The push drops the stale tickets ahead of its moves ([`Order::keep_lined`]).
+        rings.keep(|band, id| {
+            waiting
+                .iter()
+                .any(|&(stated, at, _)| at == id && held(stated) == band)
+        });
+        let stood: Vec<Vec<u64>> = before.iter().map(|&top| tenants_of(&rings, top)).collect();
+        for at in (1..waiting.len()).rev() {
+            waiting.swap(at, draw.below(at + 1));
+        }
+        for &(stated, id, _) in &waiting {
+            match queue_of(&after, stated) {
+                Some(to) if to != held(stated) => rings.moved(held(stated), id, to),
+                Some(_) => {}
+                None => rings.leave(held(stated), id),
+            }
+        }
+
+        let landed = waiting.iter().filter_map(|&(stated, id, tenant)| {
+            Some((queue_of(&after, stated)?, held(stated), id, tenant))
+        });
+        let landed: Vec<_> = landed.collect();
+        assert_eq!(rings.len(), landed.len(), "layout {layout}: a ticket lost");
+        for &(to, _, id, tenant) in &landed {
+            let place = rings.places.get(&(to, tenant)).copied();
+            let line = place.and_then(|place| rings.lines.get(&(to, place)));
+            let holds = line.is_some_and(|line| line.first == id || line.rest.contains(&id));
+            assert!(
+                holds,
+                "layout {layout}: ticket {id} is not in its line of {to}"
+            );
+        }
+        for &to in &after {
+            let tenants = tenants_of(&rings, to);
+            let mut once = tenants.clone();
+            once.sort_unstable();
+            once.dedup();
+            assert_eq!(
+                once.len(),
+                tenants.len(),
+                "layout {layout}: two lines of one tenant"
+            );
+            let from = |tenant: u64| {
+                let from = landed.iter().filter(|l| l.0 == to && l.3 == tenant);
+                let mut rings: Vec<i32> = from.map(|l| l.1).collect();
+                rings.sort_unstable();
+                rings.dedup();
+                rings
+            };
+            of_two += tenants
+                .iter()
+                .filter(|&&tenant| from(tenant).len() > 1)
+                .count();
+            let rank = |list: &[u64], tenant| list.iter().position(|&t| t == tenant);
+            for (at, &top) in before.iter().enumerate() {
+                for &first in &tenants {
+                    for &later in tenants.iter().filter(|&&later| from(later) == [top]) {
+                        let stood = (rank(&stood[at], first), rank(&stood[at], later));
+                        let ahead = matches!(stood, (Some(first), Some(later)) if first < later);
+                        if from(first).contains(&top) && ahead {
+                            assert!(
+                                rank(&tenants, first) < rank(&tenants, later),
+                                "layout {layout}: {first} fell behind {later} in {to}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(of_two > 0 && by_arrival > 0, "{of_two} {by_arrival}");
+}

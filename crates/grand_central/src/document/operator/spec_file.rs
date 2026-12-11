@@ -27,10 +27,12 @@
 //! for one poll: an update that swaps a link is a new identity at once, and
 //! an edit in place is not read half written. A leader's read applies the
 //! document, leaves it unchanged or rejects it. A rejected state (a
-//! document that does not run, a file over the bound, a file that cannot
-//! be read) is counted once while it stands under a lead, and the running
-//! generation stays. A file that keeps moving is never read and is told
-//! as a rejected state.
+//! document that does not run, a file over the bound, a path no look can
+//! reach) is counted once while it stands under a lead, and the running
+//! generation stays. A read that fails on a file that stands is no state:
+//! it is counted once while the same error repeats on that state under one
+//! lead, and the file is read again at each look until a read works. A
+//! file that keeps moving is never read and is told as a rejected state.
 //!
 //! Under a shared lease the watch looks whether its replica leads or
 //! follows. A leader's look hands the document to the door, which applies
@@ -211,6 +213,13 @@ enum Seen {
     Unreadable(String),
 }
 
+impl Seen {
+    /// No state of the file. No look answers it: a look's error has a text.
+    fn none_read() -> Self {
+        Self::Unreadable(String::new())
+    }
+}
+
 /// A file's identity: two looks that read the same one saw the same bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
@@ -372,6 +381,12 @@ enum Look {
     /// The file was read and its document handed to the door, with this
     /// outcome.
     Read(Result<ApplyOutcome, SpecRejected>),
+    /// The file stands and a read of it failed: an error of the read, and
+    /// no state of the file. A failed read of the state read last keeps it
+    /// read; one of another state leaves none read. The look after reads
+    /// the file again. The error is told once under a lead, and not at all
+    /// by a replica that follows.
+    Unread(SpecRejected),
 }
 
 /// The file source: the path, and where its watch stands.
@@ -384,7 +399,9 @@ pub(crate) struct SpecFile {
     /// while its document has not stood on this replica since the file
     /// took it ([`Door::source_stood`]). A leader runs what its
     /// file says, and a mount that lags brings nothing older back. A
-    /// host's watch starts with no state read ([`Self::watching`]).
+    /// host's watch starts with no state read ([`Self::watching`]), and a
+    /// read that failed on another state leaves none
+    /// ([`Seen::none_read`]).
     read: Seen,
     /// The door's count of takes at the last read by a leader's look, or
     /// by the start. A state that such a read handed to the door is read
@@ -401,6 +418,10 @@ pub(crate) struct SpecFile {
     moved: Option<Seen>,
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
+    /// The error of a leader's read that failed on the state in `moved`,
+    /// with the lead it was told under: the same error at a later look is
+    /// told no second time under that lead.
+    unread: Option<(Leading, String)>,
 }
 
 impl SpecFile {
@@ -450,12 +471,12 @@ impl SpecFile {
             format: Format::of(&path),
             path,
             door,
-            // No look answers this state: a look's error has a text.
-            read: Seen::Unreadable(String::new()),
+            read: Seen::none_read(),
             took: 0,
             shown: false,
             moved: None,
             unsettled: 0,
+            unread: None,
         }
     }
 
@@ -494,6 +515,7 @@ impl SpecFile {
                     shown: false,
                     moved: None,
                     unsettled: 0,
+                    unread: None,
                 });
             }
         }
@@ -534,10 +556,12 @@ impl SpecFile {
         if now == self.read && !again {
             self.moved = None;
             self.unsettled = 0;
+            self.unread = None;
             return Look::Same;
         }
         if self.moved.as_ref() != Some(&now) {
             self.moved = Some(now);
+            self.unread = None;
             return self.settling(lead.is_some());
         }
         let document = match &now {
@@ -551,13 +575,43 @@ impl SpecFile {
                     // It moved under the read: what the read gave, bytes or
                     // an error, is no state of the file.
                     self.moved = Some(after);
+                    self.unread = None;
                     return self.settling(lead.is_some());
                 }
                 document
             }
         };
+        // A read that failed on a file that stands, as where the process
+        // has no descriptor left to open it: an error of the read, and no
+        // state of the file, whether the replica leads or follows. The
+        // state stays in `moved`, so the look after reads it again. The
+        // error is told once under a lead. A file over the bound is a
+        // state: its size says so.
+        if let (Seen::File(_), Err(SpecRejected::Unreadable(error))) = (&now, &document) {
+            self.unsettled = 0;
+            // The state read last, read again, stays read, and so does the
+            // door's word on its document. A file that left it holds no
+            // document that stood, and no state stands read: one that
+            // turns back is read as any move is.
+            if now != self.read {
+                self.read = Seen::none_read();
+                self.door.shown(None, self.format);
+            }
+            let failed = SpecRejected::Unreadable(error.clone());
+            let Some(leading) = lead else {
+                debug!(%failed, "policy spec file not read on a standby: its take tells it");
+                return Look::Unread(failed);
+            };
+            let told = (leading, error.clone());
+            if self.unread.as_ref() == Some(&told) {
+                return Look::Unread(failed);
+            }
+            self.unread = Some(told);
+            return Look::Unread(self.door.reject(failed));
+        }
         self.moved = None;
         self.unsettled = 0;
+        self.unread = None;
         if lead.is_none() {
             // A replica that follows: the door is shown what the file
             // holds and applies nothing, and nothing is said of a file the
@@ -744,7 +798,11 @@ impl SpecFile {
                     let at_rest = self.woken(nap, &mut look);
                     return (self, look, notices, at_rest);
                 }
-                // The notices so far go first: they tell nothing that this
+                // The start's document goes first, where it still waits for
+                // a lead that is open by now: the door reads no file to hand
+                // it over, and keeping the watch reads the file system.
+                self.door.deferred_now();
+                // The notices so far go next: they tell nothing that this
                 // step does not read. One that comes from here on stays, so
                 // the word of a watch that is lost under this step wakes the
                 // next. The watch is kept ahead of the look, so a look
@@ -1325,9 +1383,12 @@ impl SpecFileWatch {
     ///
     /// A state that is not put in force is one warning and one count of
     /// the engine's refused documents, and the document in force stays: a
-    /// file that cannot be read, one over the size bound, one that does not
-    /// read, one `check` refuses or panics on, and a file that never stands
-    /// still. The state is read no second time while it stands.
+    /// path no look can reach, a file over the size bound, one that does
+    /// not read, one `check` refuses or panics on, and a file that never
+    /// stands still. The state is read no second time while it stands. A
+    /// read that fails on a file that stands, as where the process has no
+    /// descriptor left, is one warning and one count too, and the file is
+    /// read again a poll later, until a read works.
     ///
     /// The first state the watch reads is the file as the host's start read
     /// it, as a rule: where its digest is the standing one's, nothing is

@@ -56,6 +56,7 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from smg_grpc_servicer.sglang.compat import resolved_server_args
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
     OFF_VALUES,
@@ -144,7 +145,8 @@ def warmup_inputs(
     data parallelism a WARNING line says so."""
     if not facts.get("is_generation", True):
         return None
-    args = EngineConfigView(server_args).server_args
+    raw_args = EngineConfigView(server_args).server_args
+    args = EngineConfigView(resolved_server_args(server_args)).server_args
     if args.encoder_only:
         return None
     lone_leg_bootstrap = None
@@ -166,22 +168,22 @@ def warmup_inputs(
             ranks,
         )
         ranks = 1
-    step = args.chunked_prefill_size or args.max_prefill_tokens or DEFAULT_STEP_TOKENS
+    step = raw_args.chunked_prefill_size or raw_args.max_prefill_tokens or DEFAULT_STEP_TOKENS
     # Under attention DP, SGLang splits --max-running-requests across the
-    # attention-DP width so each rank holds max_running_requests // width slots
-    # (ServerArgsSection.attention_dp_width). Pinned plans (pins_ranks=True)
+    # resolved attention-DP width so each rank holds max_running_requests // width
+    # slots (ServerArgsSection.attention_dp_width). Pinned plans (pins_ranks=True)
     # run a full decode staircase on every rank, so each rank uses its share;
     # unpinned plans (pins_ranks=False) collapse to one batch that the engine's
     # DP load balancer spreads across all ranks, so they keep the full flag.
-    if args.max_running_requests and pins_ranks:
-        window = max(1, args.max_running_requests // args.attention_dp_width)
+    if raw_args.max_running_requests and pins_ranks:
+        window = max(1, raw_args.max_running_requests // args.attention_dp_width)
     else:
-        window = args.max_running_requests or 0
+        window = raw_args.max_running_requests or 0
     prefill_only = args.disaggregation_mode == "prefill"
     return WarmupInputs(
         max_num_seqs=window,
         max_num_batched_tokens=step,
-        max_model_len=args.context_length or int(facts.get("max_context_length") or 0),
+        max_model_len=raw_args.context_length or int(facts.get("max_context_length") or 0),
         vocab_size=int(facts.get("vocab_size") or 0),
         context_reserve_tokens=CONTEXT_RESERVE_TOKENS,
         source="window and step from the server arguments (the engine's default step when unset)",

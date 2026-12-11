@@ -1,0 +1,991 @@
+use std::{
+    io::{Read, Write},
+    thread,
+};
+
+use serde_json::json;
+
+use super::*;
+
+/// A bed of named workers at the given addresses, with no program behind
+/// it: what a test of the script's or the checks' own logic needs.
+pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
+    Bed {
+        gateway: "http://127.0.0.1:1".to_string(),
+        metrics: "http://127.0.0.1:2/metrics".to_string(),
+        workers: workers
+            .iter()
+            .map(|(name, url)| Worker {
+                name: (*name).to_string(),
+                url: (*url).to_string(),
+                admin: String::new(),
+                listener: String::new(),
+            })
+            .collect(),
+        programs: Vec::new(),
+        _ports: Ports {
+            numbers: Vec::new(),
+            from: &HANDED,
+        },
+    }
+}
+
+/// Gives the bed's worker `name` an admin API at `admin`, which calls the
+/// worker `listener`.
+pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {
+    let worker = bed
+        .workers
+        .iter_mut()
+        .find(|worker| worker.name == name)
+        .unwrap();
+    worker.admin = admin.to_string();
+    worker.listener = listener.to_string();
+}
+
+/// A server on a loopback port that reads each request, writes the text
+/// `answer` gives for the request's number, from 0, and ends the
+/// connection. It serves until the test's process ends. Its address is
+/// returned.
+pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            // A request to one of a program's own routes is small: one read
+            // takes all of it.
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(answer(number).as_bytes());
+        }
+    });
+    address
+}
+
+/// A server that answers every request with status 200 and the JSON body
+/// `answer` gives for the request's number, from 0.
+pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
+    writing(move |number| {
+        let body = answer(number).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
+
+/// A server that writes `answer` to every request and hangs up. With no
+/// text a request gets no answer at all. With a head that states more body
+/// than follows it, a request gets an answer that is cut.
+pub(crate) fn hanging_up(answer: &'static str) -> String {
+    writing(move |_| answer.to_string())
+}
+
+/// The gateway's worker list, in the shape the gateway answers it.
+fn worker_list() -> Value {
+    json!({
+        "workers": [
+            {
+                "id": "a", "url": "http://127.0.0.1:7001", "is_healthy": true, "load": 0,
+                "engine_load": { "dp_rank_count": 2, "loads": [
+                    { "dp_rank": 0, "num_running_reqs": 1, "num_waiting_reqs": 3 },
+                    { "dp_rank": 1, "num_running_reqs": 2, "num_waiting_reqs": 4 },
+                ] },
+            },
+            { "id": "b", "url": "http://127.0.0.1:7002", "is_healthy": false, "load": 0 },
+        ],
+        "total": 2,
+        "stats": { "prefill_count": 0, "decode_count": 0, "regular_count": 2 },
+    })
+}
+
+#[test]
+fn a_gateways_list_is_ready_when_it_names_every_worker_of_the_bed_as_healthy() {
+    let list = worker_list().to_string();
+    let urls =
+        |urls: &[&str]| -> Vec<String> { urls.iter().map(|url| (*url).to_string()).collect() };
+    assert!(all_healthy(&list, &urls(&["http://127.0.0.1:7001"])));
+    // A worker the list names as not healthy.
+    assert!(!all_healthy(
+        &list,
+        &urls(&["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
+    ));
+    // A worker the list does not name: the list of another bed's gateway,
+    // which answers on a port this bed's gateway could not bind.
+    assert!(!all_healthy(&list, &urls(&["http://127.0.0.1:7003"])));
+    assert!(!all_healthy("{}", &urls(&["http://127.0.0.1:7001"])));
+    assert!(!all_healthy("not JSON", &urls(&["http://127.0.0.1:7001"])));
+}
+
+#[test]
+fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
+    let list = worker_list();
+    assert_eq!(
+        load_of(&list, "http://127.0.0.1:7001"),
+        Some(Load {
+            running: 3,
+            waiting: 7
+        })
+    );
+    // A worker the gateway has read no report of, and a worker it does not list.
+    assert_eq!(load_of(&list, "http://127.0.0.1:7002"), None);
+    assert_eq!(load_of(&list, "http://127.0.0.1:7003"), None);
+}
+
+#[test]
+fn a_routed_address_names_its_worker() {
+    let bed = bed_of(&[
+        ("idle", "http://127.0.0.1:7001"),
+        ("busy", "http://127.0.0.1:7002"),
+    ]);
+    assert_eq!(bed.name_of("http://127.0.0.1:7002"), Some("busy"));
+    assert_eq!(bed.name_of("http://127.0.0.1:7001/"), Some("idle"));
+    assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
+    assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
+    assert!(bed.worker("gone").is_err());
+}
+
+#[test]
+fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
+    let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    // The words of the gateway's command behind the harness's fixed ones,
+    // for a cell of these steps ahead of a read send, and of these words.
+    let words = |steps: &str, args: &str| -> Vec<String> {
+        let text = format!(
+            "
+shows: A cell.
+gateway: {{ args: [{args}] }}
+workers: [{{ name: only }}]
+script: [{steps}{{ send: {{ as: read }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        );
+        let cell = cell::parse(&text).unwrap();
+        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+        let words: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        let fixed = words.iter().position(|word| word == LOAD_READ_MS).unwrap();
+        words[fixed + 1..].to_vec()
+    };
+    let workers = &["--worker-urls", "http://127.0.0.1:7001"][..];
+    let log = &["--log-level", "debug"][..];
+    // An open send to the gateway: the limit stands ahead of the workers'
+    // addresses and of the cell's own words.
+    assert_eq!(
+        words("{ send: { as: held, open: true } }, ", "--log-level, debug"),
+        [&["--retry-max-retries", "1"][..], workers, log].concat()
+    );
+    // A cell that reads every answer keeps the limit it names, and one
+    // whose open requests go to a worker itself is given none.
+    assert_eq!(
+        words("", "--retry-max-retries, \"3\""),
+        [workers, &["--retry-max-retries", "3"][..]].concat()
+    );
+    assert_eq!(
+        words(
+            "{ send: { as: held, to: only, open: true } }, ",
+            "--log-level, debug"
+        ),
+        [workers, log].concat()
+    );
+}
+
+#[test]
+fn free_ports_are_each_a_different_one() {
+    let ports = HANDED.pick(8).unwrap();
+    let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
+    assert_eq!(different.len(), 8);
+    assert!(ports.numbers.iter().all(|port| *port != 0));
+}
+
+#[test]
+fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
+    // A set of this case's own. No other case takes from it or gives back
+    // to it, so it holds what this case's beds were handed and nothing else.
+    static OWN: Handed = Handed::new();
+    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
+
+    // The first bed's ports are bound by nothing here, as before its
+    // programs bind them: the second bed still gets none of them.
+    let first = OWN.pick(8).unwrap();
+    let second = OWN.pick(8).unwrap();
+    assert!(first
+        .numbers
+        .iter()
+        .all(|port| !second.numbers.contains(port)));
+    assert!(first.numbers.iter().all(held));
+
+    // The ports go back with the bed, and the other bed's stay.
+    let numbers = first.numbers.clone();
+    drop(first);
+    assert!(!numbers.iter().any(held));
+    assert!(second.numbers.iter().all(held));
+}
+
+#[tokio::test]
+async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    // A program that ends at once, and thirty lines in its log.
+    let mut bed = bed_of(&[]);
+    bed.spawn("gateway".to_string(), Command::new("true"), dir.path())
+        .unwrap();
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    fs::write(dir.path().join("gateway.log"), lines.join("\n")).unwrap();
+    bed.programs[0].child.wait().await.unwrap();
+    let ended = format!("{:#}", bed.all_alive().unwrap_err());
+    assert!(ended.starts_with("gateway ended: "), "{ended}");
+    assert!(
+        ended.contains("line 30") && ended.contains("line 11"),
+        "{ended}"
+    );
+    assert!(!ended.contains("line 10\n"), "{ended}");
+
+    // A program that runs is alive, until the bed stops it.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .unwrap();
+    bed.all_alive().unwrap();
+    assert!(dir.path().join("worker-a.log").is_file());
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, kept) = (root.path().join("run"), root.path().join("kept.txt"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    // An earlier run folder whose log is a link to a file outside it.
+    let log = dir.join("gateway.log");
+    symlink(&kept, &log).unwrap();
+    let mut bed = bed_of(&[]);
+    bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+        .unwrap();
+    bed.programs[0].child.wait().await.unwrap();
+    // The log is a file of the run's own, and the linked file is whole.
+    assert!(log.is_file() && !log.is_symlink());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+
+    // Making way removes a link and not what it leads to, and takes a path
+    // where nothing stands.
+    symlink(&kept, dir.join("spec.yaml")).unwrap();
+    make_way(&dir.join("spec.yaml")).unwrap();
+    assert!(!dir.join("spec.yaml").exists());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    make_way(&dir.join("spec.yaml")).unwrap();
+}
+
+/// A bed started in its cell's own folder would remove the cell's only spec
+/// to copy it there: the start is refused first, and the spec is whole.
+#[tokio::test]
+async fn a_bed_started_in_its_cells_own_folder_leaves_the_cells_spec_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("plans/only");
+    fs::create_dir_all(&own).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    fs::write(own.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+    let only = cell::load(root.path(), &own).unwrap();
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    for dir in [own.clone(), root.path().join("plans/../plans/only")] {
+        let Err(refused) = Bed::start(&only, &programs, &dir, &client).await else {
+            panic!("{}: the start was not refused", dir.display());
+        };
+        let refused = format!("{refused:#}");
+        assert_eq!(
+            refused,
+            format!(
+                "the run folder {} is the folder of the cell plans/only itself",
+                dir.display()
+            )
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+    assert!(!own.join("worker-only.log").exists());
+}
+
+/// A run folder of its own whose spec is a link to the cell's spec, by a
+/// symbolic or a hard link, is no folder of the cell: the bed starts there,
+/// the link makes way for a copy, and the cell's spec is whole.
+#[tokio::test]
+async fn a_bed_starts_where_the_run_folders_spec_is_a_link_to_the_cells_spec() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    let source = own.join(SPEC_FILE);
+    fs::write(&source, "apiVersion: smg.policy/v1\n").unwrap();
+    let only = cell::load(&own, &own).unwrap();
+    // Stand-in programs that end at once: the start fails at its first
+    // worker, after the spec was copied.
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    for kind in ["symbolic", "hard"] {
+        // A run folder that an earlier run made.
+        let dir = root.path().join(format!("run-{kind}"));
+        own_run_folder(&dir).unwrap();
+        let spec = dir.join(SPEC_FILE);
+        match kind {
+            "symbolic" => symlink(&source, &spec).unwrap(),
+            _ => fs::hard_link(&source, &spec).unwrap(),
+        }
+        let Err(ended) = Bed::start(&only, &programs, &dir, &client).await else {
+            panic!("{kind}: a stand-in worker came up");
+        };
+        let ended = format!("{ended:#}");
+        assert!(ended.starts_with("worker-only ended: "), "{kind}: {ended}");
+        assert!(!spec.is_symlink(), "{kind}");
+        assert_eq!(
+            fs::read_to_string(&spec).unwrap(),
+            "apiVersion: smg.policy/v1\n",
+            "{kind}"
+        );
+        // The run folder's spec is a file of its own: other bytes written
+        // there leave the cell's spec as it was.
+        fs::write(&spec, "changed\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "apiVersion: smg.policy/v1\n",
+            "{kind}"
+        );
+    }
+}
+
+/// A cell's spec that is a link to a file in another folder, and a run
+/// folder that is another path to that folder: the run folder's spec entry
+/// is the file the cell's spec leads to. Removing it would leave the cell
+/// with no spec, so the start is refused and the file is whole.
+#[tokio::test]
+async fn a_bed_is_refused_where_the_run_folders_spec_is_the_file_the_cells_spec_leads_to() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (own, shared) = (root.path().join("cells/only"), root.path().join("shared"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    let target = shared.join(SPEC_FILE);
+    fs::write(&target, "apiVersion: smg.policy/v1\n").unwrap();
+    symlink(&target, own.join(SPEC_FILE)).unwrap();
+    let only = cell::load(&own, &own).unwrap();
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    let run = root.path().join("run");
+    symlink(&shared, &run).unwrap();
+    let Err(refused) = Bed::start(&only, &programs, &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+    assert!(!shared.join("worker-only.log").exists());
+}
+
+/// As above, with a folder that holds the marker of a run folder: the
+/// start reads the spec before it makes way, so the file the cell's spec
+/// leads to holds the same bytes after the start, whatever the start ends in.
+#[tokio::test]
+async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_that_file() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    own_run_folder(&shared).unwrap();
+    let target = shared.join(SPEC_FILE);
+    fs::write(&target, "apiVersion: smg.policy/v1\n").unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    symlink(&target, own.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&own, "");
+    let run = root.path().join("run");
+    symlink(&shared, &run).unwrap();
+    let client = http::client().unwrap();
+    let _ = Bed::start(&only, &stand_ins(), &run, &client).await;
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+}
+
+/// A cell of one worker in the folder `dir`, with `spec` as its spec's
+/// text, read as the cells folder's only cell.
+fn cell_in(dir: &Path, spec: &str) -> Loaded {
+    fs::create_dir_all(dir).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(cell::CELL_FILE), cell_file).unwrap();
+    if !dir.join(SPEC_FILE).is_symlink() {
+        fs::write(dir.join(SPEC_FILE), spec).unwrap();
+    }
+    cell::load(dir, dir).unwrap()
+}
+
+/// Stand-in programs that end at once: a start that gets past its run
+/// folder fails at its first worker.
+fn stand_ins() -> Programs {
+    Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    }
+}
+
+/// The refusal of a run folder that no run made.
+fn not_made_by_a_run(dir: &Path) -> String {
+    format!(
+        "the run folder {} holds files that no run of the harness made: name an empty \
+         folder, or one that an earlier run made",
+        dir.display()
+    )
+}
+
+/// A cell's spec that leads through a link in a folder to a file in
+/// another, and a run folder that is another path to the middle folder: a
+/// run would remove the middle link, and the cell would have no spec.
+#[tokio::test]
+async fn a_run_folder_that_is_another_path_to_a_folder_on_the_specs_link_chain_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (middle, last) = (root.path().join("a"), root.path().join("b"));
+    fs::create_dir_all(&middle).unwrap();
+    fs::create_dir_all(&last).unwrap();
+    fs::write(last.join("real.yaml"), "apiVersion: smg.policy/v1\n").unwrap();
+    symlink(last.join("real.yaml"), middle.join(SPEC_FILE)).unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    symlink(middle.join(SPEC_FILE), own.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&own, "");
+    let run = root.path().join("run");
+    symlink(&middle, &run).unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
+    assert!(middle.join(SPEC_FILE).is_symlink());
+    assert_eq!(
+        fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+}
+
+/// A run folder that is a link to another cell's folder: a run would write
+/// its spec over that cell's spec.
+#[tokio::test]
+async fn a_run_folder_that_is_another_cells_folder_is_refused_and_that_spec_is_whole() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let other = root.path().join("cells/other");
+    cell_in(&other, "kind: other\n");
+    let run = root.path().join("run");
+    symlink(&other, &run).unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
+    assert_eq!(
+        fs::read_to_string(other.join(SPEC_FILE)).unwrap(),
+        "kind: other\n"
+    );
+    assert!(!other.join("worker-only.log").exists());
+}
+
+/// A folder that holds files and no marker is no run folder of the
+/// harness: the start is refused and nothing in it is removed or written.
+/// Nor does a marker count that is a link: a plain file alone is one.
+#[tokio::test]
+async fn a_folder_with_files_and_no_marker_is_refused_and_left_as_it_is() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("mine");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), "mine").unwrap();
+    fs::write(dir.join(SPEC_FILE), "kept").unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&dir));
+    let mut left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["notes.txt", SPEC_FILE]);
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), "kept");
+
+    // A marker that is a link to a plain file.
+    fs::write(root.path().join("marker"), "").unwrap();
+    symlink(root.path().join("marker"), dir.join(RUN_MARKER)).unwrap();
+    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert_eq!(refused, not_made_by_a_run(&dir));
+}
+
+/// A run folder the harness made is its own on the next run as well: a
+/// second start there gets past the folder, as the first did.
+#[tokio::test]
+async fn a_second_run_into_the_same_run_folder_starts_again() {
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    for start in ["first", "second"] {
+        let Err(ended) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+            panic!("{start}: a stand-in worker came up");
+        };
+        let ended = format!("{ended:#}");
+        assert!(ended.starts_with("worker-only ended: "), "{start}: {ended}");
+        assert!(dir.join("worker-only.log").is_file(), "{start}");
+    }
+}
+
+/// An empty folder that stands is taken as a run folder, and given the
+/// marker before anything else is written there.
+#[test]
+fn an_empty_folder_is_taken_and_given_the_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("empty");
+    fs::create_dir(&dir).unwrap();
+    own_run_folder(&dir).unwrap();
+    let marker = dir.join(RUN_MARKER);
+    assert!(marker.is_file() && !marker.is_symlink());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), RUN_MARKER_TEXT);
+    // The marker makes the folder the harness's own from then on.
+    fs::write(dir.join("worker-only.log"), "").unwrap();
+    own_run_folder(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // A program that runs on, and whose log says its port was taken.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .unwrap();
+    fs::write(
+        dir.path().join("worker-a.log"),
+        "admin bind 127.0.0.1:7 failed: Address already in use (os error 98)\n",
+    )
+    .unwrap();
+    // A server of the test's own that hangs up on every request: without
+    // the log's line the wait would last the bed's whole time to come up.
+    let client = http::client().unwrap();
+    let start = Instant::now();
+    let url = format!("{}/admin/health", hanging_up(""));
+    let deadline = Instant::now() + START_TIMEOUT;
+    let waited = bed.until_ready(&client, &url, deadline, |_| true).await;
+    let taken = format!("{:#}", waited.unwrap_err());
+    assert!(
+        taken.starts_with("worker-a found a port taken (Address already in use)"),
+        "{taken}"
+    );
+    assert!(start.elapsed() < START_TIMEOUT / 2, "{:?}", start.elapsed());
+    bed.stop().await;
+}
+
+/// A program of a bed is handed no proxy setting, and none of the settings
+/// by which a gateway asks its callers for a key or a token: a gateway that
+/// took one would shut its worker list to the harness. The program here
+/// prints what it was handed, of an environment that holds those fifteen
+/// and one more alone.
+#[tokio::test]
+async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
+    let names = [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "SMG_API_KEY",
+        "SMG_API_KEY_FILE",
+        "SMG_TENANT_API_KEYS",
+        "SMG_TENANT_API_KEYS_FILE",
+        "CONTROL_PLANE_API_KEYS",
+        "CONTROL_PLANE_API_KEYS_FILE",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "JWT_JWKS_URI",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[]);
+    let mut printer = Command::new("/usr/bin/env");
+    printer.env_clear().env("KEPT", "c");
+    printer.envs(names.map(|name| (name, "a")));
+    bed.spawn("gateway".to_string(), printer, dir.path())
+        .unwrap();
+    bed.programs[0].child.wait().await.unwrap();
+    let handed = fs::read_to_string(dir.path().join("gateway.log")).unwrap();
+    let mut handed: Vec<&str> = handed.lines().collect();
+    handed.sort_unstable();
+    let own = format!("TOKIO_WORKER_THREADS={RUNTIME_THREADS}");
+    assert_eq!(handed, ["KEPT=c", own.as_str()]);
+}
+
+/// A program is handed on by the whole path of the file that stands, with
+/// a link on its way followed, and a folder is no program. A bare name is
+/// read in the folder the harness runs in and never on the search path: no
+/// file `sh` stands where a test runs.
+#[test]
+fn a_program_is_named_by_the_whole_path_of_its_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kept");
+    fs::write(&file, "").unwrap();
+    let named = dir.path().join("named");
+    symlink(&file, &named).unwrap();
+    assert_eq!(program(&named).unwrap(), file.canonicalize().unwrap());
+    assert!(program(dir.path()).is_err(), "a folder");
+    assert!(
+        program(Path::new("sh")).is_err(),
+        "a name of the search path"
+    );
+}
+
+/// The harness's client follows no redirect: a cell reads the answer of the
+/// program it asked, the place that answer names with it, and no request
+/// of it goes to that place. The server here answers a second request 200.
+#[tokio::test]
+async fn the_client_follows_no_redirect() {
+    let address = writing(|number| match number {
+        0 => "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 0\r\n\r\n".to_string(),
+        _ => "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_string(),
+    });
+    let client = http::client().unwrap();
+    let answer = client.get(&address).send().await.unwrap();
+    assert_eq!(answer.status(), 302);
+    assert_eq!(answer.headers()["location"], "/next");
+}
+
+#[test]
+fn a_mock_workers_command_binds_it_to_loopback() {
+    let worker = cell::Worker {
+        name: "only".to_string(),
+        args: vec!["--engine".to_string(), "realistic".to_string()],
+    };
+    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "--host",
+            HOST,
+            "--http-base-port",
+            "7001",
+            "--http-count",
+            "1",
+            "--admin-port",
+            "7002",
+            "--engine",
+            "realistic"
+        ]
+    );
+}
+
+/// A probe whose healthy answer comes after the bed's deadline does not
+/// bring the bed up: the wait ends at the deadline.
+#[tokio::test]
+async fn a_healthy_answer_that_comes_after_the_deadline_does_not_bring_the_bed_up() {
+    let late = writing(|_| {
+        thread::sleep(Duration::from_millis(1500));
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(300);
+    let waited = bed.until_ready(&client, &late, deadline, |_| true).await;
+    let Err(late) = waited else {
+        panic!("the bed came up {:?} after its start", start.elapsed());
+    };
+    let late = format!("{late:#}");
+    assert!(late.starts_with("the bed was not up within"), "{late}");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// A spec over the size the gateway reads is refused at load, before any
+/// run folder is touched: what an earlier run left there, its spec's copy
+/// and its logs, stays as it was, since no start of this run begins.
+#[test]
+fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_touched() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = format!("apiVersion: smg.policy/v1\n#{}\n", "x".repeat(128 * 1024));
+    let cells = root.path().join("cells/only");
+    cell_in(&cells, "apiVersion: smg.policy/v1\n");
+    fs::write(cells.join(SPEC_FILE), spec).unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    fs::write(dir.join(SPEC_FILE), "earlier\n").unwrap();
+    fs::write(dir.join("gateway.log"), "an earlier run\n").unwrap();
+    let refused = format!("{:#}", cell::load(&cells, &cells).unwrap_err());
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    assert_eq!(read(SPEC_FILE), "earlier\n");
+    assert_eq!(read("gateway.log"), "an earlier run\n");
+}
+
+/// What a run writes under a folder a user named is its owner's alone,
+/// whatever the umask and whatever the source's own mode: the run folder,
+/// its marker, the spec's copy and every log.
+#[tokio::test]
+async fn what_a_run_writes_is_open_to_its_owner_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let source = only.spec();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let dir = root.path().join("out/run");
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+    for folder in [root.path().join("out"), dir.clone()] {
+        assert_eq!(mode(&folder) & 0o077, 0, "{}", folder.display());
+    }
+    for file in [RUN_MARKER, SPEC_FILE, "worker-only.log"] {
+        assert_eq!(mode(&dir.join(file)) & 0o077, 0, "{file}");
+    }
+}
+
+/// A marker that is not the whole text a run writes is no marker: an
+/// earlier run that failed while writing it did not make the folder its
+/// own.
+#[test]
+fn a_marker_that_is_not_whole_makes_no_run_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cut");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(RUN_MARKER), &RUN_MARKER_TEXT[..4]).unwrap();
+    fs::write(dir.join(SPEC_FILE), "the user's own\n").unwrap();
+    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert_eq!(refused, not_made_by_a_run(&dir));
+}
+
+/// A run's start removes every log an earlier run of the cell left, so a
+/// start that fails before the gateway shows no older gateway log.
+#[tokio::test]
+async fn a_start_removes_the_logs_an_earlier_run_left() {
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    fs::write(dir.join("gateway.log"), "an earlier run\n").unwrap();
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!dir.join("gateway.log").exists());
+}
+
+/// A start whose time is up tries no more, whatever its failure says.
+#[test]
+fn a_start_is_tried_again_for_a_taken_port_while_its_time_lasts() {
+    let taken = anyhow!("worker-a found a port taken ({PORT_TAKEN})");
+    let later = Instant::now() + START_TIMEOUT;
+    assert!(try_again(&taken, 1, later));
+    assert!(!try_again(&taken, START_TRIES, later));
+    assert!(!try_again(&anyhow!("worker-a ended"), 1, later));
+    assert!(!try_again(&taken, 1, Instant::now()));
+}
+
+/// A publish writes through a file of its own: a file at any other name
+/// beside the target, one a user left at a partial file's name too, is
+/// left alone, and a publish that fails leaves no file of its own behind.
+#[test]
+fn a_publish_touches_no_file_but_its_own_and_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join(".spec.yaml.partial"), "the user's own\n").unwrap();
+    files::publish(&dir.join(SPEC_FILE), b"new\n").unwrap();
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), "new\n");
+    let names = || -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(),
+        BTreeSet::from([".spec.yaml.partial".to_string(), SPEC_FILE.to_string()])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".spec.yaml.partial")).unwrap(),
+        "the user's own\n"
+    );
+    // A folder in the target's place makes the rename fail.
+    fs::create_dir(dir.join("taken")).unwrap();
+    fs::write(dir.join("taken/inside"), "").unwrap();
+    files::publish(&dir.join("taken"), b"new\n").unwrap_err();
+    assert_eq!(names().len(), 3, "{:?}", names());
+}
+
+/// A start reads the spec whole before it touches the run folder: a spec
+/// that is a link to a log the start removes is still copied as it was.
+#[tokio::test]
+async fn a_spec_read_through_a_log_of_the_run_folder_is_copied_whole() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let spec = "apiVersion: smg.policy/v1\n";
+    fs::write(dir.join("gateway.log"), spec).unwrap();
+    let cells = root.path().join("cells/only");
+    fs::create_dir_all(&cells).unwrap();
+    symlink(dir.join("gateway.log"), cells.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&cells, spec);
+    let client = http::client().unwrap();
+    let Err(failed) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!format!("{failed:#}").contains("the spec of"), "{failed:#}");
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
+}
+
+/// A log that is no file, a pipe here, is read as empty at once: a pipe's
+/// open would wait for a writer.
+#[test]
+fn a_log_that_is_a_pipe_is_read_without_a_wait() {
+    use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("gateway.log");
+    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    let (sent, read) = mpsc::channel();
+    thread::spawn(move || sent.send((files::log_end(&log), files::log_holds(&log, "x"))));
+    let read = read.recv_timeout(Duration::from_secs(5));
+    assert_eq!(
+        read.expect("the read waited on the pipe"),
+        (String::new(), false)
+    );
+}
+
+/// A folder or a device where a file is read is refused before it is opened.
+#[test]
+fn a_folder_or_a_device_is_not_read_as_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    for path in [root.path(), Path::new("/dev/null")] {
+        let refused = format!("{:#}", files::read_document(path).unwrap_err());
+        assert!(refused.ends_with("is no file"), "{refused}");
+    }
+}
+
+/// A folder or a device that was opened, as one swapped in after the look
+/// at the path would be, is refused by what was opened.
+#[test]
+fn an_open_folder_or_device_is_no_file() {
+    let root = tempfile::tempdir().unwrap();
+    for path in [root.path(), Path::new("/dev/null")] {
+        let opened = fs::File::open(path).unwrap();
+        let refused = files::a_file(opened, path).unwrap_err().to_string();
+        assert!(refused.ends_with("is no file"), "{refused}");
+    }
+}
+
+/// A pipe that stands where a file is read is refused unopened: a writer
+/// waiting on its open stays waiting, as if the harness had not looked.
+#[test]
+fn a_pipe_that_stands_there_is_not_opened() {
+    use std::{os::unix::fs::OpenOptionsExt, process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let pipe = root.path().join("spec.yaml");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let (sent, opened) = mpsc::channel();
+    let writing = pipe.clone();
+    thread::spawn(move || sent.send(fs::OpenOptions::new().write(true).open(writing).is_ok()));
+    thread::sleep(Duration::from_millis(100));
+    let refused = format!("{:#}", files::read_document(&pipe).unwrap_err());
+    assert!(refused.ends_with("is no file"), "{refused}");
+    let woken = opened.recv_timeout(Duration::from_millis(500));
+    // A reader of the test's own, which does not wait, lets a writer still waiting go.
+    let _reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe)
+        .unwrap();
+    assert!(woken.is_err(), "the refusal opened the pipe");
+}

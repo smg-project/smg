@@ -55,7 +55,9 @@ fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
     };
     // The list is held ahead: a session that starts lists a turn anew.
     let turns = tickets.turned_of(north);
-    tickets.applied(&Spec::default().with(ADMISSION, MODEL, pool), now);
+    tickets
+        .pushing()
+        .applied(&Spec::default().with(ADMISSION, MODEL, pool), now);
     assert_eq!(turns.take(), [id]);
 }
 
@@ -265,7 +267,7 @@ fn a_gateway_that_stays_keeps_its_list_of_turns() {
 fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     let (before, after) = (Spec::of(0), Spec::of(0).later());
     let (tickets, now) = (Tickets::default(), Instant::now());
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     let north = GatewayId(7);
     let theirs = |seed| Asked {
         gateway: north,

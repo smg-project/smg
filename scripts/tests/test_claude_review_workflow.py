@@ -1,5 +1,8 @@
 """The Claude review workflow admits writers only, never holds the key, and fails loudly."""
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -90,3 +93,45 @@ def test_only_a_review_trigger_shares_the_cancelling_group(workflow):
     assert "github.event.comment.user.type != 'Bot'" in group
     assert "contains(github.event.comment.body, '@claude review')" in group
     assert "format('noop-{0}', github.run_id)" in group
+
+
+RUN_LINK = "[View job](https://github.com/smg-project/smg/actions/runs/7)"
+
+
+def verdict_given(workflow, body):
+    """Run the verdict step's own jq filter on one tracking comment of run 7."""
+    steps = workflow["jobs"]["review"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Check the review gave its verdict")
+    comment = {"user": {"login": "claude[bot]"}, "created_at": "2026-12-11T10:00:00Z"}
+    comment["body"] = body
+    args = ["--arg", "run", "/actions/runs/7)", "--arg", "start", "2026-12-11T09:59:00Z"]
+    args += ["--arg", "line", workflow["env"]["VERDICT_LINE"], step["env"]["VERDICT_GIVEN"]]
+    result = subprocess.run(
+        ["jq", "-s", *args], input=json.dumps(comment), capture_output=True, text=True, check=True
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
+@pytest.mark.parametrize(
+    ("ending", "given"),
+    [
+        ("{line}", True),
+        ("{line}\r\n\n  \n", True),
+        ("{line}\n- [ ] Submit the verdict", False),
+        ("```\n{line}\n```\n- [ ] Submit the verdict", False),
+        ("> {line}", False),
+        ("{line}\n- [x] Verdict\n{line}", True),
+        ("- [ ] Submit the verdict", False),
+    ],
+)
+def test_the_verdict_line_counts_only_as_the_comments_last_line(workflow, ending, given):
+    body = f"**Claude finished** {RUN_LINK}\n\n- [x] Review\n" + ending.format(
+        line=workflow["env"]["VERDICT_LINE"]
+    )
+    assert verdict_given(workflow, body) is given
+
+
+def test_the_verdict_line_is_plain_text(workflow):
+    # The action's comment tool strips HTML comments from the body Claude writes.
+    assert "<!--" not in workflow["env"]["VERDICT_LINE"]

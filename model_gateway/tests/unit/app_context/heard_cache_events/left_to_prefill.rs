@@ -57,7 +57,7 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
             "admissions":{{"batch":{{
                 "load_limits":[{{"used":{{"sent.uncached_tokens":1}},"capacity_per_worker":{ROOM}}}],
                 "scheduler":{{"mode":"count-only","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":{{"max":0}},"size":8,"timeout_ms":60000}}]}}}}}},
+                    "queues":[{{"priority":0,"size":8,"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")

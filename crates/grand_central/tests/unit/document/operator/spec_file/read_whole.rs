@@ -445,8 +445,9 @@ fn a_descriptor_metadata_error_during_start_is_reported() {
     assert!(!bed.generations.bound());
 }
 
-/// An error reading descriptor metadata after its bytes is the standing
-/// file's error under the watch, not evidence that the file moved.
+/// An error reading descriptor metadata after its bytes is an error of the
+/// read under the watch, not evidence that the file moved: it is told, and
+/// the state stays unread.
 #[test]
 fn a_descriptor_metadata_error_after_a_watch_read_is_reported() {
     const ERROR: &str = "descriptor metadata failed after the read";
@@ -474,7 +475,54 @@ fn a_descriptor_metadata_error_after_a_watch_read_is_reported() {
 
     assert_eq!(
         failed,
-        Look::Read(Err(SpecRejected::Unreadable(ERROR.to_owned())))
+        Look::Unread(SpecRejected::Unreadable(ERROR.to_owned()))
     );
+    assert_eq!((bed.rejected(), bed.generation()), (1, 1));
+}
+
+/// A leader's read that failed on a file that stands is no state of the
+/// file: the look after reads it again, and the read that works puts the
+/// document in force. The error is told once, however many looks it lasts,
+/// and told again where it is another error.
+#[test]
+fn a_state_whose_read_failed_is_read_again_at_the_look_after() {
+    const NO_READ: &str = "Input/output error (os error 5)";
+
+    let bed = bed(LEAST_LOAD.as_bytes());
+    let mut file = bed.start();
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+
+    for _ in 0..3 {
+        assert_eq!(
+            file.poll_reading(look, failing(NO_DESCRIPTOR)),
+            unread(NO_DESCRIPTOR)
+        );
+        assert_eq!((bed.rejected(), bed.generation()), (1, 1), "told once");
+    }
+    assert_eq!(file.poll_reading(look, failing(NO_READ)), unread(NO_READ));
+    assert_eq!((bed.rejected(), bed.generation()), (2, 1), "another error");
+
+    assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
+    assert_eq!(bed.answered().2, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Same);
+    assert_eq!(bed.rejected(), 2);
+}
+
+/// A file over the bound is a state of the file, told by its size: it is
+/// read no second time while it stands.
+#[test]
+fn a_file_over_the_bound_is_not_read_again_while_it_stands() {
+    let bed = bed(LEAST_LOAD.as_bytes());
+    let mut file = bed.start();
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+
+    let over = |identity: &Identity| Some(Err(SpecRejected::TooLarge(identity.len)));
+    assert!(matches!(
+        file.poll_reading(look, over),
+        Look::Read(Err(SpecRejected::TooLarge(_)))
+    ));
+    assert_eq!(file.poll(), Look::Same);
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }

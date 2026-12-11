@@ -70,7 +70,7 @@ fn a_place_writes_its_block_and_is_written_back_as_written() {
     let scheduler = plain.admissions["held"].scheduler.as_ref();
     let unwritten = &scheduler.expect("a scheduler").refusal;
     assert_eq!(*unwritten, RefusalSpec::default());
-    assert_eq!(unwritten.status_or(RefusalSpec::SCHEDULER_STATUS), 503);
+    assert_eq!(unwritten.status_or(RefusalSpec::SCHEDULER_STATUS), 429);
     assert_eq!(unwritten.status_or(RefusalSpec::RATE_LIMIT_STATUS), 429);
     let empty = queued_under(json!({}));
     assert!(empty.validate().is_ok());

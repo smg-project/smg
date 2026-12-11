@@ -15,7 +15,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, LoadRow, RequestFacts, WorkerId},
+        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
     },
     policies::standard_filters,
     stages::{
@@ -214,12 +214,14 @@ impl LeastLoad {
         }
         for (slot, &i) in out.iter_mut().zip(kept) {
             if *slot == PENDING {
-                *slot = self.unreported_cost(
-                    facts.in_flight(&candidates[i as usize]),
-                    nominal,
-                    fleet_has_loads,
-                    peer_baseline,
-                );
+                let c = &candidates[i as usize];
+                let rate = if c.role == Role::Decode {
+                    self.default_throughput
+                } else {
+                    nominal
+                };
+                *slot =
+                    self.unreported_cost(facts.in_flight(c), rate, fleet_has_loads, peer_baseline);
             }
         }
     }
@@ -241,6 +243,18 @@ impl LeastLoad {
         }
     }
 
+    /// The rate a reporting candidate contributes to the pool's mean rate:
+    /// `0` for decode workers (live `gen_throughput` scales with
+    /// `num_running_reqs` and is not a fixed drain rate), and `report.live_rate`
+    /// for all other roles.
+    #[inline(always)]
+    fn stated_rate(candidate: &Candidate, report: &LoadRow) -> u32 {
+        match candidate.role {
+            Role::Decode => 0,
+            Role::Single | Role::Prefill | Role::Encode => report.live_rate,
+        }
+    }
+
     /// The mean rate of the kept rows that report one, which a report
     /// without a rate drains at: the default where none reports one.
     ///
@@ -259,7 +273,10 @@ impl LeastLoad {
         kept: &[u32],
         load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> f32 {
-        let rate_of = |i: u32| load(&candidates[i as usize]).map_or(0, |r| r.live_rate);
+        let rate_of = |i: u32| {
+            let c = &candidates[i as usize];
+            load(c).map_or(0, |r| Self::stated_rate(c, r))
+        };
         if !kept.iter().any(|&i| rate_of(i) > 0) {
             return self.default_throughput;
         }
@@ -317,7 +334,14 @@ impl LeastLoad {
                         u64::from(sent.requests),
                     );
                     let owed = self.owed_work(report, work);
-                    if report.live_rate > 0 {
+                    // Decode workers run requests concurrently in a batch, so
+                    // their live generation throughput scales with
+                    // `num_running_reqs`. Draining them at `default_throughput`
+                    // preserves `LoadRow.live_rate` for plugins while avoiding
+                    // positive-feedback routing onto the busiest decode worker.
+                    if c.role == Role::Decode {
+                        self.wait_of(report, owed, self.default_throughput)
+                    } else if report.live_rate > 0 {
                         let rate = report.live_rate as f32;
                         if SUMS {
                             walked.sum += rate;
@@ -403,9 +427,12 @@ impl LeastLoad {
             if walked.waits > LISTED {
                 let behind = places[LISTED - 1] as usize + 1;
                 for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
-                    if let Some(r) = load(&candidates[i as usize]) {
-                        if r.live_rate == 0 {
-                            *slot = self.wait_of(r, *slot, drain);
+                    let c = &candidates[i as usize];
+                    if c.role != Role::Decode {
+                        if let Some(r) = load(c) {
+                            if r.live_rate == 0 {
+                                *slot = self.wait_of(r, *slot, drain);
+                            }
                         }
                     }
                 }

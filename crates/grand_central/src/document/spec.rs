@@ -1542,7 +1542,7 @@ const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 pub(crate) const MAX_ADMISSION_LIMITS: usize = 4;
 
 /// The most queues an admission's scheduler lists.
-const MAX_ADMISSION_QUEUES: usize = 4;
+const MAX_ADMISSION_QUEUES: usize = 8;
 
 /// A word that left the layout, as a document still writes it: a scalar
 /// by its text, a list by the count of its entries, a map by its fields.
@@ -1845,9 +1845,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// The order in which the waiting tickets of one band take their turns
-/// where room opens, as a queue of an admission's scheduler states it.
-/// Bands stay strict among themselves, but for a starved ticket.
+/// The order in which a queue's waiting tickets take their turns where
+/// room opens. The queue of the higher priority goes first, but for a
+/// starved ticket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1855,15 +1855,15 @@ pub enum QueueOrder {
     /// The earliest ticket goes, and no ticket passes it.
     #[default]
     Fifo,
-    /// The earliest of the band's first 32 tickets whose part fits goes.
+    /// The earliest of the queue's first 32 tickets whose part fits goes.
     /// No ticket passes a starved one.
     FirstFit,
-    /// Of the band's first 32 tickets whose part fits, the one that leaves
+    /// Of the queue's first 32 tickets whose part fits, the one that leaves
     /// the least room on the tightest load limit goes, at every turn of
-    /// the band. A tie goes to the earliest. No ticket passes a starved
+    /// the queue. A tie goes to the earliest. No ticket passes a starved
     /// one.
     BestFit,
-    /// The smallest of the band's 32 smallest tickets whose part fits
+    /// The smallest of the queue's 32 smallest tickets whose part fits
     /// goes: by its tokens left to prefill where a load limit of the
     /// admission reads them, and else by its prompt's tokens. A tie goes
     /// to the earliest. No ticket passes a starved one.
@@ -1874,21 +1874,28 @@ pub enum QueueOrder {
     TenantFair,
 }
 
-/// One queue of an admission's scheduler: the tickets of a range of
-/// bands, and the share of the load limits that the bands under them
-/// leave free. A request whose band stands in the queue's range may wait
-/// in it. A queue that states its `size` and its `timeout_ms` alone
-/// reserves nothing, does not age and is `fifo`.
+/// One queue of an admission's scheduler: the tickets of one priority and
+/// of every number under it, down to the next queue, and the share of the
+/// load limits that the bands under them leave free. A request's priority
+/// picks its queue and plays no part behind that: the queue's `order` says
+/// which of its waiting tickets goes next. A queue that states its `size`
+/// and its `timeout_ms` alone reserves nothing, does not age and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AdmissionQueue {
-    /// The queue's bands: `min` and `max`, both inclusive. Write one bound
-    /// or both. Left out, the queue takes every band, and is its
-    /// scheduler's one queue. No band stands in two queues, and the
-    /// queues' ranges leave no band between them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<Bounds<i32>>,
+    /// The queue's priority: one value, which no other queue of the
+    /// scheduler states. The queue holds that priority and every number
+    /// under it, down to the next queue: a number that is no queue's own
+    /// goes to the queue above it, and a number over the highest queue is
+    /// never held. Left out, on one queue at most, the queue is the top one
+    /// and holds every number above the others: alone, every priority.
+    #[serde(
+        default,
+        deserialize_with = "one_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub priority: Option<i32>,
     /// The most tickets of the queue's bands in one host: from 1 to 65535,
     /// and at most the scheduler's `size` where that is written. A queue
     /// that leaves it out is refused.
@@ -1916,7 +1923,7 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
-    /// The order of the waiting tickets of each of the queue's bands:
+    /// The order of the queue's waiting tickets:
     /// `fifo`, or `first-fit`, `best-fit`, `smallest-first` or
     /// `tenant-fair`, each of which needs the queue's
     /// `starvation_threshold_ms`. Left out, it is `fifo`.
@@ -1929,6 +1936,65 @@ pub struct AdmissionQueue {
     /// could be put out. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+}
+
+/// What a queue's `priority` takes, as its read says where it refuses.
+const ONE_PRIORITY: &str = "one priority, as `priority: -1`, and no range: a queue holds its priority and every number under it, down to the next queue";
+
+/// What a queue holds, and how a top queue with no ceiling is written.
+const HOLDS: &str = "a queue holds its priority and every number under it, down to the next queue";
+const OPEN_TOP: &str = "a top queue with no ceiling leaves `priority` out, and holds every number above the other queues";
+const NO_MIN: &str =
+    "the lowest queue holds every number under its own, so a `min` has no replacement";
+
+/// Reads a queue's `priority`: one whole number, or none.
+fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    struct OnePriority;
+
+    impl<'de> Visitor<'de> for OnePriority {
+        type Value = Option<i32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(ONE_PRIORITY)
+        }
+
+        fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Signed(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Unsigned(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, written: D) -> Result<Self::Value, D::Error> {
+            written.deserialize_any(self)
+        }
+
+        // A range of the old layout: the refusal names the form that replaces it.
+        fn visit_map<A: MapAccess<'de>>(self, range: A) -> Result<Self::Value, A::Error> {
+            let range = Bounds::<i32>::deserialize(de::value::MapAccessDeserializer::new(range))?;
+            let form = match range.max {
+                Some(max) => format!("one priority, as `priority: {max}`, and no range: {HOLDS}"),
+                None => format!("one priority and no range: {OPEN_TOP}"),
+            };
+            Err(de::Error::custom(match range.min {
+                Some(_) => format!("{form}; {NO_MIN}"),
+                None => form,
+            }))
+        }
+    }
+
+    deserializer.deserialize_option(OnePriority)
 }
 
 /// The scheduler of an admission's hold: whether it holds, the range of a
@@ -1955,13 +2021,14 @@ pub struct AdmissionScheduler {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub size: Option<u16>,
-    /// The queues: from 1 to 4. Among them the list's order says nothing:
-    /// a higher band goes first, but for a starved ticket.
+    /// The queues: from 1 to 8. Among them the list's order says nothing:
+    /// the queue of the higher priority goes first, but for a starved
+    /// ticket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_ADMISSION_QUEUES))]
     pub queues: Vec<AdmissionQueue>,
     /// How a request is answered that a full queue refuses, or that waited
-    /// its queue's `timeout_ms`: the status, 503 where none is written,
+    /// its queue's `timeout_ms`: the status, 429 where none is written,
     /// and the headers added to the answer.
     #[serde(default, skip_serializing_if = "is_default")]
     pub refusal: RefusalSpec,
@@ -2038,7 +2105,7 @@ pub struct Admission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) mode: Option<Written>,
-    /// The word left the layout: each queue states its own range,
+    /// The word left the layout: each queue states its own priority,
     /// `scheduler.queues[N].priority`. An admission that still writes it
     /// is refused by this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]

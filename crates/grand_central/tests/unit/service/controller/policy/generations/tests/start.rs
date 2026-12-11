@@ -343,7 +343,13 @@ fn a_starts_document_handed_by_two_at_once_is_refused_once() {
         .expect("a valid document");
     thread::scope(|scope| {
         scope.spawn(|| door.deferred_now());
+        // A hand-over that made no pass would leave this wait without end.
+        let waited = Instant::now();
         while PASSES.load(Ordering::SeqCst) < 2 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "the first hand-over made no pass of the validator"
+            );
             thread::yield_now();
         }
         scope.spawn(|| door.deferred_now());

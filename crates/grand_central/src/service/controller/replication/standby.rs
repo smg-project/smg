@@ -175,11 +175,27 @@ impl Follower {
             (Some(told), Some(generations)) => Some(generations.following(told)?),
             _ => None,
         };
+        let term = cut.at.term;
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
         }
-        following.map_or(Ok(()), |following| following.land(None))?;
+        match (following, &self.generations) {
+            (Some(following), _) => following.land(None)?,
+            (None, Some(generations)) => generations.restored_without_generation(term),
+            (None, None) => {}
+        }
         Ok(true)
+    }
+
+    /// A frame of a stream under the leader's `term` left this replica at its leader's head; a sync
+    /// that starts compares the file. The term's write is sequenced before the frame's `Release`
+    /// store, so a reader whose `Acquire` load saw the frame sees a term at least that new.
+    pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
+        let generations = self.generations.as_deref();
+        generations.inspect(|generations| generations.streams_under(term));
+        if lag.applied(now) {
+            generations.inspect(|generations| generations.compare_now());
+        }
     }
 
     /// One batch applied at `now`: each event at its position under the
@@ -402,7 +418,7 @@ impl Lag {
     /// microsecond, plus the bound. A bound the clock cannot add to that
     /// instant does not lapse on this clock ([`Lapse::Never`]).
     pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
-        let frame = self.frame.load(Ordering::Relaxed).checked_sub(1)?;
+        let frame = self.frame.load(Ordering::Acquire).checked_sub(1)?;
         let applied = self.origin + Duration::from_micros(frame);
         let age = now.saturating_duration_since(applied);
         let lapse = match applied.checked_add(self.within) {
@@ -457,12 +473,13 @@ pub(crate) struct LagWriter {
 
 impl LagWriter {
     /// A frame of the leader's stream, or the last part of its snapshot,
-    /// left this replica at the head at `at`.
-    pub(crate) fn applied(&self, at: Instant) {
+    /// left this replica at the head at `at`. `true` where it tells a turn
+    /// ([`Self::turn`]): the sync starts.
+    pub(crate) fn applied(&self, at: Instant) -> bool {
         let before = self.store(at);
         // The clock is read after the write: whoever read the frame before
         // this one read it no later.
-        self.turn(before, Instant::now());
+        self.turn(before, Instant::now())
     }
 
     /// Forgets the last frame at the head, and tells a turn where there was
@@ -495,7 +512,7 @@ impl LagWriter {
         let micros = u64::try_from(micros).unwrap_or(u64::MAX - 1);
         self.lag
             .frame
-            .swap(micros.saturating_add(1), Ordering::Relaxed)
+            .swap(micros.saturating_add(1), Ordering::Release)
     }
 
     /// Tells a turn where the frame `before` left was none, or was as old
@@ -503,7 +520,7 @@ impl LagWriter {
     /// reader judges the sync by the clock at its read, so one may have
     /// read it gone whatever instant the new frame carries: an apply that
     /// straddles the lapse writes a frame dated before it.
-    fn turn(&self, before: u64, wrote: Instant) {
+    fn turn(&self, before: u64, wrote: Instant) -> bool {
         let silent = before.checked_sub(1).is_none_or(|before| {
             let last = self.lag.origin + Duration::from_micros(before);
             wrote.saturating_duration_since(last) >= self.lag.within
@@ -511,6 +528,7 @@ impl LagWriter {
         if silent {
             self.lag.turns.send_modify(|turns| *turns += 1);
         }
+        silent
     }
 
     /// The standby asks its leader to be restored: an event of the
@@ -1116,8 +1134,9 @@ impl Standby {
             // term alone: a row of the standby's own stands under none,
             // and a head stated at its number is another event's.
             let place = self.follower.place();
-            if batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq) {
-                self.lag.applied(now);
+            let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
+            if at_head {
+                self.follower.at_head(&self.lag, leader.term, now);
             }
         }
     }

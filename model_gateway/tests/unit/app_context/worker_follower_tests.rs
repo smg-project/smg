@@ -3467,9 +3467,9 @@ fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     batch["load_limits"][0]["capacity_per_worker"] = 2.into();
-    let under = serde_json::json!({ "priority": { "max": -1 }, "size": 1, "timeout_ms": 60_000 });
+    let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
     let own = serde_json::json!({
-        "priority": { "min": 0, "max": 0 },
+        "priority": 0,
         "size": 1,
         "timeout_ms": 60_000,
         "reserved_share": 0.5,
@@ -4185,7 +4185,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "admissions":{"batch":{
         "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
         "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
-            "queues":[{"priority":{"max":0},"size":1,"timeout_ms":300}]}}},
+            "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a

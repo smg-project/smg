@@ -19,8 +19,10 @@ use crate::{
     },
     store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
-    worker_host::SentTrees,
+    worker_host::{KvTables, SentTrees},
 };
+
+mod block_sizes;
 
 impl SessionPlace {
     /// The session ended at `now`, where a case names the instant.
@@ -34,6 +36,12 @@ impl Gateways {
     /// The trees whose pass the table's sweep runs, where it keeps any.
     pub(in crate::service::controller) fn kept_trees(&self) -> Option<&Arc<SentTrees>> {
         self.trees.as_ref()
+    }
+
+    /// The KV tables whose block sizes the table's sweep reads, where it
+    /// was handed any.
+    pub(in crate::service::controller) fn read_tables(&self) -> Option<&Arc<KvTables>> {
+        self.sizes.as_ref()
     }
 
     /// The ceiling of rows.

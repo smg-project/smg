@@ -297,10 +297,11 @@ pub(super) fn admitted_of(
 /// What the engine keeps of the scheduler of an admission's hold: the
 /// range of bands the admission holds, and the hold's words at `share`.
 ///
-/// The held range runs from the lowest queue's least band to the highest
-/// queue's last one: the queues' ranges make one range. The cap over all
-/// queues is the scheduler's own, or the sum of the queues' sizes, which
-/// the shape's check holds to the cap's kind of number.
+/// The held range runs from the least band there is to the highest queue's
+/// own priority ([`bands_of`]). The engine is told each queue's own
+/// priority too ([`BandEntries::over`]). The cap over all queues is the
+/// scheduler's own, or the sum of the queues' sizes, which the shape's
+/// check holds to the cap's kind of number.
 ///
 /// The hold keeps one size and one wait of its own, which a held band
 /// reads where no entry names it. A queue that says nothing more than
@@ -319,7 +320,7 @@ pub(super) fn admitted_of(
 /// default out: each such word is read here with one that holds nothing.
 fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let queues = &scheduler.queues;
-    let ends = queues.iter().map(bands_of);
+    let ends = queues.iter().map(|queue| bands_of(queues, queue));
     let bands = ends.fold((i32::MAX, i32::MIN), |(least, most), (min, max)| {
         (least.min(min), most.max(max))
     });
@@ -338,7 +339,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let own = queues.iter().filter(plain).filter_map(waits).max();
     let longest = queues.iter().filter_map(waits).max();
     let entry = |queue: &AdmissionQueue| BandTerms {
-        bands: bands_of(queue),
+        bands: bands_of(queues, queue),
         queue_timeout_ms: queue.timeout_ms.unwrap_or(0),
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
@@ -348,6 +349,8 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let enforce = scheduler.mode == AdmissionMode::Enforce;
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
+    // Every queue's own priority: a queue's highest band.
+    let entries = entries.over(queues.iter().map(|queue| bands_of(queues, queue).1));
     let rights = queues.iter().filter(gives_entry);
     let rights = rights.map(|queue| queue.can_preempt && enforce);
     let hold = Hold {

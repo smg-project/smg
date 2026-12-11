@@ -403,7 +403,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
                 "admissions":{{"batch":{{
                     "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
                     "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
-                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
+                        "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -578,7 +578,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
                 "admissions":{{"batch":{{
                     "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
                     "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
-                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
+                        "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");

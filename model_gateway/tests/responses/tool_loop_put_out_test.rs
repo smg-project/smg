@@ -84,9 +84,9 @@ async fn gateway() -> Gateway {
                 "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },
                 "queues": [
-                    { "priority": { "min": 0, "max": 200 }, "size": 2, "timeout_ms": 60_000,
+                    { "priority": 200, "size": 2, "timeout_ms": 60_000,
                       "can_preempt": true },
-                    { "priority": { "max": -1 }, "size": 2, "timeout_ms": 60_000 },
+                    { "priority": -1, "size": 2, "timeout_ms": 60_000 },
                 ],
             },
         } },

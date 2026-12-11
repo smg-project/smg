@@ -1,0 +1,33 @@
+[package]
+name = "gateway-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "End-to-end cells for the policy spec: the real gateway binary in front of mock workers, with a small spec, a traffic script and the expected answers a cell"
+
+[lib]
+name = "gateway_e2e"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gateway-e2e"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+reqwest.workspace = true
+# The crypto provider the client factory installs: built beside a crate that
+# turns on reqwest's `rustls-no-provider`, the client's builder needs one.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

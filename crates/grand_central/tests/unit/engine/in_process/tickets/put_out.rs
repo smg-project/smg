@@ -225,7 +225,7 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let unlisted = sought(&tickets, &asked(-50, 1), &before, now);
     let after = full(BandEntries::NONE).later();
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     after.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, after.pool(), now);
     let passed = tickets.admit(&again(-50, unlisted), after.pool(), &after, now);
@@ -239,7 +239,7 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     let listed = sought(&tickets, &asked(-50, 2), &after, now);
     let last = full(BandEntries::NONE).later().later();
     last.pool().sought.set((false, false));
-    tickets.applied(&last, now);
+    tickets.pushing().applied(&last, now);
     last.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, last.pool(), now);
     let passed = tickets.admit(&again(-50, listed), last.pool(), &last, now);
@@ -248,4 +248,23 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
         "{passed:?}"
     );
     assert!(turns(&last).is_empty(), "the later document says no");
+}
+
+/// An arrival lent another document than the file stands under asks no
+/// starved ticket: the push may have moved the tickets to other queues.
+#[test]
+fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
+    let before = full(BandEntries::NONE);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let id = held(tickets.admit(&asked(-50, 1), before.pool(), &before, now));
+    let after = full(BandEntries::NONE).later();
+    tickets.pushing().applied(&after, now);
+    tickets.sought(id, before.pool(), -50, now);
+    assert!(seekers(&before).is_empty(), "a push came between");
+    assert!(seekers(&after).is_empty());
+
+    let last = full(BandEntries::NONE).later().later();
+    let ahead = sought(&tickets, &asked(-10, 2), &last, now);
+    assert!(seekers(&last).is_empty(), "its document is not in force");
+    assert_eq!(stands(&tickets, ahead), None, "it waits all the same");
 }

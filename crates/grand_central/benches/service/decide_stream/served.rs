@@ -377,7 +377,7 @@ fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
     let scheduler = serde_json::json!({
         "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 2 },
-        "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
     });
     written["admissions"] =
         serde_json::json!({ "batch": { "load_limits": [load_limit], "scheduler": scheduler } });

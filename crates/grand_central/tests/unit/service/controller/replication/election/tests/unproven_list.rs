@@ -20,6 +20,9 @@ fn taken() -> (Elector, TickOutcome) {
 
 /// The report of `taker`'s `tick` over `store`, as the loop makes it.
 fn reported(taker: &Elector, tick: &TickOutcome, store: &MemoryStore) {
+    if let TickOutcome::Acquired { term } = tick {
+        super::super::taken(store, *term);
+    }
     super::super::report(
         taker,
         tick,
@@ -81,7 +84,9 @@ fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
         (String::new(), super::super::Streak::default(), false);
     let bound = MemoryStore::UNPROVEN_FOR;
     let took = Instant::now();
-    let tick = taker.tick(took).expect("the take");
+    let tick = taker
+        .tick_taking(took, |term| super::super::taken(&store, term))
+        .expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 1 });
     super::super::report(
         &taker,
@@ -166,7 +171,9 @@ fn a_take_that_opens_no_lead_keeps_the_list_unproven_with_no_bound() {
         let began = Instant::now()
             .checked_sub(slow)
             .expect("the clock is past its first second");
-        let tick = taker.tick(began).expect("a step");
+        let tick = taker
+            .tick_taking(began, |term| super::super::taken(&store, term))
+            .expect("a step");
         let made = if step == 0 {
             TickOutcome::Acquired { term: 2 }
         } else {

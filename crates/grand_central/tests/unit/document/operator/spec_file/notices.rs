@@ -20,9 +20,14 @@ pub(super) struct ByHand {
     /// Whether the next keep of the watch is told a notice, once: the
     /// case's word for a watch that is lost at that instant.
     told_at_keep: Arc<AtomicBool>,
+    /// What a case runs at each keep of the watch, where it set one.
+    at_keep: AtKeep,
     wake: Sender<()>,
     woken: Receiver<()>,
 }
+
+/// A case's own step at each keep of the watch.
+type AtKeep = Arc<parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
 impl Notices for ByHand {
     const SLOW: Duration = SLOW_LOOK;
@@ -30,6 +35,9 @@ impl Notices for ByHand {
     fn kept(&mut self) -> bool {
         if self.told_at_keep.swap(false, Ordering::SeqCst) {
             self.wake.try_send(()).expect("room for one notice");
+        }
+        if let Some(step) = self.at_keep.lock().as_mut() {
+            step();
         }
         self.stands.load(Ordering::SeqCst)
     }
@@ -57,6 +65,7 @@ pub(super) struct ByHandRun {
     /// Whether the next keep of the watch is told a notice: the case's
     /// word.
     told_at_keep: Arc<AtomicBool>,
+    at_keep: AtKeep,
     stop: watch::Sender<bool>,
     watching: JoinSet<Result<(), JoinError>>,
 }
@@ -90,9 +99,11 @@ impl ByHandRun {
         let (wake, woken) = channel(1);
         let stands = Arc::new(AtomicBool::new(stands));
         let told_at_keep = Arc::new(AtomicBool::new(false));
+        let at_keep = AtKeep::default();
         let notices = ByHand {
             stands: Arc::clone(&stands),
             told_at_keep: Arc::clone(&told_at_keep),
+            at_keep: Arc::clone(&at_keep),
             wake: wake.clone(),
             woken,
         };
@@ -104,9 +115,15 @@ impl ByHandRun {
             wake,
             stands,
             told_at_keep,
+            at_keep,
             stop,
             watching,
         }
+    }
+
+    /// Runs `step` at each keep of the watch from here on.
+    pub(super) fn at_keep(&self, step: impl FnMut() + Send + 'static) {
+        *self.at_keep.lock() = Some(Box::new(step));
     }
 
     pub(super) fn seen(&self) -> Vec<Duration> {
