@@ -39,7 +39,7 @@ use unicode_normalization_alignments::UnicodeNormalization;
 use crate::{
     encode_path::Declined,
     native::ShortVocab,
-    word_cache::{ModelView, TokenizerOf},
+    word_cache::{ModelView, ReadBpe, TokenizerOf},
 };
 
 /// The normalizer's rules, as `BertNormalizer` carries them.
@@ -264,13 +264,25 @@ impl WordPieceEncoder {
             added,
             prefix,
             suffix,
-            short: ShortVocab::of(
+            short: Self::short_vocab(tokenizer.get_model().read(), model),
+        })
+    }
+
+    /// The short pieces of `model`: borrowed from the read's listing of the
+    /// vocabulary where the load made one, else from the copy of its map
+    /// the model hands out.
+    fn short_vocab(read: Option<&ReadBpe>, model: &WordPiece) -> ShortVocab {
+        match read.and_then(|read| read.tokens.as_deref()) {
+            Some(tokens) => ShortVocab::of(
+                (0..tokens.len()).filter_map(|id| tokens.get(id).map(|piece| (piece, id))),
+            ),
+            None => ShortVocab::of(
                 model
                     .get_vocab()
                     .iter()
                     .map(|(piece, &id)| (piece.as_str(), id)),
             ),
-        })
+        }
     }
 
     /// The ids the post-processor puts before and after one sequence: the
