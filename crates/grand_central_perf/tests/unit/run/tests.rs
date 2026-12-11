@@ -1,3 +1,5 @@
+use std::os::unix::fs::symlink;
+
 use super::*;
 
 const STATUS: &str = "Name:\tin_process\nVmPeak:\t  200000 kB\nVmHWM:\t    9200 kB\nVmRSS:\t    9100 kB\nRssAnon:\t    5300 kB\nRssFile:\t    3800 kB\nRssShmem:\t       0 kB\nThreads:\t2\n";
@@ -63,6 +65,39 @@ fn a_system_whose_status_file_has_no_memory_lines_is_refused_by_name() {
     );
     fs::write(&missing, STATUS).unwrap();
     memory_readable(&missing).unwrap();
+}
+
+/// Linux cuts a process name at 15 bytes, which may split a character in two.
+#[test]
+fn a_status_whose_name_is_cut_inside_a_character_is_read_for_its_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let status = scratch.path().join("status");
+    let cut_name = &"αβγδεζηθ".as_bytes()[..15];
+    let text = STATUS.replace("Name:\tin_process\n", "");
+    fs::write(
+        &status,
+        [b"Name:\t", cut_name, b"\n", text.as_bytes()].concat(),
+    )
+    .unwrap();
+    let mut memory = Memory::default();
+    memory.take(&read_status(&status).unwrap());
+    assert_eq!((memory.rss_kb, memory.samples), (9_100, 1));
+    memory_readable(&status).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_of_a_program_whose_name_is_cut_inside_a_character_gives_its_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    // The kernel names a process by its file, so a shell under this name has a cut name.
+    let program = scratch.path().join("αβγδεζηθ");
+    symlink("/bin/sh", &program).unwrap();
+    let line = shell("sleep 0.2; echo cell=shell");
+    let ran = plain(&program, &line, None, &scratch.path().join("run")).unwrap();
+    assert!(ran.memory.samples > 0, "{:?}", ran.memory);
 }
 
 #[test]
