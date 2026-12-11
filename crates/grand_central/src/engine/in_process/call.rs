@@ -82,7 +82,7 @@ pub(super) enum Named {
     /// (`pair::Ahead`). Every decision of such a call judges the rule's
     /// workers alone. So an ask's shed or wait answers the call: the
     /// routine behind an ask returns a shed as it is, and asks the rule
-    /// of no list again (`pair::again`).
+    /// of no list again behind a shed (`pair::again`).
     ByRule,
 }
 
