@@ -2956,7 +2956,10 @@ fn under_the_peer_tls_switch() -> RouterConfig {
             ..PeerRules::default()
         },
     }));
+    // As a start holds them: each file by its path and by what it read.
+    config.server_cert = Some(b"certificate".to_vec());
     config.server_cert_path = Some("server.pem".into());
+    config.server_key = Some(b"key".to_vec());
     config.server_key_path = Some("server-key.pem".to_string());
     config.server_client_tls = Some(Box::new(ServerClientTlsConfig {
         ca_paths: vec!["client-ca.pem".to_string()],
@@ -2994,7 +2997,6 @@ fn listener_peer_rules_without_the_files_they_stand_on_are_refused() {
         ("no path of a client CA certificate", |config| {
             if let Some(client_tls) = config.server_client_tls.as_deref_mut() {
                 client_tls.ca_paths.clear();
-                client_tls.ca_certs.clear();
             }
         }),
         ("no name", |config| {
