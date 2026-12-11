@@ -54,17 +54,6 @@ const TIE_EPSILON_SECS: f64 = 1e-6;
 /// by one is tracked as item #350 and may move this down.
 const HELD_GUARD_CANDIDATES: usize = 7;
 
-/// Since-report dispatch tally for one worker: the token-work and request
-/// count of the dispatches no report has reflected yet, with each dispatch's
-/// instant, so a report that says when the engine was sampled releases the
-/// dispatches it saw and keeps the later ones as credit. A full history
-/// folds its oldest entry into the one behind it, which keeps its own
-/// instant: the newest dispatches, the ones a report is least likely to
-/// reflect yet, keep an entry each. A report sampled at or after a folded
-/// entry's instant releases it whole. One sampled before it seals it: the
-/// history then folds behind it, so the next report can release it, and
-/// the tally exceeds the dispatches no report reflects by at most what one
-/// sealed entry holds.
 /// Oldest per-rank sample instant among contributing DP ranks, falling back to
 /// `fallback` when entries omit per-rank stamps or `loads` is empty.
 #[inline]
@@ -87,6 +76,17 @@ struct DispatchEntry {
     active_requests: u64,
 }
 
+/// Since-report dispatch tally for one worker: the token-work and request
+/// count of the dispatches no report has reflected yet, with each dispatch's
+/// instant, so a report that says when the engine was sampled releases the
+/// dispatches it saw and keeps the later ones as credit. A full history
+/// folds its oldest entry into the one behind it, which keeps its own
+/// instant: the newest dispatches, the ones a report is least likely to
+/// reflect yet, keep an entry each. A report sampled at or after a folded
+/// entry's instant releases it whole. One sampled before it seals it: the
+/// history then folds behind it, so the next report can release it, and
+/// the tally exceeds the dispatches no report reflects by at most what one
+/// sealed entry holds.
 #[derive(Clone, Debug, Default)]
 struct SincePollDispatch {
     tokens: u64,

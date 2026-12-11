@@ -7764,3 +7764,59 @@ fn a_sampled_pool_without_fresh_reports_does_not_spill_a_reporting_holder() {
         );
     }
 }
+
+#[test]
+fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
+    // Worker 0 (holder) is fully reported with a 32,768-token waiting queue.
+    // Worker 1 declares dp_rank_count == 4 but only lists two fresh idle ranks,
+    // omitting ranks 2 and 3. Its incomplete report must NOT participate in the
+    // pool's min_backlog baseline or draw spills away from worker 0.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    let now = Instant::now();
+    let mut full_holder = backend_queue_load(2, 2, 32_768);
+    full_holder.sampled_at = Some(now);
+    let partial_peer = WorkerLoadResponse {
+        dp_rank_count: 4,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), full_holder),
+        (workers[1].url().to_string(), partial_peer),
+    ]));
+
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "a partial DP report omitting ranks must not set pool min_backlog to 0"
+    );
+}

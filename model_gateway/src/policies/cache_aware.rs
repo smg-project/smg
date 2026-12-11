@@ -238,7 +238,10 @@ impl SpillPoolContext<'_> {
 struct FreshRankLoad {
     running_reqs: u64,
     waiting_reqs: u64,
-    waiting_uncached_tokens: u64,
+    /// Queued token-work summed per fresh rank (using each rank's
+    /// `num_waiting_uncached_tokens` when positive, else
+    /// `num_waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`).
+    queued_tokens: u64,
     all_fresh: bool,
     oldest_fresh_sampled_at: Instant,
     newest_fresh_sampled_at: Instant,
@@ -256,8 +259,8 @@ fn fresh_rank_load(
         return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
             running_reqs: 0,
             waiting_reqs: 0,
-            waiting_uncached_tokens: 0,
-            all_fresh: true,
+            queued_tokens: 0,
+            all_fresh: report.dp_rank_count == 0,
             oldest_fresh_sampled_at: fallback,
             newest_fresh_sampled_at: fallback,
         });
@@ -265,20 +268,24 @@ fn fresh_rank_load(
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let mut waiting_uncached_tokens = 0u64;
+    let mut queued_tokens = 0u64;
     let mut oldest: Option<Instant> = None;
     let mut newest: Option<Instant> = None;
     for rank in &report.loads {
         let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
         if now.saturating_duration_since(at) <= max_age {
             fresh_count += 1;
+            let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
+            let rank_tokens = u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
             running_reqs = running_reqs
                 .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-            waiting_reqs = waiting_reqs
-                .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
-            waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
-                u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
-            );
+            waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
+            let rank_queued = if rank_tokens > 0 {
+                rank_tokens
+            } else {
+                rank_waiting.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+            };
+            queued_tokens = queued_tokens.saturating_add(rank_queued);
             oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
             newest = Some(newest.map_or(at, |prev| prev.max(at)));
         }
@@ -288,8 +295,8 @@ fn fresh_rank_load(
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
-        waiting_uncached_tokens,
-        all_fresh: fresh_count == report.loads.len(),
+        queued_tokens,
+        all_fresh: fresh_count == report.loads.len() && report.lists_every_rank(),
         oldest_fresh_sampled_at,
         newest_fresh_sampled_at,
     })
@@ -434,21 +441,11 @@ fn effective_load(
     }
 }
 
-/// Queued token-work stated by fresh DP ranks: `waiting_uncached_tokens`
-/// whenever positive (including engines that report pending token-work before
-/// their first scheduler request-count sample), else
-/// `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only backends.
+/// Queued token-work stated by fresh DP ranks (computed per rank inside
+/// [`fresh_rank_load`]).
 #[inline]
 fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
-    let Some(fresh) = fresh else {
-        return 0;
-    };
-    if fresh.waiting_uncached_tokens > 0 {
-        return fresh.waiting_uncached_tokens;
-    }
-    fresh
-        .waiting_reqs
-        .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    fresh.map_or(0, |fresh| fresh.queued_tokens)
 }
 
 /// Estimated waiting backlog in tokens for a fully-fresh reporting worker's
@@ -937,9 +934,12 @@ impl CacheAwarePolicy {
         if !self.has_load_rx.load(Ordering::Acquire) {
             return None;
         }
-        let guard = self.load_rx.read();
-        let snapshot = guard.as_ref()?.borrow().clone();
-        Some(snapshot)
+        let snapshot = {
+            let guard = self.load_rx.read();
+            let snapshot = guard.as_ref()?.borrow().clone();
+            snapshot
+        };
+        (!snapshot.is_empty()).then_some(snapshot)
     }
 
     #[cfg(test)]
