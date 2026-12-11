@@ -7,10 +7,10 @@ use super::{
 use crate::document::spec::LOAD_LIMIT_MAX;
 
 /// A seeded sequence (SplitMix64): the same steps on every run.
-struct Seeded(u64);
+pub(super) struct Seeded(pub(super) u64);
 
 impl Seeded {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -18,7 +18,7 @@ impl Seeded {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -123,8 +123,12 @@ fn read(x: f64) -> f64 {
     }
 }
 
-/// Whether `published` is within one unit in its last place of the sum of `parts` as read.
+/// Whether `published` is within one unit in its last place of the sum of `parts` as read: a
+/// sum under 0 or of no finite number is near nothing, as [`Wide::of`] reads no sign.
 fn near(published: f64, parts: impl IntoIterator<Item = f64>) -> bool {
+    if !(published.is_finite() && published >= 0.0) {
+        return false;
+    }
     let truth = parts
         .into_iter()
         .fold(Wide::default(), |sum, part| sum.plus(Wide::of(part)));
@@ -247,6 +251,19 @@ fn the_reviews_sequences_read_as_fresh_sums() {
     assert!(off.is_empty(), "{off:?}");
 }
 
+/// Two workers of 1, one restated to 1e17 and back: the sums read 2, where a sum of doubles,
+/// 1 + 1 then + (1e17 - 1) then + (1 - 1e17), reads 0.
+#[test]
+fn two_workers_of_one_read_two_behind_a_restate_to_1e17_and_back() {
+    let (a, b) = (0, 1);
+    let steps = [(a, 1.0), (b, 1.0), (a, 1e17), (a, 1.0)].map(|(at, part)| (at, Some(part)));
+    let (sums, fresh) = after(&steps);
+    assert_eq!(sums, fresh);
+    assert_eq!(sums.map(f64::from_bits), [2.0; 3]);
+    let doubles: f64 = [1.0, 1.0, 1e17 - 1.0, 1.0 - 1e17].iter().sum();
+    assert_eq!(doubles, 0.0, "the drift the exact sums keep out");
+}
+
 /// Two sums a 64th's carry apart: the larger, once its steps are carried, reads no lower.
 #[test]
 fn a_larger_sum_reads_no_lower() {
@@ -267,12 +284,24 @@ fn a_larger_sum_reads_no_lower() {
     );
 }
 
+/// The check of a published sum reads its sign: -1 is not near a part of 1.
+#[test]
+fn a_negative_or_unbounded_sum_is_near_no_parts() {
+    assert!(near(1.0, [1.0]));
+    for off in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(!near(off, [1.0]), "{off}");
+    }
+}
+
 /// Two idle workers at the largest limit sum to a finite ceiling that a one-unit request fits,
-/// as the second goes stale and comes back.
+/// as the second goes stale and comes back. The request asks one unit by `sent.requests`.
 #[test]
 fn two_workers_at_the_largest_limit_sum_to_a_ceiling_a_request_fits() {
-    let queued = CostTerm::Load(LoadField::Queued);
-    let room = room(vec![load_limit(&[(queued, 1.0)], LOAD_LIMIT_MAX, None)], 2);
+    let terms = [
+        (CostTerm::Load(LoadField::Queued), 1.0),
+        (CostTerm::SentRequests, 1.0),
+    ];
+    let room = room(vec![load_limit(&terms, LOAD_LIMIT_MAX, None)], 2);
     let start = Instant::now();
     let idle = room.loads(&[(0, 0), (1, 0)], start);
     room.staffed(&idle, start);

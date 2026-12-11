@@ -216,6 +216,41 @@ fn a_part_stands_at_the_tokens_left_from_its_filing_to_its_leases_end() {
     assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
 }
 
+/// A single's send counts at the tokens left and ends its booking under any side its frame
+/// names, and its end gives that back: the counts take it as a single's.
+#[test]
+fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
+    let sides = [
+        proto::Side::Single,
+        proto::Side::Prefill,
+        proto::Side::Decode,
+        proto::Side::Encode,
+    ];
+    for side in sides {
+        let (bed, _) = holding_a_head(16_384);
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let lease = leased(&bed, prompt_of(1, true, None));
+        let word = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(lease.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &word, Instant::now()).expect("the frame reads");
+        assert_eq!(
+            swept(store),
+            (vec![LEFT], 0),
+            "{side:?}: sent at the tokens left"
+        );
+
+        completed(store, &hand, &a_completed(lease.id.0, lease.booked)).expect("the frame reads");
+        assert_eq!(
+            swept(store),
+            (vec![0.0], 0),
+            "{side:?}: its end gives that back"
+        );
+    }
+}
+
 /// A held request passes where a part of tokens left ends. The load limit
 /// has room for one whole prompt. Two requests whose head the worker holds
 /// fit by their estimates alone, and are sent. A third takes a ticket,

@@ -248,6 +248,50 @@ fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
     );
 }
 
+/// A chosen decode whose first dispatch names no target sends nothing, and its booking ends.
+/// Its next dispatch names one: the counts take that send, and the pair holds a decode's room
+/// again. Two pairs of chosen decodes fill the decodes, the newer sent so. The arrival names it.
+#[test]
+fn a_chosen_decode_sent_behind_a_dispatch_that_named_no_target_is_credited_its_send() {
+    let bed = full_at_two_decodes();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let [(older, _), (newer, _)] = two_sent(&bed, &hand, true);
+    send(&bed, &hand, &older, proto::Side::Decode);
+    let nowhere = sent(&newer, proto::Side::Decode, 5);
+    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
+    send(&bed, &hand, &newer, proto::Side::Decode);
+
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [newer.id.0],
+        "the counts hold its decode"
+    );
+}
+
+/// A decode issued with its prefill is counted at that issue. Its dispatch that names no target
+/// counts nothing more and leaves that count: the pair still holds a decode's room. Two pairs
+/// fill the decodes by their issues, the newer sent so. The arrival names it.
+#[test]
+fn an_issued_decode_whose_dispatch_named_no_target_is_credited_its_issue() {
+    let bed = full_at_two_decodes();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let [_, (newer, _)] = two_sent(&bed, &hand, false);
+    let nowhere = sent(&newer, proto::Side::Decode, 5);
+    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
+
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [newer.id.0],
+        "the counts hold its issue"
+    );
+}
+
 /// The last word of a pair that was put out restates its decode's worker
 /// too. Two pairs fill the decodes here, each sent on both its sides. The
 /// pair that the arrival names is given up a side at a time, and its

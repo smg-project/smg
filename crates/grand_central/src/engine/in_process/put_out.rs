@@ -58,13 +58,14 @@ use crate::engine::framework::admission::put_out::Mark;
 use crate::{
     engine::framework::admission::put_out::OfLease,
     store::GatewayId,
-    tracking::lease::{ReleaseReason, TransportClass},
+    tracking::lease::{Dispatch, ReleaseReason, TransportClass},
 };
 use crate::{
     engine::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::HeldDecision,
         framework::admission::{put_out::Listed, LoadLimits, Part},
+        lease_events,
     },
     tracking::{
         lease::{Said, Side},
@@ -241,6 +242,22 @@ impl Listings {
         taken
     }
 
+    /// The listing of the lease that `held` holds, where one stands, was
+    /// sent on `side` to the target at `index`: a count took the send
+    /// ([`LoadLimits::sent_listed`]).
+    fn sent(&self, held: &HeldDecision<'_>, side: Side, index: u8) {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(shard) = self.of(held.lease.id.0) else {
+            return;
+        };
+        if let Some(listing) = shard.lock().get(&held.lease.id.0) {
+            let holds = lease_events::held_at_send(held, side, index);
+            listing.room.sent_listed(&listing.listed, side, Some(holds));
+        }
+    }
+
     /// Drops each listing that owes its room: the upkeep's pass, behind
     /// the pass that offers every owed room again. A pair that is given up
     /// says its last word in the call that says its first, so a listing
@@ -415,7 +432,8 @@ impl Loaded<'_, '_> {
     ///
     /// - **Its send.** The lease is listed from here, as the newest of its
     ///   band: an arrival puts out the request whose send it heard last.
-    ///   A send said again leaves the lease listed as it stands.
+    ///   Each send moves the listing to what the counts hold of its side
+    ///   ([`LoadLimits::sent_listed`]): `sent` reads that off the file.
     /// - **Its end or its release.** A lease that no arrival named leaves
     ///   the list. One that was named and ended as a host gives a request
     ///   up ahead of its first byte was put out ([`sent_no_byte`]): it is
@@ -467,6 +485,7 @@ impl Loaded<'_, '_> {
         (gateway, lease): (GatewayId, u64),
         said: &Said,
         went: impl FnOnce() -> Target,
+        sent: impl FnOnce(Dispatch) -> (Side, Option<u32>),
     ) {
         let Some(admitted) = self.document.spec.engine().admitted() else {
             return;
@@ -482,19 +501,23 @@ impl Loaded<'_, '_> {
                     pools,
                     band,
                 },
-                Said::Dispatched(..),
+                Said::Dispatched(dispatch, _),
             ) => {
                 let waker = Waker::from(Arc::new(Names { gateway, lease }));
                 let list = room.put_out_list();
                 let listed = list.and_then(|list| list.list_named(part, pools, band, waker));
                 if let Some(listed) = listed {
+                    let (side, held) = sent(*dispatch);
+                    room.sent_listed(&listed, side, held);
                     admitted.keep_out(lease, OfLease::Listed { room, listed });
                 }
             }
             // An end ahead of the send: the request stood on no list.
             (OfLease::Offered { .. }, _) => {}
-            (kept @ OfLease::Listed { .. }, Said::Dispatched(..)) => {
-                admitted.keep_out(lease, kept);
+            (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
+                let (side, held) = sent(*dispatch);
+                room.sent_listed(&listed, side, held);
+                admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {
                 let Some(list) = room.put_out_list() else {
@@ -763,7 +786,9 @@ impl InProcess {
 
     /// One word of the lease that `held` holds was told, under a document
     /// that lists the placed requests, or of a lease that an earlier
-    /// document issued. A send ends nothing. Any other word ends the
+    /// document issued. A send ends nothing: the send of a single or a
+    /// pair's prefill moves the listing to what that send counts of the
+    /// tokens left to prefill ([`LoadLimits::sent_listed`]). Any other word ends the
     /// listing of the lease's request: a single's end or release is its
     /// last word. A pair's guard lends no state of its sides, so the first
     /// end of either side ends the pair's listing: from there the pair runs
@@ -778,7 +803,13 @@ impl InProcess {
     ///
     /// One load where the engine keeps no listing.
     pub(super) fn lease_said(&self, held: &HeldDecision<'_>, said: Said) {
-        if matches!(said, Said::Dispatched(..)) {
+        if let Said::Dispatched(dispatch, _) = said {
+            // A guard says its lease's own side. A pair's decode keeps its
+            // pool: its issue or this send is counted.
+            if dispatch.side != Side::Decode {
+                self.listings
+                    .sent(held, dispatch.side, dispatch.target_index);
+            }
             return;
         }
         let lease = held.lease.id.0;

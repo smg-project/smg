@@ -818,9 +818,9 @@ struct LoadLimitSums {
     /// Written by restates alone, which the admission's `kept` lock orders.
     unbound: AtomicU32,
     /// The three sums of the counted parts, the ceiling's of finite parts.
-    /// Restates alone take this lock, under `kept`: it is never contended,
-    /// and stands because no type shows `kept` held here.
-    exact: Mutex<[Exact; 3]>,
+    /// Restates alone read and write them, under the admission's `kept`
+    /// lock, which orders them: no lock of their own.
+    exact: [ExactWords; 3],
 }
 
 // A judgment reads one cache line; `turn` takes 8 bytes on 64-bit targets alone.
@@ -916,10 +916,16 @@ impl LoadLimitSums {
                 0.0
             }
         };
-        let mut exact = self.exact.lock();
-        let mut sum = |at: usize, was: f64, is: f64| {
-            exact[at] = exact[at].moved(Exact::of(was), Exact::of(is));
-            exact[at].value()
+        let sum = |at: usize, was: f64, is: f64| {
+            let words = &self.exact[at];
+            let now = words.load();
+            // A part restated as it stood leaves its sum as it stands.
+            if was.to_bits() == is.to_bits() {
+                return now.value();
+            }
+            let moved = now.moved(Exact::of(was), Exact::of(is));
+            words.store(moved);
+            moved.value()
         };
         let held = sum(0, was.0, is.0);
         let ceiling = sum(1, finite(was.1), finite(is.1));
@@ -944,6 +950,35 @@ impl LoadLimitSums {
 /// 5e21: a part over 1e27 reads as 1e27, over every ceiling either way.
 const PART_MOST: f64 = 1e27;
 
+/// Two to the 64th: the least double over every `u64`.
+const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
+
+/// An [`Exact`] sum as four words, the low half of each integer first:
+/// written by restates alone, under one lock, so each word goes `Relaxed`.
+#[derive(Debug, Default)]
+struct ExactWords([AtomicU64; 4]);
+
+impl ExactWords {
+    fn load(&self) -> Exact {
+        let [a, b, c, d] = self.0.each_ref().map(|word| u128::from(word.load(Relaxed)));
+        Exact {
+            sixty_fourths: a | b << 64,
+            steps: c | d << 64,
+        }
+    }
+
+    fn store(&self, exact: Exact) {
+        let Exact {
+            sixty_fourths,
+            steps,
+        } = exact;
+        let words = [sixty_fourths, sixty_fourths >> 64, steps, steps >> 64];
+        for (word, value) in self.0.iter().zip(words) {
+            word.store(value as u64, Relaxed);
+        }
+    }
+}
+
 /// A sum of parts kept exactly: each part's whole 64ths, and the rest in
 /// steps of 2^-102 (about 2e-31), the rest under a step dropped.
 ///
@@ -966,6 +1001,22 @@ impl Exact {
     /// ceiling, so refused there, and under no ceiling admitted, as any use.
     fn of(part: f64) -> Self {
         let scaled = part.min(PART_MOST) * 64.0;
+        if scaled < TWO_TO_64 {
+            // The processor's own casts: the 128-bit ones and `trunc` are
+            // calls. The cast truncates, and reads a part under 0 as 0. A
+            // double from 2^53 is whole, so the rest is exact.
+            let whole = scaled as u64;
+            let rest = scaled - whole as f64;
+            let steps = if rest > 0.0 {
+                (rest * Self::STEPS) as u128
+            } else {
+                0
+            };
+            return Self {
+                sixty_fourths: u128::from(whole),
+                steps,
+            };
+        }
         let whole = scaled.trunc();
         Self {
             sixty_fourths: whole as u128,
@@ -983,6 +1034,10 @@ impl Exact {
 
     /// The sum as a double, rounded once: a function of the two integers.
     fn value(self) -> f64 {
+        // A whole number of 64ths under 2^53 is a double as it stands.
+        if self.steps == 0 && self.sixty_fourths < 1 << 53 {
+            return self.sixty_fourths as u64 as f64 / 64.0;
+        }
         let whole = self.sixty_fourths + (self.steps >> 96);
         let steps = self.steps & ((1 << 96) - 1);
         // In 128 bits, the steps cut off kept as one bit under the round bit.

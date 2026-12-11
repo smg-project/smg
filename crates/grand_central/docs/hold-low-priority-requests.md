@@ -444,7 +444,8 @@ That room can come late, or not at all:
   Its end then frees no room: it was put out for nothing, and the request that put it out waits on.
 - A request whose worker the load limit counts no more frees no room either.
   Such a worker is not ready, or its report went stale, or it left the list.
-- Under `sent.uncached_tokens` an end frees what the request really still held, which can be less than its booked estimate.
+- Under `sent.uncached_tokens` a request put out frees what it held of the sum, and the look reads that much.
+  Before its send it holds its booked estimate, and after it what its send counts, which can be more or less.
 - Where a load limit counts sends under a profile's `sent_ttl_ms`, the end of a request takes no send out of the count.
   So a request that lacks room on such a load limit puts nobody out.
 

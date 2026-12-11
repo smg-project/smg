@@ -15,6 +15,7 @@ use std::{
 use crate::{
     engine::{
         decision::{Decision, Pair, Target},
+        decision_engine::HeldDecision,
         decision_slot::DecisionSlot,
         framework::{
             admission::{booked::Key, Admitted},
@@ -25,7 +26,7 @@ use crate::{
         view::WorkerId,
     },
     store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Lease, LeaseId, Said, Side},
+    tracking::lease::{Dispatch, Lease, LeaseId, Said, Side},
 };
 
 /// Tells the engine what was said of a lease: one function of the record
@@ -394,8 +395,35 @@ impl Drop for OutWord<'_> {
         }
         let record = &found.record;
         let lease = (record.gateway, record.lease.id.0);
-        world.front().lease_said(lease, &said, || stood_on(found));
+        let sent = |dispatch| sent_on_file(found, said, dispatch);
+        world
+            .front()
+            .lease_said(lease, &said, || stood_on(found), sent);
     }
+}
+
+/// What the counts hold of the side that `dispatch`, the word `said`, sends
+/// of the lease `found`: that side as they take it, and the tokens of its
+/// prompt that its worker holds ([`lease_events::held_at_send`]), or
+/// `None` where they hold nothing of it behind the word. Read off the
+/// file as the word was told: a single's send is
+/// [`lease_events::SINGLE_SEND`]'s, and the file lends no
+/// dispatch whose index names no target of its pick. A decode its stages
+/// heard issued was counted at that issue, which such a dispatch leaves.
+fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<u32>) {
+    let index = dispatch.target_index;
+    let Some(decode) = found.decode else {
+        let single = lease_events::SINGLE_SEND;
+        let of = |held: &HeldDecision<'_>| lease_events::held_at_send(held, single, index);
+        return (single, found.with_held_single(said, of));
+    };
+    let side = dispatch.side;
+    let mut held = None;
+    found.with_held_pair(said, |lent, _| {
+        held = Some(lease_events::held_at_send(lent, side, index));
+    });
+    let issued = side == Side::Decode && decode.state.is_issued() && !decode.untold;
+    (side, held.or_else(|| issued.then_some(0)))
 }
 
 /// The workers that the sides of the lease `found` stand on, as one
@@ -879,3 +907,7 @@ pub(crate) fn issued_later(
     };
     engine.decision_issued(&issued, decision);
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/controller/lease_words/tests.rs"]
+mod tests;

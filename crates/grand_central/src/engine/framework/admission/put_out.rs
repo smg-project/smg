@@ -42,9 +42,10 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    booked::{Booked, Left, Under},
+    booked::{Booked, Left, Under, DECODES, FIRST},
     fits, percent_of, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
 };
+use crate::tracking::lease::Side;
 
 /// How many locks a list stands under: a listing takes the one of its
 /// turn, so listings that come together take different ones.
@@ -206,8 +207,16 @@ pub(crate) struct Listed {
     /// the count of the request's class.
     mark: Mark,
     band: i32,
-    part: Part,
+    tokens: u32,
+    /// The tokens left to prefill that the request holds of its load
+    /// limits' sum: its booked estimate, and from its send what that send
+    /// counts ([`LoadLimits::sent_listed`]).
+    uncached: AtomicU32,
     pools: u8,
+    /// The pools of `pools` on which the request stands booked or its
+    /// send is counted: a dispatch that sends nothing clears its pool, and
+    /// a later one that is counted sets it again ([`LoadLimits::sent_listed`]).
+    holding: AtomicU8,
     /// Its class and its shard: where its count stands.
     class: u8,
     shard: u8,
@@ -236,6 +245,30 @@ impl Listed {
     /// Whether an arrival put the request out.
     fn was_put_out(&self) -> bool {
         self.mark.was_put_out()
+    }
+
+    /// The pool whose part a dispatch of `side` sends: a single's one pool
+    /// under whatever side its word names, a pair's prefill's or decode's
+    /// own, and none for a pair's other sides, which send nothing.
+    fn pool_sent_by(&self, side: Side) -> u8 {
+        let pool = if self.pools & DECODES == 0 {
+            FIRST
+        } else {
+            match side {
+                Side::Prefill => FIRST,
+                Side::Decode => DECODES,
+                Side::Single | Side::Encode => 0,
+            }
+        };
+        pool & self.pools
+    }
+
+    /// The request's part as its load limits' sums hold it now.
+    fn part(&self) -> Part {
+        Part {
+            tokens: self.tokens,
+            uncached: self.uncached.load(Relaxed),
+        }
     }
 
     /// The request's band.
@@ -443,8 +476,10 @@ impl List {
         let listed = Arc::new(Listed {
             mark,
             band,
-            part,
+            tokens: part.tokens,
+            uncached: AtomicU32::new(part.uncached),
             pools,
+            holding: AtomicU8::new(pools),
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             turn,
@@ -547,7 +582,7 @@ impl List {
         &self,
         floor: i32,
         by: i32,
-        serves: impl Fn(Part, u8) -> bool,
+        serves: impl Fn(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
         if !self.any_under(floor) {
             return None;
@@ -573,7 +608,7 @@ impl List {
                 };
                 for listed in of_class.iter().rev().take(share.min(reach)) {
                     reach -= 1;
-                    if !listed.stands() || !serves(listed.part, listed.pools) {
+                    if !listed.stands() || !serves(listed) {
                         continue;
                     }
                     let key = |listed: &Listed| (listed.band, Reverse(listed.turn));
@@ -730,6 +765,42 @@ impl LoadLimits {
         self.outs.as_deref()?.room.upgrade()
     }
 
+    /// A dispatch of `listed` on `side` was told, its booking on that
+    /// side's pool ended ([`Listed::pool_sent_by`]). `held` says what the
+    /// counts hold of that side behind it: the tokens of its prompt that
+    /// its worker holds where they hold its send, by which the first pool
+    /// counts what is left to prefill ([`Self::left`]), and `None` where
+    /// they hold nothing of it.
+    pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<u32>) {
+        let pool = listed.pool_sent_by(side);
+        let Some(held) = held else {
+            listed.holding.fetch_and(!pool, Relaxed);
+            return;
+        };
+        listed.holding.fetch_or(pool, Relaxed);
+        if pool & FIRST != 0 && self.sized() {
+            listed
+                .uncached
+                .store(self.left(listed.tokens, held), Relaxed);
+        }
+    }
+
+    /// What the end of `listed` frees of the counts of `pool`, by what its
+    /// listing holds ([`Listed::holding`]): one request, its tokens and its
+    /// tokens left to prefill, or nothing. A send to a worker that left
+    /// its pool is credited all the same.
+    pub(crate) fn frees(&self, listed: &Listed, pool: usize) -> [i64; 3] {
+        if listed.holding.load(Relaxed) & (1 << pool) == 0 {
+            return [0; 3];
+        }
+        let part = listed.part();
+        if !self.sized() {
+            return [1, part.tokens.into(), 0];
+        }
+        let whole = Left(part).whole();
+        [1, whole.tokens.into(), whole.uncached.into()]
+    }
+
     /// What an arrival of `part` on the pools `pools` lacks on each load
     /// limit, under the ceiling of the part's band ([`Lack`]): the load
     /// limit's use with the part against that ceiling, read as the
@@ -748,13 +819,8 @@ impl LoadLimits {
             if !sizes(rule) {
                 continue;
             }
-            let (held, whole, sent) = if shared {
-                sums.whole_and_sent()
-            } else {
-                let (held, whole) = sums.whole();
-                (held, whole, 0.0)
-            };
-            // Read as [`Self::added`] reads them: the booked parts first.
+            // Read as [`Self::parts`] reads them: the host's part first, the
+            // booked parts ahead of the sends.
             let (booked, since) = (&self.booked[rule.pool], &self.since[rule.pool]);
             let requests = booked.requests.load(Acquire) + since.requests.load(Acquire);
             let tokens = booked.tokens.load(Acquire) + since.tokens.load(Acquire);
@@ -762,6 +828,14 @@ impl LoadLimits {
                 0
             } else {
                 self.left.booked.load(Acquire) + self.left.since.load(Acquire)
+            };
+            #[cfg(test)]
+            super::tests::look::run_the_look_step();
+            let (held, whole, sent) = if shared {
+                sums.whole_and_sent()
+            } else {
+                let (held, whole) = sums.whole();
+                (held, whole, 0.0)
             };
             *lack = Lack {
                 held,
@@ -844,24 +918,11 @@ impl LoadLimits {
         if limits.any(|(rule, lack)| lack.stands() && !ends_free(rule)) {
             return None;
         }
-        let sized = self.sized();
-        let serves = |listed: Part, on: u8| {
+        let serves = |listed: &Listed| {
             let limits = self.rules.iter().zip(&lacks);
-            limits.into_iter().all(|(rule, lack)| {
-                let gone = if on & (1 << rule.pool) == 0 {
-                    [0; 3]
-                } else if sized {
-                    // Booked, the request holds its estimate; sent, at least
-                    // the floor. More freed than it holds could pass the
-                    // arrival over the ceiling, so the smaller goes.
-                    let whole = Left(listed).whole();
-                    let floor = self.left(whole.tokens, whole.tokens);
-                    [1, whole.tokens.into(), whole.uncached.min(floor).into()]
-                } else {
-                    [1, listed.tokens.into(), 0]
-                };
-                lack.ends_with(gone)
-            })
+            limits
+                .into_iter()
+                .all(|(rule, lack)| lack.ends_with(self.frees(listed, rule.pool)))
         };
         let out = list.put_out(floor, band, serves)?;
         if out.named.is_none() {

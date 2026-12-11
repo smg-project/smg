@@ -1009,8 +1009,24 @@ Decision 57 gave the block these three parts.
 - A request put out whose worker the load limit counts no more frees no room.
   Such a worker is not ready, or its report grew stale, or it left the list.
 
-- Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than the booked estimate that the look read.
-  The room is then owed, and never booked twice.
+- **Under `sent.uncached_tokens` the look reads what the victim holds of the sum.**
+  That is its booked estimate before its send, and what its send counts after it.
+
+- **A send can count more or less than its estimate.**
+  The estimate reads the deepest holder at booking, or no holder on some roads; the send reads its own worker at the pick.
+  It counts more where that worker holds less, and less where the estimate read no holder or the worker cached more.
+
+- **A dispatch that names no target of its pick** is counted nowhere, and its booking ends.
+  Its request then holds nothing of that side's sums, and the look credits it nothing there.
+  A later dispatch that names a target is counted, and the look credits it again.
+
+- **What a send holds is read off the lease, never the frame's side.**
+  A single's send stands on its one pool whatever side its word names.
+  A pair's decode issued with its prefill was counted at the issue, and keeps that count.
+
+- **The listing moves just behind the counts.**
+  A look between a send's count and its listing's move reads the estimate beside the send.
+  Each move sets the listing anew, so no error outlives it.
 
 - **A host consents.**
   Only a request whose host waits for the word can be put out, and that host says the first byte of the answer.

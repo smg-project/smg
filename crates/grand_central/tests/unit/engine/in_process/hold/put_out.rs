@@ -53,7 +53,7 @@ fn engine_of_two(queue_size: u16) -> &'static InProcess {
 
 /// What the wait `wait` ends with, where its request was put out: `None`
 /// while it was not. One poll, with a waker that wakes nobody.
-fn put_out(wait: &Preemptible) -> Option<Unplaced> {
+pub(super) fn put_out(wait: &Preemptible) -> Option<Unplaced> {
     let mut ended = pin!(wait.preempted());
     let mut cx = Context::from_waker(Waker::noop());
     match ended.as_mut().poll(&mut cx) {

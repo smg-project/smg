@@ -117,6 +117,24 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     filed.expect("the store files the lease").expect("a pick")
 }
 
+/// The lease of request `id` of the band `band`, filed as a deciding thread files it.
+fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
+    let (store, objects) = bed;
+    let mut frame = frame_of(id, None);
+    frame.facts.as_mut().expect("the frame's facts").priority = band;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let filed = store.deciding(|world| {
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue(store, world, &taken, 1, &decision, booked)
+    });
+    filed.expect("the store files the lease").expect("a pick")
+}
+
 /// The send of `lease`, as its gateway's frame says it.
 fn send(bed: &Bed, hand: &Hand, lease: &Lease) {
     let frame = a_dispatched(lease.id.0);
@@ -306,6 +324,46 @@ fn an_arrival_names_no_lease_whose_send_was_not_heard() {
 
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(session.take_named(), [first.id.0], "the one that was sent");
+}
+
+/// A dispatch whose index names no target of its pick is counted nowhere, and its booking ends:
+/// its lease holds nothing of the sums, and an arrival that needs room puts it out for none.
+/// The request of the band -100 is dispatched so, under each side a frame may name, and two of
+/// the band -50 fill the load limit. The arrival names the newest of those, whose end frees one
+/// send.
+#[test]
+fn an_arrival_names_no_lease_whose_dispatch_named_no_target_under_any_side() {
+    let sides = [
+        proto::Side::Single,
+        proto::Side::Prefill,
+        proto::Side::Decode,
+        proto::Side::Encode,
+    ];
+    for side in sides {
+        let bed = bed_of(crossed_at_two(true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let untaken = leased(&bed, 1);
+        let frame = proto::Dispatched {
+            target_index: 5,
+            side: side.into(),
+            ..a_dispatched(untaken.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        let fillers = [2, 3].map(|id| {
+            let lease = leased_in(&bed, id, -50);
+            send(&bed, &hand, &lease);
+            lease
+        });
+
+        let _ticket = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+        assert_eq!(
+            session.take_named(),
+            [fillers[1].id.0],
+            "{side:?}: the send heard last that the counts hold"
+        );
+    }
 }
 
 /// A frame that names its worker is decided on a road of its own. Under a
