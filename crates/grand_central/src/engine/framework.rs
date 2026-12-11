@@ -13390,25 +13390,16 @@ impl Engine {
             })
     }
 
-    /// Whether a retry of the profile at `position` is one pick of its
-    /// picker over a pool ([`Picker::pick_alone`]), and what that pick
-    /// holds beside a worker's health: `Some(true)` where the profile lists
-    /// the filter of the workers tried ([`RowTests::tests_tried`]), so the
-    /// pick leaves them, and `Some(false)` where it does not list it, and
-    /// so keeps them. The whole pass keeps the same workers either way, and
-    /// the picker picks among them by the rule it picks alone by: the
-    /// crate's own that picks in a list's order names the first of them,
-    /// and one that draws draws among them ([`OwnPicker`]).
+    /// Whether a retry of the profile at `position` is one pick of its picker over a pool
+    /// ([`Picker::pick_alone`]): `Some(true)` where the profile lists the filter of the workers
+    /// tried ([`RowTests::tests_tried`]), so the pick leaves them, and `Some(false)` where it keeps
+    /// them. The whole pass keeps the same workers, and the picker picks among them by its rule
+    /// alone ([`OwnPicker`]).
     ///
-    /// `None` where the whole pass alone answers the retry. So it is under
-    /// the crate's own rotation: its retry turns the set of the workers it
-    /// is left, and no turn of its pool ([`Self::turns_at_rest`]). So it is
-    /// under a host's own picker, which is asked for its `pick` at a retry
-    /// as ever: no word a picker says of itself tells that its pick over
-    /// the workers a test keeps is the one its whole decision names. So it
-    /// is under a scorer, under a filter that is no test of a row's health,
-    /// and for every profile of an engine built in code
-    /// ([`Self::made_by_a_catalog`]).
+    /// `None` where the whole pass alone answers the retry: under the crate's own rotation, whose
+    /// retry turns the set it is left ([`Self::turns_at_rest`]), under a host's own picker, under
+    /// a scorer or a filter that is no test of a row's health, and for every profile of an engine
+    /// built in code ([`Self::made_by_a_catalog`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn retries_alone(&self, position: u16) -> Option<bool> {
         let at = usize::from(position);

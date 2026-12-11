@@ -3748,21 +3748,11 @@ impl Loaded<'_, '_> {
                         let pick = single::alone_among(self, model, plain, members, places);
                         pick.map(|pick| (pick, members, plain))
                     }
-                    // A retry the engine's own call made, on that call's
-                    // first ask, plain but for its attempt, the workers it
-                    // tried, what it demands and its route's rule
-                    // ([`Made::retried`]): one pick among the workers the
-                    // rule takes, off the workers tried, answers it, and no
-                    // request is made. Only where the place is the whole of
-                    // what the document asks of a request: a sample kept or
-                    // a word on a lease would state the retry's own facts,
-                    // so under a document that keeps either the retry is
-                    // made, as before. So it is under a document none of
-                    // whose profiles answers a retry by one pick: the
-                    // document's one word says both. A request that is not
-                    // plain and is held to no place pays this test of it,
-                    // a retry or not. A host's own maker hands no such
-                    // request.
+                    // A retry the engine's own call made, on that call's first
+                    // ask ([`Made::retried`]): one pick among the workers its
+                    // rule takes, off the workers tried, answers it with no
+                    // request made. The document's word says it keeps no
+                    // sample and takes no word on a lease.
                     _ if self.document.picks_retries => {
                         match late.and_then(|made| Some((made, made.retried()?))) {
                             Some((made, (plain, retried))) if plain.phase == Phase::Single => {
