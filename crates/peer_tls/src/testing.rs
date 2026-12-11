@@ -66,7 +66,8 @@ pub struct Issued {
     pub chain_pem: String,
     /// The key of the certificate.
     pub key_pem: String,
-    /// The serial as a line of a list holds it.
+    /// The serial of the certificate, as a line of a list holds it and as
+    /// [`Peer::serial`](crate::Peer::serial) shows it.
     pub serial: String,
 }
 
@@ -124,12 +125,19 @@ impl Authority {
             vec![0x05, 0x00],
         )];
         change(&mut params);
+        // The serial the certificate is signed with: `change` may have
+        // given it another.
+        let serial = params
+            .serial_number
+            .as_ref()
+            .map(|serial| crate::rule::shown_serial(serial.as_ref()))
+            .expect("a serial");
         let key = KeyPair::generate().expect("a key");
         let certificate = params.signed_by(&key, &self.issuer).expect("a certificate");
         Issued {
             chain_pem: format!("{}{}", certificate.pem(), self.intermediate_pem),
             key_pem: key.serialize_pem(),
-            serial: crate::rule::hexadecimal(&serial),
+            serial,
         }
     }
 }

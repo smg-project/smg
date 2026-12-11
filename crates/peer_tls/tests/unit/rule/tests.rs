@@ -227,10 +227,11 @@ fn an_unknown_extension_passes_unless_it_is_marked_critical() {
 }
 
 /// A certificate holds a zero byte in front of a serial whose first bit is
-/// set, and the tools that print a serial leave that byte out. A line names
-/// the certificate with the byte or without it.
+/// set, and the tools that print a serial leave that byte out. Some leave
+/// out a zero digit too. A line names the certificate by its number, with
+/// the zeros at its front or without them.
 #[test]
-fn a_serial_is_listed_with_or_without_the_zero_bytes_at_its_front() {
+fn a_serial_is_listed_with_or_without_the_zeros_at_its_front() {
     let authority = Authority::new();
     let numbered = |serial: &[u8]| {
         authority.issue_with(|params| {
@@ -240,6 +241,7 @@ fn a_serial_is_listed_with_or_without_the_zero_bytes_at_its_front() {
     };
     let first_bit_set = numbered(&[0x8a; 16]);
     let printed = "8a".repeat(16);
+    assert_eq!(first_bit_set.serial, printed);
     let held = format!("00{printed}");
     let padded = format!("0000{printed}");
     for line in [&printed, &held, &padded] {
@@ -259,6 +261,7 @@ fn a_serial_is_listed_with_or_without_the_zero_bytes_at_its_front() {
     // A zero digit that is half of a byte is part of the serial.
     let small_first_byte = numbered(&[0x0a; 16]);
     let own = "0a".repeat(16);
+    assert_eq!(small_first_byte.serial, own);
     let allow = checks(&authority.root_pem, "", Some(&lines(&[&own]))).expect("a list that reads");
     let facts = check_at(&allow, &small_first_byte.chain_pem, PeerSide::Client, now())
         .expect("a listed serial");
@@ -266,6 +269,28 @@ fn a_serial_is_listed_with_or_without_the_zero_bytes_at_its_front() {
     let other =
         checks(&authority.root_pem, &lines(&[&"a0".repeat(16)]), None).expect("a list that reads");
     assert!(check_at(&other, &small_first_byte.chain_pem, PeerSide::Client, now()).is_ok());
+
+    // A tool that prints the serial as a number leaves that zero digit out,
+    // and its line has an odd count of digits. It names the same
+    // certificate, and so does a line with more zeros at its front.
+    for line in [&own[1..], &format!("000{own}")] {
+        let deny = checks(&authority.root_pem, &lines(&[line]), None).expect("a list that reads");
+        assert_eq!(
+            check_at(&deny, &small_first_byte.chain_pem, PeerSide::Client, now()),
+            Err(Refusal::Denied),
+            "{line}"
+        );
+    }
+    // The serial zero is the line `0`, and any count of zeros.
+    let zero = numbered(&[0x00]);
+    for line in ["0", "00", "000"] {
+        let deny = checks(&authority.root_pem, &lines(&[line]), None).expect("a list that reads");
+        assert_eq!(
+            check_at(&deny, &zero.chain_pem, PeerSide::Client, now()),
+            Err(Refusal::Denied),
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -274,7 +299,6 @@ fn a_list_with_a_line_in_another_form_does_not_read() {
     for (list, line) in [
         ("4E4E4E4E4E4E4E4E4E4E4E4E00000001\n", 1),
         ("4e4e\n4e4e4e4e4e4e4e4e4e4e4e4e0000000 \n", 2),
-        ("4e4e4e4e4e4e4e4e4e4e4e4e0000001\n", 1),
         ("# the routers\n", 1),
         ("0x4e4e\n", 1),
     ] {

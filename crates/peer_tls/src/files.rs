@@ -34,8 +34,8 @@ pub struct PeerTlsFiles {
     /// The trust roots, in PEM. At least one file.
     pub roots: Vec<PathBuf>,
     /// The serial numbers no peer may have, one a line in lowercase
-    /// hexadecimal. The zero bytes at the front of a serial do not count:
-    /// a line may hold them or leave them out. `None` for no deny list.
+    /// hexadecimal. The zeros at the front of a serial do not count: a
+    /// line may hold them or leave them out. `None` for no deny list.
     pub deny_list: Option<PathBuf>,
     /// The serial numbers a peer must have, in the same form. `None` for no
     /// allow list. A file with no line admits nobody.

@@ -179,14 +179,15 @@ impl Checks {
                 _ => Refusal::NotChained,
             })?;
 
-        let serial = without_leading_zero_bytes(&hexadecimal(end.serial())).to_owned();
-        if self.deny.contains(&serial) {
+        let serial = shown_serial(end.serial());
+        let number = without_leading_zeros(&serial);
+        if self.deny.contains(number) {
             return Err(Refusal::Denied);
         }
         if self
             .allow
             .as_ref()
-            .is_some_and(|allow| !allow.contains(&serial))
+            .is_some_and(|allow| !allow.contains(number))
         {
             return Err(Refusal::NotAllowed);
         }
@@ -197,9 +198,9 @@ impl Checks {
     }
 }
 
-/// The serial numbers of a list file: one a line, in lowercase hexadecimal,
-/// whole bytes. A line is kept without the zero bytes at its front
-/// ([`without_leading_zero_bytes`]). An empty line is skipped.
+/// The serial numbers of a list file: one a line, in lowercase hexadecimal.
+/// A line is kept as the number it writes ([`without_leading_zeros`]), so
+/// it may hold any count of digits. An empty line is skipped.
 fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
     let text =
         std::str::from_utf8(text).map_err(|_| format!("{}: not a text file", path.display()))?;
@@ -208,10 +209,9 @@ fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
         if line.is_empty() {
             continue;
         }
-        let is_serial = line.len() % 2 == 0
-            && line
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let is_serial = line
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if !is_serial {
             return Err(format!(
                 "{}: line {} is no serial number in lowercase hexadecimal",
@@ -219,25 +219,40 @@ fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
                 index + 1
             ));
         }
-        serials.insert(without_leading_zero_bytes(line).to_owned());
+        serials.insert(without_leading_zeros(line).to_owned());
     }
     Ok(serials)
 }
 
-/// `serial`, whole bytes in hexadecimal, without the zero bytes at its
-/// front: the one form a certificate's serial and a list's line are
-/// compared in. A certificate holds a zero byte in front of a serial whose
-/// first bit is set, and the tools that print a serial leave that byte out.
-/// So a line names a certificate with the byte or without it.
-fn without_leading_zero_bytes(mut serial: &str) -> &str {
-    while serial.len() > 2 && serial.starts_with("00") {
-        serial = &serial[2..];
+/// The serial `bytes`, in lowercase hexadecimal of whole bytes, without
+/// the zero bytes at its front: the form a peer's serial is shown in
+/// ([`Peer::serial`]). A certificate holds a zero byte in front of a serial
+/// whose first bit is set, and the tools that print a serial leave that
+/// byte out.
+pub(crate) fn shown_serial(mut bytes: &[u8]) -> String {
+    while let [0, rest @ ..] = bytes {
+        if rest.is_empty() {
+            break;
+        }
+        bytes = rest;
     }
-    serial
+    hexadecimal(bytes)
+}
+
+/// `serial`, in hexadecimal, without the zeros at its front: the one form
+/// a certificate's serial and a list's line are compared in, which is the
+/// number itself. Some tools print a serial in whole bytes, and some as a
+/// number, with no zero at its front: for one serial in sixteen the two
+/// differ by a digit. A line names a certificate either way.
+fn without_leading_zeros(serial: &str) -> &str {
+    match serial.trim_start_matches('0') {
+        "" if !serial.is_empty() => "0",
+        number => number,
+    }
 }
 
 /// `bytes` in lowercase hexadecimal.
-pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
+fn hexadecimal(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
