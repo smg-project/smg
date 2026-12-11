@@ -1,0 +1,45 @@
+shows: A request shed with 503 keeps its rate-limit charge, so once the worker recovers the budget holds one request less for each shed, and a retry past it is refused with 429.
+
+workers:
+  - name: a
+
+script:
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: a, running: 1, waiting: 8 }
+  - send: { as: shed, count: 2 }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      gateway_reads: { worker: a, running: 0, waiting: 0 }
+  - send: { as: served }
+  - send: { as: after }
+
+expect:
+  # rate-limit.md, "A charge is kept": each shed request spent one of the
+  # 3, so the budget held one request when the worker recovered.
+  - answers:
+      of: shed
+      status: 503
+      code: worker_overload_protection_shed
+  - answers:
+      of: served
+      status: 200
+      worker: { a: 1 }
+  # The script takes well under five seconds after the first charge, so
+  # the wait for the next request's refill is over 15 seconds.
+  - answers:
+      of: after
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 15, max: 20 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 1
