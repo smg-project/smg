@@ -487,6 +487,83 @@ def read_launcher_knobs(
     )
 
 
+# The TLS of the servicer's gRPC listener, one set of variables for every
+# engine: one process serves one engine. With none set the listener is plain.
+TLS_CERT_PATH_ENV = "SMG_SERVICER_TLS_CERT_PATH"
+TLS_KEY_PATH_ENV = "SMG_SERVICER_TLS_KEY_PATH"
+TLS_CA_CERT_PATHS_ENV = "SMG_SERVICER_TLS_CA_CERT_PATHS"
+TLS_DENY_LIST_PATH_ENV = "SMG_SERVICER_TLS_DENY_LIST_PATH"
+TLS_ALLOW_LIST_PATH_ENV = "SMG_SERVICER_TLS_ALLOW_LIST_PATH"
+TLS_CALLERS_ENV = "SMG_SERVICER_TLS_CALLERS"
+TLS_ENVS = (
+    TLS_CERT_PATH_ENV,
+    TLS_KEY_PATH_ENV,
+    TLS_CA_CERT_PATHS_ENV,
+    TLS_CALLERS_ENV,
+    TLS_DENY_LIST_PATH_ENV,
+    TLS_ALLOW_LIST_PATH_ENV,
+)
+
+
+def read_servicer_tls(environ: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """The TLS of the servicer's gRPC listener from the environment, as the
+    binding's ``tls`` keyword takes it; ``None`` with no variable set (a plain
+    listener).
+
+    ``SMG_SERVICER_TLS_CERT_PATH`` and ``SMG_SERVICER_TLS_KEY_PATH`` are the
+    servicer's certificate chain and its key, in PEM.
+    ``SMG_SERVICER_TLS_CA_CERT_PATHS`` holds the trust roots, one path or
+    several between commas. ``SMG_SERVICER_TLS_CALLERS`` names the clients the
+    listener serves and what each may call: ``name=method,method`` rules
+    between semicolons, a name being the URI name of the clients'
+    certificates (an exact name, a start that ends in ``*``, or a pattern with
+    ``{model}``) and a method its full name on the wire
+    (``/vllm.grpc.engine.VllmEngine/Generate``). The four go together.
+    ``SMG_SERVICER_TLS_DENY_LIST_PATH`` and
+    ``SMG_SERVICER_TLS_ALLOW_LIST_PATH`` are the optional files of
+    certificate serial numbers.
+
+    A set that lacks one of the four is a :class:`ServicerConfigError` naming
+    the variables it lacks, before the port is bound and before the engine
+    starts: a servicer meant for TLS must not come up plain. The names and the
+    methods are checked by the Rust server when it is built."""
+    source = os.environ if environ is None else environ
+    read = {name: source.get(name, "").strip() for name in TLS_ENVS}
+    given = [name for name in TLS_ENVS if read[name]]
+    if not given:
+        return None
+    needed = (TLS_CERT_PATH_ENV, TLS_KEY_PATH_ENV, TLS_CA_CERT_PATHS_ENV, TLS_CALLERS_ENV)
+    missing = [name for name in needed if not read[name]]
+    if missing:
+        raise ServicerConfigError(
+            f"{given[0]} is set, and the servicer's TLS also needs {', '.join(missing)}"
+        )
+    callers = []
+    for rule in read[TLS_CALLERS_ENV].split(";"):
+        name, _, methods = rule.partition("=")
+        if not rule.strip():
+            continue
+        if not name.strip():
+            raise ServicerConfigError(
+                f"{TLS_CALLERS_ENV}: the rule {rule.strip()!r} names no client"
+            )
+        callers.append(
+            (name.strip(), [method.strip() for method in methods.split(",") if method.strip()])
+        )
+    roots = [path.strip() for path in read[TLS_CA_CERT_PATHS_ENV].split(",") if path.strip()]
+    if not callers or not roots:
+        empty = TLS_CALLERS_ENV if not callers else TLS_CA_CERT_PATHS_ENV
+        raise ServicerConfigError(f"{empty}={read[empty]!r} names nothing")
+    return {
+        "cert_path": read[TLS_CERT_PATH_ENV],
+        "key_path": read[TLS_KEY_PATH_ENV],
+        "ca_cert_paths": roots,
+        "deny_list_path": read[TLS_DENY_LIST_PATH_ENV] or None,
+        "allow_list_path": read[TLS_ALLOW_LIST_PATH_ENV] or None,
+        "callers": callers,
+    }
+
+
 def read_warmup_setting(
     name: str,
     *,
@@ -1941,6 +2018,7 @@ class RustLauncher:
         warmup_setting = read_warmup_setting(
             self.warmup_env, default_budget_secs=self.warmup_default_budget_secs
         )
+        tls = read_servicer_tls()
         servicer = importlib.import_module("smg.servicer")
         self.prepare(args)
         servicer.init_servicer_tracing()
@@ -1977,7 +2055,18 @@ class RustLauncher:
         # launcher's own: the server constructed with it admits those alone
         # while readiness is held (``hold_readiness``).
         warmup_nonce = draw_nonce()
-        if self.warmup_env:
+        if self.warmup_env and tls is not None:
+            # The warm-up dials this servicer's own listener in plain text,
+            # with no certificate, and a listener under TLS refuses that.
+            if warmup_setting.enabled:
+                logger.warning(
+                    "Planned warm-up off: the servicer's listener is under TLS (%s), and the "
+                    "warm-up has no certificate to dial it with. A prompt length's first use "
+                    "during serving compiles then (%s=off says the same without this line)",
+                    TLS_CERT_PATH_ENV,
+                    self.warmup_env,
+                )
+        elif self.warmup_env:
             # The inputs (a tokenizer load, the media material of a language-side
             # worker) are built only when the knob is on: plan_for logs the off
             # reason first and reads no inputs then.
@@ -2005,6 +2094,7 @@ class RustLauncher:
             engine_prefill_tokens_per_sec=knobs.prefill_tokens_per_sec,
             metrics_bind_address=metrics_bind_address,
             warmup_nonce=warmup_nonce,
+            tls=tls,
             **self.server_extras(args, tokenizer_dir),
             **facts,
         )

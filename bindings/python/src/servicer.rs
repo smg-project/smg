@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,15 +25,16 @@ use engine_servicer::{
     sglang::encoder::{
         EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality, EncoderServer,
     },
-    BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
-    EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue, ProcessedMedia,
-    ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
-    SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
-    TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
-    VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
-    DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
-    DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
+    BoxFuture, CallerRule, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest,
+    EncodeFuture, EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq,
+    MediaError, MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue,
+    PeerTlsFiles, ProcessedMedia, ServicerConfig, ServicerError, ServicerTls,
+    SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo, SglangServicerConfig,
+    SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
+    TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer, VllmModelInfo, VllmServicerConfig,
+    VllmServicerServer, ALL_MODALITIES, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
+    DEFAULT_ENGINE_SILENCE_TIMEOUT, DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
+    PIXEL_MODALITIES,
 };
 use llm_multimodal::{
     jpeg_turbo::TurboJpegPolicy,
@@ -194,6 +196,43 @@ fn to_py_err(error: ServicerError) -> PyErr {
         ServicerError::Startup(_) | ServicerError::Poisoned | ServicerError::ThreadPanicked => {
             PyRuntimeError::new_err(error.to_string())
         }
+    }
+}
+
+/// The TLS of a servicer's gRPC listener, as a Python host gives it in the
+/// `tls` keyword: a mapping of the servicer's certificate chain and key, the
+/// trust roots, the deny list and the allow list of serial numbers where
+/// they are set, and the clients the listener serves, each a URI name with
+/// the full names of the methods it may call. The crate checks the names
+/// and the methods before it binds, and reads the files when it starts.
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct PyServicerTls {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    ca_cert_paths: Vec<PathBuf>,
+    #[pyo3(item("deny_list_path"), default)]
+    deny_list_path: Option<PathBuf>,
+    #[pyo3(item("allow_list_path"), default)]
+    allow_list_path: Option<PathBuf>,
+    callers: Vec<(String, Vec<String>)>,
+}
+
+impl From<PyServicerTls> for ServicerTls {
+    fn from(tls: PyServicerTls) -> Self {
+        Self::new(
+            PeerTlsFiles {
+                cert_chain: tls.cert_path,
+                private_key: tls.key_path,
+                roots: tls.ca_cert_paths,
+                deny_list: tls.deny_list_path,
+                allow_list: tls.allow_list_path,
+            },
+            tls.callers
+                .into_iter()
+                .map(|(name, methods)| CallerRule::new(name, methods))
+                .collect(),
+        )
     }
 }
 
@@ -1070,6 +1109,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        tls = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1131,6 +1171,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        tls: Option<PyServicerTls>,
     ) -> PyResult<Self> {
         if media_processor.is_some() && smg_media_processor.is_some() {
             return Err(PyValueError::new_err(
@@ -1203,7 +1244,7 @@ impl PyVllmGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
-            tls: None,
+            tls: tls.map(Into::into),
         };
         let parallel_config = parallel_config
             .map(|dp| dp.into_parallel_config(engine_count))
@@ -1407,6 +1448,7 @@ impl PyTokenSpeedGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        tls = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1455,6 +1497,7 @@ impl PyTokenSpeedGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        tls: Option<PyServicerTls>,
     ) -> PyResult<Self> {
         let model = TokenSpeedModelInfo {
             served_model_name: served_model_name.unwrap_or_else(|| model_path.clone()),
@@ -1503,7 +1546,7 @@ impl PyTokenSpeedGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
-            tls: None,
+            tls: tls.map(Into::into),
         };
         let config = TokenSpeedServicerConfig { servicer, model };
         let inner = py
@@ -1811,6 +1854,7 @@ impl PyTrtllmGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        tls = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1849,6 +1893,7 @@ impl PyTrtllmGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        tls: Option<PyServicerTls>,
     ) -> PyResult<Self> {
         let model = TrtllmModelInfo {
             served_model_name: served_model_name.unwrap_or_else(|| model_path.clone()),
@@ -1887,7 +1932,7 @@ impl PyTrtllmGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
-            tls: None,
+            tls: tls.map(Into::into),
         };
         let config = TrtllmServicerConfig { servicer, model };
         let inner = py
@@ -2031,6 +2076,7 @@ impl PySglangGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        tls = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -2075,6 +2121,7 @@ impl PySglangGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        tls: Option<PyServicerTls>,
     ) -> PyResult<Self> {
         // The language side's encode dispatch, behind the launcher's bridge
         // object; absent on every other worker.
@@ -2135,7 +2182,7 @@ impl PySglangGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
-            tls: None,
+            tls: tls.map(Into::into),
         };
         let mut config = SglangServicerConfig {
             servicer,

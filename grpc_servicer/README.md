@@ -1832,6 +1832,44 @@ not name the backend. A router shapes a forced tool call's grammar by it: the
 thought and then the calls, so the call is not forced into the thought. The
 engine's own servicer does not report the field.
 
+### TLS on the Rust request path
+
+The gRPC listener of the Rust request path serves under TLS when these
+variables are set, whichever engine the launcher starts. A client then shows a
+certificate that passes the listener's rules or is refused at the handshake,
+and may call only the methods of its rule.
+
+| Variable | Value |
+|---|---|
+| `SMG_SERVICER_TLS_CERT_PATH` | The servicer's certificate chain (PEM) |
+| `SMG_SERVICER_TLS_KEY_PATH` | The key of that certificate (PEM) |
+| `SMG_SERVICER_TLS_CA_CERT_PATHS` | The trust roots (PEM): one path, or several between commas |
+| `SMG_SERVICER_TLS_CALLERS` | The clients served, and what each may call: `name=method,method` rules between semicolons |
+| `SMG_SERVICER_TLS_DENY_LIST_PATH` | Optional: a file of certificate serial numbers no client may present |
+| `SMG_SERVICER_TLS_ALLOW_LIST_PATH` | Optional: a file of certificate serial numbers a client presents one of |
+
+A caller's name is the URI name of its certificate: an exact name
+(`spiffe://cluster/router`), every name with a start (`spiffe://cluster/*`), or
+a pattern with `{model}`. A method is its full name on the wire, as in
+`spiffe://cluster/router=/vllm.grpc.engine.VllmEngine/Generate,/vllm.grpc.engine.VllmEngine/Abort`.
+The files are read again when they change, without a restart.
+
+The first four variables go together. A set that lacks one is refused before
+the port is bound: a servicer meant for TLS does not come up plain. With none
+set the listener is plain, as before.
+
+Under TLS:
+
+- The engine's wire stays on the servicer's host: an `ipc://` path or a
+  loopback `tcp://` address. It carries requests in plain text, so a
+  multi-node layout whose engines dial the servicer over the network is
+  refused.
+- The planned warm-up does not run: it dials the servicer's own listener with
+  no certificate. The launcher logs one warning, and the first use of a prompt
+  length during serving compiles then.
+- SGLang's managed prefill/decode workers are refused: the managed encoder's
+  listener has no TLS.
+
 ## Architecture
 
 ```

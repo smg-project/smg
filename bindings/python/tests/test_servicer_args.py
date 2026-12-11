@@ -56,6 +56,7 @@ SHARED_DEFAULTS = {
     "engine_prefill_tokens_per_sec": None,
     "metrics_bind_address": None,
     "warmup_nonce": None,
+    "tls": None,
 }
 # A call that passes the servicer's block and a model path only. The bad values
 # below are refused before anything is bound or dialled, so the endpoints need
@@ -65,6 +66,14 @@ GOOD = {
     "ipc_base_url": "ipc:///nonexistent/engine",
     "handshake_address": "ipc:///nonexistent/handshake",
     "model_path": "/nonexistent/model",
+}
+# The listener's TLS as the ``tls`` keyword takes it. The files need not
+# exist for a refusal: the settings are checked before anything is read.
+TLS = {
+    "cert_path": "/nonexistent/chain.pem",
+    "key_path": "/nonexistent/key.pem",
+    "ca_cert_paths": ["/nonexistent/roots.pem"],
+    "callers": [("spiffe://example/router", ["/vllm.grpc.engine.VllmEngine/Generate"])],
 }
 REFUSED = [
     ("bind_address", "nope", "invalid servicer config: bind_address must be host:port"),
@@ -113,6 +122,17 @@ REFUSED = [
         "warmup_nonce",
         "a-b",
         "invalid servicer config: warmup_nonce must be ASCII letters and digits",
+    ),
+    (
+        "tls",
+        {**TLS, "callers": []},
+        "invalid servicer config: tls.callers must name at least one client",
+    ),
+    (
+        "tls",
+        {**TLS, "callers": [("spiffe://example/router", ["Generate"])]},
+        'invalid servicer config: tls.callers: "spiffe://example/router": "Generate" is no '
+        "full method name (/package.Service/Method)",
     ),
 ]
 
@@ -451,3 +471,29 @@ def test_vllm_parallel_config_accepts_minimal_and_full_rendezvous(tmp_path):
             assert started.running
         finally:
             started.stop(timeout_secs=5.0)
+
+
+@pytest.mark.parametrize("server", SERVERS, ids=class_name)
+def test_every_class_takes_the_listeners_tls(server):
+    """The ``tls`` keyword reaches the servicer's settings: a mapping without a
+    part the listener needs is refused by its key, the engine's wire must stay
+    on the host under TLS, and a whole one goes on to read its files."""
+    with pytest.raises((KeyError, TypeError), match="callers"):
+        server(**GOOD, tls={name: value for name, value in TLS.items() if name != "callers"})
+    with pytest.raises(ValueError) as refused:
+        server(
+            **{
+                **GOOD,
+                "ipc_base_url": "tcp://10.0.0.5:13345",
+                "handshake_address": "tcp://10.0.0.5:13345",
+            },
+            tls=TLS,
+        )
+    assert str(refused.value) == (
+        "invalid servicer config: ipc_base_url must be ipc://<path> or a loopback tcp:// "
+        "address when the servicer serves under TLS: the engine's wire is plain text"
+    )
+    # A whole mapping passes the settings' checks; the start then reads the
+    # files, which are not there.
+    with pytest.raises(RuntimeError, match="the TLS files of the gRPC listener"):
+        server(**GOOD, tls={**TLS, "deny_list_path": None, "allow_list_path": None})

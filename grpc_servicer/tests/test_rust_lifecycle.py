@@ -739,6 +739,75 @@ def test_read_launcher_knobs_reads_every_knob_once_with_its_default(tmp_path):
             rust_lifecycle.read_launcher_knobs(**names, environ={name: value, **socket_dir})
 
 
+def test_read_servicer_tls_reads_the_listeners_tls_or_none():
+    assert rust_lifecycle.read_servicer_tls({}) is None
+    assert rust_lifecycle.read_servicer_tls({"SMG_SERVICER_TLS_CERT_PATH": "  "}) is None
+    needed = {
+        "SMG_SERVICER_TLS_CERT_PATH": "/tls/chain.pem",
+        "SMG_SERVICER_TLS_KEY_PATH": "/tls/key.pem",
+        "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem",
+        "SMG_SERVICER_TLS_CALLERS": "spiffe://example/router=/pkg.Engine/Generate",
+    }
+    assert rust_lifecycle.read_servicer_tls(needed) == {
+        "cert_path": "/tls/chain.pem",
+        "key_path": "/tls/key.pem",
+        "ca_cert_paths": ["/tls/roots.pem"],
+        "deny_list_path": None,
+        "allow_list_path": None,
+        "callers": [("spiffe://example/router", ["/pkg.Engine/Generate"])],
+    }
+    # Several roots, several rules, a client that may call nothing, and the
+    # two lists.
+    read = rust_lifecycle.read_servicer_tls(
+        {
+            **needed,
+            "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/a.pem, /tls/b.pem",
+            "SMG_SERVICER_TLS_CALLERS": (
+                "spiffe://example/router=/pkg.Engine/Generate,/pkg.Engine/Abort; "
+                "spiffe://example/probe/*=/pkg.Engine/HealthCheck;spiffe://example/idle;"
+            ),
+            "SMG_SERVICER_TLS_DENY_LIST_PATH": "/tls/deny.txt",
+            "SMG_SERVICER_TLS_ALLOW_LIST_PATH": "/tls/allow.txt",
+        }
+    )
+    assert read["ca_cert_paths"] == ["/tls/a.pem", "/tls/b.pem"]
+    assert read["callers"] == [
+        ("spiffe://example/router", ["/pkg.Engine/Generate", "/pkg.Engine/Abort"]),
+        ("spiffe://example/probe/*", ["/pkg.Engine/HealthCheck"]),
+        ("spiffe://example/idle", []),
+    ]
+    assert (read["deny_list_path"], read["allow_list_path"]) == ("/tls/deny.txt", "/tls/allow.txt")
+
+
+def test_read_servicer_tls_refuses_a_set_that_would_leave_the_listener_plain():
+    """A servicer meant for TLS does not come up plain over a variable that
+    was left out: each set that lacks a part is refused by name."""
+    needed = {
+        "SMG_SERVICER_TLS_CERT_PATH": "/tls/chain.pem",
+        "SMG_SERVICER_TLS_KEY_PATH": "/tls/key.pem",
+        "SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem",
+        "SMG_SERVICER_TLS_CALLERS": "spiffe://example/router=/pkg.Engine/Generate",
+    }
+    for left_out in needed:
+        environ = {name: value for name, value in needed.items() if name != left_out}
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match=f"also needs {left_out}$"):
+            rust_lifecycle.read_servicer_tls(environ)
+    with pytest.raises(
+        rust_lifecycle.ServicerConfigError,
+        match="SMG_SERVICER_TLS_DENY_LIST_PATH is set, and the servicer's TLS also needs "
+        "SMG_SERVICER_TLS_CERT_PATH, SMG_SERVICER_TLS_KEY_PATH, "
+        "SMG_SERVICER_TLS_CA_CERT_PATHS, SMG_SERVICER_TLS_CALLERS",
+    ):
+        rust_lifecycle.read_servicer_tls({"SMG_SERVICER_TLS_DENY_LIST_PATH": "/tls/deny.txt"})
+    for name, value, text in [
+        ("SMG_SERVICER_TLS_CALLERS", "=/pkg.Engine/Generate", "names no client"),
+        ("SMG_SERVICER_TLS_CALLERS", " ; ", "names nothing"),
+        ("SMG_SERVICER_TLS_CA_CERT_PATHS", " , ", "names nothing"),
+    ]:
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match=f"{name}.*{text}"):
+            rust_lifecycle.read_servicer_tls({**needed, name: value})
+
+
 def test_configuration_exit_is_one_error_line_and_exit_code_2(caplog):
     caplog.set_level(logging.ERROR)
     error = rust_lifecycle.ServicerConfigError("X_DRAIN='abc' is not a number")
