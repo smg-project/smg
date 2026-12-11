@@ -6,13 +6,14 @@
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use super::warning_rows;
-use crate::observability::logging::test_support::Capture;
+use crate::observability::logging::test_support::{Capture, TestSubscriber};
 
 /// What the switch's subscriber writes for the lines that `said` logs.
 fn rows(said: impl FnOnce()) -> String {
     let capture = Capture::default();
-    let subscriber = warning_rows(BoxMakeWriter::new(capture.clone()));
-    tracing::subscriber::with_default(subscriber, said);
+    let subscriber = TestSubscriber::install(warning_rows(BoxMakeWriter::new(capture.clone())));
+    said();
+    drop(subscriber);
     capture.text()
 }
 

@@ -2441,18 +2441,20 @@ const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
     const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
     // How soon a watch opens behind the word.
     const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(lines.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(lines.clone())
+            .with_filter(LevelFilter::INFO),
+    );
     let began = Instant::now();
 
     let dir = lease_dir();

@@ -51,13 +51,13 @@ use smg_worker::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
-use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer};
 
 use super::*;
 use crate::{
     config::types::PolicyConfig,
+    observability::logging::test_support::test_subscriber,
     routers::{
         common::{
             openai_bridge::FormatRegistry, prefill_admission::test_support::select_worker,
@@ -1314,49 +1314,38 @@ async fn upstream_span_closes_with_the_response_stream() {
     register_worker(&worker_registry, port, WorkerType::Regular);
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = components(worker_registry).await;
-    // `tracing` rebuilds a callsite's cached interest from the current
-    // thread's default alone while it knows of a single dispatcher; a
-    // parallel test dispatching first, under no subscriber, would then
-    // cache "never" for `grpc_execute`. A second live dispatcher keeps
-    // every rebuild over all of them.
-    let _second_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
     let exported = ExportedSpans::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exported.clone())
         .build();
     // The gateway's exporter setup: the OpenTelemetry layer over the
     // gateway's own spans alone (see `CustomOtelFilter`).
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")))
-        .with(tracing_subscriber::filter::Targets::new().with_target(
-            "smg::otel-trace",
-            tracing::level_filters::LevelFilter::TRACE,
-        ));
+    let _subscriber = test_subscriber(
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("test"))
+            .and_then(tracing_subscriber::filter::Targets::new().with_target(
+                "smg::otel-trace",
+                tracing::level_filters::LevelFilter::TRACE,
+            )),
+    );
 
-    let (dispatched, drained) = async {
-        // A callsite's interest cached before this subscriber existed
-        // is rebuilt over the live dispatchers, this one included.
-        tracing::callsite::rebuild_interest_cache();
-        let response = pipeline
-            .execute_completion(
-                request,
-                None,
-                MODEL.to_string(),
-                components,
-                None,
-                None,
-                None,
-            )
-            .await;
-        assert_eq!(response.status(), http::StatusCode::OK);
-        let dispatched = Instant::now();
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("drain SSE body");
-        (dispatched, Instant::now())
-    }
-    .with_subscriber(subscriber)
-    .await;
+    let response = pipeline
+        .execute_completion(
+            request,
+            None,
+            MODEL.to_string(),
+            components,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let dispatched = Instant::now();
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("drain SSE body");
+    let drained = Instant::now();
 
     let upstream_spans = || -> Vec<Duration> {
         exported
@@ -3574,9 +3563,7 @@ async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
         }
     }
     let errors = Arc::new(AtomicUsize::new(0));
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(ErrorCounter(Arc::clone(&errors))),
-    );
+    let _subscriber = test_subscriber(ErrorCounter(Arc::clone(&errors)));
     let worker_registry = Arc::new(WorkerRegistry::new());
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = Arc::new(SharedComponents {

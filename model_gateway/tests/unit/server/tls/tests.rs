@@ -43,9 +43,10 @@ mod unix_key_permissions {
         },
     };
 
-    use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+    use tracing_subscriber::Layer;
 
     use super::{shared_mode, shared_private_key_mode, warn_if_private_key_is_shared};
+    use crate::observability::logging::test_support::test_subscriber;
 
     fn key_file(mode: u32) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().expect("temp file");
@@ -109,8 +110,7 @@ mod unix_key_permissions {
     #[test]
     fn a_shared_key_file_warns_once_and_a_private_one_not_at_all() {
         let warnings = Arc::new(AtomicUsize::new(0));
-        let _guard =
-            tracing::subscriber::set_default(Registry::default().with(Warnings(warnings.clone())));
+        let _subscriber = test_subscriber(Warnings(warnings.clone()));
         warn_if_private_key_is_shared(key_file(0o600).path(), "--tls-key-path");
         assert_eq!(warnings.load(Ordering::Relaxed), 0, "a 0600 key file");
         warn_if_private_key_is_shared(key_file(0o644).path(), "--tls-key-path");
