@@ -24,7 +24,7 @@ fn a_draw_over_generated_pools_hands_out_only_rows_the_whole_pass_keeps() {
             match generated_case(name, seeds.next_u64()) {
                 Held::Drew => drew += 1,
                 Held::GaveUp => gave_up += 1,
-                Held::Lifted => lifted += 1,
+                Held::Lifted(_) => lifted += 1,
                 Held::ReadWhole | Held::Shed => {}
             }
         }
