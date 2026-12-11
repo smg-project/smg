@@ -450,7 +450,7 @@ impl<G: Generation> LoadState<G> {
                     Entry::Occupied(mut slot) => {
                         let mut entry = entry;
                         if Weak::ptr_eq(&slot.get().source, &entry.source)
-                            && idle_rank_heartbeat_only(&slot.get().load, &entry.load)
+                            && preserves_local_baseline(&slot.get().load, &entry.load)
                         {
                             entry.local_at_sample = slot.get().local_at_sample;
                         }
@@ -630,28 +630,27 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
-/// Whether `new` only added, dropped, or refreshed already-idle DP ranks
-/// (`running == 0`, `waiting == 0`, `waiting_uncached_tokens == 0`) while
-/// every previously busy rank stayed present and at least one rank kept its
-/// prior per-rank timestamp — an idle-rank update that cannot reflect
-/// dispatches sent to an older rank and should preserve `local_at_sample`.
-fn idle_rank_heartbeat_only(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool {
+/// Whether `new` carries no fresh busy-rank sample: every previously busy DP
+/// rank stays present, any added or changed rank is idle (`running == 0`,
+/// `waiting == 0`, `waiting_uncached_tokens == 0`), and at least one rank
+/// keeps its prior per-rank timestamp (`sampled_at: Some(...)`). Such a
+/// republish (an idle sibling heartbeat, idle-rank membership churn, or a
+/// re-published snapshot with unchanged per-rank timestamps) cannot reflect
+/// new dispatches to an older rank and preserves `local_at_sample`.
+fn preserves_local_baseline(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool {
     if new.loads.is_empty() || !new.ranks_are_dp_ranks() || !old.ranks_are_dp_ranks() {
         return false;
     }
     let is_busy = |r: &crate::worker::SchedulerLoadSnapshot| {
         r.num_running_reqs > 0 || r.num_waiting_reqs > 0 || r.num_waiting_uncached_tokens > 0
     };
-    let mut dropped_idle = false;
-    for or in &old.loads {
-        if !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank) {
-            if is_busy(or) {
-                return false;
-            }
-            dropped_idle = true;
-        }
+    if old
+        .loads
+        .iter()
+        .any(|or| is_busy(or) && !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
+    {
+        return false;
     }
-    let mut refreshed_any = false;
     let mut kept_older = false;
     for nr in &new.loads {
         match old.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
@@ -662,17 +661,15 @@ fn idle_rank_heartbeat_only(old: &WorkerLoadResponse, new: &WorkerLoadResponse) 
                 if is_busy(nr) || is_busy(or) {
                     return false;
                 }
-                refreshed_any = true;
             }
             None => {
                 if is_busy(nr) {
                     return false;
                 }
-                refreshed_any = true;
             }
         }
     }
-    (refreshed_any || dropped_idle) && kept_older
+    kept_older
 }
 
 #[cfg(test)]
@@ -1109,11 +1106,23 @@ mod tests {
             ],
             ..Default::default()
         });
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replaced_idle_sibling)]);
+        let _ = state.publish_group(
+            &[],
+            vec![(Arc::clone(&worker), replaced_idle_sibling.clone())],
+        );
         assert_eq!(
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(0)),
             "replacing an idle sibling rank while a busy rank keeps its sample must preserve local_at_sample"
+        );
+
+        // Re-publishing the exact same rows with unchanged per-rank timestamps
+        // must also preserve the baseline instead of resetting it.
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replaced_idle_sibling)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(0)),
+            "re-publishing unchanged per-rank timestamps must preserve local_at_sample"
         );
 
         // Once rank 0 publishes a fresh sample, local_at_sample updates to 10.
