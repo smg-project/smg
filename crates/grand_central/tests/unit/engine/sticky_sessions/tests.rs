@@ -2,6 +2,7 @@ use super::*;
 
 mod claims;
 mod expiry;
+mod invariants;
 mod membership;
 mod room_back;
 mod shards;

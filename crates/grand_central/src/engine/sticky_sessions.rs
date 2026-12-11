@@ -701,7 +701,7 @@ pub(crate) const RENAMED_WORKERS: usize = 4_096;
 pub struct SessionTable {
     /// A power of two of shards, picked by the key's bits above the low 32 ([`Self::shard`]).
     shards: Box<[Shard]>,
-    /// Counted before an entry is made, uncounted after removal, under the shard: never too low.
+    /// Counted before an entry is made, uncounted after removal, under the shard.
     held: Held,
     /// The decision clock at the next sweep, of idle keys or a leave; `u64::MAX` if none is owed.
     next_sweep_micros: AtomicU64,
@@ -963,7 +963,7 @@ impl SessionTable {
             if target == WorkerId(0) {
                 if self.gives_back(entry, at) {
                     shard.remove(&key);
-                    self.held.keys.fetch_sub(1, Ordering::Relaxed);
+                    self.uncount(1, shard.len());
                 } else {
                     entry.outlasts_its_claim();
                 }
@@ -988,8 +988,17 @@ impl SessionTable {
             .is_some_and(|entry| self.gives_back(entry, now_micros))
         {
             shard.remove(&key);
-            self.held.keys.fetch_sub(1, Ordering::Relaxed);
+            self.uncount(1, shard.len());
         }
+    }
+
+    /// Lowers the key count by the `removed` keys a shard dropped, under its lock; `kept` stay.
+    fn uncount(&self, removed: usize, kept: usize) {
+        let counted = self.held.keys.fetch_sub(removed, Ordering::Relaxed);
+        debug_assert!(
+            counted >= removed + kept,
+            "the key count is never below the keys held"
+        );
     }
 
     /// [`Entry::spare`], where `past` is whether `at` is after [`Held::instant`]. Asked under the
@@ -1074,6 +1083,10 @@ impl SessionTable {
             }
         }
         entry.served(target, verdict);
+        debug_assert!(
+            !matches!(entry.over, Over::Led | Over::Trailed) || entry.claim == WorkerId(0),
+            "no claim is held beside a withdrawn first claim"
+        );
     }
 
     /// A worker left: its pins stay, unroutable while no row holds its id, until the absence time
@@ -1135,6 +1148,10 @@ impl SessionTable {
 
     /// `old`, and every id mapped to `old`, now map to `new`; `new` itself maps to nothing.
     fn remember(&self, old: WorkerId, new: WorkerId) {
+        debug_assert!(
+            old != WorkerId(0) && new != WorkerId(0),
+            "the renamed-worker map holds no empty id"
+        );
         let mut renamed = self.renamed.write();
         if renamed.len() >= RENAMED_WORKERS {
             renamed.clear();
@@ -1206,8 +1223,8 @@ impl SessionTable {
         if left != 0 {
             // Under the shard's lock: a give-back of one of its keys reads it after this store.
             self.held.instant.fetch_max(left_micros, Ordering::Relaxed);
-            self.held.keys.fetch_sub(left, Ordering::Relaxed);
             let kept = keys.len();
+            self.uncount(left, kept);
             if kept < keys.capacity() / 4 {
                 keys.shrink_to(2 * kept);
             }
