@@ -50,26 +50,45 @@ KV_TOKENS=524288
 BLOCK_SIZE=16
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Set variable $1 to the value $3 of flag $2, read as a whole number in base ten.
+set_number() {
+  if [[ ! "$3" =~ ^[0-9]+$ ]]; then
+    echo "$2 takes a whole number, not '$3'" >&2
+    exit 2
+  fi
+  printf -v "$1" '%d' "$((10#$3))"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
-    --workers) WORKERS="$2"; shift 2 ;;
+    --workers) set_number WORKERS "$1" "$2"; shift 2 ;;
     --policies) POLICIES="$2"; shift 2 ;;
     --rps) RPS="$2"; shift 2 ;;
-    --duration) DURATION="$2"; shift 2 ;;
-    --output-tokens) OUTPUT_TOKENS="$2"; shift 2 ;;
+    --duration) set_number DURATION "$1" "$2"; shift 2 ;;
+    --output-tokens) set_number OUTPUT_TOKENS "$1" "$2"; shift 2 ;;
     --tokenizer) TOKENIZER="$2"; shift 2 ;;
     --shared-prefix-frac) SHARED_PREFIX_FRAC="$2"; shift 2 ;;
-    --kv-tokens) KV_TOKENS="$2"; shift 2 ;;
-    --max-running) MAX_RUNNING="$2"; shift 2 ;;
+    --kv-tokens) set_number KV_TOKENS "$1" "$2"; shift 2 ;;
+    --max-running) set_number MAX_RUNNING "$1" "$2"; shift 2 ;;
     --decode-per-req-ms) DECODE_PER_REQ_MS="$2"; shift 2 ;;
-    --gw-port) GW_PORT="$2"; shift 2 ;;
+    --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
-case "$MODE" in grpc|http) ;; *) echo "--mode must be grpc|http" >&2; exit 2 ;; esac
+case "$MODE" in
+  grpc) MOCK_BASE=$GRPC_BASE ;;
+  http) MOCK_BASE=$HTTP_BASE ;;
+  *) echo "--mode must be grpc|http" >&2; exit 2 ;;
+esac
+if ((WORKERS < 1 || DURATION < 1)); then
+  echo "--workers and --duration must be at least 1" >&2; exit 2
+fi
+if ((GW_PORT < 1 || GW_PORT > 65535 || MOCK_BASE + WORKERS > 65536)); then
+  echo "--gw-port and --workers must keep every port within 1-65535" >&2; exit 2
+fi
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
@@ -82,18 +101,101 @@ SMG="$CARGO_TARGET_DIR/release/smg"
 MOCK="$CARGO_TARGET_DIR/release/mock-worker"
 [[ -x "$SMG" && -x "$MOCK" ]] || { echo "binaries missing (drop --no-build)" >&2; exit 1; }
 
-LOGDIR="${TMPDIR:-/tmp}/smg-sim"
-RESULTS="${TMPDIR:-/tmp}/smg-sim/results"
-mkdir -p "$LOGDIR" "$RESULTS"
-rm -f "$RESULTS"/*.json
-echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
-
-GW_PID=""; MOCK_PID=""
-cleanup() {
-  [[ -n "$MOCK_PID" ]] && kill "$MOCK_PID" 2>/dev/null || true
-  [[ -n "$GW_PID" ]] && kill "$GW_PID" 2>/dev/null || true
+# True while $1 is a child this shell has not reaped. Once reaped, its id can
+# go to another process, which a check by id alone (kill -0) cannot tell apart.
+is_running() {
+  local pid
+  for pid in $(jobs -rp); do
+    if [[ "$pid" == "$1" ]]; then return 0; fi
+  done
+  return 1
 }
-trap cleanup EXIT INT TERM
+
+# Ask the given children to stop (TERM), wait up to 5 s, then KILL what is left.
+stop_pids() {
+  local pid live="" left=""
+  for pid in "$@"; do
+    if is_running "$pid"; then kill -TERM "$pid" 2>/dev/null || true; live="$live $pid"; fi
+  done
+  for _ in $(seq 1 25); do
+    left=""
+    for pid in $live; do
+      if is_running "$pid"; then left="$left $pid"; fi
+    done
+    live="$left"
+    if [[ -z "$live" ]]; then break; fi
+    sleep 0.2
+  done
+  for pid in $live; do
+    if is_running "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
+  return 0
+}
+
+# A listener already on one of these ports would answer in place of this run's.
+# Only a refused connection counts as free; a connection not made in 1 s is busy.
+refuse_busy_ports() {
+  local busy
+  busy=$(python3 -I -c '
+import socket, sys
+for port in sys.argv[1:]:
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=1).close()
+    except ConnectionRefusedError:
+        continue
+    except OSError:
+        pass
+    print(port)
+    break
+' "$@")
+  if [[ -n "$busy" ]]; then
+    echo "port $busy is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+    exit 1
+  fi
+}
+
+# Exit if a child this run started (the mock, the gateway) is no longer running.
+require_children() {
+  if [[ -n "$MOCK_PID" ]] && ! is_running "$MOCK_PID"; then
+    echo "the mock workers exited; see $MOCK_LOG" >&2
+    exit 1
+  fi
+  if [[ -n "$GW_PID" ]] && ! is_running "$GW_PID"; then
+    echo "the gateway exited; see $GW_LOG" >&2
+    exit 1
+  fi
+}
+
+wait_for_gateway() {
+  local ready="" deadline=$((SECONDS + 60))
+  while ((SECONDS < deadline)); do
+    if curl -sf --max-time 2 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
+    require_children
+    if [[ -n "$ready" ]]; then return 0; fi
+    sleep 1
+  done
+  echo "the gateway did not answer /health in 60 s; see $GW_LOG" >&2
+  exit 1
+}
+
+GW_PID=""; MOCK_PID=""; GW_LOG=""; MOCK_LOG=""; FAILED=""
+cleanup() {
+  # A second signal must not cut the teardown short.
+  trap '' INT TERM HUP
+  stop_pids "$MOCK_PID" "$GW_PID"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Each run writes to its own folder, so a run never touches another's files.
+refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-sim.XXXXXX")
+RESULTS="$LOGDIR/results"
+mkdir "$RESULTS"
+MOCK_LOG="$LOGDIR/mock.log"
+echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
 
 start_fleet() {
   # Fresh fleet per policy → a clean prefix cache (no cross-policy carryover).
@@ -101,14 +203,16 @@ start_fleet() {
     --prefill-tps "$PREFILL_TPS" --decode-base-ms "$DECODE_BASE_MS"
     --decode-per-req-ms "$DECODE_PER_REQ_MS" --max-running "$MAX_RUNNING"
     --kv-tokens "$KV_TOKENS" --block-size "$BLOCK_SIZE" --output-tokens "$OUTPUT_TOKENS")
+  refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
   if [[ "$MODE" == grpc ]]; then
     args+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$WORKERS")
   else
     args+=(--http-base-port "$HTTP_BASE" --http-count "$WORKERS")
   fi
-  "$MOCK" "${args[@]}" >"$LOGDIR/mock.log" 2>&1 &
+  "$MOCK" "${args[@]}" >"$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
   sleep 2
+  require_children
 }
 
 register_workers() {
@@ -130,23 +234,17 @@ register_workers() {
 run_policy() {
   local policy="$1"
   echo "==> policy: $policy"
-  pkill -9 -x mock-worker 2>/dev/null || true
-  pkill -9 -x smg 2>/dev/null || true
-  sleep 2
-
   start_fleet
 
   local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$policy")
   # NOTE: tokenizer autoload stays ENABLED in grpc mode — the sim needs real
   # tokenization for token-aware routing. (scale_test.sh disables it because it
   # only measures registration/routing cost, not generation.)
-  "$SMG" "${gw_args[@]}" >"$LOGDIR/gateway-$policy.log" 2>&1 &
+  GW_LOG="$LOGDIR/gateway-$policy.log"
+  "$SMG" "${gw_args[@]}" >"$GW_LOG" 2>&1 &
   GW_PID=$!
 
-  for _ in $(seq 1 60); do
-    curl -sf "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1 && break
-    sleep 1
-  done
+  wait_for_gateway
   register_workers
 
   # Give workers time to reach Ready (and, in grpc mode, the tokenizer to load).
@@ -167,10 +265,10 @@ run_policy() {
     --url "http://127.0.0.1:$GW_PORT/v1/completions" --endpoint completions --model "$MODEL" \
     --rps "$RPS" --duration "$DURATION" --output-tokens "$OUTPUT_TOKENS" \
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
-    --label "$policy" --json "$RESULTS/$policy.json" || true
+    --label "$policy" --json "$RESULTS/$policy.json" || FAILED="$FAILED $policy"
+  require_children
 
-  kill "$GW_PID" 2>/dev/null || true; GW_PID=""
-  kill "$MOCK_PID" 2>/dev/null || true; MOCK_PID=""
+  stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
   sleep 2
 }
 
@@ -188,7 +286,7 @@ for path in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
     with open(path) as f:
         rows.append(json.load(f))
 if not rows:
-    print("no results"); sys.exit(0)
+    print("no results"); sys.exit(1)
 hdr = ["policy", "ok", "err", "rps", "out_tps",
        "TTFT_p50", "TTFT_p90", "TTFT_p99", "ITL_p50", "E2E_p50", "E2E_p99"]
 print("{:<14}{:>7}{:>6}{:>7}{:>9}{:>10}{:>10}{:>10}{:>9}{:>10}{:>10}".format(*hdr))
@@ -200,4 +298,8 @@ for r in rows:
 print("\n(ms unless noted; lower TTFT/ITL/E2E is better; cache_aware should win")
 print(" TTFT on shared-prefix workloads, least_load should tighten the tail.)")
 PY
+if [[ -n "$FAILED" ]]; then
+  echo "the load generator failed for:$FAILED" >&2
+  exit 1
+fi
 echo "==> done"
