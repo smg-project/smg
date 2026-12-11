@@ -4205,7 +4205,11 @@ mod tests {
             None
         );
         // A thought with a row straight into the calls beside its close has another way out.
-        for table in [formats::Table::KimiK2, formats::Table::MinimaxM3] {
+        for table in [
+            formats::Table::KimiK2,
+            formats::Table::MinimaxM3,
+            formats::Table::DeepSeekV4_1,
+        ] {
             assert_eq!(table.format().thought_opener_and_close(), None, "{table:?}");
         }
     }
