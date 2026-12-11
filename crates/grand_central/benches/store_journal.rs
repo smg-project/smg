@@ -43,6 +43,7 @@ use smg_grand_central::{
         WorkerStatus,
     },
 };
+use tokio::sync::{watch, Notify};
 
 const SIZES: [usize; 3] = [8, 64, 512];
 const MODEL: &str = "m";
@@ -150,11 +151,7 @@ fn status_write(c: &mut Criterion) {
     let pools: [(&str, PoolOf); 3] = [
         ("plain", |n| pool_of(n, false)),
         ("journaled", |n| pool_of(n, true)),
-        // The listener does nothing: the cell holds what the log's telling
-        // adds to the write, and none of a watch's work.
-        ("told", |n| {
-            pool_on(n, Some(Log::new(WATCHED).on_watched(|| {})))
-        }),
+        ("told", |n| pool_on(n, Some(told()))),
     ];
     for (kind, build) in pools {
         for n in SIZES {
@@ -162,6 +159,15 @@ fn status_write(c: &mut Criterion) {
         }
     }
     group.finish();
+}
+
+/// A log with a controller's listener.
+fn told() -> Log {
+    let (landed, moved) = (Notify::new(), watch::channel(()).0);
+    Log::new(WATCHED).on_watched(move || {
+        landed.notify_one();
+        moved.send_replace(());
+    })
 }
 
 /// One status flip of the pool's middle member: no world is published.

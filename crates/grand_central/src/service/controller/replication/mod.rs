@@ -36,6 +36,7 @@ pub(super) mod standby;
 use std::{
     collections::hash_map::RandomState,
     fmt,
+    future::{self, Future},
     hash::BuildHasher,
     pin::Pin,
     sync::{
@@ -50,7 +51,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::{
     sync::{oneshot, watch, Notify},
-    time::{interval, Interval, MissedTickBehavior},
+    time::{interval, MissedTickBehavior, Sleep},
 };
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{info, warn};
@@ -76,9 +77,9 @@ use crate::{
 /// standby may be behind by and still continue.
 pub(crate) const WATCHED_EVENTS: usize = 4_096;
 
-/// How often an idle stream looks at the log. A stream that found events is
-/// polled again at once and never waits for this.
-const IDLE: Duration = Duration::from_millis(20);
+/// How often a stream whose end waits for the election's answer looks
+/// again ([`Leave`]), and a `StepDown`'s wait asks the standbys' marks.
+const RECHECK: Duration = Duration::from_millis(20);
 
 /// How long an idle stream stays silent. After it the leader says where its
 /// head stands with an empty batch, so a standby reads its lag from the age
@@ -122,19 +123,23 @@ pub(crate) fn journaled(
 /// built. The log is handed beside its feed: what is built over the log
 /// takes it from here, and the feed lends it to nobody. The log tells one
 /// listener, and that listener is made here: one callback that wakes the
-/// feed's one task. The callback runs on the writer's thread once the store
-/// has let the write's locks go: it wakes and does no work.
+/// feed's one task and each standby's stream. The callback runs on the
+/// writer's thread once the store has let the write's locks go.
 pub(super) fn journaled_at(
     place: &LeasePlace,
     first: u64,
     deciders: usize,
 ) -> (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed) {
     let landed = Arc::new(Notify::new());
+    let moved = Arc::new(watch::channel(()).0);
     let log = {
-        let landed = Arc::clone(&landed);
+        let (landed, moved) = (Arc::clone(&landed), Arc::clone(&moved));
         Log::new(WATCHED_EVENTS)
             .starting_after(first)
-            .on_watched(move || landed.notify_one())
+            .on_watched(move || {
+                landed.notify_one();
+                moved.send_replace(());
+            })
     };
     let log = if place.is_shared() {
         log
@@ -142,7 +147,7 @@ pub(super) fn journaled_at(
         log.kept_alone()
     };
     let log = Arc::new(log);
-    let feed = watch_workers::Feed::of(Arc::clone(&log), landed);
+    let feed = watch_workers::Feed::of(Arc::clone(&log), landed, moved);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
     let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
     (Arc::new(store), log, feed)
@@ -171,6 +176,7 @@ pub(crate) struct Replication {
     /// The successor a `StepDown` named for the leave of one term: what
     /// the end of a standby's stream says ([`Replication::names`]).
     leave: Arc<Leave>,
+    wakes: Wakes,
 }
 
 impl Replication {
@@ -179,6 +185,7 @@ impl Replication {
         log: Arc<Log>,
         fence: Arc<Fence>,
         objects: Arc<Objects<Members>>,
+        wakes: Wakes,
     ) -> Self {
         Self {
             store,
@@ -189,6 +196,7 @@ impl Replication {
             documents: None,
             standing: Arc::default(),
             leave: Arc::default(),
+            wakes,
         }
     }
 
@@ -199,7 +207,7 @@ impl Replication {
     /// covered, and the answer says that the standby held that head, not
     /// that it takes the lease. A standby that said so and left is no
     /// standby here, and neither is one whose stream was opened under an
-    /// earlier term. The marks are asked every [`IDLE`]: an
+    /// earlier term. The marks are asked every [`RECHECK`]: an
     /// acknowledgement wakes nobody. The wait ends unmet where the fence
     /// no longer says this replica leads `term`: a lead that is over, by
     /// a stop too, has nothing to hand over. A log no standby can follow
@@ -227,7 +235,7 @@ impl Replication {
             if now >= until || self.fence.leader_term(Instant::now()) != Some(term) {
                 return Err(said.map_or(Unsynced::NotJoined, |_| Unsynced::Behind));
             }
-            tokio::time::sleep_until(until.min(now + IDLE)).await;
+            tokio::time::sleep_until(until.min(now + RECHECK)).await;
         }
     }
 
@@ -330,13 +338,21 @@ impl Replication {
                 ));
             }
         };
-        let feed = self.joins(floors, term, standby, &hello, Instant::now())?;
-        let mut idle = interval(IDLE);
-        idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let feed = self.joins(
+            floors,
+            term,
+            standby,
+            &hello,
+            tokio::time::Instant::now().into_std(),
+        )?;
+        // Seen ahead of the stream's first look: a write that look misses
+        // wakes the stream.
+        let woken = Box::pin(self.wakes.seen().next());
         Ok(Batches {
             feed,
             inbound,
-            idle,
+            clock: Box::pin(tokio::time::sleep(BEAT)),
+            woken,
             closed: false,
         })
     }
@@ -445,6 +461,42 @@ impl Replication {
                 _ = stop.wait_for(|stop| *stop) => break,
             }
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Wakes {
+    moved: watch::Receiver<()>,
+    role: watch::Receiver<Option<u64>>,
+}
+
+impl Wakes {
+    pub(crate) const fn new(
+        moved: watch::Receiver<()>,
+        role: watch::Receiver<Option<u64>>,
+    ) -> Self {
+        Self { moved, role }
+    }
+
+    fn seen(&self) -> Self {
+        let mut wakes = self.clone();
+        wakes.moved.mark_unchanged();
+        wakes.role.mark_unchanged();
+        wakes
+    }
+
+    async fn next(mut self) -> Self {
+        tokio::select! {
+            () = next_change(&mut self.moved) => {}
+            () = next_change(&mut self.role) => {}
+        }
+        self
+    }
+}
+
+async fn next_change<T>(receiver: &mut watch::Receiver<T>) {
+    if receiver.changed().await.is_err() {
+        future::pending::<()>().await;
     }
 }
 
@@ -907,6 +959,7 @@ struct Feed {
     /// When the stream's last frame was made: the hello's instant, then
     /// each batch's and each heartbeat's.
     beat: Instant,
+    next_look: Instant,
     entries: Vec<Entry>,
     /// The log the feed reads and the fence it reads before every frame,
     /// with what a snapshot of the standby is cut from.
@@ -961,6 +1014,7 @@ impl Feed {
             backlog,
             full: None,
             beat: now,
+            next_look: now + BEAT,
             entries: Vec::with_capacity(Log::BATCH),
             source: source.clone(),
             standby: standby.to_owned(),
@@ -970,6 +1024,11 @@ impl Feed {
                 .standing
                 .stand(term, standby, if held { place.seq } else { 0 }),
         }
+    }
+
+    const fn idle_until(&mut self, at: Instant) -> Step {
+        self.next_look = at;
+        Step::Idle
     }
 
     /// The standby's acknowledgement of `seq`, no further than its place.
@@ -1011,12 +1070,12 @@ impl Feed {
     /// snapshot's send, the leader copies its store for the stream once a
     /// beat at most, and its writers have the time between.
     fn cut(&mut self, why: Why, now: Instant) -> Step {
-        let since = self
+        if let Some(last) = self
             .restored
-            .map(|last| now.saturating_duration_since(last));
-        if since.is_some_and(|since| since < BEAT) {
+            .filter(|last| now.saturating_duration_since(*last) < BEAT)
+        {
             self.restore = Restore::Cut(why);
-            return Step::Idle;
+            return self.idle_until(last + BEAT);
         }
         match self.source.restore(self.term, now) {
             Ok(Some((parts, cut))) => {
@@ -1040,7 +1099,7 @@ impl Feed {
             Ok(None) if now.saturating_duration_since(self.beat) >= BEAT => self.resync(why, now),
             Ok(None) => {
                 self.restore = Restore::Cut(why);
-                Step::Idle
+                self.idle_until(self.beat + BEAT)
             }
             Err(status) => Step::Close(status),
         }
@@ -1095,7 +1154,7 @@ impl Feed {
     fn look(&mut self, now: Instant) -> Step {
         if let Err(status) = leads(&self.source.fence, self.term, now) {
             return match self.source.leave.successor(self.term) {
-                None => Step::Idle,
+                None => self.idle_until(now + RECHECK),
                 Some(successor) if successor.is_empty() => Step::Close(status),
                 Some(successor) => Step::Close(names_successor(&status, successor)),
             };
@@ -1113,7 +1172,7 @@ impl Feed {
         if room == 0 {
             let since = *self.full.get_or_insert(now);
             if now.saturating_duration_since(since) < BEAT {
-                return Step::Idle;
+                return self.idle_until(since + BEAT);
             }
             return self.resync(Why::Backlog(self.backlog), now);
         }
@@ -1129,7 +1188,7 @@ impl Feed {
         }
         let Some(first) = self.entries.first().map(|entry| entry.at) else {
             if now.saturating_duration_since(self.beat) < BEAT {
-                return Step::Idle;
+                return self.idle_until(self.beat + BEAT);
             }
             // Nothing followed the place at the read. The head is read
             // after it, as for every frame: the standby's place unless a
@@ -1228,7 +1287,13 @@ fn fitting(
 /// One standby's stream of batches, polled by the transport: each poll
 /// looks at the log from the standby's place and returns what it found, so
 /// the stream is as fast as the socket takes it. Only an idle stream waits,
-/// for the tick that makes it look again.
+/// for a [`Wakes`] word, a frame of its standby or its clock.
+///
+/// No wake is lost. The stream sees the words told so far before it looks
+/// (at its open, and where a word wakes it). A write the look misses is
+/// appended under the log's lock after that read, and told after its
+/// store let go of its locks, so after the look: the word is unseen, and
+/// wakes the poll that waits on it.
 ///
 /// A standby the log does not continue is told so in one batch and then
 /// restored on the same stream: the looks that follow send one cut of the
@@ -1237,8 +1302,8 @@ fn fitting(
 pub(crate) struct Batches {
     feed: Feed,
     inbound: Streaming<proto::ReplicaFrame>,
-    /// Wakes an idle stream to look at the log.
-    idle: Interval,
+    clock: Pin<Box<Sleep>>,
+    woken: Pin<Box<dyn Future<Output = Wakes> + Send>>,
     /// Whether the stream ended: nothing follows a status, nor the end of
     /// the standby's half.
     closed: bool,
@@ -1291,15 +1356,21 @@ impl Stream for Batches {
                 Poll::Pending => break,
             }
         }
-        match this.feed.look(Instant::now()) {
-            Step::Batch(batch) => Poll::Ready(Some(Ok(batch))),
-            Step::Idle => {
-                // The next tick wakes the stream to look again. A tick that
-                // already passed is taken, so the wake is the one after.
-                while this.idle.poll_tick(cx).is_ready() {}
-                Poll::Pending
+        loop {
+            match this.feed.look(tokio::time::Instant::now().into_std()) {
+                Step::Batch(batch) => return Poll::Ready(Some(Ok(batch))),
+                Step::Close(status) => return this.close(status),
+                Step::Idle => {}
             }
-            Step::Close(status) => this.close(status),
+            if let Poll::Ready(wakes) = this.woken.as_mut().poll(cx) {
+                this.woken = Box::pin(wakes.next());
+                continue;
+            }
+            let at = tokio::time::Instant::from_std(this.feed.next_look);
+            this.clock.as_mut().reset(at);
+            if this.clock.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
     }
 }

@@ -173,6 +173,7 @@ pub(crate) struct Feed {
     /// The wake of the feed's one task: one a watched write, issued once
     /// the store has let the write's locks go.
     landed: Arc<Notify>,
+    moved: Arc<watch::Sender<()>>,
     /// The streams that wait on the log: that task wakes them.
     parked: Arc<Mutex<Parked>>,
     /// The feed's one task ([`Feed::start`]), ended with the last feed.
@@ -195,15 +196,20 @@ impl Feed {
     /// busy or not started the wake is kept, once. The log's listener is
     /// made where the log is, beside the store that journals to it
     /// ([`journaled_at`](super::super::replication::journaled_at)).
-    pub(crate) fn of(log: Arc<Log>, landed: Arc<Notify>) -> Self {
+    pub(crate) fn of(log: Arc<Log>, landed: Arc<Notify>, moved: Arc<watch::Sender<()>>) -> Self {
         Self {
             log,
             landed,
+            moved,
             parked: Arc::default(),
             teller: Arc::default(),
             unwired: Arc::default(),
             rows: Arc::default(),
         }
+    }
+
+    pub(crate) fn moved(&self) -> watch::Receiver<()> {
+        self.moved.subscribe()
     }
 
     /// Starts the feed's one task where none lives. The serve starts it

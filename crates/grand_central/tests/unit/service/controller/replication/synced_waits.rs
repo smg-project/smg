@@ -151,7 +151,7 @@ async fn a_wait_for_a_synced_standby_ends_unmet_where_the_lead_is_over() {
     assert!(released.expect("the release"));
     let met = waiting.join_next().await.expect("the wait's task");
     assert!(!met.expect("the wait"));
-    assert!(begun.elapsed() <= IDLE, "{:?}", begun.elapsed());
+    assert!(begun.elapsed() <= RECHECK, "{:?}", begun.elapsed());
 }
 
 /// Names `successor` for the leave of `term` at `source`. It hands back
