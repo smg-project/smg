@@ -153,7 +153,9 @@ mod parked {
     impl ParkedFeed {
         /// The feed of a store whose last write is `epoch`.
         fn start(wake: Arc<Notify>, epoch: u64) -> Self {
-            let cpus = thread::available_parallelism().map_or(1, usize::from);
+            let cpus = thread::available_parallelism()
+                .expect("the bench reads how many CPUs it may use")
+                .get();
             assert!(
                 cpus >= 2,
                 "the feed's thread and the writer need two CPUs, {cpus} allowed"
