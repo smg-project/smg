@@ -2251,6 +2251,36 @@ def test_resolved_topology_controls_follower_dispatch_and_leader_rank_count(monk
         leader_raw, {**facts, "is_generation": True, "max_context_length": 4096, "vocab_size": 1000}
     )
     assert warmup is not None and warmup.data_parallel_size == 4
+    assert warmup.max_num_seqs == 0
+
+    # Pinned decode warmup divides max_running_requests by the *resolved*
+    # attention-DP width for both SglangLauncher and ManagedLauncher.
+    from smg_grpc_servicer.sglang import epd_launcher
+
+    warmup_facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 1000}
+    shrunk_raw = _server_args(dp_size=1, attn_dp_size=4, max_running_requests=128)
+    shrunk_raw.resolved = _server_args(dp_size=1, attn_dp_size=1, max_running_requests=128)
+    shrunk_warmup = rust.SglangLauncher().warmup_inputs(shrunk_raw, warmup_facts)
+    assert shrunk_warmup is not None
+    assert (shrunk_warmup.data_parallel_size, shrunk_warmup.max_num_seqs) == (1, 128)
+
+    dwdp_raw = _server_args(dp_size=1, attn_dp_size=1, max_running_requests=128)
+    dwdp_raw.resolved = _server_args(dp_size=1, attn_dp_size=16, max_running_requests=128)
+    dwdp_warmup = rust.SglangLauncher().warmup_inputs(dwdp_raw, warmup_facts)
+    assert dwdp_warmup is not None
+    assert (dwdp_warmup.data_parallel_size, dwdp_warmup.max_num_seqs) == (16, 8)
+
+    managed_raw = _server_args(
+        dp_size=1, attn_dp_size=4, max_running_requests=128, language_only=True
+    )
+    managed_raw.resolved = _server_args(
+        dp_size=1, attn_dp_size=2, max_running_requests=128, language_only=True
+    )
+    managed_warmup = epd_launcher.launcher({"role": "decode"}).warmup_inputs(
+        managed_raw, warmup_facts
+    )
+    assert managed_warmup is not None
+    assert (managed_warmup.data_parallel_size, managed_warmup.max_num_seqs) == (2, 64)
 
     # Legacy transition (dp_size=4, attn_dp_size=1, enable_dp_attention=True) ->
     # (1, 4, False) updates all three serialized discovery fields.

@@ -1455,12 +1455,7 @@ class SglangLauncher(RustLauncher):
         from smg_grpc_servicer.sglang.rust_encode import dispatches_from_the_frontend
 
         inputs = warmup_inputs(args, facts)
-        if inputs is None:
-            return None
-        resolved_ranks = int(facts.get("data_parallel_size") or 0)
-        if resolved_ranks > 0 and inputs.data_parallel_size != resolved_ranks:
-            inputs = dataclasses.replace(inputs, data_parallel_size=resolved_ranks)
-        if not dispatches_from_the_frontend(args):
+        if inputs is None or not dispatches_from_the_frontend(args):
             return inputs
         self.media = media_warmup(
             self.tokenizer_dir(args),

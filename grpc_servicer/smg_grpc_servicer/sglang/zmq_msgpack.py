@@ -1356,6 +1356,20 @@ def scheduler_kv_events_config(
             else _resolve_node_host_for_peer(handshake_address, family=replay_family)
         )
         resolved_replay = _resolve_bound_kv_endpoint(effective_replay, replay_host)
+        if (
+            replay_host is None
+            and handshake_address
+            and handshake_address.startswith("tcp://")
+            and (parsed_replay := _split_tcp_endpoint(effective_replay)) is not None
+            and _is_wildcard_host(parsed_replay[0])
+        ):
+            logger.warning(
+                "Could not resolve a node address matching KV-event replay %s toward leader %s; "
+                "set SGLANG_HOST_IP to a routable address of that family or the leader KV relay "
+                "will be unavailable",
+                effective_replay,
+                handshake_address,
+            )
 
     def _uint32_or_default(key: str, default: int) -> int:
         value = config.get(key)
