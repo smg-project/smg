@@ -17,16 +17,20 @@ const DOCUMENT_BYTES: u64 = 128 * 1024;
 /// The most of a program's log read at once.
 const LOG_PART: u64 = 64 * 1024;
 
-/// Opens the file at `path` to read. Every read of the harness opens here,
-/// without waiting (a pipe's open would wait for a writer), and refuses
-/// what it opened unless that is a regular file.
+/// Opens the file at `path` to read; every read of the harness opens here.
+/// The look first keeps it off a pipe that stands there; the open that does
+/// not wait and the look at the handle cover a swap after the first look.
 fn open_file(path: &Path) -> io::Result<File> {
+    let no_file = || io::Error::other(format!("{} is no file", path.display()));
+    if !fs::metadata(path)?.is_file() {
+        return Err(no_file());
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other(format!("{} is no file", path.display())));
+        return Err(no_file());
     }
     Ok(file)
 }

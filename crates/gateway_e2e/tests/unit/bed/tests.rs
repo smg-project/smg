@@ -948,3 +948,32 @@ fn a_folder_or_a_device_is_not_read_as_a_file() {
         assert!(refused.ends_with("is no file"), "{refused}");
     }
 }
+
+/// A pipe that stands where a file is read is refused unopened: a writer
+/// waiting on its open stays waiting, as if the harness had not looked.
+#[test]
+fn a_pipe_that_stands_there_is_not_opened() {
+    use std::{os::unix::fs::OpenOptionsExt, process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let pipe = root.path().join("spec.yaml");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let (sent, opened) = mpsc::channel();
+    let writing = pipe.clone();
+    thread::spawn(move || sent.send(fs::OpenOptions::new().write(true).open(writing).is_ok()));
+    thread::sleep(Duration::from_millis(100));
+    let refused = format!("{:#}", files::read_document(&pipe).unwrap_err());
+    assert!(refused.ends_with("is no file"), "{refused}");
+    let woken = opened.recv_timeout(Duration::from_millis(500));
+    // A reader of the test's own, which does not wait, lets a writer still waiting go.
+    let _reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe)
+        .unwrap();
+    assert!(woken.is_err(), "the refusal opened the pipe");
+}
