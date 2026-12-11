@@ -1,0 +1,16 @@
+# The binding's own profile is stable; the canary, next, decides the
+# requests whose x-canary header is on.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

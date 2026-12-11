@@ -1,0 +1,12 @@
+# The live profile sends every request to the first healthy worker; its
+# shadow, twin, takes the two workers in turn and is only counted.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: passthrough
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin

@@ -1,0 +1,28 @@
+shows: A key whose worker holds its cap of requests in flight is placed again, so its next request goes to another worker.
+
+workers:
+  # Slow engines: a request stays open for the cell's whole length.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+
+script:
+  # The first request pins the key; it is still in flight when the second
+  # comes, which under the default cap of 2 would follow the pin.
+  - send:
+      as: first
+      open: true
+      headers: { x-session-id: talk-1 }
+  - send:
+      as: second
+      open: true
+      headers: { x-session-id: talk-1 }
+
+expect:
+  - received: { a: 1, b: 1 }
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 2
