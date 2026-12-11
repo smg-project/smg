@@ -155,11 +155,7 @@ async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     assert!(!classic.contains("smg_policy_spec_"), "{classic}");
 }
 
-/// A scrape of a gateway that started Grand Central shows the count of
-/// gateways stated to that engine, the number that a `share` of `auto`
-/// divides by: 0 while none is stated, and from then the count stated
-/// last, as the gateway's watch of router pods states it. A gateway that
-/// started no engine publishes no such family.
+/// `smg_policy_hosts` reads 0 until a count, then the last; none with no engine.
 #[tokio::test]
 async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
     let preset = PolicySpec::preset("round_robin").expect("a stock preset");

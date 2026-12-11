@@ -141,13 +141,10 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
 
-/// The reason `/readiness` gives while the engine's document divides a
-/// share by the count of gateways and no count is in force in the engine
-/// yet. The gateway's watch of router pods states one, or its controller
-/// does for a spec that it pushes, and the engine's upkeep behind it puts
-/// it in force.
+/// The reason `/readiness` gives while the engine waits for a first count
+/// of gateways.
 pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
-    "no count of gateways yet for `share: auto` (--router-selector)";
+    "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)";
 
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
@@ -336,9 +333,8 @@ pub struct ProbeState {
     /// process exits, and the follower's task ends with its context.
     follower: Option<Weak<ListFollower>>,
     /// The policy registry of the gateway's own server, which the pairing
-    /// mode in force and the engine's wait for a first count of gateways
-    /// are read off ([`Self::pairing_in_force`], [`Self::awaits_hosts`]).
-    /// It is held weakly, as the follower is.
+    /// mode in force and the wait for a count are read off. It is held
+    /// weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
 }
 
@@ -364,9 +360,7 @@ impl ProbeState {
     /// readiness then waits for the follower's first snapshot
     /// ([`Self::readiness_response`]). And over the policy registry the
     /// gateway's routes read, for the pairing mode in force
-    /// ([`Self::pairing_in_force`]) and for the engine's wait for a first
-    /// count of gateways ([`Self::awaits_hosts`]): a state with no registry
-    /// waits for no count. With neither it is [`Self::new`].
+    /// and the wait for a count. With neither it is [`Self::new`].
     pub(crate) fn following(
         inflight_tracker: Arc<InFlightRequestTracker>,
         follower: Option<&Arc<ListFollower>>,
@@ -380,14 +374,6 @@ impl ProbeState {
         })
     }
 
-    /// Whether the engine still waits for a first count of gateways: its
-    /// document in force divides a share by that count, and no count is in
-    /// force yet. The engine answers at each probe, at no lock, and this
-    /// state keeps nothing of it: a ready gateway turns back to waiting
-    /// where such a document comes into force ahead of any count, since it
-    /// would hand out nothing of its own part meanwhile. Never under a
-    /// document that divides no share by the count, never where no table
-    /// promised the engine a count, and never with no engine.
     fn awaits_hosts(&self) -> bool {
         let policies = self.policies.as_ref().and_then(Weak::upgrade);
         let engine = policies.and_then(|policies| policies.engine());
@@ -628,11 +614,8 @@ impl ProbeState {
     /// A gateway under a controller reports not-ready, behind the drain's
     /// answer, until its follower has taken a first snapshot of the
     /// controller's worker list (`NO_LIST_FROM_THE_CONTROLLER`): one more
-    /// flag read, and none under no controller. A gateway whose document
-    /// divides a share by the count of gateways reports not-ready the same
-    /// way until a first count is in force in its engine
-    /// (`NO_COUNT_OF_GATEWAYS`): the engine says so, and under any other
-    /// document readiness is what it was. The follower lays a snapshot's
+    /// flag read, and none under no controller; so does a wait for a count
+    /// of gateways (`NO_COUNT_OF_GATEWAYS`). The follower lays a snapshot's
     /// workers into the registry one after another, so the cached state can
     /// read ready over a part of the first list. The follower's word comes
     /// behind the whole of it.

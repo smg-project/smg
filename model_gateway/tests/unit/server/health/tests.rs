@@ -1495,11 +1495,7 @@ async fn maintainer_exits_when_registry_dropped() {
     );
 }
 
-/// Readiness under a spec whose admission follows the count of gateways:
-/// it writes a `share` of `auto`, or leaves the share out. Where the
-/// gateway's table promises a count, the engine divides such a share by it
-/// and reads the share as 0 until a first count is in force: the gateway is
-/// not ready that long, and its answer says where a count comes from.
+/// Readiness under a spec whose admission follows the count of gateways.
 mod under_a_share_of_auto {
     use std::{num::NonZeroU32, time::Instant};
 
@@ -1514,20 +1510,16 @@ mod under_a_share_of_auto {
         app_context::AppContext,
         config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
         mesh::discovery::MeshDiscoveryConfig,
-        server::{start_discovery, watch_handed},
+        server::{stages_beside_a_mesh, start_discovery, watch_handed, ServerConfig},
     };
 
-    /// A gateway whose registry reads ready, its engine, and the probe
-    /// state that asks it. The probe state keeps no hold on the policy
-    /// registry, so the registry is held here.
+    /// A ready gateway, its engine, and the probe state; the registry is held here.
     struct Gateway {
         state: Arc<ProbeState>,
         engine: &'static InProcess,
         _policies: Arc<PolicyRegistry>,
     }
 
-    /// The settings of a gateway whose Kubernetes discovery names the
-    /// router selector `selector`.
     fn discovering(selector: &[(&str, &str)]) -> RouterConfig {
         let pairs = selector
             .iter()
@@ -1542,15 +1534,10 @@ mod under_a_share_of_auto {
         }
     }
 
-    /// The settings of a gateway whose watch of router pods counts the
-    /// gateways: Kubernetes discovery names a router selector, so the
-    /// gateway's table says that its engine is told a count.
     fn counting() -> RouterConfig {
         discovering(&[("role", "router")])
     }
 
-    /// The settings of a gateway under a controller's address: it runs no
-    /// discovery, and nothing states its engine a count.
     fn under_a_controller() -> RouterConfig {
         RouterConfig {
             grand_central_address: Some("127.0.0.1:9".to_owned()),
@@ -1558,10 +1545,15 @@ mod under_a_share_of_auto {
         }
     }
 
-    /// The spec of generation `number` as the start of `config` takes it:
-    /// one admission under every request, with one rate limit, that writes
-    /// its `share` as `share`, or leaves it out.
+    /// One admission with one rate limit, its `share` written as `share` or left out.
     fn sharing(config: &RouterConfig, number: u64, share: Option<&str>) -> AppliedSpec {
+        let document = sharing_document(number, share);
+        let spec = config.hosted_policy(&document, &config.stage_table(None));
+        spec.expect("the gateway's table takes the spec")
+    }
+
+    /// The document of [`sharing`], unchecked.
+    fn sharing_document(number: u64, share: Option<&str>) -> PolicySpec {
         let share = share.map_or_else(String::new, |share| format!(r#""share":{share},"#));
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":{number},
@@ -1570,13 +1562,9 @@ mod under_a_share_of_auto {
                     [{{"requests_per_minute":600}}]}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
         );
-        let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
-        let spec = config.hosted_policy(&document, &config.stage_table(None));
-        spec.expect("the gateway's table takes the spec")
+        serde_json::from_str(&text).expect("a policy spec")
     }
 
-    /// A gateway of `config` over one ready worker, its engine under
-    /// `spec`.
     fn gateway_under(config: &RouterConfig, spec: AppliedSpec) -> Gateway {
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         let policies = Arc::new(PolicyRegistry::of_config(config));
@@ -1599,13 +1587,7 @@ mod under_a_share_of_auto {
         (response.status(), json_of(response).await)
     }
 
-    /// A gateway whose spec follows the count is not ready until its engine
-    /// has put a first count of gateways in force, and its answer names the
-    /// option a count comes by. A spec that leaves the share out follows the
-    /// count as one that writes `share: auto` does. The count's call alone
-    /// ends no wait: the engine's amounts stand at the count from the upkeep
-    /// behind it, and until then it hands out nothing of its part. A gateway
-    /// whose spec writes a number waits for no count.
+    /// The count's call alone ends no wait: the upkeep behind it does.
     #[tokio::test]
     async fn a_gateway_under_a_share_of_auto_is_not_ready_before_a_first_count() {
         let config = counting();
@@ -1617,7 +1599,7 @@ mod under_a_share_of_auto {
                 body,
                 json!({
                     "status": "not ready",
-                    "reason": "no count of gateways yet for `share: auto` (--router-selector)"
+                    "reason": "no count of gateways yet for `share: auto` (the mesh, --router-selector or the controller)"
                 })
             );
             gateway.engine.set_hosts(NonZeroU32::MIN);
@@ -1631,14 +1613,7 @@ mod under_a_share_of_auto {
         assert_eq!(answer(&numbered.state).await.0, StatusCode::OK);
     }
 
-    /// A gateway under a controller's address runs no discovery, and
-    /// nothing states its engine a count. Its table promises none, so its
-    /// engine reads one host alone and waits for no count: the gateway
-    /// reads ready under a spec with an admission, whether the spec leaves
-    /// the share out or writes `share: auto`. A wait there would never
-    /// end. A gateway whose Kubernetes discovery names no router selector
-    /// runs no watch of router pods, and reads ready the same way. So does
-    /// a gateway alone.
+    /// Under a controller, with no router selector, and alone, no count is promised.
     #[tokio::test]
     async fn a_gateway_that_is_told_no_count_waits_for_none() {
         for config in [under_a_controller(), discovering(&[]), regular_config()] {
@@ -1650,13 +1625,6 @@ mod under_a_share_of_auto {
         }
     }
 
-    /// Readiness keeps no word of its own for the count: it asks the engine
-    /// at each probe. So a ready gateway turns back to not ready where a
-    /// spec that follows the count comes into force and no count was
-    /// ever stated to its engine: for want of a count it would hand out
-    /// nothing of its part. The upkeep behind the first count ends that
-    /// wait. A gateway whose engine heard a count keeps its readiness under
-    /// such a spec, which stands at that count from its start.
     #[tokio::test]
     async fn a_ready_gateway_turns_back_under_a_share_of_auto_before_any_count() {
         let config = counting();
@@ -1678,14 +1646,30 @@ mod under_a_share_of_auto {
         assert_eq!(answer(&told.state).await.0, StatusCode::OK);
     }
 
-    /// A Rust caller's server settings may hold no settings of the router
-    /// watch, as `ServerConfig::minimal` leaves them. Under classic such a
-    /// start runs no watch: the router settings' own are read only where
-    /// the gateway's table promised a standing engine a count. So a start
-    /// with a mesh, a router selector and no engine starts no task and
-    /// writes no line of the watch. The lines are read all the same: a
-    /// start whose server settings name the watch, with no mesh, says that
-    /// it skips it.
+    #[test]
+    fn a_gateway_with_a_mesh_promises_its_engine_a_count() {
+        let config = regular_config();
+        let address: SocketAddr = "127.0.0.1:39528".parse().expect("an address");
+        let mesh = smg_mesh::MeshServerConfig {
+            self_name: "g1".to_owned(),
+            bind_addr: address,
+            advertise_addr: address,
+            init_peers: Vec::new(),
+            mtls_config: None,
+        };
+        for (mesh, waits) in [(Some(mesh), true), (None, false)] {
+            let server = ServerConfig {
+                mesh_server_config: mesh,
+                ..ServerConfig::minimal(config.clone())
+            };
+            let stages = config.stage_table(stages_beside_a_mesh(&server, None));
+            let document = sharing_document(1, Some(r#""auto""#));
+            let spec = config.hosted_policy(&document, &stages).expect("a spec");
+            assert_eq!(InProcess::new(spec).awaits_hosts(), waits);
+        }
+    }
+
+    /// The router settings' watch is read only for an engine promised a count.
     #[traced_test]
     #[tokio::test]
     async fn a_start_under_classic_reads_no_router_watch_from_the_router_settings() {
@@ -1695,7 +1679,7 @@ mod under_a_share_of_auto {
         let context = Arc::new(context.expect("a context"));
         assert!(context.policy_registry.engine().is_none(), "classic");
         let mesh: smg_mesh::ClusterState = Arc::default();
-        let tasks = start_discovery(None, None, &context, Some(mesh), Some(39527)).await;
+        let tasks = start_discovery(None, None, &context, Some(mesh), None, Some(39527)).await;
         assert!(tasks.0.is_empty(), "no task");
         for line in ["Router discovery", "router discovery"] {
             assert!(!logs_contain(line), "no line of the watch");
@@ -1703,22 +1687,12 @@ mod under_a_share_of_auto {
 
         let named = context.router_config.router_watch();
         assert!(named.is_some(), "the router settings name the watch");
-        let tasks = start_discovery(None, named, &context, None, None).await;
+        let tasks = start_discovery(None, named, &context, None, None, None).await;
         assert!(tasks.0.is_empty(), "no task");
         assert!(logs_contain("Skipping router discovery"));
     }
 
-    /// The watch that the router settings name, where the server's settings
-    /// hold none, is for the count alone. A caller may run a mesh beside
-    /// it, with peers of its own and no discovery: the watch takes no state
-    /// of that mesh, so it writes no member of it, and the start says the
-    /// count's lines and no line of the mesh's discovery. The case runs
-    /// where no client's settings can be inferred: there the start says,
-    /// by the count's line, that the watch failed. Where a host holds such
-    /// settings, as a runner that is a pod of a cluster does, the start
-    /// would watch that cluster, so the case ends ahead of it. What the
-    /// watch is handed has a case for every runner
-    /// ([`the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh`]).
+    /// Ends early where client settings can be inferred (a runner inside a cluster).
     #[traced_test]
     #[tokio::test]
     async fn the_router_settings_watch_takes_no_state_of_a_callers_mesh() {
@@ -1734,7 +1708,7 @@ mod under_a_share_of_auto {
         context.policy_registry.set_engine(engine);
         let mesh: smg_mesh::ClusterState = Arc::default();
         let live = Some(Arc::clone(&mesh));
-        let tasks = start_discovery(None, None, &context, live, Some(39527)).await;
+        let tasks = start_discovery(None, None, &context, live, None, Some(39527)).await;
         assert!(tasks.0.is_empty(), "no client's settings: no watch runs");
         assert!(logs_contain(
             "Failed to start router discovery for the count of gateways"
@@ -1745,14 +1719,6 @@ mod under_a_share_of_auto {
         assert!(mesh.read().is_empty(), "no member written");
     }
 
-    /// What the watch of router pods is handed, in each shape of a start.
-    /// The case reads no client's settings, so it runs on every runner.
-    /// The watch that the router settings name for a promised count runs
-    /// for the count alone where the server's own settings name no router
-    /// selector, left out or empty: it is handed no state of the mesh.
-    /// Where the server's own name a selector they stand, with the mesh's
-    /// state. With no count promised the server's own are handed as they
-    /// are, and with neither nothing is.
     #[test]
     fn the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh() {
         let named = |app: &str| MeshDiscoveryConfig {
@@ -1802,9 +1768,6 @@ mod under_a_controller {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// The spec a controller's file holds: one admission under every request
-    /// that leaves its `share` out, so its part follows the count of
-    /// gateways.
     const SHARES_BY_THE_COUNT: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nadmissions:\n  batch:\n    rate_limits:\n    - requests_per_minute: 600\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  admission: batch\n";
 
     /// A follower of the controller at `address` that writes `registry`, as
@@ -1985,14 +1948,7 @@ mod under_a_controller {
         turned.await.expect("a checkpoint reads the pushed words");
     }
 
-    /// A fresh gateway under a new leader. The leader states no count of
-    /// gateways for one grace period behind its take, and the spec it
-    /// pushes follows that count. The gateway's engine hands out nothing of
-    /// its part meanwhile, so the gateway reads not ready over a registry
-    /// that holds a healthy worker, and its answer names the count. The
-    /// controller's first count ends the wait at the engine's next upkeep:
-    /// the gateway reads ready, and its engine holds a count of one gateway.
-    /// The gateway is started as its server starts it.
+    /// The leader states no count for one grace period behind its take.
     #[tokio::test]
     async fn a_fresh_gateway_under_a_new_leader_is_not_ready_until_its_first_count() {
         let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -2037,8 +1993,6 @@ mod under_a_controller {
                 .engine()
                 .expect("the gateway's own engine");
 
-            // One worker the controller tells, made ready there as a
-            // registration makes one.
             let stated = WorkerFacts {
                 key: url.clone(),
                 engine: url.clone(),
@@ -2064,8 +2018,6 @@ mod under_a_controller {
                 workers.iter().any(|worker| worker.is_healthy())
             };
 
-            // Inside the leader's first period: the worker is followed, the
-            // pushed spec is in force, and the one wait left is the count's.
             tokio::time::timeout(WAIT, async {
                 while !(healthy() && engine.awaits_hosts()) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2080,9 +2032,6 @@ mod under_a_controller {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body["reason"], NO_COUNT_OF_GATEWAYS, "{body}");
 
-            // The controller's first count comes one grace period behind
-            // its take, at its sweep's next pass, and the engine's upkeep
-            // puts it in force.
             let ready = tokio::time::timeout(2 * WAIT, async {
                 loop {
                     recompute(&state, &app.worker_registry, &router_config);

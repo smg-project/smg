@@ -84,7 +84,7 @@ These are new with Grand Central:
 | `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
-| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the router pods a gateway counts under `--router-selector`, or its controller's count, and 0 with neither. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways that its mesh or its Ready pods under `--router-selector` count, or its controller's count, and 0 with neither. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.

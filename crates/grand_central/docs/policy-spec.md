@@ -491,7 +491,7 @@ A program that links the library states its count: [What a host says on its cata
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
 The standalone service takes the word and judges at the whole share, as it does under a number, and says no such line.
 
-An SMG gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`).
+An SMG gateway states its count where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`).
 It counts the router pods under that selector that have not ended, its own among them.
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
 Any other gateway states none of its own, so it is one host alone under its own spec: one with no router selector, and one under a controller's address.

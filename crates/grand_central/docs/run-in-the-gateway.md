@@ -226,6 +226,28 @@ Each gateway reads its own file and decides alone, so the old spec and the new o
 To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
 Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
 
+## Run several gateways
+
+Under `share: auto`, the default, each gateway takes one part of a limit, of as many parts as there are gateways.
+A gateway learns that count from one of two sources, and with neither it takes the whole.
+
+| Source | When | What it counts | A dead gateway leaves the count |
+|---|---|---|---|
+| The mesh (`--enable-mesh`) | Wherever the mesh runs. Its count wins once it has one. | Members `Alive` or `Suspected`, one per address, this gateway among them. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
+| Kubernetes (`--router-selector`) | With Kubernetes discovery, and until the mesh has a count. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
+
+A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
+The count never falls under 1.
+
+Where an admission follows `share: auto`, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
+A fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
+With no mesh, a gateway that starts while the Kubernetes API is unreachable never turns ready.
+A mesh that hears of no peer answers 1 after 6 seconds; on static peers a dial's backoff can outlast that, and the gateway then turns ready at 1.
+
+A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
+In a network partition, each side of the mesh counts only its own side, so the parts sum to more than the whole until it heals.
+Kubernetes counts every Ready pod in a partition, so the parts sum to the whole or less.
+
 ## What the start refuses
 
 The gateway checks the spec before it serves a request.
@@ -277,7 +299,7 @@ Some families are new with Grand Central:
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
-| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the router pods the gateway counts under `--router-selector`, or its controller's count. It reads 0 with neither. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its mesh or `--router-selector` counts, or its controller's count. It reads 0 with neither. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

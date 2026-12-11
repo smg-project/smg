@@ -286,12 +286,10 @@ fn test_build_watcher_config_logs_router_kind_with_empty_selector() {
     assert!(logs_contain("selector: ''"));
 }
 
-/// A router pod named `name`, running and ready.
 fn router_pod(name: &str) -> Pod {
     make_labeled_pod(name, "10.1.0.9", &[("role", "router")])
 }
 
-/// `pod` in `phase`.
 fn in_phase(mut pod: Pod, phase: &str) -> Pod {
     if let Some(status) = pod.status.as_mut() {
         status.phase = Some(phase.to_string());
@@ -299,16 +297,9 @@ fn in_phase(mut pod: Pod, phase: &str) -> Pod {
     pod
 }
 
-/// The watch counts the gateways by its events. No count while its first
-/// list has not ended. Then every router pod that has not ended, from its
-/// start and ready or not: one still pending counts, so a fleet that starts
-/// together counts itself whole, and its turn to running changes nothing.
-/// A count is answered at each change and no second time: a peer that
-/// comes, one whose run is over, one deleted. An ending pod counts until
-/// its delete. A pod under no router selector counts for nothing, and the
-/// count never falls under 1.
+/// No count inside a list, one at each change, never under 1.
 #[test]
-fn the_watch_counts_every_router_pod_that_has_not_ended() {
+fn the_watch_counts_every_ready_router_pod() {
     let (config, r1) = router_config_and_pod();
     let (r2, r3) = (router_pod("r2"), router_pod("r3"));
     let mut routers = RouterPods::default();
@@ -316,27 +307,91 @@ fn the_watch_counts_every_router_pod_that_has_not_ended() {
 
     assert_eq!(heard(Event::Init), None);
     assert_eq!(heard(Event::InitApply(r1.clone())), None);
-    let pending = in_phase(r2.clone(), "Pending");
+    let pending = not_ready(in_phase(r2.clone(), "Pending"));
     assert_eq!(heard(Event::InitApply(pending)), None);
-    assert_eq!(heard(Event::InitDone), NonZeroU32::new(2));
-    assert_eq!(heard(Event::Apply(r2.clone())), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+    assert_eq!(heard(Event::Apply(r2.clone())), NonZeroU32::new(2));
     assert_eq!(heard(Event::Apply(r3.clone())), NonZeroU32::new(3));
     assert_eq!(heard(Event::Apply(r3.clone())), None);
-    let failed = in_phase(r3.clone(), "Failed");
+    let failed = not_ready(in_phase(r3, "Failed"));
     assert_eq!(heard(Event::Apply(failed)), NonZeroU32::new(2));
-    assert_eq!(heard(Event::Apply(in_phase(r3, "Succeeded"))), None);
     let mut ending = r2;
     ending.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
-    assert_eq!(heard(Event::Apply(ending.clone())), None);
-    assert_eq!(heard(Event::Delete(ending)), NonZeroU32::new(1));
+    assert_eq!(heard(Event::Apply(ending.clone())), NonZeroU32::new(1));
+    assert_eq!(heard(Event::Delete(ending)), None);
     let worker = make_labeled_pod("w1", "10.2.0.1", &[("role", "worker")]);
     assert_eq!(heard(Event::Apply(worker)), None);
     assert_eq!(heard(Event::Delete(r1)), None);
 }
 
-/// A pod is one gateway by its UID: two pods of one name, in two
-/// namespaces, are two gateways. A pod that states no UID is passed over,
-/// as the mesh's members pass it over, and counts for nothing.
+fn not_ready(mut pod: Pod) -> Pod {
+    let conditions = pod.status.as_mut().and_then(|s| s.conditions.as_mut());
+    for condition in conditions.into_iter().flatten() {
+        condition.status = "False".to_string();
+    }
+    pod
+}
+
+#[test]
+fn a_running_pod_that_is_not_ready_counts_for_no_gateway() {
+    let (config, r1) = router_config_and_pod();
+    let r2 = router_pod("r2");
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(r1)), None);
+    assert_eq!(heard(Event::InitApply(not_ready(r2.clone()))), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+    assert_eq!(heard(Event::Apply(r2.clone())), NonZeroU32::new(2));
+    assert_eq!(heard(Event::Apply(not_ready(r2))), NonZeroU32::new(1));
+}
+
+#[test]
+fn a_terminating_pod_counts_for_no_gateway_while_it_is_still_ready() {
+    let (config, r1) = router_config_and_pod();
+    let r2 = router_pod("r2");
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(r1)), None);
+    assert_eq!(heard(Event::InitApply(r2.clone())), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(2));
+    let mut ending = r2;
+    ending.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+    assert_eq!(heard(Event::Apply(ending)), NonZeroU32::new(1));
+}
+
+/// A fleet that starts together: no pod is Ready yet, its own included.
+#[test]
+fn a_first_list_with_no_ready_pod_answers_1() {
+    let (config, r1) = router_config_and_pod();
+    let mut routers = RouterPods::default();
+    let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+
+    assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(not_ready(r1))), None);
+    assert_eq!(heard(Event::InitApply(not_ready(router_pod("r2")))), None);
+    assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+}
+
+#[test]
+fn a_router_pod_that_goes_tells_every_remaining_engine_one_fewer() {
+    let (config, r1) = router_config_and_pod();
+    let (r2, r3) = (router_pod("r2"), router_pod("r3"));
+    for _remaining in ["r1", "r2"] {
+        let mut routers = RouterPods::default();
+        let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
+        assert_eq!(heard(Event::Init), None);
+        for pod in [&r1, &r2, &r3] {
+            assert_eq!(heard(Event::InitApply(pod.clone())), None);
+        }
+        assert_eq!(heard(Event::InitDone), NonZeroU32::new(3));
+        assert_eq!(heard(Event::Delete(r3.clone())), NonZeroU32::new(2));
+    }
+}
+
 #[test]
 fn the_watch_tells_router_pods_apart_by_uid() {
     let (config, r1) = router_config_and_pod();
@@ -356,10 +411,6 @@ fn the_watch_tells_router_pods_apart_by_uid() {
     assert_eq!(heard(Event::Delete(unnamed)), None);
 }
 
-/// A list the watch reads again states every pod anew, and no delete of a
-/// pod that went while the watch was away: its pods take the place of the
-/// ones held, and no count is answered while it has not ended. A list of
-/// no pod answers 1: this gateway alone.
 #[test]
 fn a_list_read_again_drops_the_router_pods_that_went() {
     let (config, r1) = router_config_and_pod();
@@ -376,11 +427,6 @@ fn a_list_read_again_drops_the_router_pods_that_went() {
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
 }
 
-/// A list that holds no router pod that has not ended is said in a
-/// warning, which names the selector and the namespace that the watch
-/// reads and says what the gateway does meanwhile. The count reads 1 all
-/// the same. A list that holds a running router pod writes no such line,
-/// and a list of one failed pod writes it.
 #[traced_test]
 #[test]
 fn a_list_of_no_router_pod_is_said_in_a_warning() {
@@ -390,15 +436,13 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
 
     assert_eq!(heard(Event::Init), None);
-    assert_eq!(heard(Event::InitApply(r1.clone())), None);
+    assert_eq!(heard(Event::InitApply(not_ready(r1))), None);
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
     assert!(!logs_contain("matches no pod"), "a list of one router pod");
     assert_eq!(heard(Event::Init), None);
-    assert_eq!(heard(Event::InitApply(in_phase(r1, "Failed"))), None);
     assert_eq!(heard(Event::InitDone), None, "the count read 1 before");
     assert!(logs_contain(
-        "The router selector 'role=router' matches no pod that has not ended (namespace: \
-         routers): the count of gateways reads 1, so this gateway takes the whole of a share of \
-         auto"
+        "The router selector 'role=router' matches no pod (namespace: routers): the count of \
+         gateways reads 1, so this gateway takes the whole of a share of auto"
     ));
 }

@@ -59,6 +59,7 @@ mod responses_ws;
 
 pub mod connection_limit;
 pub mod connection_timeouts;
+mod gateway_count;
 pub mod health;
 mod policy_explain;
 pub mod posture;
@@ -127,6 +128,7 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
+        gateway_count::{count_by_mesh, GatewayCount},
         health::{
             liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
             ProbeState,
@@ -2232,31 +2234,18 @@ pub(crate) async fn start_observability_guarded(
 /// either may run without the other, each is supervised for an unexpected exit
 /// (see [`supervise_discovery`]) and its abort handle sits in the returned
 /// [`DiscoveryTasks`] so shutdown cancels it. A discovery that fails to start
-/// is logged and the gateway goes on without it. The mesh-router discovery
-/// writes the mesh's cluster state where the gateway runs a mesh, and
-/// states its count of gateways to this gateway's engine where the
-/// gateway's table promised that engine one (`InProcess::set_hosts`). With
-/// no mesh it runs for the count alone, under log lines and a task name of
-/// its own: the mesh's lines stand for a gateway that runs a mesh. With
-/// neither it is skipped with a warning. A gateway under a controller's
-/// address runs no discovery: its controller tells it the count, for the
-/// spec that the controller pushes.
+/// is logged and the gateway goes on without it.
 ///
-/// The server's settings may hold no settings of the mesh-router
-/// discovery, as `ServerConfig::minimal` leaves them, or settings that
-/// name no router selector. Where the gateway's table then promised a
-/// standing engine a count, the router settings' own are read
-/// (`RouterConfig::router_watch`), as the command line reads them, for the
-/// count alone ([`watch_handed`]). Beside a mesh that such a caller runs,
-/// the watch writes no member: that mesh's peers are its caller's own. The
-/// table reads its promise from the same settings, so no start promises a
-/// count that no watch states. With no engine nothing is read there, and
-/// such a start runs no mesh-router discovery.
+/// Where the engine runs, the watch of router pods and the mesh (`mesh_name`
+/// in it) feed one count of gateways ([`GatewayCount`]). Settings that name
+/// no router selector fall back to the router settings' watch, which writes
+/// no member of a caller's mesh ([`watch_handed`]).
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
     app_context: &Arc<AppContext>,
     mesh_cluster_state: Option<ClusterState>,
+    mesh_name: Option<String>,
     mesh_port: Option<u16>,
 ) -> DiscoveryTasks {
     let mut discovery_tasks = DiscoveryTasks::default();
@@ -2277,15 +2266,22 @@ async fn start_discovery(
         }
     }
 
-    // The engine that is promised a count and the watch that the router
-    // settings name for it: both, or neither. With no engine nothing is
-    // read of them.
-    let told = |engine| Some((engine, app_context.router_config.router_watch()?));
-    let (engine, watch) = app_context.policy_registry.engine().and_then(told).unzip();
+    // The engine's count source, where a watch or the mesh can feed it.
+    let engine = app_context.policy_registry.engine();
+    let watch = engine.and_then(|_| app_context.router_config.router_watch());
+    let mesh = mesh_cluster_state.clone().zip(mesh_name);
+    let count = engine
+        .filter(|_| watch.is_some() || mesh.is_some())
+        .map(|engine| GatewayCount::new(move |hosts| engine.set_hosts(hosts)));
+    if let Some(((state, name), count)) = mesh.zip(count.clone()) {
+        let handle = count_by_mesh(count, state, name);
+        let name = "The mesh's count of gateways";
+        discovery_tasks.0.push(supervise_discovery(name, handle));
+    }
     let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state);
     if let Some((mesh_discovery_config, mesh_cluster_state)) = handed {
-        let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
-            Box::new(move |hosts| engine.set_hosts(hosts))
+        let hosts = count.map(|count| -> Box<dyn Fn(NonZeroU32) + Send> {
+            Box::new(move |hosts| count.kubernetes_counted(hosts))
         });
         match (
             mesh_discovery_config.is_enabled(),
@@ -2329,12 +2325,8 @@ async fn start_discovery(
     discovery_tasks
 }
 
-/// The settings that the watch of router pods runs under, and the state of
-/// a mesh that it writes. Where the router settings name a watch for a
-/// promised count (`told`) and the server's own settings name no router
-/// selector, that watch runs for the count alone: it is handed no state of
-/// a mesh that runs beside it. Anywhere else the server's own settings
-/// stand as they are, with the state of the mesh.
+/// The watch's settings and the mesh state it writes: the router settings'
+/// watch, with no mesh state, where the server's settings name no selector.
 fn watch_handed(
     own: Option<MeshDiscoveryConfig>,
     told: Option<MeshDiscoveryConfig>,
@@ -2810,10 +2802,22 @@ async fn build_app_context(
             config.webrtc_bind_addr,
             config.webrtc_stun_server.clone(),
             extensions.connector,
-            extensions.policy_stages,
+            stages_beside_a_mesh(config, extensions.policy_stages),
         )
         .await?,
     ))
+}
+
+/// The host's table, promising the engine a count of gateways
+/// ([`StageRegistry::stating_hosts`]) where the gateway runs a mesh.
+fn stages_beside_a_mesh(
+    config: &ServerConfig,
+    own: Option<StageRegistry>,
+) -> Option<StageRegistry> {
+    if config.mesh_server_config.is_none() {
+        return own;
+    }
+    Some(own.unwrap_or_else(StageRegistry::builtin).stating_hosts())
 }
 
 /// What `--check-policy-spec` asks: the policy spec of `config` checked as
@@ -2826,8 +2830,10 @@ pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    let (policy, _) =
-        AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
+    let (policy, _) = AppContextBuilder::spec_checked(
+        &config.router_config,
+        stages_beside_a_mesh(config, extensions.policy_stages),
+    )?;
     if let Some((_, spec)) = &policy {
         smg_grand_central::engine::InProcess::warn_of_start(spec);
     }
@@ -3400,6 +3406,9 @@ async fn startup_with_inner(
             config.mesh_discovery_config,
             &app_state.context,
             mesh_cluster_state,
+            mesh_handler
+                .as_ref()
+                .map(|handler| handler.self_name.clone()),
             mesh_port,
         )
         .await,

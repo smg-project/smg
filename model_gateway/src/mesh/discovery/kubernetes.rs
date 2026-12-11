@@ -2,12 +2,8 @@
 //!
 //! Router peers are applied straight to the mesh `ClusterState`: the mesh
 //! SWIM/CRDT layer owns convergence, so this is edge-triggered off the watch
-//! stream and keeps no store of its own for the mesh.
-//!
-//! The same events count the gateways that decide beside this one, where
-//! the gateway states that count to its engine: for that alone the watch
-//! keeps which pods have not ended. A gateway with no mesh runs the watch
-//! for the count alone, and writes no cluster state.
+//! stream and keeps no store of its own for the mesh; it keeps the Ready
+//! pods for the count of gateways.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -139,60 +135,49 @@ impl RouterPodInfo {
     }
 }
 
-/// The router pods that have not ended, by UID, as the watch's events state
-/// them, and the count last answered.
 #[derive(Default)]
 struct RouterPods {
-    held: HashSet<String>,
+    ready: HashSet<String>,
+    listed: bool,
     stated: Option<NonZeroU32>,
 }
 
 impl RouterPods {
-    /// Reads `event`, and answers the count of gateways where it is the
-    /// first or differs from the one last answered. Never under 1.
-    ///
-    /// Every pod under the router selector counts from its start, ready or
-    /// not, so this gateway's own pod is among them and a fleet that starts
-    /// together counts itself whole. An ending pod counts until its delete,
-    /// since it may still decide. One whose phase reads `Succeeded` or
-    /// `Failed` counts no more, and one that states no UID is passed over.
-    ///
-    /// A list states every pod again, and no delete of one that went while
-    /// the watch was away: the pods held go at its start, and no count is
-    /// answered before its end.
-    ///
-    /// A list that ends with no pod held is said in a warning that names
-    /// the selector and the namespace: the list held no pod, or only pods
-    /// that ended. A gateway that runs as a pod stands under its own
-    /// selector, so such a list is likely a wrong selector or namespace.
-    /// The count reads 1 all the same.
+    /// The count of gateways where it changed, never under 1, and none
+    /// inside a list. A pod counts while Ready with no deletion timestamp:
+    /// a terminating pod stays Ready until its probes fail.
     fn heard(&mut self, event: &Event<Pod>, config: &MeshDiscoveryConfig) -> Option<NonZeroU32> {
         match event {
-            Event::Init => self.held.clear(),
-            Event::InitDone if self.held.is_empty() => warn!(
-                "The router selector '{}' matches no pod that has not ended (namespace: {}): the \
-                 count of gateways reads 1, so this gateway takes the whole of a share of auto",
+            Event::Init => {
+                self.ready.clear();
+                self.listed = false;
+            }
+            Event::InitDone if !self.listed => warn!(
+                "The router selector '{}' matches no pod (namespace: {}): the count of gateways \
+                 reads 1, so this gateway takes the whole of a share of auto",
                 config.label_selector(),
                 config.namespace.as_deref().unwrap_or("any")
             ),
             Event::InitDone => {}
             Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => {
+                if !matches_selector(pod, &config.router_selector) {
+                    return None;
+                }
+                self.listed |= matches!(event, Event::InitApply(_));
                 let uid = pod.metadata.uid.clone()?;
-                let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
-                let counts = !matches!(event, Event::Delete(_))
-                    && !matches!(phase, Some("Succeeded" | "Failed"))
-                    && matches_selector(pod, &config.router_selector);
-                if counts {
-                    self.held.insert(uid);
+                let conditions = pod.status.as_ref().and_then(|s| s.conditions.as_deref());
+                let ending = pod.metadata.deletion_timestamp.is_some();
+                if !matches!(event, Event::Delete(_)) && !ending && pod_is_ready(conditions) {
+                    self.ready.insert(uid);
                 } else {
-                    self.held.remove(&uid);
+                    self.ready.remove(&uid);
                 }
             }
         }
         if matches!(event, Event::Init | Event::InitApply(_)) {
             return None;
         }
-        let count = u32::try_from(self.held.len()).unwrap_or(u32::MAX);
+        let count = u32::try_from(self.ready.len()).unwrap_or(u32::MAX);
         let count = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
         (self.stated.replace(count) != Some(count)).then_some(count)
     }
@@ -322,11 +307,8 @@ fn was(held: Option<&(NodeStatus, String)>, address: &str) -> String {
 /// LIST/WATCH every Pod in scope — cluster-wide when no namespace is set — and
 /// then discard all of them, so refusing is safer than starting a watch that
 /// can never produce a router.
-///
-/// `hosts` is handed the count of gateways that the watch reads, this
-/// gateway among them, where the gateway states one: at the first whole
-/// list's end, and at each change. `cluster_state` is the mesh's, where
-/// the gateway runs one: with none the watch counts and writes no member.
+/// `hosts` takes each count of gateways; with no `cluster_state` no member
+/// is written.
 pub async fn start_mesh_discovery(
     config: MeshDiscoveryConfig,
     cluster_state: Option<ClusterState>,

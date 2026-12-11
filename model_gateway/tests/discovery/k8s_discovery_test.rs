@@ -169,8 +169,7 @@ impl FakeK8s {
         }
     }
 
-    /// Returns once a watch has subscribed. An event sent ahead of that
-    /// reaches no stream: a watcher opens its watch behind its first list.
+    /// Returns once a watch has subscribed: an earlier event reaches no stream.
     async fn await_a_watch(&self) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.state.watch_tx.lock().unwrap().receiver_count() == 0 {
@@ -319,11 +318,10 @@ fn router_pod() -> Pod {
     router
 }
 
-/// A second router pod, `r-1`, that is not ready yet.
-fn starting_router_pod() -> Pod {
-    let mut starting = worker_pod("r-1", "uid-r-1", "1", false);
-    starting.metadata.labels = Some([("role".to_string(), "router".to_string())].into());
-    starting
+fn second_router_pod(ready: bool) -> Pod {
+    let mut second = worker_pod("r-1", "uid-r-1", "1", ready);
+    second.metadata.labels = Some([("role".to_string(), "router".to_string())].into());
+    second
 }
 
 /// Router discovery by the label of [`router_pod`].
@@ -1129,15 +1127,11 @@ async fn mesh_router_discovery_runs_without_worker_discovery() {
     handle.abort();
 }
 
-/// The watch of router pods states the count of gateways to its feed: every
-/// router pod that has not ended, ready or not. Once behind the first list,
-/// and at each change: here a peer that goes. The gateway runs no mesh: the
-/// watch counts alone.
 #[tokio::test]
 async fn the_router_watch_states_its_count_of_gateways() {
     let fake = FakeK8s::start().await;
     fake.apply_pod(router_pod());
-    fake.apply_pod(starting_router_pod());
+    fake.apply_pod(second_router_pod(false));
     let (stated, mut counts) = mpsc::unbounded_channel();
     let hosts: Box<dyn Fn(NonZeroU32) + Send> = Box::new(move |count| {
         let _ = stated.send(count.get());
@@ -1153,8 +1147,11 @@ async fn the_router_watch_states_its_count_of_gateways() {
 
     let wait = Duration::from_secs(15);
     let first = tokio::time::timeout(wait, counts.recv()).await;
-    assert_eq!(first.expect("the first count"), Some(2));
+    assert_eq!(first.expect("the first count"), Some(1));
     fake.await_a_watch().await;
+    fake.apply_pod(second_router_pod(true));
+    let ready = tokio::time::timeout(wait, counts.recv()).await;
+    assert_eq!(ready.expect("the count behind a turn to Ready"), Some(2));
     fake.delete_pod("r-0");
     let next = tokio::time::timeout(wait, counts.recv()).await;
     assert_eq!(next.expect("the count behind a delete"), Some(1));
@@ -1202,15 +1199,13 @@ async fn a_worker_watch_lists_again_by_its_own_backoff_after_a_refusal() {
 }
 
 /// The router watch runs on the same client: its refused LIST is followed by
-/// the watcher's own too. The one watch feeds the mesh's members and the
-/// count of gateways, and both come behind the refusal. The first count the
-/// watch states is the whole list's, two pods: the refusal states none.
+/// the watcher's own too, and the first count is the whole list's.
 #[tokio::test]
 async fn a_router_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     let fake = FakeK8s::start().await;
     let cluster_state: smg_mesh::ClusterState = Arc::default();
     fake.apply_pod(router_pod());
-    fake.apply_pod(starting_router_pod());
+    fake.apply_pod(second_router_pod(true));
     fake.refuse_the_next_list();
     let (stated, mut counts) = mpsc::unbounded_channel();
     let hosts: Box<dyn Fn(NonZeroU32) + Send> = Box::new(move |count| {

@@ -2,9 +2,7 @@
 //! gateway's start checks it: an admission under `enforce` beside the
 //! priority scheduler, the caps that reach the bound on requests in
 //! flight, and `enforce` under a controller's address. Each refusal is
-//! read by field, value and reason. The last case is of an admission's
-//! `share` of `auto`: every start takes it, and one gateway is told its
-//! count.
+//! read by field, value and reason.
 
 use super::*;
 use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
@@ -197,17 +195,8 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(false, true, 256), None);
 }
 
-/// A `share` of `auto` divides an admission's amounts by the count of
-/// gateways, and every start takes the word. One gateway's engine is told
-/// that count: the one whose own watch of router pods counts, where
-/// Kubernetes discovery names a router selector. The engine of each other
-/// reads one host alone, which takes the whole: a gateway alone, one whose
-/// Kubernetes discovery names no router selector, and one under a
-/// controller's address. A number is taken by each.
+/// Only a gateway whose router settings name a watch promises a count.
 ///
-/// The router settings of the gateway that is told name the watch's own
-/// settings, selector and all, and those of each other name none: a start
-/// whose server settings hold none reads them there for an engine.
 #[test]
 fn a_share_of_auto_is_taken_by_every_gateway() {
     let sharing = |share: &str| -> PolicySpec {

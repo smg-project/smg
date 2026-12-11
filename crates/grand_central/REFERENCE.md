@@ -476,7 +476,7 @@ Each refusal that prints "is not in this build" has an item here.
   An admission's `share: auto` in it, written or left out, reads the whole for the requests such a gateway decides alone.
   The gateway is one host alone under it, and says so in one line at a document's start.
   A spec that the controller pushes follows the controller's count.
-  With no such address, a gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`).
+  With no such address, a gateway states its count where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`).
 
 - An admission with a load limit that its bindings do not state alike.
   Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `labels`.

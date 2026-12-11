@@ -598,7 +598,7 @@ Until a first count, a limit has room for no request under its first amount: whe
 A request that asks more than the limit states keeps the hint zero.
 
 A host that states no count is one host alone, and its budget is the whole amount.
-An SMG gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`), and is such a host anywhere else under its own spec.
+An SMG gateway states its count where its Kubernetes discovery names a router selector (`--router-selector`) or its mesh is on, and is such a host anywhere else under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.

@@ -447,13 +447,9 @@ impl RouterConfig {
     /// the planner and the check read the same words. The test harness
     /// makes the table a test lends here too, under the default settings.
     ///
-    /// The table says that this gateway's engine is told its count of
-    /// hosts ([`StageRegistry::stating_hosts`]) where the router settings
-    /// name the gateway's watch of router pods (`router_watch`), which
-    /// counts them. Over any other table the engine reads its host as one
-    /// host alone, which takes the whole of a share. The reader of a
-    /// controller's pushes says that word on its own copy of the table: a
-    /// spec that the controller pushes follows the controller's count.
+    /// The table promises the engine a count of hosts
+    /// ([`StageRegistry::stating_hosts`]) where the router settings name a
+    /// watch of router pods (`router_watch`); a start with a mesh adds it.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -485,19 +481,9 @@ impl RouterConfig {
         })
     }
 
-    /// The settings of this gateway's watch of router pods, as the router
-    /// settings name them: Kubernetes discovery with a router selector.
-    /// The watch counts the gateways that decide beside this one, with the
-    /// mesh and without it, so the gateway's table promises its engine a
-    /// count where these settings stand, and nowhere else. The command
-    /// line starts the watch with them. So does a start whose server
-    /// settings hold none, or name no router selector, for an engine that
-    /// is promised a count.
-    ///
-    /// Under a controller's address the gateway runs no discovery, and
-    /// this watch states its engine no count: a table that promised one
-    /// of the gateway's own there would keep it from ever reading ready.
-    /// The count there is the controller's, for the spec that it pushes.
+    /// The watch of router pods that the router settings name: Kubernetes
+    /// discovery with a router selector. None under a controller's address,
+    /// which runs no discovery.
     pub(crate) fn router_watch(&self) -> Option<MeshDiscoveryConfig> {
         let named = self.discovery.as_ref();
         named.and_then(MeshDiscoveryConfig::from_discovery)
