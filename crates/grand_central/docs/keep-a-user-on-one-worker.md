@@ -211,6 +211,7 @@ A request that brings no key is given one.
 
 The gateway refuses `issue_session_id` where the id would come back under `x-request-id`, because it writes its own request id there.
 A spec is refused if a binding names a rule with both `issue_session_id: true` and no expiry.
+
 A gateway with no controller issues ids under the spec it starts with, and under an edit of its spec file that it takes.
 It refuses an edit whose bindings issue ids while no binding of the spec in force issues them and that spec keeps no sample: restart the gateway for that.
 The id is a key, not a credential: a client that sends another session's id joins that session.
