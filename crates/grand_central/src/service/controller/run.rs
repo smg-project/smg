@@ -227,8 +227,8 @@ struct Cli {
     /// comes in through the apply call, is persisted in the directory, one
     /// file a generation, and is then applied as the next generation. The
     /// newest generation on file that runs is applied at the start, a newer
-    /// one counted as rejected; where none runs, or a file cannot be read,
-    /// the start is refused. A directory with none on file is a source
+    /// one counted as rejected; where none runs, or a newer file cannot be
+    /// read, the start is refused. A directory with none on file is a source
     /// too: the controller starts, reads ready and declines every decision
     /// until the first apply. The last 8 generations stay on file, and a
     /// rollback runs one of them again as the next generation. One replica

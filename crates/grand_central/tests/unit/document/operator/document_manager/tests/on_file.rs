@@ -568,6 +568,26 @@ fn the_refused_count_is_the_starts_until_a_write_runs_above_it() {
     assert_eq!(generations.refused_above_standing(), 0);
 }
 
+/// The refused count is the generations the start refused above the one
+/// the store runs, whoever applied that one.
+#[test]
+fn the_refused_count_is_the_refused_generations_above_the_running_one() {
+    // (generation applied to the store itself after the start, refused count)
+    let rows = [(None, 2), (Some(5), 1), (Some(6), 0), (Some(7), 0)];
+    for (applied, count) in rows {
+        let dir = on_disk(&[4], &[5, 6]);
+        let (store, generations, _) = bound_logging(dir.path());
+        if let Some(number) = applied {
+            let mut document: PolicySpec = serde_yaml::from_str(LEAST_LOAD).expect("a document");
+            document.generation = number;
+            store
+                .apply(AppliedSpec::validate(&document).expect("a valid document"))
+                .expect("above the start");
+        }
+        assert_eq!(generations.refused_above_standing(), count, "{applied:?}");
+    }
+}
+
 /// A store with no generation that validates refuses the start, by the
 /// newest generation and its reason. Nothing runs and no source is bound.
 #[test]

@@ -600,9 +600,9 @@ pub struct DocumentManager {
     /// The highest number on file when a spec store was bound, refused
     /// generations among them; 0 where none is bound.
     highest_at_bind: AtomicU64,
-    /// How many generations above the one a spec store's bind ran it refused.
+    /// The generations above the one a spec store's bind ran that it refused.
     #[cfg(any(test, feature = "controller"))]
-    refused_at_bind: AtomicU64,
+    refused_at_bind: OnceLock<Vec<u64>>,
     applied: AtomicU64,
     rejected: AtomicU64,
 }
@@ -644,7 +644,7 @@ impl DocumentManager {
             held: Mutex::new(None),
             highest_at_bind: AtomicU64::new(0),
             #[cfg(any(test, feature = "controller"))]
-            refused_at_bind: AtomicU64::new(0),
+            refused_at_bind: OnceLock::new(),
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
@@ -984,6 +984,7 @@ impl DocumentManager {
         let _one_side = self.binding.lock();
         let kept = dir.kept();
         let mut refused = Vec::new();
+        let mut refused_numbers = Vec::new();
         let mut restored = None;
         for &persisted in kept.iter().rev() {
             let generation = persisted.generation;
@@ -993,6 +994,7 @@ impl DocumentManager {
                     break;
                 }
                 Err(Unrestored::Refused(source)) => {
+                    refused_numbers.push(generation);
                     refused.push(StoreRefused::Rejected { generation, source });
                 }
                 Err(Unrestored::Halts(source)) => {
@@ -1033,8 +1035,7 @@ impl DocumentManager {
         *self.on_file.lock() = on_file;
         let highest = kept.last().map_or(0, |persisted| persisted.generation);
         self.highest_at_bind.store(highest, Ordering::Relaxed);
-        let refused = u64::try_from(refused.len()).unwrap_or(u64::MAX);
-        self.refused_at_bind.store(refused, Ordering::Relaxed);
+        let _ = self.refused_at_bind.set(refused_numbers);
         // Set once: a second bind is refused above, under the door's lock.
         let _ = self.dir.set(dir.root());
         *applying = Some(dir);
@@ -1555,14 +1556,15 @@ impl DocumentManager {
         })
     }
 
-    /// How many generations a start refused above the one it ran, until the
-    /// store runs above every number on file at the bind: each write does.
+    /// How many generations a start refused above the one the store runs,
+    /// whoever applied it.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn refused_above_standing(&self) -> u64 {
-        if self.generation() > self.highest_at_bind.load(Ordering::Relaxed) {
-            return 0;
-        }
-        self.refused_at_bind.load(Ordering::Relaxed)
+        let standing = self.generation();
+        let refused = self.refused_at_bind.get().map_or(0, |refused| {
+            refused.iter().filter(|&&number| number > standing).count()
+        });
+        u64::try_from(refused).unwrap_or(u64::MAX)
     }
 
     /// The generations on file as a refusal names them, under a spec store.
