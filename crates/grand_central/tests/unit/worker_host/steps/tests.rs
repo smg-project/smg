@@ -125,6 +125,7 @@ impl Fixture {
                 health_endpoint: "/health".to_owned(),
                 zmq_startup_timeout_secs: 3,
                 request_timeout_secs: 30,
+                tls_only: false,
             },
             clients: WorkerHttpClientCache::new(WorkerHttpClientSettings {
                 client_identity: None,

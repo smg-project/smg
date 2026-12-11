@@ -310,6 +310,8 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
         health_endpoint: "/health".to_owned(),
         zmq_startup_timeout_secs: DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        // The controller has no switch that requires TLS to a worker.
+        tls_only: false,
     }
 }
 
