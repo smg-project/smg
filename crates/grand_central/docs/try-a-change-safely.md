@@ -12,7 +12,7 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 | A shadow | No: it is only counted. | How often the new profile would pick what the live one picked. | The gateway, and the controller. |
 | A canary | Yes, a share of them. | How the new profile does on real traffic. | The gateway, and the controller. |
 | An audit | No: it is only counted. | How a whole new spec's profiles agree with the running ones. | Only with a controller. |
-| A dry run | No. | Whether the spec would be accepted. | The controller; a gateway without one checks its spec file only at its start. |
+| A dry run | No. | Whether the spec would be accepted. | At the controller with [`DRY_RUN`](#check-and-apply-a-spec-at-the-controller), or in the gateway alone with [`--check-policy-spec`](#in-the-gateway-alone). |
 
 The *controller* is the standalone Grand Central service that gateways ask in remote mode.
 A request can also name its own profile, under `override: allowed`; [the policy spec's page](policy-spec.md#a-request-that-names-its-profile) shows how.
@@ -84,8 +84,8 @@ A shadow decides on the data that the live decision gathered.
 That data says which workers hold the prompt in their cache only as the live profile reads it.
 A shadow that would need other cache data is skipped, and counted as `skipped`:
 
-- A shadow profile that reads which workers hold the prompt in their cache is skipped where the live profile reads no such thing.
-  So the `cache_aware` [preset](presets.md)'s profile is skipped as a shadow where the live profile is the `least_load` or `random` preset's.
+- The `cache_aware` [preset](presets.md) needs a list of workers that hold the prompt.
+  As a shadow behind `least_load` or `random`, it is skipped because neither live profile gets that list.
 - The same applies where both read the cache, but the two would be given different cache data.
   For example, one gets every worker that holds the prompt and the other only as many as its `best` picker's `sample`, or both get samples of different sizes.
 - A shadow profile that reads nothing of the cache chooses among all the workers, as it would live.
@@ -124,7 +124,7 @@ A canary names exactly one of three ways to choose its requests:
 | Form | Example | Which requests the canary decides |
 |---|---|---|
 | `percent` | `percent: 5` | The requests of about that many in a hundred routing keys, and about that many in a hundred of the requests with no key. From 1 to 100. |
-| `tenants` | `tenants: [acme]` | The requests of those [tenants](policy-spec.md#the-tenant-and-the-priority-band). |
+| `tenants` | `tenants: [acme]` | Requests from the listed [tenants](policy-spec.md#the-tenant-and-the-priority-band). Declare each id at the top level, as in `tenants: { acme: {} }`. |
 | `header` | `header: { name: x-canary, values: ["on"] }` | The requests that carry the header with one of its `values`, or with any text value where none is listed; list the header in [`view.headers`](policy-spec.md#the-view). |
 
 Under a controller, a gateway sends each listed header by its position in the `view.headers` of the spec that it runs.
@@ -141,14 +141,16 @@ So until a gateway runs the controller's spec, a `header` canary can read anothe
 
 - The binding's [sessions rule](policy-spec.md#sessions), its pins and its [`overload` block](policy-spec.md#overload) apply to both profiles.
   So does the spec's [`view.routing_key`](policy-spec.md#the-requests-key).
-- A request that names another profile under `override: allowed` is decided by that profile, and the canary decides no such request.
+- Under `override: allowed`, a request that names another profile bypasses the canary.
+  The named profile decides the request if the binding allows it, and the request is declined otherwise.
 - Under a sessions rule, a request of a pinned session follows its pin where it can, whichever profile decides.
 - A pin does not place every request: [Sessions](policy-spec.md#sessions) says what can send one elsewhere.
   One cause is the rule's `inflight_cap`, 2 by default.
   Once the pinned worker has that many of the session's requests in flight, the next one can be placed again, and the pin can move.
 
 The canary's decision is a live one: it serves the request.
-Where the spec keeps [decision records](watch-it.md#read-one-decision), a record names the profile that decided.
+If you keep [decision records](watch-it.md#read-one-decision), the record for a single worker names the profile that picked it.
+For a pair, `trace.profile` identifies the prefill profile, so it cannot tell you whether a canary for `decode` alone ran.
 
 No series has a label for a canary.
 In a gateway that decides in its own process, a request whose one worker the canary profile picked counts in `smg_worker_selection_total` under that profile's name, in the `policy` label.
@@ -159,15 +161,26 @@ An encode worker counts in both under the policy that the gateway's settings giv
 ### A canary and a shadow together
 
 A binding can name both, and the shadow is due only for the requests that the canary does not decide.
-Under `percent: 5` those are the requests of about 95 in a hundred routing keys, and about 95 in a hundred of the requests with no key.
+With `percent: 5`, the shadow sees requests from about 95 in a hundred routing keys and about 95 in a hundred requests without a key.
+An override that selects another profile bypasses the draw, so the shadow is due for that request too.
 A shadow that is due can still be [skipped](#when-a-shadow-is-skipped), and it then counts as `skipped`.
+
 To compare the canary's stages on the requests it does not serve, name a copy of its profile as the shadow.
 With a shadow on the binding, `percent` must stay under 100, or the spec is refused at `bindings[N].canary.percent`.
 
 ### What a canary may read
 
-A canary profile that reads which workers hold the prompt in their cache must read the same cache data as the binding's own profile.
-So the `least_load` preset's profile can be a canary where the binding's own profile is the `cache_aware` preset's, but not the other way round.
+If both profiles read which workers hold the prompt, they must read the same cache data.
+On a `single` binding, the canary can also get its own list of those workers when the live profile reads none.
+Here is what the validator accepts for two [presets](presets.md) on one binding that matches every model.
+
+| Live profile | Canary profile | No shadow | With a `round_robin` shadow |
+|---|---|---|---|
+| `cache_aware` | `least_load` | Yes | Yes |
+| `least_load` | `cache_aware` | Yes | No |
+
+The `cache_aware` canary behind `least_load` needs its own list.
+The validator refuses that combination with any shadow on the binding or in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes).
 
 Under a `pd-pair` or `epd` plan, a canary names a profile for `prefill`, for `decode` or for both, as in `canary: { profile: { prefill: next-p, decode: next-d }, percent: 5 }`.
 Under `epd`, it can also name a profile for `encode`, which picks the encode worker for each item of a request that the canary decides.
@@ -218,10 +231,11 @@ What else ends an audit depends on the source:
 | Source | What ends it |
 |---|---|
 | `--spec-store` | An accepted `ENFORCE`, or a rollback to a generation that was not an audit. |
-| `--spec-file` | A write of the file, with no `generation` line or with a number above the audit's. A restart of every controller ends it too. |
+| `--spec-file` | An accepted write with no `generation` line or with a number above the audit's. Stopping all controllers at once also ends the audit. |
 
 The same bytes written again, with no `generation` line, end the audit only when the controller that leads reads the file.
 A standby that has read the rewritten file keeps the audit when it takes over.
+A rolling restart can preserve the audit if a standby receives it from the leader before taking over.
 
 A dry run of an audit is not built: `DRY_RUN` checks the spec by itself, and not as shadows of the running one.
 
@@ -250,12 +264,14 @@ The controller serves three calls for its spec on its control listener, `--contr
 - Where several controllers share a lease, only the one that leads serves `ApplyPolicySpec` and `RollbackPolicySpec`.
   Another one refuses them with `FAILED_PRECONDITION`, and the refusal's details name the leader it knows.
   A controller that holds the lease and has not started to lead under it answers `UNAVAILABLE`: send the call again.
+- With `--lease-file` or `--lease-name`, the controller requires `--spec-file` and refuses `--spec-store`.
+  Even the leader returns `read_only` for `ENFORCE` and `RollbackPolicySpec`.
 
 There is no bundled command for these calls.
 Send them with a gRPC client of your own, to the service `smg.policy.v1.GrandCentral` on the control listener.
 
 Each call needs a caller's name: with none, it answers `UNAUTHENTICATED`.
-Start the controller with `--identity-as-told control`, and send the name in the `x-smg-principal` header.
+Include `control` in the controller's `--identity-as-told` list and send the name in the `x-smg-principal` header.
 [The service's page](service.md#listeners) has the listeners' flags.
 
 A listener named by `--identity-as-told` verifies nothing: whoever reaches it can send these calls under any name, an `ENFORCE` or a rollback among them.
@@ -287,13 +303,22 @@ Its answer is an `ApplyResult`:
 
 A spec that the check refuses still gets an OK answer in every mode, with `accepted` false and one issue.
 So read `accepted`, and not only the call's status.
+Under `--spec-store`, use the `digest` returned by an accepted `AUDIT` as the `expected_digest` of the next `ENFORCE`.
 `GetPolicySpec` and `RollbackPolicySpec` each name a `generation` in their request; for `GetPolicySpec`, 0 means the running spec.
 
 [The three calls](guarantees.md#the-three-calls) has the full rules.
 
 ## In the gateway alone
 
-A gateway without a controller reads its spec file once, at its start.
-Editing the file while the gateway runs changes nothing; restart the gateway to apply it.
-So in the gateway alone, try a change as a shadow or a canary first, then restart with the new profile as the live one.
-[Run Grand Central inside the gateway](run-in-the-gateway.md) shows how to start a gateway with a spec of your own.
+A gateway without a controller watches its `--policy-spec` file and applies accepted edits without a restart.
+An edit usually takes effect about a second after the last write.
+The gateway also checks the file every 30 seconds in case the file system sends no notice.
+If the gateway refuses an edit, it logs a warning and keeps the running spec.
+[Some settings require a restart](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) even if the file passes the startup checks.
+
+1. Add a shadow or a canary to a copy of the file.
+2. Add `--check-policy-spec` to the gateway's [usual start command](run-in-the-gateway.md#check-the-file-before-a-start), point `--policy-spec` at the copy and run the command.
+   This checks the copy as a start would and exits without starting the gateway.
+3. If the check passes and the change needs no restart, replace the live file with the checked copy.
+   Look for `an edit of the policy spec file is in force` in the gateway log.
+4. Once the counts look right, repeat the check and replacement with the new profile as the live one.

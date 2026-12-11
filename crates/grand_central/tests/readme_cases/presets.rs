@@ -20,7 +20,7 @@
 use std::{fs, path::Path};
 
 use smg_grand_central::{
-    document::{PolicySpec, PRESETS},
+    document::{PolicySpec, ShadowSpec, SpecError, PRESETS},
     policies::power_of_two::PowerOfTwoMetric,
 };
 
@@ -201,6 +201,34 @@ fn the_presets_page_names_the_stages_each_constructor_builds() {
         "the presets' page's tables are not the constructors':\n{}",
         faults.join("\n")
     );
+}
+
+#[test]
+fn the_canary_table_shows_which_presets_work_with_and_without_a_shadow() {
+    let page = include_str!("../../docs/try-a-change-safely.md");
+    let heading = "| Live profile | Canary profile | No shadow | With a `round_robin` shadow |";
+    let rows = rows_under(page, heading).expect("the canary table");
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let accepted = |spec: &PolicySpec| match spec.validate() {
+        Ok(_) => "Yes",
+        Err(SpecError::NotInBuild { path, .. }) if path == "bindings[0].canary.profile" => "No",
+        Err(error) => panic!("unexpected refusal: {error}"),
+    };
+    let mut expected = Vec::new();
+    for (live, canary) in [("cache_aware", "least_load"), ("least_load", "cache_aware")] {
+        let mut spec = preset(live);
+        spec.profiles.extend(preset(canary).profiles);
+        let share = format!("profile: {canary}\npercent: 5");
+        spec.bindings[0].canary = Some(serde_yaml::from_str(&share).expect("a canary"));
+        let without_shadow = accepted(&spec);
+        spec.profiles.extend(preset("round_robin").profiles);
+        spec.bindings[0].shadow = Some(ShadowSpec::Profile("round_robin".into()));
+        let with_shadow = accepted(&spec);
+        expected.push(format!(
+            "| `{live}` | `{canary}` | {without_shadow} | {with_shadow} |"
+        ));
+    }
+    assert_eq!(rows, expected);
 }
 
 #[test]
