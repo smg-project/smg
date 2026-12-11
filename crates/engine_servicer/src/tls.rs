@@ -25,7 +25,6 @@
 
 use std::{
     collections::HashSet,
-    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -40,7 +39,7 @@ use futures::{
 };
 use smg_grpc_client::ALPN_H2;
 use smg_peer_tls::{
-    refusal_of, Acceptor, Live, NameRule, Names, Peer, PeerTlsFiles, PeerTrust, Refusal, Watch,
+    refusal_of, Acceptor, Guarded, Live, NameRule, Names, Peer, PeerTlsFiles, PeerTrust, Watch,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -316,92 +315,88 @@ fn log_refused(from: Option<SocketAddr>, error: &io::Error) {
 /// A connection under the listener's TLS. It ends, with an error on its
 /// next read or write, once its client no longer passes the files in use.
 pub(crate) struct PeerIo {
-    stream: TlsStream<TcpStream>,
+    /// The stream, held to the rules: each read and write of it fails once
+    /// the client passes no more, and a task that waits in one is woken to
+    /// find that out. It holds the connection's place on the list of the
+    /// live ones.
+    stream: Guarded<TlsStream<TcpStream>>,
     caller: Caller,
-    /// Resolves when the client no longer passes. It holds the connection's
-    /// place on the list of the live ones.
-    refused: Pin<Box<dyn Future<Output = Refusal> + Send>>,
-    closed: Option<Refusal>,
+    /// Whether the refusal has its line in the log: the task that drives
+    /// the connection may meet it at more than one poll.
+    told: bool,
 }
 
 impl PeerIo {
     fn new(stream: TlsStream<TcpStream>, live: Live, caller: Caller) -> Self {
         Self {
-            stream,
+            stream: live.guard(stream),
             caller,
-            refused: Box::pin(async move { live.refused().await }),
-            closed: None,
+            told: false,
         }
     }
 
-    /// The error that ends the connection, once its client is refused. The
-    /// read side asks with the task's context, so a refusal wakes the task
-    /// that drives the connection.
-    fn refusal(&mut self, cx: Option<&mut Context<'_>>) -> Option<io::Error> {
-        if let (None, Some(cx)) = (self.closed, cx) {
-            if let Poll::Ready(refusal) = self.refused.as_mut().poll(cx) {
+    /// `polled`, with a line in the log at the first failure of a stream
+    /// whose client is refused.
+    fn noted<T>(&mut self, polled: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let (false, Poll::Ready(Err(_))) = (self.told, &polled) {
+            if let Some(refusal) = self.stream.live().refusal() {
                 warn!(
                     client = %self.caller.name,
                     reason = refusal.code(),
                     "a client that no longer passes loses its connection"
                 );
-                self.closed = Some(refusal);
+                self.told = true;
             }
         }
-        self.closed
-            .map(|refusal| io::Error::new(io::ErrorKind::ConnectionAborted, refusal))
+        polled
     }
 }
 
 impl AsyncRead for PeerIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Some(error) = self.refusal(Some(cx)) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        this.noted(polled)
     }
 }
 
 impl AsyncWrite for PeerIo {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(error) = self.refusal(None) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.noted(polled)
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if let Some(error) = self.refusal(None) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.noted(polled)
     }
 
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(error) = self.refusal(None) {
-            return Poll::Ready(Err(error));
-        }
-        Pin::new(&mut self.stream).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_flush(cx);
+        this.noted(polled)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 

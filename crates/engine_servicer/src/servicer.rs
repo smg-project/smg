@@ -630,7 +630,10 @@ impl Server {
                             .add_routes(routes)
                             .add_service(HealthServer::new(health))
                             .serve_with_incoming_shutdown(tls.incoming(listener), stop_accepting);
-                        serve_with_grace(graceful, shutdown).await
+                        // Boxed: the server's future holds the accepted
+                        // connections' type inline, and under TLS it is a
+                        // large one. It is made once, at the start.
+                        Box::pin(serve_with_grace(graceful, shutdown)).await
                     }
                 };
                 // The handshake endpoint goes with the server, not with the

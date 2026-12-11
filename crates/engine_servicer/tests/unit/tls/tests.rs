@@ -25,7 +25,7 @@ use smg_peer_tls::{
     testing::{
         any_name, bare_client, lines, Authority, Issued, Pair, PlainFiles, ENGINE, H2, ROUTER,
     },
-    Connector, POLL_INTERVAL,
+    Connector, Refusal, POLL_INTERVAL,
 };
 use tokio::io::AsyncReadExt;
 use tokio_rustls::TlsConnector;
@@ -607,6 +607,77 @@ async fn a_revoked_router_loses_its_connection() {
     bed.server
         .stop(Duration::from_secs(5))
         .expect("a clean stop");
+}
+
+/// A client whose serial number goes on the deny list loses a connection
+/// it has stopped reading. The task that drives the connection waits in a
+/// write then, since the client takes no byte, and the refusal wakes it
+/// there as it does in a read.
+#[tokio::test]
+async fn a_revoked_client_that_reads_nothing_loses_its_connection() {
+    use tokio::{io::AsyncWriteExt, time::sleep};
+
+    const LIMIT: Duration = Duration::from_secs(6);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(3);
+
+    let pair = Pair::new();
+    let listener = TlsListener::load(&ServicerTls::new(
+        pair.listener_files.files(),
+        vec![CallerRule::new(ROUTER, [GENERATE])],
+    ))
+    .expect("a listener");
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let address = tcp.local_addr().expect("an address");
+    let mut incoming = std::pin::pin!(listener.incoming(tcp));
+    // The client: a handshake, and then it reads nothing.
+    let dial = async {
+        let socket = TcpStream::connect(address).await.expect("a connection");
+        pair.connector(&[ENGINE])
+            .connect(socket)
+            .await
+            .expect("a handshake")
+    };
+    let (_client, accepted) = tokio::join!(dial, incoming.next());
+    let mut io = accepted
+        .expect("a connection")
+        .expect("a client that passes");
+
+    let asked = Instant::now();
+    let writing = async {
+        let block = [0_u8; 64 * 1024];
+        timeout(LIMIT, async {
+            loop {
+                io.write_all(&block).await?;
+                io.flush().await?;
+            }
+            #[expect(unreachable_code, reason = "the loop ends at the write that fails")]
+            io::Result::Ok(())
+        })
+        .await
+    };
+    let denying = async {
+        // The write is waiting by now: the client's socket is full.
+        sleep(Duration::from_millis(500)).await;
+        pair.listener_files
+            .put("deny.txt", &lines(&[&pair.dialer.serial]));
+        listener.trust.reload()
+    };
+    let (written, _) = tokio::join!(writing, denying);
+    let took = asked.elapsed();
+    assert!(took < WOKEN_WITHIN, "the refusal woke no write: {took:?}");
+    let error = written
+        .expect("a write that ends within its limit")
+        .expect_err("a write to a refused client");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(refusal_in(&error), Some(Refusal::Denied));
+}
+
+/// The refusal inside the error of a guarded stream.
+fn refusal_in(error: &io::Error) -> Option<Refusal> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Refusal>())
+        .copied()
 }
 
 /// The gateway's keep-alive is an HTTP/2 ping: the listener answers one
