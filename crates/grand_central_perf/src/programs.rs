@@ -21,13 +21,11 @@
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    thread,
-    time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -57,8 +55,43 @@ const HELD: &str = "held.lock";
 /// The file of a side's folder whose lock one build at a time holds.
 const BUILD_LOCK: &str = "build.lock";
 
-const TRIES: u32 = 5;
-const TRY_AGAIN_AFTER: Duration = Duration::from_millis(10);
+/// A file under its lock, which goes by an unlock when this is dropped. Closing the
+/// file is not enough: a child that any thread forks holds a copy of the descriptor
+/// until its exec, and the lock stays with that copy. Every lock here is held by one.
+#[derive(Debug)]
+pub struct Held(File);
+
+impl Held {
+    /// `file` under its lock, held alone: none where another holds it.
+    fn alone(file: File) -> io::Result<Option<Self>> {
+        let tried = file.try_lock();
+        Self::taken(file, tried)
+    }
+
+    /// `file` under its lock, shared: none where it is held alone and `wait` is not set.
+    fn shared(file: File, wait: bool) -> io::Result<Option<Self>> {
+        let tried = if wait {
+            file.lock_shared().map_err(TryLockError::Error)
+        } else {
+            file.try_lock_shared()
+        };
+        Self::taken(file, tried)
+    }
+
+    fn taken(file: File, tried: Result<(), TryLockError>) -> io::Result<Option<Self>> {
+        match tried {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// One side of an A/B, opened from its folder.
 #[derive(Clone, Debug)]
@@ -73,7 +106,7 @@ pub struct Side {
     /// The commit the programs were built from, where the folder says it.
     pub commit: String,
     /// The build's lock, shared for the side's life.
-    _held: Option<Arc<File>>,
+    _held: Option<Arc<Held>>,
 }
 
 impl Side {
@@ -123,12 +156,16 @@ impl Side {
 
 /// The lock of a build's folder, shared ([`locked`]): none where the folder holds no
 /// such file.
-fn shared(build: &Path, wait: bool) -> Option<Arc<File>> {
+fn shared(build: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     let path = build.join(HELD);
-    locked(File::open(&path).ok()?, &path, wait)
+    match File::open(&path) {
+        Ok(file) => locked(file, &path, wait),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+    }
 }
 
-/// `held`, as it was opened at `path`, under its lock, shared: none where the file
+/// `file`, as it was opened at `path`, under its lock, shared: none where the file
 /// stands at the path no more. A build that was removed between the open and the lock
 /// leaves a file that no folder holds: its lock keeps no build.
 ///
@@ -136,24 +173,18 @@ fn shared(build: &Path, wait: bool) -> Option<Arc<File>> {
 /// A build that a side's folder names is waited for: its builder lets the lock go
 /// behind the name, and a later build holds it only while it removes the folder. A
 /// build's own folder is not: its builder holds it alone for as long as it builds.
-/// It is tried [`TRIES`] times, [`TRY_AGAIN_AFTER`] apart: a child that any thread
-/// spawns holds a copy of the lock's descriptor until its exec, past the builder's drop.
-fn locked(held: File, path: &Path, wait: bool) -> Option<Arc<File>> {
-    if wait {
-        held.lock_shared().ok()?;
-    } else {
-        let mut tried = held.try_lock_shared();
-        for _ in 1..TRIES {
-            if !matches!(tried, Err(TryLockError::WouldBlock)) {
-                break;
-            }
-            thread::sleep(TRY_AGAIN_AFTER);
-            tried = held.try_lock_shared();
-        }
-        tried.ok()?;
-    }
-    let (ours, stands) = (held.metadata().ok()?, fs::metadata(path).ok()?);
-    (ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held))
+fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
+    let locking = || format!("locking {}", path.display());
+    let Some(held) = Held::shared(file, wait).with_context(locking)? else {
+        return Ok(None);
+    };
+    let ours = held.0.metadata().with_context(locking)?;
+    let stands = match fs::metadata(path) {
+        Ok(stands) => stands,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(locking),
+    };
+    Ok((ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held)))
 }
 
 /// The build that a side's folder names ([`CURRENT`]), with the build's lock shared: no
@@ -167,14 +198,14 @@ fn locked(held: File, path: &Path, wait: bool) -> Option<Arc<File>> {
 /// A build is taken only where the folder still names it once its lock is shared: one
 /// that a later build replaced meanwhile is let go, and the name is read again. A
 /// second loss would be a second whole build in that instant.
-fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<File>>)> {
+fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<Held>>)> {
     let named = || fs::read_to_string(dir.join(CURRENT)).ok();
     for _ in 0..2 {
         let Some(name) = named() else {
             if !dir.join(HELD).exists() {
                 return Ok((dir.to_path_buf(), None));
             }
-            match shared(dir, false) {
+            match shared(dir, false)? {
                 Some(held) if dir.join(COMMIT_FILE).exists() => {
                     return Ok((dir.to_path_buf(), Some(held)));
                 }
@@ -182,7 +213,7 @@ fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<File>>)> {
             }
         };
         let build = dir.join(name.trim());
-        match shared(&build, true) {
+        match shared(&build, true)? {
             Some(held) if named().as_deref() == Some(name.as_str()) => {
                 return Ok((build, Some(held)));
             }
@@ -286,7 +317,7 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
 /// The file that says the folder is the harness's own goes in as it is made
 /// ([`HELD`]): a later build removes no folder without one. The file comes back under
 /// its lock, held alone: the build's, until the folder is named or gone.
-fn staged(out: &Path) -> Result<(PathBuf, File)> {
+fn staged(out: &Path) -> Result<(PathBuf, Held)> {
     let builds = out.join(BUILDS);
     fs::create_dir_all(&builds).with_context(|| format!("creating {}", builds.display()))?;
     let listed = fs::read_dir(&builds).with_context(|| format!("reading {}", builds.display()))?;
@@ -299,7 +330,7 @@ fn staged(out: &Path) -> Result<(PathBuf, File)> {
         match fs::create_dir(&stage) {
             Ok(()) => {
                 let path = stage.join(HELD);
-                let made = File::create(&path).and_then(|held| held.lock().map(|()| held));
+                let made = File::create(&path).and_then(|file| file.lock().map(|()| Held(file)));
                 let held = made.with_context(|| format!("holding {}", path.display()))?;
                 return Ok((stage, held));
             }
@@ -387,11 +418,11 @@ fn superseded(out: &Path, keep: &Path) {
         if build == keep {
             continue;
         }
-        let Ok(held) = OpenOptions::new().write(true).open(build.join(HELD)) else {
+        let Ok(file) = OpenOptions::new().write(true).open(build.join(HELD)) else {
             continue;
         };
         // The lock is held alone while the folder goes: no run opens a build that leaves.
-        if held.try_lock().is_ok() {
+        if let Ok(Some(_held)) = Held::alone(file) {
             let _ = fs::remove_dir_all(&build);
         }
     }
@@ -438,16 +469,13 @@ impl Drop for Worktree {
 /// ends. The file is opened as it stands, and only held. A lock that another process
 /// holds is an error that says what is `busy`; a lock that fails is the system's own
 /// error.
-pub fn lock(path: &Path, busy: &str) -> Result<File> {
+pub fn lock(path: &Path, busy: &str) -> Result<Held> {
     let mut open = OpenOptions::new();
     let opened = open.create(true).write(true).truncate(false).open(path);
-    let held = opened.with_context(|| format!("opening {}", path.display()))?;
-    match held.try_lock() {
-        Ok(()) => Ok(held),
-        Err(TryLockError::WouldBlock) => bail!("{busy} ({} is held)", path.display()),
-        Err(TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("locking {}", path.display()))
-        }
+    let file = opened.with_context(|| format!("opening {}", path.display()))?;
+    match Held::alone(file).with_context(|| format!("locking {}", path.display()))? {
+        Some(held) => Ok(held),
+        None => bail!("{busy} ({} is held)", path.display()),
     }
 }
 
