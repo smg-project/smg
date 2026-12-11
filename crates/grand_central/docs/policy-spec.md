@@ -3122,8 +3122,12 @@ Each role is one *side* of the plan, with a profile of its own.
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where the first binding that matches it is of the `single` plan.
+
+A start warns where a `pd-pair` or `epd` binding stands behind a `single` binding that shares a model with it.
+It does not warn where a binding ahead of the `single` one takes those pairs first.
+Such a binding asks nothing of the request, and names every model of the `single` binding or of the pair's.
 
 A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
 

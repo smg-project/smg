@@ -12550,6 +12550,61 @@ impl Engine {
         self.side_named_by(model, side).is_some_and(|by| by.sent)
     }
 
+    /// Each binding of `pd-pair` or `epd` behind a `single` binding that can be the first to match
+    /// a pair of a model the two share: its place, and the place of the first such `single`
+    /// binding. A pair is found by its prefill, which a `single` binding takes as a single
+    /// request's, so the pair is declined there; an encode request is found the same way
+    /// ([`Self::binds_epd`]). The engine warns of each (`InProcess::warn_of_start`).
+    ///
+    /// A `single` binding is not named where a binding ahead of it asks nothing of a request and
+    /// names every model of it, or of the pair's binding ([`Binding::names_every_model_of`]): that
+    /// binding takes those prefills first. No request is read, so a `single` binding that asks
+    /// more of a request than its model is named though it takes fewer pairs.
+    ///
+    /// The walk ends at the last pair's binding and finds each binding's first taker once: it
+    /// costs the square of the bindings' count at most, and one step a binding where every pair's
+    /// binding comes first or none is written.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pairs_behind_singles(&self) -> Vec<(usize, usize)> {
+        let pairs = |entry: &Entry| entry.binding.plan != Plan::Single;
+        let Some(last_pair) = self.bindings.iter().rposition(pairs) else {
+            return Vec::new();
+        };
+        let binding = |at: usize| &self.bindings[at].binding;
+        // The `single` bindings passed that no binding ahead of them shields, and the bindings
+        // passed that ask nothing of a request: each of the second kind takes every prefill of
+        // the models it names.
+        let mut singles = Vec::new();
+        let mut unasking = Vec::new();
+        let mut behind = Vec::new();
+        for (place, entry) in (0_u32..).zip(&self.bindings[..=last_pair]) {
+            let at = place as usize;
+            let own = &entry.binding;
+            // The first binding passed that takes each prefill of this binding's models.
+            let first_taker = |unasking: &[usize]| {
+                let mut ahead = unasking.iter().copied();
+                ahead.find(|&taker| binding(taker).names_every_model_of(own))
+            };
+            if own.plan == Plan::Single {
+                if first_taker(&unasking).is_none() {
+                    singles.push(at);
+                }
+            } else if !singles.is_empty() {
+                // A `single` binding behind this binding's taker is not reached by its pairs.
+                let taker = first_taker(&unasking);
+                let up_to_taker = |single: &&usize| taker.is_none_or(|taker| **single <= taker);
+                let shares = |single: &&usize| binding(**single).shares_a_model(own);
+                if let Some(&single) = singles.iter().take_while(up_to_taker).find(shares) {
+                    behind.push((at, single));
+                }
+            }
+            if !self.asks_at(place) {
+                unasking.push(at);
+            }
+        }
+        behind
+    }
+
     /// What the build kept of the profile that decides `side` of `model`'s
     /// pair: the side's profile of the model's pair binding
     /// ([`Self::pair_binding`]).
