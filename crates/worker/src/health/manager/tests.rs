@@ -177,6 +177,64 @@ async fn the_engine_id_read_dials_the_base_address_of_a_rank_row() {
     );
 }
 
+/// A connector that revokes the pool's plaintext policy during each connect,
+/// as a pool update that lands mid-dial does, and counts the connects.
+#[derive(Debug)]
+struct RevokingConnector {
+    registry: Arc<PoolBackendTlsRegistry>,
+    connects: AtomicUsize,
+}
+
+#[async_trait]
+impl EngineConnector for RevokingConnector {
+    async fn connect_grpc(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        self.registry
+            .replace_snapshot(HashMap::new(), HashSet::new());
+        Ok(Arc::new(NoEngine))
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err(link.base_url)
+    }
+
+    async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The engine id read carries the worker's key, so a pool that revokes
+/// plaintext during its dial gets no call on that connection, and a later
+/// read under the revoked policy dials nothing.
+#[tokio::test]
+async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "grpc-pool").expect("a pool key");
+    let plaintext = HashSet::from([pool.clone()]);
+    registry.replace_snapshot(HashMap::new(), plaintext);
+    let connector = Arc::new(RevokingConnector {
+        registry: Arc::clone(&registry),
+        connects: AtomicUsize::new(0),
+    });
+    let worker = BasicWorkerBuilder::new("grpc://p:1")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("made-up-key")
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+        .build();
+
+    for connects in [1, 1] {
+        let refused = read_kv_engine_id(&worker).await.unwrap_err();
+        assert_eq!(refused, STALE_POOL_TLS_POLICY);
+        assert_eq!(connector.connects.load(Ordering::SeqCst), connects);
+    }
+}
+
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};
@@ -184,6 +242,7 @@ use http::{header::AUTHORIZATION, HeaderMap};
 use super::*;
 use crate::{
     connection::{
+        backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
         engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
         http_client::LazyHttpClient,
     },
@@ -193,10 +252,12 @@ use crate::{
         builder,
         error::WorkerError,
     },
+    inference_pool::InferencePoolKey,
     jobs::WorkerRegistrationMode,
     model_card::ModelCard,
     test_support::{
-        BasicWorkerBuilder, CountingConnector, RefusedAddress, ScriptedAnswers, WorkerRegistry,
+        BasicWorkerBuilder, CountingConnector, NoEngine, RefusedAddress, ScriptedAnswers,
+        WorkerRegistry,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerStatus},
 };

@@ -41,15 +41,15 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::engine::NO_ENGINE_CONNECTOR,
+    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
     },
     identity::{
         basic::{
-            engine_dial, try_http_client, ConnectionMode, RuntimeType, Worker, WorkerType,
-            WorkerTypeExt,
+            is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
+            WorkerType, WorkerTypeExt,
         },
         endpoint::{grpc_base_url, Endpoint},
         error::WorkerResult,
@@ -69,8 +69,8 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
-        ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
+        ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -1513,19 +1513,30 @@ fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) ->
 /// rather than a tolerated gap: the caller must tell a read that did not
 /// complete (retry later) from an engine that reports no id (nothing to
 /// retry).
+///
+/// The read carries the worker's key, so it is asked only while the
+/// worker's pool policy still allows plaintext: before the dial and again
+/// before the call.
 async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
+    let policy_current = || {
+        is_tls_policy_current(worker)
+            .then_some(())
+            .ok_or_else(|| STALE_POOL_TLS_POLICY.to_string())
+    };
+    policy_current()?;
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
-            let dial = engine_dial(worker.api_key().map(String::as_str));
+            let dial = EngineDial::for_key(worker.api_key().map(String::as_str));
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };
-    connected
-        .map_err(|e| format!("Failed to connect to gRPC: {e}"))?
+    let connection = connected.map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
+    policy_current()?;
+    connection
         .kv_engine_id()
         .await
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
