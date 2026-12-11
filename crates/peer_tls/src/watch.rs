@@ -19,8 +19,9 @@ use crate::trust::PeerTrust;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often every live connection is checked again with no file changed:
-/// how long a peer stays connected, at most, after its certificate ran out
-/// of date. A check costs the signatures of one chain for each connection.
+/// how long a connection takes new work, at most, after its peer's
+/// certificate ran out of date ([`Live::retired`](crate::Live::retired)).
+/// A check costs the signatures of one chain for each connection.
 pub const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a burst of file events is left to end before the files are

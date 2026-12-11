@@ -469,6 +469,12 @@ impl Channel {
     /// refused connection. A refused worker stays refused until a dial of
     /// the channel passes again, and a dial runs under a call: the caller
     /// that keeps a refused worker out of its choice still probes it.
+    ///
+    /// A connection closed because the certificate it was opened with ran
+    /// out of date is no refusal of the worker: a worker that renews in
+    /// time holds another certificate by then. The next dial judges that
+    /// one, and a worker that still shows a certificate out of date is
+    /// refused there, with [`Refusal::NotInDate`] as the answer here.
     pub fn tls_refusal(&self) -> Option<Refusal> {
         // A plain channel has no peer to refuse: no lock for it.
         self.shared.tls.as_ref()?;
@@ -478,7 +484,8 @@ impl Channel {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(Connection::refused);
+            .and_then(Connection::refused)
+            .filter(|refusal| *refusal != Refusal::NotInDate);
         closed_for.or_else(|| {
             *self
                 .shared
@@ -600,11 +607,11 @@ impl Shared {
     }
 
     /// The connection the clones share, unless this side refuses its peer
-    /// ([`Connection::refused`]): a call takes no such connection, and
-    /// dials, which asks the rules in use.
+    /// or the connection is retired ([`Connection::retired`]): a call takes
+    /// no such connection, and dials, which asks the rules in use. The
+    /// calls a retired connection has go on to their end on it.
     fn usable(&self) -> Option<Connection> {
-        self.live()
-            .filter(|connection| connection.refused().is_none())
+        self.live().filter(|connection| !connection.retired())
     }
 
     /// The model the peer of `connection` names in its certificate, when
@@ -704,7 +711,7 @@ impl Shared {
         drop(live);
         if previous.is_some() {
             info!(
-                "re-dialled {} after its connection ended",
+                "re-dialled {} after its connection ended or was retired",
                 peer_of(&self.origin)
             );
         }

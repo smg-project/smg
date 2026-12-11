@@ -40,7 +40,7 @@ use smg::{
 };
 use smg_grpc_client::{set_tls_dial, TLS_ALPN};
 use smg_peer_tls::{
-    testing::{lines, Authority, Issued, PlainFiles, H2, ROUTER},
+    testing::{check_dates_ahead, lines, Authority, Issued, PlainFiles, H2, ROUTER},
     Acceptor, Names, PeerTrust,
 };
 use smg_worker::{
@@ -445,6 +445,39 @@ async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
     promoted(&worker).await;
     assert_eq!(worker.peer_refusal(), None);
     assert_eq!(status_of(router.as_ref()).await, 200);
+}
+
+/// An engine's certificate runs out of date with the gateway connected to
+/// it, and the engine holds a certificate in date by then, as one that
+/// renews in time does. The worker is refused at no point: it stays in
+/// service, and the next request dials and is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_whose_certificate_ran_out_of_date_stays_in_service() {
+    // The certificates of the engines are good for an hour.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let engine = Engine::start(MODEL).await;
+    let worker = engine.worker();
+    let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+    promoted(&worker).await;
+    assert_eq!(status_of(router.as_ref()).await, 200);
+
+    // The check of the dates finds the connection's certificate out of
+    // date. A dial of now finds the engine's certificate in date.
+    check_dates_ahead(&rules().trust, OUT_OF_DATE);
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "the check of the dates took the worker out"
+    );
+    assert_eq!(worker.peer_refusal(), None);
+    let watched = tokio::time::Instant::now();
+    while watched.elapsed() < WATCHED {
+        assert_eq!(status_of(router.as_ref()).await, 200);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert_eq!(worker.peer_refusal(), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// An engine whose certificate passes every rule but names another model

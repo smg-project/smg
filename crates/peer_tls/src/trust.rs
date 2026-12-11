@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use crate::{
     files::{self, PeerTlsFiles, RawSet},
     handshake::{Acceptor, Connector},
-    live::Registry,
+    live::{Rechecked, Registry},
     name::Names,
     rule::Checks,
 };
@@ -42,7 +42,8 @@ pub enum Reloaded {
     Changed {
         /// The connections that were live.
         checked: usize,
-        /// Those whose peer no longer passes, now closed.
+        /// Those whose peer no longer passes, now closed. One that was
+        /// retired is not among them.
         closed: usize,
     },
     /// The files do not read. Nobody is admitted, and every live connection
@@ -122,8 +123,8 @@ pub(crate) struct Inner {
     /// Held for the length of a reload, so two never interleave.
     last_read: Mutex<LastRead>,
     pub(crate) live: Registry,
-    /// Who is told of a reload that changed what is in use, and of a check
-    /// of the dates that closed a connection ([`PeerTrust::on_change`]).
+    /// Who is told of a reload that changed what is in use
+    /// ([`PeerTrust::on_change`]).
     told: Mutex<Vec<Told>>,
 }
 
@@ -207,8 +208,9 @@ impl PeerTrust {
     /// ([`Standing::refusal`](crate::Standing::refusal)) is the reload's
     /// answer. The call carries no reading, and `told` must not reload.
     ///
-    /// The watch's check of the dates calls `told` the same way, when it
-    /// closed a connection.
+    /// The watch's check of the dates calls nobody: it changes no rule,
+    /// and a connection it retires or closes says nothing of the
+    /// certificate its peer holds by then.
     pub fn on_change(&self, told: impl Fn() + Send + Sync + 'static) {
         self.inner
             .told
@@ -221,6 +223,11 @@ impl PeerTrust {
     /// and every live connection is checked against it: one whose peer no
     /// longer passes is closed. Files that do not read admit nobody and
     /// close every connection, until they read again.
+    ///
+    /// A connection this side dialled is retired when the new set holds
+    /// another certificate of this side's than the connection presented
+    /// ([`Live::retired`](crate::Live::retired)): its peer would close it
+    /// once the old certificate ran out of date.
     ///
     /// Files that hold what they held are not a reason to check the
     /// connections: a certificate that ran out of date meanwhile is found
@@ -237,36 +244,55 @@ impl PeerTrust {
     }
 
     /// Checks every live connection against the set in use, with no file
-    /// read: a certificate runs out of date with no file changed. One whose
-    /// peer no longer passes is closed, and the listeners of
-    /// [`Self::on_change`] are told when any was. Returns how many were
-    /// checked and how many of them were closed.
+    /// read: a certificate runs out of date with no file changed. A
+    /// connection whose peer's certificate ran out of date is retired, and
+    /// closed [`RETIRE_GRACE`](crate::RETIRE_GRACE) later if it is still
+    /// open. Returns how many were checked, retired and closed.
+    ///
+    /// The listeners of [`Self::on_change`] are not told: the rules are
+    /// what they were. A peer that renews its certificate in time holds a
+    /// new one by now, and its next handshake is what judges it.
     ///
     /// The call checks chains, so an async caller runs it off its executor
     /// threads.
-    pub(crate) fn recheck(&self) -> (usize, usize) {
+    pub(crate) fn recheck(&self) -> Rechecked {
         self.recheck_at(UnixTime::now())
     }
 
     /// [`Self::recheck`] at a time of the caller's.
-    pub(crate) fn recheck_at(&self, now: UnixTime) -> (usize, usize) {
-        let (checked, closed) = {
+    pub(crate) fn recheck_at(&self, now: UnixTime) -> Rechecked {
+        let rechecked = {
             // Kept apart from a reload, as two reloads are.
             let _last_read = self
                 .inner
                 .last_read
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.inner.live.recheck_at(now)
+            let own = self.inner.identity();
+            self.inner.live.recheck_at(now, own.as_ref())
         };
+        let Rechecked {
+            checked,
+            retired,
+            closed,
+        } = rechecked;
+        if retired > 0 {
+            info!(
+                checked,
+                retired,
+                "live connections were retired: the certificates they were opened with ran out \
+                 of date"
+            );
+        }
         if closed > 0 {
             warn!(
                 checked,
-                closed, "live connections were closed: their peers no longer pass the peer rules"
+                closed,
+                "live connections were closed: their peers' certificates ran out of date, and \
+                 the connections outlived their time to finish"
             );
-            self.tell();
         }
-        (checked, closed)
+        rechecked
     }
 
     /// Tells the listeners of [`Self::on_change`].
@@ -305,17 +331,22 @@ impl PeerTrust {
         *last_read = read;
         match parsed {
             Ok(set) => {
+                let own = Arc::clone(&set.identity);
                 inner.set.store(Arc::new(Some(set)));
-                let (checked, closed) = inner.live.recheck();
+                let Rechecked {
+                    checked,
+                    retired,
+                    closed,
+                } = inner.live.recheck(Some(&own));
                 info!(
                     checked,
-                    closed, "the peer TLS files changed: the new set is in use"
+                    retired, closed, "the peer TLS files changed: the new set is in use"
                 );
                 Reloaded::Changed { checked, closed }
             }
             Err(reason) => {
                 inner.set.store(Arc::new(None));
-                let (_, closed) = inner.live.recheck();
+                let Rechecked { closed, .. } = inner.live.recheck(None);
                 error!(
                     %reason,
                     closed,

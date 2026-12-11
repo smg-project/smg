@@ -336,6 +336,14 @@ impl Default for Pair {
     }
 }
 
+/// The check of the dates the watch of `trust` runs once a minute, as if
+/// the time were `ahead` of now: the way a test of another crate sees a
+/// certificate run out of date without waiting for it.
+pub fn check_dates_ahead(trust: &PeerTrust, ahead: std::time::Duration) {
+    let now = std::time::Duration::from_secs(UnixTime::now().as_secs()) + ahead;
+    trust.recheck_at(UnixTime::since_unix_epoch(now));
+}
+
 /// What a handshake gave the side that dialed.
 pub type Dialed = io::Result<(client::TlsStream<DuplexStream>, Live)>;
 /// What a handshake gave the side that accepted.

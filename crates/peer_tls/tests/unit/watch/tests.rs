@@ -52,9 +52,10 @@ async fn without_file_events_a_change_is_found_at_the_interval() {
 }
 
 /// A certificate runs out of date with no file changed. The watch finds it
-/// at its check of the live connections, and the connection is closed.
+/// at its check of the live connections, and the connection is retired:
+/// open still, for what it has in flight.
 #[tokio::test]
-async fn a_certificate_that_runs_out_of_date_closes_its_connection() {
+async fn a_certificate_that_runs_out_of_date_retires_its_connection() {
     /// How long the router's certificate is good for. A certificate's end
     /// is a whole second, so the handshake has two seconds at the least.
     const GOOD_FOR: Duration = Duration::from_secs(3);
@@ -73,10 +74,11 @@ async fn a_certificate_that_runs_out_of_date_closes_its_connection() {
     let (_far, far_live) = accepted.expect("an accept that passes");
 
     let _watch = pair.listener_trust.watch_with(false, RECHECK);
-    let refusal = timeout(GOOD_FOR + Duration::from_secs(5), far_live.refused())
+    timeout(GOOD_FOR + Duration::from_secs(5), far_live.retired())
         .await
-        .expect("a connection closed once its peer's certificate ran out of date");
-    assert_eq!(refusal, Refusal::NotInDate);
+        .expect("a connection retired once its peer's certificate ran out of date");
+    assert!(far_live.is_retired());
+    assert_eq!(far_live.refusal(), None);
     // No file changed: the reload has nothing to say.
     assert_eq!(pair.listener_trust.reload(), Reloaded::Unchanged);
 }

@@ -24,8 +24,8 @@ use smg_grpc_client::{
 };
 use smg_peer_tls::{
     refusal_of,
-    testing::{lines, Pair, ENGINE, GATEWAY, ROUTER},
-    Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM,
+    testing::{check_dates_ahead, lines, Pair, ENGINE, GATEWAY, ROUTER},
+    Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM, RETIRE_GRACE,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -548,6 +548,139 @@ async fn a_worker_that_still_passes_keeps_its_connection_until_the_channel_is_dr
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the dropped channel's connection stayed on the list");
+}
+
+/// The router takes a new certificate of its own under a streamed call. The
+/// connection it dialled with the old one is retired: the call in flight
+/// goes on to its end on it, the next call dials and presents the new
+/// certificate, and nothing is refused.
+#[tokio::test]
+async fn a_router_that_renews_its_certificate_dials_again_and_ends_no_call() {
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    let mut stream = stub(&channel)
+        .generate(Request::new(generate_request("renewed-1")))
+        .await
+        .expect("a stream")
+        .into_inner();
+    let tx = engine.state.lock_tx().take().expect("the open stream");
+    tx.send(Ok(proto::GenerateResponse::default()))
+        .await
+        .expect("the stream is read");
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+
+    // The engine allows the new certificate beside the old, and the
+    // router's files then hold it.
+    let renewed = pair.authority.issue(ROUTER);
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
+    pair.listener_trust.reload();
+    pair.dialer_files.put("key.pem", &renewed.key_pem);
+    pair.dialer_files.put("chain.pem", &renewed.chain_pem);
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+    assert_eq!(channel.tls_refusal(), None);
+
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call after the renewal");
+    assert_eq!(engine.handshake(1).await.map(|_| ()), Ok(()), "no new dial");
+    assert_eq!(channel.tls_refusal(), None);
+
+    // The call that was in flight is served to its end.
+    tx.send(Ok(proto::GenerateResponse::default()))
+        .await
+        .expect("the stream is read");
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    drop(tx);
+    let ended = timeout(DIAL, stream.next())
+        .await
+        .expect("the call ends with its stream");
+    assert!(ended.is_none(), "the call ended in a failure: {ended:?}");
+
+    // The retired connection goes once its last call has: one is left.
+    drop(stream);
+    for _ in 0..500 {
+        if pair.dialer_trust.live_connections() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the retired connection outlived its last call");
+}
+
+/// An engine's certificate runs out of date under a streamed call, and the
+/// engine has renewed it by then. The connection opened with the old one
+/// is retired: the call in flight goes on, and the next call dials, which
+/// shows the certificate the engine holds now. The worker is refused at no
+/// point. A connection still open when its time to finish is over is
+/// closed, and that is no refusal of the worker either.
+#[tokio::test]
+async fn an_engine_whose_certificate_ran_out_of_date_is_dialled_again_and_not_refused() {
+    // The certificates of a pair are good for an hour.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    let mut stream = stub(&channel)
+        .generate(Request::new(generate_request("expired-1")))
+        .await
+        .expect("a stream")
+        .into_inner();
+    let tx = engine.state.lock_tx().take().expect("the open stream");
+    tx.send(Ok(proto::GenerateResponse::default()))
+        .await
+        .expect("the stream is read");
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+
+    // The check of the dates finds the certificate of the connection out
+    // of date. A dial of now finds the engine's certificate in date, as it
+    // would the one a renewal had put there.
+    check_dates_ahead(&pair.dialer_trust, OUT_OF_DATE);
+    assert_eq!(channel.tls_refusal(), None);
+    assert_eq!(pair.dialer_trust.live_connections(), 1);
+
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call after the certificate ran out of date");
+    assert_eq!(engine.handshake(1).await.map(|_| ()), Ok(()), "no new dial");
+    tx.send(Ok(proto::GenerateResponse::default()))
+        .await
+        .expect("the stream is read");
+    assert!(
+        matches!(stream.next().await, Some(Ok(_))),
+        "the call in flight ended with the retirement"
+    );
+
+    // The call is still open when its time to finish is over.
+    check_dates_ahead(&pair.dialer_trust, OUT_OF_DATE + RETIRE_GRACE);
+    let ended = timeout(DIAL, stream.next())
+        .await
+        .expect("the call ends with its connection");
+    let Some(Err(status)) = ended else {
+        panic!("the stream went on: {ended:?}");
+    };
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(peer_refusal(&status), Some(Refusal::NotInDate));
+    assert_eq!(channel.tls_refusal(), None, "the worker is not refused");
+
+    // The connection the channel holds now is closed the same way, with no
+    // call on it. The worker is still not refused, and the next call dials.
+    check_dates_ahead(&pair.dialer_trust, OUT_OF_DATE + 2 * RETIRE_GRACE);
+    assert_eq!(channel.tls_refusal(), None, "the worker is not refused");
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call after the connection closed");
+    assert_eq!(engine.handshake(2).await.map(|_| ()), Ok(()), "no new dial");
 }
 
 /// A peer that takes the TCP connection and never answers the TLS handshake

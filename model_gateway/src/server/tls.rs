@@ -651,6 +651,8 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     // long as it lives: a change of the files checks its
                     // client again, and a client that passes no more loses
                     // the connection at once, with what it has in flight.
+                    // A client whose certificate ran out of date is told to
+                    // dial again, and keeps what it has in flight.
                     let listed = peer_rules.as_ref().map(|rules| {
                         let (_, session) = stream.get_ref().get_ref().get_ref();
                         rules.list(session.peer_certificates().unwrap_or_default())
@@ -667,12 +669,19 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                         }
                     };
                     let standing = live.as_ref().map(Live::standing);
-                    let refused = async {
+                    let mut refused = pin!(async {
                         match &standing {
                             Some(standing) => standing.refused().await,
                             None => pending().await,
                         }
-                    };
+                    });
+                    let mut retired = pin!(async {
+                        match &standing {
+                            Some(standing) => standing.retired().await,
+                            None => pending().await,
+                        }
+                    });
+                    let mut retiring = false;
                     // An upgraded connection (a WebSocket) leaves this task:
                     // the task of the upgrade holds the stream from then
                     // on. So the stream itself carries the client's place
@@ -684,37 +693,59 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     let io = TokioIo::new(stream);
                     let hyper_svc = TowerToHyperService::new(service);
                     let mut conn = pin!(http_builder.serve_connection_with_upgrades(io, hyper_svc));
-                    tokio::select! {
-                        biased;
-                        // Ahead of the connection, which the refusal fails
-                        // as well: the line below names the reason.
-                        refusal = refused => {
-                            warn!(
-                                %remote_addr,
-                                reason = refusal.code(),
-                                "a client that no longer passes loses its connection"
-                            );
-                        }
-                        _ = &mut conn => {}
-                        signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
-                            if matches!(signal, ShutdownSignal::Graceful(_)) {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            // Ahead of the connection, which the refusal
+                            // fails as well: the line below names the
+                            // reason.
+                            refusal = &mut refused => {
+                                warn!(
+                                    %remote_addr,
+                                    reason = refusal.code(),
+                                    "a client that no longer passes loses its connection"
+                                );
+                            }
+                            _ = &mut conn => {}
+                            // The client's certificate ran out of date. One
+                            // that renewed in time holds another by now,
+                            // which only a new handshake shows. So the
+                            // connection takes no new request: HTTP/2 tells
+                            // the client to dial again, and HTTP/1.1 closes
+                            // after the answer in flight. What is in flight
+                            // goes on, until the refusal that ends the time
+                            // it has to finish.
+                            () = &mut retired, if !retiring => {
+                                info!(
+                                    %remote_addr,
+                                    "a client whose certificate ran out of date gets no new \
+                                     request on its connection"
+                                );
+                                conn.as_mut().graceful_shutdown();
+                                retiring = true;
+                                continue;
+                            }
+                            signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
+                                if matches!(signal, ShutdownSignal::Graceful(_)) {
+                                    conn.as_mut().graceful_shutdown();
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut conn => {}
+                                        () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                    }
+                                }
+                            }
+                            () = wait_stale(&mut stale_rx) => {
                                 conn.as_mut().graceful_shutdown();
                                 tokio::select! {
                                     biased;
                                     _ = &mut conn => {}
                                     () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                    () = time::sleep(STALE_CONN_DRAIN_DEADLINE) => {}
                                 }
                             }
                         }
-                        () = wait_stale(&mut stale_rx) => {
-                            conn.as_mut().graceful_shutdown();
-                            tokio::select! {
-                                biased;
-                                _ = &mut conn => {}
-                                () = wait_immediate(&mut conn_shutdown_rx) => {}
-                                () = time::sleep(STALE_CONN_DRAIN_DEADLINE) => {}
-                            }
-                        }
+                        break;
                     }
                 });
             }

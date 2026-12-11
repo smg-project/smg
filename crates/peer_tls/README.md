@@ -34,8 +34,16 @@ connection is checked against them too, and one whose peer no longer passes
 is closed. Files that stop reading admit nobody until they read again.
 
 A certificate runs out of date with no file changed. So every live connection
-is also checked once a minute, and one whose peer's certificate ran out of
-date is closed.
+is also checked once a minute. A peer that renews its certificate in time
+holds a new one by then, which only a new handshake can show. So a connection
+whose peer's certificate ran out of date is not closed at once. It is retired:
+its owner gives it no new work where it can open another connection, and what
+is in flight goes on. A retired connection still open 180 seconds later is
+closed. A new handshake with a certificate out of date is refused, as before.
+
+A side that takes a new certificate of its own retires the connections it
+dialled with the old one in the same way, at the read of its files: the peer
+would retire them when the old certificate runs out of date.
 
 A directory in the form of a Kubernetes mounted volume is read as one set:
 the link `..data` is followed once, and every file is then read from the

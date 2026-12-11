@@ -26,8 +26,10 @@ use openssl::{
 };
 use serde_json::{json, Value};
 use smg_peer_tls::{
-    testing::{bare_client, lines, Authority, Issued, Pair, PlainFiles, GATEWAY, ROUTER},
-    Connector, Live, Reloaded,
+    testing::{
+        bare_client, check_dates_ahead, lines, Authority, Issued, Pair, PlainFiles, GATEWAY, ROUTER,
+    },
+    Connector, Live, Reloaded, RETIRE_GRACE,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -1854,6 +1856,76 @@ async fn a_denied_client_loses_its_connection_to_the_listener() {
     let (status, body) = peer_rule_get(&mut kept, "/whoami")
         .await
         .expect("the other gateway is served");
+    assert_eq!(status, 200);
+    assert_eq!(body["spiffe_uri"], GATEWAY);
+    handle.shutdown();
+}
+
+/// A client whose certificate runs out of date is not cut off: one that
+/// renewed in time holds another certificate by then. Its connections take
+/// no new request, so the idle one closes, and the answer in flight goes
+/// on. A connection still open when its time to finish is over is closed,
+/// and the client connects again with the certificate it holds.
+#[tokio::test]
+async fn a_client_whose_certificate_ran_out_of_date_keeps_its_answer_and_dials_again() {
+    // The certificates of a pair are good for an hour.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let pair = gateway_and_router();
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    let trust = prepared.peer_trust.clone().expect("the rules' files");
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let dial = http1_dial(&pair.dialer_files);
+    let (mut streaming, _streaming_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("the gateway's handshake");
+    streaming
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("a request");
+    let mut chunks = [0_u8; 4096];
+    let read = time::timeout(Duration::from_secs(5), streaming.read(&mut chunks))
+        .await
+        .expect("the answer starts")
+        .expect("a read");
+    assert!(read > 0, "the stream is being served");
+    let (mut idle, _idle_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("a second connection");
+    let listed = Instant::now() + Duration::from_secs(5);
+    while trust.live_connections() < 2 {
+        assert!(Instant::now() < listed, "the connections are not listed");
+        time::sleep(Duration::from_millis(10)).await;
+    }
+
+    check_dates_ahead(&trust, OUT_OF_DATE);
+    assert!(peer_rule_closed(&mut idle).await, "the idle connection");
+    // What the answer had sent by now is read off, so the next read is of
+    // a chunk sent after the connection was retired.
+    time::sleep(Duration::from_millis(50)).await;
+    let _ = streaming.read(&mut chunks).await.expect("a read");
+    let read = time::timeout(Duration::from_secs(5), streaming.read(&mut chunks))
+        .await
+        .expect("the answer goes on")
+        .expect("a read");
+    assert!(read > 0, "the answer in flight ended with the retirement");
+
+    // The answer is still in flight when its time to finish is over.
+    check_dates_ahead(&trust, OUT_OF_DATE + RETIRE_GRACE);
+    assert!(
+        peer_rule_closed(&mut streaming).await,
+        "the answer in flight"
+    );
+
+    let (mut again, _again_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("a new connection");
+    let (status, body) = peer_rule_get(&mut again, "/whoami")
+        .await
+        .expect("the gateway is served again");
     assert_eq!(status, 200);
     assert_eq!(body["spiffe_uri"], GATEWAY);
     handle.shutdown();

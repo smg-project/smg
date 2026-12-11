@@ -120,6 +120,16 @@ impl Connection {
     pub(super) fn refused(&self) -> Option<Refusal> {
         self.end.standing.as_ref().and_then(Standing::refusal)
     }
+
+    /// Whether the connection takes no new call: this side refuses its
+    /// peer, or the connection is retired. A retired one was opened with a
+    /// certificate that ran out of date, or that this side has replaced
+    /// with another. It serves the calls it has to their end, and a new
+    /// call dials: the handshake of that dial shows the certificates the
+    /// two sides hold now.
+    pub(super) fn retired(&self) -> bool {
+        self.end.standing.as_ref().is_some_and(Standing::is_retired)
+    }
 }
 
 /// How a connection ended, as the calls on it read their failures. h2
@@ -472,9 +482,11 @@ where
 
 /// `driven`, a connection's task, to its end, or to the moment the peer of
 /// `live` no longer passes the rules: a new deny list holds its serial, a
-/// new allow list does not, the files stopped reading. The connection is
-/// dropped then, which closes its socket and fails its calls, and `end`
-/// holds the reason first, so each of those calls reads it.
+/// new allow list does not, the files stopped reading, or its certificate
+/// ran out of date and the connection outlived the time its calls had to
+/// finish. The connection is dropped then, which closes its socket and
+/// fails its calls, and `end` holds the reason first, so each of those
+/// calls reads it.
 pub(super) async fn until_refused(
     driven: impl Future<Output = Result<(), BoxError>>,
     live: Option<&Live>,

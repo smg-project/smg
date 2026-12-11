@@ -88,18 +88,27 @@ impl Connector {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        // Read before the handshake: should the files change under it,
+        // the connection is listed as one that presented the older
+        // certificate, and is retired at once whichever it presented.
+        let presented = self.rule.trust.identity();
         let stream = TlsConnector::from(self.config())
             .connect(no_name(), io)
             .await?;
         let chain = stream.get_ref().1.peer_certificates().unwrap_or_default();
-        let live = self.list(chain).map_err(refused_io)?;
+        let live = Live::list(Arc::clone(&self.rule), chain, presented).map_err(refused_io)?;
         Ok((stream, live))
     }
 
     /// Lists a connection whose handshake passed, by its peer's chain (the
     /// peer's certificate first). `Err` when the peer no longer passes.
+    ///
+    /// The connection is listed as one that presented the certificate this
+    /// side holds at the call, so the caller lists it as soon as its
+    /// handshake ends.
     pub fn list(&self, chain: &[CertificateDer<'_>]) -> Result<Live, Refusal> {
-        Live::list(Arc::clone(&self.rule), chain)
+        let presented = self.rule.trust.identity();
+        Live::list(Arc::clone(&self.rule), chain, presented)
     }
 }
 
@@ -153,7 +162,7 @@ impl Acceptor {
     /// Lists a connection whose handshake passed, by its peer's chain (the
     /// peer's certificate first). `Err` when the peer no longer passes.
     pub fn list(&self, chain: &[CertificateDer<'_>]) -> Result<Live, Refusal> {
-        Live::list(Arc::clone(&self.rule), chain)
+        Live::list(Arc::clone(&self.rule), chain, None)
     }
 }
 

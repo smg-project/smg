@@ -19,10 +19,11 @@
 //!   new set is used from the next handshake on, with no restart, and every
 //!   live connection is checked against it. A connection whose peer no
 //!   longer passes is closed ([`Live::refused`]). The watch also checks the
-//!   live connections every minute with no file changed, so one whose
-//!   certificate ran out of date is closed too. A stream that leaves the
-//!   task of its connection, as an upgraded one does, is held to the rules
-//!   itself ([`Live::guard`]).
+//!   live connections every minute with no file changed. One whose peer's
+//!   certificate ran out of date is retired ([`Live::retired`]): it takes
+//!   no new work, finishes what it has, and is closed after
+//!   [`RETIRE_GRACE`]. A stream that leaves the task of its connection, as
+//!   an upgraded one does, is held to the rules itself ([`Live::guard`]).
 //!
 //! The `post-quantum` feature builds the configurations on aws-lc-rs and
 //! offers the hybrid key exchange `X25519MLKEM768` first. Without it they
@@ -70,7 +71,7 @@ struct Readme;
 pub use crate::{
     files::PeerTlsFiles,
     handshake::{Acceptor, Connector},
-    live::{Guarded, Live, Standing},
+    live::{Guarded, Live, Standing, RETIRE_GRACE},
     name::{NameRule, NameRuleError, Names},
     rule::{Peer, PeerSide, Refusal, START_AHEAD_ALLOWANCE},
     trust::{LoadError, PeerTrust, Reloaded},
