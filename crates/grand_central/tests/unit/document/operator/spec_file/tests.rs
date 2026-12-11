@@ -132,48 +132,118 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
     }
 }
 
-/// An edit in place that leaves the identity as read is read by its bytes.
+/// Each look reads once; bytes are taken when the look before read them too.
 #[test]
-fn an_edit_in_place_that_keeps_the_identity_is_read_by_its_bytes() {
-    let edited = padded(RANDOM, 160);
-    let bed = bed(&padded(LEAST_LOAD, 160));
-    let mut file = bed.start();
-    let as_read = look(&bed.path);
-    fs::write(&bed.path, &edited).expect("the edit in place");
-    // A file system with a one-second grain shows the identity as read.
-    let coarse = |_: &Path| as_read.clone();
-    let bytes = |identity: &Identity| Some(Ok(fs::read(&identity.resolved).expect("the file")));
-
-    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
-    assert_eq!(
-        file.poll_reading(coarse, bytes),
-        Look::Read(Ok(ApplyOutcome::Generation(2)))
+fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
+    let first = padded(LEAST_LOAD, 160);
+    let edit = padded(RANDOM, 160);
+    let mut edited_again = edit.clone();
+    edited_again[150] = b'y';
+    let fails = || unread(NO_DESCRIPTOR);
+    let read = || Look::Read(Ok(ApplyOutcome::Generation(2)));
+    // Per look: whether it sees the identity last read, the bytes it
+    // reads (none where the read fails), and its answer. Then the
+    // running generation, its bytes and the rejections counted.
+    type Row<'a> = (
+        &'a str,
+        Vec<(bool, Option<&'a [u8]>, Look)>,
+        (u64, &'a [u8], u64),
     );
-    assert_eq!(bed.answered().2, edited);
-    assert_eq!(file.poll_reading(coarse, bytes), Look::Same);
-}
-
-/// Other bytes under the identity last read wait until they stood for one poll.
-#[test]
-fn other_bytes_under_the_identity_last_read_are_read_once_they_stood() {
-    let first = padded(RANDOM, 160);
-    let mut second = first.clone();
-    second[150] = b'y';
-    let bed = bed(&padded(LEAST_LOAD, 160));
-    let mut file = bed.start();
-    let as_read = look(&bed.path);
-    let coarse = |_: &Path| as_read.clone();
-    let bytes = |identity: &Identity| Some(Ok(fs::read(&identity.resolved).expect("the file")));
-
-    fs::write(&bed.path, &first).expect("the first edit");
-    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
-    fs::write(&bed.path, &second).expect("the second edit");
-    assert_eq!(file.poll_reading(coarse, bytes), Look::Settling);
-    assert_eq!(
-        file.poll_reading(coarse, bytes),
-        Look::Read(Ok(ApplyOutcome::Generation(2)))
-    );
-    assert_eq!(bed.answered().2, second);
+    let rows: Vec<Row> = vec![
+        (
+            "the bytes as read",
+            vec![(true, Some(&first), Look::Same)],
+            (1, &first, 0),
+        ),
+        (
+            "an edit in place",
+            vec![
+                (true, Some(&edit), Look::Settling),
+                (true, Some(&edit), read()),
+            ],
+            (2, &edit, 0),
+        ),
+        (
+            "an edit in place made again",
+            vec![
+                (true, Some(&edit), Look::Settling),
+                (true, Some(&edited_again), Look::Settling),
+                (true, Some(&edited_again), read()),
+            ],
+            (2, &edited_again, 0),
+        ),
+        (
+            "a new identity edited in place",
+            vec![
+                (false, Some(&edit), Look::Settling),
+                (false, Some(&edited_again), Look::Settling),
+                (false, Some(&edited_again), read()),
+            ],
+            (2, &edited_again, 0),
+        ),
+        (
+            "a failed read, nothing pending",
+            vec![
+                (true, None, Look::Settling),
+                (true, None, fails()),
+                (true, Some(&first), Look::Same),
+            ],
+            (1, &first, 1),
+        ),
+        (
+            "a failed read behind an edit in place",
+            vec![
+                (true, Some(&edit), Look::Settling),
+                (true, None, fails()),
+                (true, Some(&edit), read()),
+            ],
+            (2, &edit, 1),
+        ),
+        (
+            "an edit in place behind a failed read",
+            vec![
+                (true, None, Look::Settling),
+                (true, None, fails()),
+                (true, Some(&edit), Look::Settling),
+                (true, Some(&edit), read()),
+            ],
+            (2, &edit, 1),
+        ),
+    ];
+    for (case, looks, (generation, bytes, rejected)) in rows {
+        let bed = bed(&first);
+        let mut file = bed.start();
+        let as_read = look(&bed.path);
+        let Seen::File(identity) = &as_read else {
+            panic!("the bed's file is a file");
+        };
+        let other = Seen::File(Identity {
+            len: identity.len + 1,
+            ..identity.clone()
+        });
+        for (at, (last_read, gives, answer)) in looks.into_iter().enumerate() {
+            let seen = if last_read { &as_read } else { &other };
+            let reads = Cell::new(0);
+            let found = file.poll_reading(
+                |_: &Path| seen.clone(),
+                |_: &Identity| {
+                    reads.set(reads.get() + 1);
+                    Some(
+                        gives
+                            .map(<[u8]>::to_vec)
+                            .ok_or_else(|| SpecRejected::Unreadable(NO_DESCRIPTOR.to_owned())),
+                    )
+                },
+            );
+            assert_eq!(found, answer, "{case}: look {at}");
+            assert_eq!(reads.get(), 1, "{case}: look {at} reads once");
+        }
+        assert_eq!(
+            (bed.generation(), bed.answered().2, bed.rejected()),
+            (generation, bytes.to_vec(), rejected),
+            "{case}"
+        );
+    }
 }
 
 /// The error of an open that finds no descriptor left.

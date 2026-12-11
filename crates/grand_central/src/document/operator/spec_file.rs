@@ -22,13 +22,13 @@
 //! resolves the path and reads the file's identity: where the path leads
 //! once every link is followed, the file's size and times, and on Unix its
 //! inode. Two looks
-//! are never closer than a poll, however long one took. A file is read
-//! only when its state moved from the one last read and then stood still
-//! for one poll. A state is the identity, and at the identity last read the
-//! digest of the file's bytes too: an edit in place that keeps the size,
-//! within the timestamp grain, keeps the identity. An update that swaps a
-//! link is a new identity at once, and an edit in place is read once it
-//! stood still. A leader's read applies the
+//! are never closer than a poll, however long one took. A look reads the
+//! file's bytes once, and a state is the identity with the digest of those
+//! bytes: an edit in place that keeps the size, within the timestamp grain,
+//! keeps the identity and not the digest. A state is taken only when it
+//! moved from the one last read and then stood still for one poll. An
+//! update that swaps a link is a new identity at once, and an edit in place
+//! is taken once it stood still. A leader's read applies the
 //! document, leaves it unchanged or rejects it. A rejected state (a
 //! document that does not run, a file over the bound, a path no look can
 //! reach) is counted once while it stands under a lead, and the running
@@ -420,9 +420,9 @@ pub(crate) struct SpecFile {
     /// that leads reads it again, behind a take or behind none. A lead
     /// that a renewal brings back runs what its file says as well.
     shown: bool,
-    /// A state other than the last read, seen once: read when the next look
-    /// finds it standing. The digest is that of other bytes found at the
-    /// identity last read, and none for any other move.
+    /// A state other than the last read, seen once, with the digest of the
+    /// bytes read at it where any were: read when the next look finds it
+    /// standing.
     moved: Option<(Seen, Option<[u8; 32]>)>,
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
@@ -565,43 +565,47 @@ impl SpecFile {
         // showed it last.
         let again =
             lead.is_some() && (self.shown || takes != self.took) && !self.door.source_stood();
-        let other_bytes = match &now {
-            Seen::File(identity) if now == self.read => self.other_bytes(identity, &mut read),
-            _ => None,
+        // The look's one read. The file is as read where the identity and
+        // the digest of the bytes read both agree with the last read. Bytes
+        // stood where the look before read them at the same identity. A
+        // failed read stood where the look before saw that identity, and
+        // leaves the bytes pending there as they were.
+        let document = match &now {
+            Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
+            Seen::File(identity) => match read(identity) {
+                Some(document) => document,
+                None => return self.settling(lead.is_some()),
+            },
         };
-        if now == self.read && !again && other_bytes.is_none() {
+        let failed = matches!(
+            (&now, &document),
+            (Seen::File(_), Err(SpecRejected::Unreadable(_)))
+        );
+        let digest = document.as_deref().ok().map(digest_of);
+        if !failed && now == self.read && digest == self.read_digest && !again {
             self.moved = None;
             self.unsettled = 0;
             self.unread = None;
             return Look::Same;
         }
-        let other_digest = other_bytes.as_deref().map(digest_of);
-        let stood = self
-            .moved
-            .as_ref()
-            .is_some_and(|(seen, digest)| *seen == now && *digest == other_digest);
+        let stood = self.moved.as_ref().is_some_and(|(seen, pending)| {
+            *seen == now && (digest.is_none() || *pending == digest)
+        });
         if !stood {
-            self.moved = Some((now, other_digest));
+            self.moved = Some((now, digest));
             self.unread = None;
             return self.settling(lead.is_some());
         }
-        let document = match &now {
-            Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
-            Seen::File(identity) => {
-                let Some(document) = other_bytes.map(Ok).or_else(|| read(identity)) else {
-                    return self.settling(lead.is_some());
-                };
-                let after = look(&self.path);
-                if after != now {
-                    // It moved under the read: what the read gave, bytes or
-                    // an error, is no state of the file.
-                    self.moved = Some((after, None));
-                    self.unread = None;
-                    return self.settling(lead.is_some());
-                }
-                document
+        if matches!(now, Seen::File(_)) {
+            let after = look(&self.path);
+            if after != now {
+                // It moved under the read: what the read gave, bytes or
+                // an error, is no state of the file.
+                self.moved = None;
+                self.unread = None;
+                return self.settling(lead.is_some());
             }
-        };
+        }
         // A read that failed on a file that stands, as where the process
         // has no descriptor left to open it: an error of the read, and no
         // state of the file, whether the replica leads or follows. The
@@ -645,11 +649,10 @@ impl SpecFile {
             }
             self.door.shown(document.as_deref().ok(), self.format);
             self.read = now;
-            self.read_digest = document.as_deref().ok().map(digest_of);
+            self.read_digest = digest;
             self.shown = true;
             return Look::Shown;
         }
-        let read_digest = document.as_deref().ok().map(digest_of);
         let outcome = match document {
             Ok(document) => self.door.apply_under(lead, document, self.format),
             Err(unread) => {
@@ -665,25 +668,10 @@ impl SpecFile {
             return Look::Waits(standing);
         }
         self.read = now;
-        self.read_digest = read_digest;
+        self.read_digest = digest;
         self.took = takes;
         self.shown = false;
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
-    }
-
-    /// The file's bytes, read at the identity last read, where they differ
-    /// from the bytes that read gave. A read that gives no bytes leaves the
-    /// identity the word.
-    fn other_bytes(
-        &self,
-        identity: &Identity,
-        read: impl FnOnce(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
-    ) -> Option<Vec<u8>> {
-        let last = self.read_digest?;
-        match read(identity) {
-            Some(Ok(bytes)) if digest_of(&bytes) != last => Some(bytes),
-            _ => None,
-        }
     }
 
     /// The loop's step behind a sleep of `nap`. Woken short of a poll, at
