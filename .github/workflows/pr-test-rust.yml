@@ -2400,8 +2400,9 @@ jobs:
   # that touches a crate, the gateway or the build setup, or carries the label
   # ci:full. finish does not wait on it yet, so a red cell blocks no merge: its
   # name stays outside the e2e-* and rust-* jobs that finish must gate. Outside
-  # a pull request a red cell leaves the job green, with a warning and the
-  # summary, so it does not fail the run that a release reads.
+  # a pull request a failed cell leaves the job green, with a warning and the
+  # summary, so it does not fail the run that a release reads; a run that
+  # could not be made fails the job on every event.
   gateway-cells:
     name: gateway-cells
     needs: [detect-changes]
@@ -2435,31 +2436,55 @@ jobs:
           cargo build --locked -p smg -p mock-worker -p gateway-e2e \
             --bin smg --bin mock-worker --bin gateway-e2e
 
+      # The harness exits 1 when a cell failed and 2 when the run could not be
+      # made. Outside a pull request a failed cell is reported, not failed
+      # (the release check reads this job); every other failure fails the
+      # job on every event.
       - name: Run the cells
         id: cells
         timeout-minutes: 10
-        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        env:
+          CELL_FAILURE_IS_ADVISORY: ${{ github.event_name != 'pull_request' }}
         run: |
-          set -o pipefail
-          ./target/debug/gateway-e2e run --out "${RUNNER_TEMP}/gateway-e2e-run" \
+          set +e
+          ./target/debug/gateway-e2e run --out "${RUNNER_TEMP}/gateway-e2e-run" 2>&1 \
             | tee "${RUNNER_TEMP}/gateway-e2e-run.txt"
+          statuses=("${PIPESTATUS[@]}")
+          harness=${statuses[0]}
+          echo "harness=$harness" >> "$GITHUB_OUTPUT"
+          [ "${statuses[1]}" = 0 ] || exit 1
+          if [ "$harness" = 1 ] && [ "$CELL_FAILURE_IS_ADVISORY" = true ]; then
+            exit 0
+          fi
+          exit "$harness"
 
-      # Each failed cell's name and the reads that did not hold.
+      # Each failed cell's name and the reads that did not hold, or why no
+      # cell ran.
       - name: Summarize the failed cells
-        if: failure() || steps.cells.outcome == 'failure'
+        if: failure() || steps.cells.outputs.harness == '1'
+        env:
+          CELLS_OUTCOME: ${{ steps.cells.outcome }}
+          HARNESS: ${{ steps.cells.outputs.harness }}
         run: |
-          echo "::warning::A behaviour cell failed; the job summary names it."
+          if [ "$HARNESS" = 1 ]; then
+            echo "::warning::A behaviour cell failed; the job summary names it."
+          fi
           {
-            echo '### Failed behaviour cells'
+            echo '### Behaviour cells'
             echo '```text'
-            grep -E '^(FAIL |     - |[0-9]+ cells?: )' \
-              "${RUNNER_TEMP}/gateway-e2e-run.txt" 2>/dev/null \
-              || echo 'No cell ran: see the log of the build or the run step.'
+            if [ "$CELLS_OUTCOME" = skipped ]; then
+              echo 'No cell ran: the build failed or ran out of time.'
+            elif [ "$HARNESS" = 1 ]; then
+              grep -E '^(FAIL |     - |[0-9]+ cells?: )' "${RUNNER_TEMP}/gateway-e2e-run.txt"
+            else
+              echo "The run did not end with the cells' result (harness exit ${HARNESS:-none}):"
+              tail -n 20 "${RUNNER_TEMP}/gateway-e2e-run.txt" 2>/dev/null
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the run folder
-        if: failure() || cancelled() || steps.cells.outcome == 'failure'
+        if: failure() || cancelled() || steps.cells.outputs.harness == '1'
         uses: actions/upload-artifact@v7
         with:
           name: gateway-e2e-run
