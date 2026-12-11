@@ -786,6 +786,48 @@ impl<G: Generation> WorkerRegistry<G> {
         Some(counts)
     }
 
+    /// Lower `leaving`'s flag and run `leave` under one hold of the edge
+    /// lock. `leave` takes it out of `workers` through
+    /// [`Self::write_worker_entry`], which asks for that hold: a verdict for
+    /// `leaving` lands before the flag is lowered, or after the write on a
+    /// stale handle.
+    fn leave_with_flag_lowered<R>(
+        &self,
+        leaving: Option<&Arc<dyn Worker>>,
+        leave: impl FnOnce(&parking_lot::MutexGuard<'_, ()>) -> R,
+    ) -> R {
+        let model_ids = leaving.map(worker_model_ids).unwrap_or_default();
+        let edge = self.overload_transitions.lock();
+        let lowered =
+            leaving.and_then(|worker| self.apply_overload_edge(&edge, worker, false, model_ids));
+        let left = leave(&edge);
+        drop(edge);
+        self.forget_emptied_overload_counts(lowered);
+        left
+    }
+
+    /// Put `entering` in `worker_id`'s entry, or take the entry out where
+    /// `entering` is `None`, answering the worker the entry held.
+    fn write_worker_entry(
+        &self,
+        _edge: &parking_lot::MutexGuard<'_, ()>,
+        worker_id: &WorkerId,
+        entering: Option<Arc<dyn Worker>>,
+    ) -> Option<Arc<dyn Worker>> {
+        // The membership-order read guard keeps the rebuild scan from
+        // interleaving with this write.
+        let _order = self.global_membership_order.read();
+        let wrote = entering.is_some();
+        let left = match entering {
+            Some(worker) => self.workers.insert(worker_id.clone(), worker),
+            None => self.workers.remove(worker_id).map(|(_, worker)| worker),
+        };
+        if wrote || left.is_some() {
+            self.bump_global_routing_epoch();
+        }
+        left
+    }
+
     /// Drop the count of each model an edge left at zero, after the edge
     /// lock is let go.
     fn forget_emptied_overload_counts(&self, counts: Option<Vec<(String, usize)>>) {
@@ -1723,53 +1765,41 @@ impl<G: Generation> WorkerRegistry<G> {
             return false;
         }
 
-        // Release the verdict while `old_worker` is still the current handle,
-        // and hold the edge lock through the swap so that no verdict lands in
-        // between: the replacement inherits the shared runtime, and a flag
-        // carried onto a possibly different model set would leak its counter.
-        // The next poll re-derives the verdict for the URL.
-        let old_model_ids = worker_model_ids(&old_worker);
-        let edge = self.overload_transitions.lock();
-        let lowered = self.apply_overload_edge(&edge, &old_worker, false, old_model_ids);
-
-        if !new_worker.inherit_shared_state_from(&*old_worker) {
-            tracing::warn!(
-                worker_id = %worker_id.as_str(),
-                worker_url = old_worker.redacted_url(),
-                "replace() did not preserve shared mutable worker state"
-            );
-        }
-        // A registration of the URL as another worker is admitted anew: no
-        // probe counted for the worker replaced counts for it, and it reads
-        // `Pending` where that worker was not draining. No event, as for the
-        // mark below.
-        if anew {
-            if let Some(state) = new_worker.runtime_state() {
-                state.consecutive_failures_reset();
-                state.consecutive_successes_reset();
-                state.total_pending_probes_reset();
+        // Release the verdict while `old_worker` is still the current handle
+        // and before the swap: the replacement inherits the shared runtime,
+        // and a flag carried onto a possibly different model set would leak
+        // its counter. The next poll re-derives the verdict for the URL.
+        self.leave_with_flag_lowered(Some(&old_worker), |edge| {
+            if !new_worker.inherit_shared_state_from(&*old_worker) {
+                tracing::warn!(
+                    worker_id = %worker_id.as_str(),
+                    worker_url = old_worker.redacted_url(),
+                    "replace() did not preserve shared mutable worker state"
+                );
             }
-            if new_worker.status() != WorkerStatus::Draining {
+            // A registration of the URL as another worker is admitted anew: no
+            // probe counted for the worker replaced counts for it, and it reads
+            // `Pending` where that worker was not draining. No event, as for the
+            // mark below.
+            if anew {
+                if let Some(state) = new_worker.runtime_state() {
+                    state.consecutive_failures_reset();
+                    state.consecutive_successes_reset();
+                    state.total_pending_probes_reset();
+                }
+                if new_worker.status() != WorkerStatus::Draining {
+                    new_worker.set_status(WorkerStatus::Pending);
+                }
+            }
+            // The status is shared with the worker replaced. No event: the
+            // `Replaced` event that follows is the one subscribers act on, and
+            // the health manager schedules the replacement by the status it
+            // reads then.
+            if clear_drain && new_worker.status() == WorkerStatus::Draining {
                 new_worker.set_status(WorkerStatus::Pending);
             }
-        }
-        // The status is shared with the worker replaced. No event: the
-        // `Replaced` event that follows is the one subscribers act on, and
-        // the health manager schedules the replacement by the status it
-        // reads then.
-        if clear_drain && new_worker.status() == WorkerStatus::Draining {
-            new_worker.set_status(WorkerStatus::Pending);
-        }
-
-        // Overwrite worker object atomically. The membership-order read
-        // guard keeps the rebuild scan from interleaving with this write.
-        {
-            let _order = self.global_membership_order.read();
-            self.workers.insert(worker_id.clone(), new_worker.clone());
-            self.bump_global_routing_epoch();
-        }
-        drop(edge);
-        self.forget_emptied_overload_counts(lowered);
+            self.write_worker_entry(edge, worker_id, Some(Arc::clone(&new_worker)));
+        });
 
         // The old instance stays alive in the handles that hold it (a load
         // guard taken before the replacement) and writes under the URL until
@@ -2476,36 +2506,21 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         // Release the overload count and demote the worker before it leaves
-        // `self.workers`, the edge lock held through the removal — stale-handle
-        // writes are dropped after removal, so a flag set after the clear
-        // would leak the count, and routing snapshots that still hold this
-        // worker must already see it ineligible by the time the removal
-        // becomes visible.
+        // `self.workers` — stale-handle writes are dropped after removal, so
+        // clearing afterwards would leak the count, and routing snapshots
+        // that still hold this worker must already see it ineligible by the
+        // time the removal becomes visible.
         let leaving = self
             .workers
             .get(worker_id)
             .map(|entry| Arc::clone(entry.value()));
-        let leaving_model_ids = leaving.as_ref().map(worker_model_ids).unwrap_or_default();
-        let edge = self.overload_transitions.lock();
-        let lowered = leaving.and_then(|worker| {
-            let lowered = self.apply_overload_edge(&edge, &worker, false, leaving_model_ids);
-            Self::demote_before_removal(&worker);
-            lowered
-        });
-
-        // The membership-order read guard keeps the rebuild scan from
-        // interleaving with this write.
-        let removed = {
-            let _order = self.global_membership_order.read();
-            let removed = self.workers.remove(worker_id);
-            if removed.is_some() {
-                self.bump_global_routing_epoch();
+        let removed = self.leave_with_flag_lowered(leaving.as_ref(), |edge| {
+            if let Some(worker) = &leaving {
+                Self::demote_before_removal(worker);
             }
-            removed
-        };
-        drop(edge);
-        self.forget_emptied_overload_counts(lowered);
-        if let Some((_, worker)) = removed {
+            self.write_worker_entry(edge, worker_id, None)
+        });
+        if let Some(worker) = removed {
             // Retire the URL's series while the URL still maps to this id: a
             // registration of the same URL cannot slip in between and have its
             // fresh series retired under it.

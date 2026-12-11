@@ -10,7 +10,8 @@ use crate::test_support::{ready_worker, WorkerRegistry};
 /// Runs `step` on another thread and stops it on `worker`'s publish lock
 /// once `reached` reads true. There the worker is set overloaded as the
 /// monitor would: at once where the edge lock is free, else after `step`
-/// lets it go. Answers whether the set took.
+/// lets it go. Answers whether the set took. Each wait also ends when the
+/// thread it waits on has finished, so a failing step fails the test.
 fn set_overloaded_mid_step(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -23,14 +24,14 @@ fn set_overloaded_mid_step(
     thread::scope(|scope| {
         let publish = runtime.publish_lock();
         let stepping = scope.spawn(step);
-        while !reached() {
+        while !reached() && !stepping.is_finished() {
             thread::yield_now();
         }
         let edge_free = registry.overload_transitions.try_lock().is_some();
         if edge_free {
             let monitor = scope.spawn(|| registry.set_worker_overloaded(worker, true));
             // The set flips the flag, then waits on the publish lock held here.
-            while !worker.is_overloaded() {
+            while !worker.is_overloaded() && !monitor.is_finished() {
                 thread::yield_now();
             }
             drop(publish);
@@ -44,40 +45,83 @@ fn set_overloaded_mid_step(
     })
 }
 
-#[test]
-fn a_verdict_set_during_a_replacement_reaches_neither_the_replacement_nor_a_count() {
-    let registry = WorkerRegistry::new();
-    let original = ready_worker("http://127.0.0.1:9701", "old");
-    let id = registry.register(Arc::clone(&original)).expect("registers");
-    let replacement = ready_worker("http://127.0.0.1:9701", "new");
-    let revision = original.revision();
+#[derive(Clone, Copy, Debug)]
+enum Leaving {
+    Replaced,
+    Removed,
+}
 
-    let took = set_overloaded_mid_step(
-        &registry,
-        &original,
-        || original.revision() != revision,
-        || assert!(registry.replace(&id, Arc::clone(&replacement))),
-    );
-
-    assert!(!replacement.is_overloaded());
-    assert_eq!(registry.overloaded_worker_count("old"), 0);
-    assert_eq!(registry.overloaded_worker_count("new"), 0);
-    assert!(!took, "the set lands after the swap, on a handle let go");
+#[derive(Clone, Copy, Debug)]
+enum VerdictArrives {
+    Before,
+    During,
+    After,
 }
 
 #[test]
-fn a_verdict_set_during_a_removal_leaves_no_count_behind() {
+fn a_verdict_lands_before_a_worker_leaves_or_not_at_all() {
+    use Leaving::*;
+    use VerdictArrives::*;
+    let rows = [
+        (Replaced, Before, true),
+        (Replaced, During, false),
+        (Replaced, After, false),
+        (Removed, Before, true),
+        (Removed, During, false),
+        (Removed, After, false),
+    ];
+    for (port, (leaving, arrives, takes)) in (9701..).zip(rows) {
+        let registry = WorkerRegistry::new();
+        let url = format!("http://127.0.0.1:{port}");
+        let worker = ready_worker(&url, "old");
+        let id = registry.register(Arc::clone(&worker)).expect("registers");
+        let replacement = ready_worker(&url, "new");
+        let revision = worker.revision();
+        let step = || match leaving {
+            Replaced => assert!(registry.replace(&id, Arc::clone(&replacement))),
+            Removed => assert!(registry.remove(&id).is_some()),
+        };
+        let reached = || match leaving {
+            Replaced => worker.revision() != revision,
+            Removed => worker.status() == WorkerStatus::NotReady,
+        };
+
+        let took = match arrives {
+            Before => {
+                let took = registry.set_worker_overloaded(&worker, true);
+                step();
+                took
+            }
+            During => set_overloaded_mid_step(&registry, &worker, reached, step),
+            After => {
+                step();
+                registry.set_worker_overloaded(&worker, true)
+            }
+        };
+
+        let row = format!("{leaving:?}, verdict {arrives:?}");
+        assert_eq!(took, takes, "{row}");
+        assert!(!replacement.is_overloaded(), "{row}");
+        assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");
+        assert_eq!(registry.overloaded_worker_count("new"), 0, "{row}");
+    }
+}
+
+#[test]
+fn the_edge_lock_is_held_while_a_worker_leaves_the_map() {
     let registry = WorkerRegistry::new();
-    let worker = ready_worker("http://127.0.0.1:9702", "m");
+    let worker = ready_worker("http://127.0.0.1:9711", "m");
     let id = registry.register(Arc::clone(&worker)).expect("registers");
+    assert!(registry.set_worker_overloaded(&worker, true));
 
-    let took = set_overloaded_mid_step(
-        &registry,
-        &worker,
-        || worker.status() == WorkerStatus::NotReady,
-        || assert!(registry.remove(&id).is_some()),
-    );
+    let (left, held) = registry.leave_with_flag_lowered(Some(&worker), |edge| {
+        let left = registry.write_worker_entry(edge, &id, None);
+        (left, registry.overload_transitions.try_lock().is_none())
+    });
 
+    assert!(held);
+    assert!(left.is_some_and(|left| Arc::ptr_eq(&left, &worker)));
+    assert!(!registry.is_current_handle(&worker));
+    assert!(!worker.is_overloaded());
     assert_eq!(registry.overloaded_worker_count("m"), 0);
-    assert!(!took, "the set lands after the removal, on a handle let go");
 }
