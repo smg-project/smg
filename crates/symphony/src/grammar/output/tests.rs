@@ -1133,8 +1133,9 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         );
     }
 
-    // A declared `const` value carrying `"pattern":""` is never mutated when another property
-    // references it via `$ref`.
+    // A declared `const` value carrying `"pattern":""` or an uncompilable pattern is never mutated
+    // when another property references it via `$ref`; instead the `$ref` is redirected to a
+    // cleaned copy so `other` does not inherit the empty or uncompilable pattern.
     let const_ref = json!({
         "type": "object",
         "properties": {
@@ -1157,6 +1158,83 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
             || const_ref_text.contains(r#""const":{"type":"string","pattern":""}"#),
         "declared const value was mutated during cleanup: {const_ref_text}"
     );
+    assert!(
+        !const_ref_text.contains(r##""$ref":"#/properties/raw/const""##),
+        "ref to const with empty pattern was not redirected to a cleaned copy: {const_ref_text}"
+    );
+    assert!(
+        const_ref_text.contains(r#""__symphony_cleaned_ref_0":{"type":"string"}"#),
+        "expected cleaned copy without empty pattern: {const_ref_text}"
+    );
+
+    let const_ref_lookahead = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": "(?=x)x"}},
+                    "other": {"$ref": "#/properties/raw/const"},
+                }
+            }
+        },
+        "required": ["o"],
+    });
+    assert!(
+        run(const_ref_lookahead.clone(), true)
+            .unwrap_err()
+            .contains("a pattern xgrammar"),
+        "expected strict refusal when ref targets const holding lookahead"
+    );
+    let non_strict_const_ref = run(const_ref_lookahead, false)
+        .expect("non-strict const ref")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        non_strict_const_ref.contains(r#""const":{"pattern":"(?=x)x","type":"string"}"#)
+            || non_strict_const_ref.contains(r#""const":{"type":"string","pattern":"(?=x)x"}"#),
+        "declared const literal was mutated on non-strict path: {non_strict_const_ref}"
+    );
+    assert!(
+        !non_strict_const_ref.contains(r##""$ref":"#/properties/raw/const""##),
+        "non-strict ref to const with lookahead was not redirected: {non_strict_const_ref}"
+    );
+    assert!(
+        non_strict_const_ref.contains(r#""__symphony_cleaned_ref_0":{"type":"string"}"#),
+        "expected cleaned copy without lookahead: {non_strict_const_ref}"
+    );
+
+    // Wide numeric union (256+ branches) with sibling `pattern` stays enforceable, and a
+    // `$dynamicRef` on an object parameter holding its own `$defs` does not check shadowed root
+    // `$defs`.
+    let wide_union = json!({
+        "type": "object",
+        "properties": {
+            "n": {
+                "anyOf": (0..256).map(|i| json!({"const": i})).collect::<Vec<_>>(),
+                "pattern": "a^b",
+            }
+        },
+        "required": ["n"],
+    });
+    assert!(run(wide_union, true)
+        .expect("256-branch numeric union should not be refused")
+        .is_some());
+    let shadowed_dynamic = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "$dynamicRef": "#node",
+                "$defs": {"Local": {"type": "string"}},
+            }
+        },
+        "required": ["o"],
+        "$defs": {"RootBad": {"type": "string", "pattern": "(?=x)x"}},
+    });
+    assert!(run(shadowed_dynamic, true)
+        .expect("parameter-shadowed $defs with $dynamicRef should not check root $defs")
+        .is_some());
 
     // Shared recursive definitions stay linear during strict validation (no exponential blowup).
     let mut recursive_defs = serde_json::Map::new();
@@ -1196,6 +1274,8 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"default": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["default"]}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/S", "$defs": {"S": {"type": "string"}}}}, "required": ["v"], "$defs": {"S": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/%41"}}, "required": ["v"], "$defs": {"A": {"type": "integer"}, "%41": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/Mixed", "pattern": "a^b"}}, "required": ["v"], "$defs": {"Mixed": {"type": "integer", "anyOf": [{"type": "integer"}, {"type": "string"}]}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"type": "integer", "enum": [1, "blue"], "pattern": "(?=red)red"}}, "required": ["color"]}),
