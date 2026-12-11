@@ -106,6 +106,15 @@ impl Side {
         executable(&self.program(name))
     }
 
+    /// The side's commit, or words that say its folder names none.
+    pub fn commit_text(&self) -> &str {
+        if self.commit.is_empty() {
+            "no commit named"
+        } else {
+            &self.commit
+        }
+    }
+
     /// The side in a sentence: its folder and its commit.
     pub fn text(&self) -> String {
         if self.commit.is_empty() {

@@ -227,3 +227,90 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
     assert_eq!(pages.code, 0);
     assert!(!pages.numbers.contains("different line"));
 }
+
+/// The summary shows the gated metrics of each cell at each size: the rows over a gate
+/// first and in bold, then the rows that moved, and the rows within every gate folded.
+#[test]
+fn the_summary_puts_the_rows_over_a_gate_first_and_folds_the_rest() {
+    let results = results(
+        &[
+            (
+                "plain/8/valgrind_instructions_per_decision",
+                &[3000.0, 3000.0, 3000.0],
+            ),
+            ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("plain/8/rss_anon_peak_mb", &[5.0, 5.0, 5.0]),
+            (
+                "turn-fifo/8/valgrind_instructions_per_decision",
+                &[9000.0, 9000.0, 9000.0],
+            ),
+            (
+                "turn-fifo/64/valgrind_instructions_per_decision",
+                &[9100.0, 9100.0, 9100.0],
+            ),
+            (
+                "turn-fifo/64/allocation_calls_per_decision",
+                &[4.0, 4.0, 4.0],
+            ),
+            ("turn-fifo/64/ns_per_decision", &[900.0, 900.0, 900.0]),
+        ],
+        &[
+            (
+                "plain/8/valgrind_instructions_per_decision",
+                &[3001.0, 3001.0, 3001.0],
+            ),
+            ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("plain/8/rss_anon_peak_mb", &[5.1, 5.0, 5.2]),
+            (
+                "turn-fifo/8/valgrind_instructions_per_decision",
+                &[8000.0, 8000.0, 8000.0],
+            ),
+            (
+                "turn-fifo/64/valgrind_instructions_per_decision",
+                &[9500.0, 9500.0, 9500.0],
+            ),
+            (
+                "turn-fifo/64/allocation_calls_per_decision",
+                &[5.0, 5.0, 5.0],
+            ),
+            ("turn-fifo/64/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
+        ],
+    );
+    let rows = verdicts(&results, None).unwrap();
+    let page = summary(&["plain", "turn-fifo"], &rows);
+    let lines: Vec<&str> = page.lines().collect();
+    assert_eq!(
+        lines[0], "### Grand Central perf: 1 of 3 over their gate",
+        "{page}"
+    );
+    // A time is no column: the gate judges none. A run with one counter has its column.
+    let head = "| cell | workers | instructions / decision (valgrind), gate 1 % | allocation calls / decision, gate 1 % | anonymous memory, MB, gate 35 % |";
+    assert!(page.contains(head), "{page}");
+    assert!(!page.contains("perf stat"), "{page}");
+    let over = "| **turn-fifo** | 64 | 9,100.0 -> 9,500.0 (+4.4 %) **over its gate** | 4.00 -> 5.00 (+1.00) **over its gate** | - |";
+    let better = "| turn-fifo | 8 | 9,000.0 -> 8,000.0 (-11.1 %) (better) | - | - |";
+    let within = "| plain | 8 | 3,000.0 -> 3,001.0 (+0.0 %) | 1.00 -> 1.00 (+0.00) | 5.00 -> 5.10 (+2.0 %) |";
+    let at = |line: &str| {
+        page.find(line)
+            .unwrap_or_else(|| panic!("no {line:?} in:\n{page}"))
+    };
+    let folded = at("<details><summary>1 within every gate</summary>");
+    assert!(at(over) < at(better) && at(better) < folded && folded < at(within));
+}
+
+#[test]
+fn a_summary_with_every_row_within_its_gates_has_only_the_folded_table() {
+    let level = results(
+        &[("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0])],
+        &[("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0])],
+    );
+    let pages = pages(&level, &["plain"], &[], None, None).unwrap();
+    assert!(pages
+        .summary
+        .starts_with("### Grand Central perf: 0 of 1 over their gate"));
+    assert_eq!(pages.summary.matches("| cell | workers |").count(), 1);
+    assert!(pages
+        .summary
+        .contains("<details><summary>1 within every gate</summary>"));
+    assert!(pages.summary.contains("Setup: a setup."));
+}

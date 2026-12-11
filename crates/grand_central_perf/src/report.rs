@@ -1,4 +1,9 @@
-//! The pages of a run: the `## Numbers` tables, the gate's verdicts and the speed bar.
+//! The pages of a run: the summary, the `## Numbers` tables, the gate's verdicts and the
+//! speed bar.
+//!
+//! The summary is the page a reviewer reads first: the gated metrics of every cell at
+//! every pool size in one table, the rows over a gate first and the rows within every
+//! gate folded away.
 //!
 //! A Numbers table is one metric: a row a cell, a column a pool size, each entry the
 //! base's middle, the head's and the change. Under a table stands the largest spread of
@@ -35,7 +40,7 @@ pub struct Metric {
 
 /// The metrics a table is made for, in the order of the tables. A metric of a results
 /// file that is not here gets a table by its own name behind these.
-pub const METRICS: [Metric; 10] = [
+pub const METRICS: [Metric; 12] = [
     Metric {
         key: "user_instructions_per_decision",
         title: "user instructions per decision",
@@ -45,6 +50,18 @@ pub const METRICS: [Metric; 10] = [
     Metric {
         key: "user_instructions_added_per_decision",
         title: "user instructions a part adds to its control's decision",
+        decimals: 1,
+        relative: true,
+    },
+    Metric {
+        key: "valgrind_instructions_per_decision",
+        title: "instructions per decision, counted under valgrind",
+        decimals: 1,
+        relative: true,
+    },
+    Metric {
+        key: "valgrind_instructions_added_per_decision",
+        title: "instructions under valgrind a part adds to its control's decision",
         decimals: 1,
         relative: true,
     },
@@ -229,17 +246,190 @@ pub fn gates_of(path: Option<&Path>) -> Result<Gates> {
     Ok(gates)
 }
 
+/// The gate's verdicts over a run's results, by the gates of a file or the harness's
+/// own.
+pub fn verdicts(results: &Results, gates: Option<&Path>) -> Result<Vec<Row>> {
+    gate::compare(results, &gates_of(gates)?)
+}
+
 /// The gate's verdict table over a run's results, by the gates of a file or the
 /// harness's own, and the exit code the gate gives.
 pub fn gate_page(results: &Results, gates: Option<&Path>) -> Result<(String, i32)> {
-    let gates = gates_of(gates)?;
-    let rows = gate::compare(results, &gates)?;
+    let rows = verdicts(results, gates)?;
     let code = i32::from(rows.iter().any(Row::fails));
     Ok((gate::markdown(results, &rows), code))
 }
 
-/// The three pages of a run, and its exit code by their verdicts.
+/// The columns of the summary: a gated metric each, by its key and its heading. A run
+/// counts instructions by one counter at most, so it has one of the first two.
+const SUMMED: [(&str, &str); 4] = [
+    (
+        "user_instructions_per_decision",
+        "user instructions / decision (perf stat)",
+    ),
+    (
+        "valgrind_instructions_per_decision",
+        "instructions / decision (valgrind)",
+    ),
+    (
+        "allocation_calls_per_decision",
+        "allocation calls / decision",
+    ),
+    ("rss_anon_peak_mb", "anonymous memory, MB"),
+];
+
+/// Where a row of the summary stands, the first first: over a gate; beyond a threshold
+/// otherwise (better, worse with repeats that overlap) or new; within every gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    Over,
+    Moved,
+    Within,
+}
+
+/// Where an entry stands by its verdict, and the words it carries for it.
+fn standing(verdict: &str) -> (Standing, &'static str) {
+    match verdict {
+        "regression" => (Standing::Over, " **over its gate**"),
+        "missing" => (Standing::Over, " **missing**"),
+        "improvement" => (Standing::Moved, " (better)"),
+        "new" => (Standing::Moved, ""),
+        suspect if suspect.starts_with("suspect") => (Standing::Moved, " (worse, repeats overlap)"),
+        _ => (Standing::Within, ""),
+    }
+}
+
+/// The summary of a run's verdicts: a row a cell at a pool size, a column a gated
+/// metric of [`SUMMED`], each entry the base's middle, the head's and the change. The
+/// rows over a gate stand first, then the rows that moved, in `order` each; the rows
+/// within every gate fold under them.
+pub fn summary(order: &[&str], rows: &[Row]) -> String {
+    let by_id: BTreeMap<&str, &Row> = rows
+        .iter()
+        .map(|row| (row.bench_id.as_str(), row))
+        .collect();
+    let mut sizes: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    let mut columns = BTreeSet::new();
+    for id in by_id.keys() {
+        let Some((cell, size, metric)) = parts(id) else {
+            continue;
+        };
+        if let Some(column) = SUMMED.iter().position(|(key, _)| *key == metric) {
+            sizes.entry(cell).or_default().insert(size);
+            columns.insert(column);
+        }
+    }
+    let first = order
+        .iter()
+        .copied()
+        .filter(|cell| sizes.contains_key(cell));
+    let rest = sizes.keys().copied().filter(|cell| !order.contains(cell));
+    let mut lines: Vec<(Standing, String)> = Vec::new();
+    for cell in first.chain(rest) {
+        for size in &sizes[cell] {
+            let mut stands = Standing::Within;
+            let mut entries = Vec::new();
+            for (key, _) in columns.iter().map(|column| SUMMED[*column]) {
+                let Some(row) = by_id.get(format!("{cell}/{size}/{key}").as_str()) else {
+                    entries.push("-".to_string());
+                    continue;
+                };
+                let (stand, words) = standing(&row.verdict);
+                stands = stands.min(stand);
+                let metric = METRICS.iter().find(|metric| metric.key == key);
+                let (decimals, relative) = metric.map_or((1, true), |m| (m.decimals, m.relative));
+                let (base, head) = (&row.base, &row.pr);
+                let shown = entry(
+                    decimals,
+                    relative,
+                    (!base.is_empty()).then_some(base),
+                    (!head.is_empty()).then_some(head),
+                );
+                entries.push(format!("{shown}{words}"));
+            }
+            let name = if stands == Standing::Over {
+                format!("**{cell}**")
+            } else {
+                cell.to_string()
+            };
+            lines.push((
+                stands,
+                format!("| {name} | {size} | {} |", entries.join(" | ")),
+            ));
+        }
+    }
+    lines.sort_by_key(|(stands, _)| *stands);
+    let headings: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            let (key, heading) = SUMMED[*column];
+            let gate = rows
+                .iter()
+                .find(|row| parts(&row.bench_id).is_some_and(|(_, _, m)| m == key));
+            let threshold = gate.and_then(|row| row.gate.as_ref());
+            threshold.map_or_else(
+                || heading.to_string(),
+                |gate| {
+                    format!(
+                        "{heading}, gate {} %",
+                        (gate.threshold * 1000.0).round() / 10.0
+                    )
+                },
+            )
+        })
+        .collect();
+    let head = format!(
+        "| cell | workers | {} |\n|---|---|{}",
+        headings.join(" | "),
+        "---|".repeat(headings.len())
+    );
+    let over = lines
+        .iter()
+        .filter(|(stands, _)| *stands == Standing::Over)
+        .count();
+    let within: Vec<&str> = lines
+        .iter()
+        .filter(|(stands, _)| *stands == Standing::Within)
+        .map(|(_, line)| line.as_str())
+        .collect();
+    let shown: Vec<&str> = lines
+        .iter()
+        .filter(|(stands, _)| *stands != Standing::Within)
+        .map(|(_, line)| line.as_str())
+        .collect();
+    let mut page = vec![format!(
+        "### Grand Central perf: {over} of {} over their gate",
+        lines.len()
+    )];
+    page.push(String::new());
+    page.push(
+        "A row is a cell at one pool size; an entry is the base's middle, the head's and the change. \
+         An entry is over its gate where its change is worse than the gate and every repeat of the head is worse than every repeat of the base."
+            .to_string(),
+    );
+    if !shown.is_empty() {
+        page.extend([String::new(), head.clone(), shown.join("\n")]);
+    }
+    if !within.is_empty() {
+        page.extend([
+            String::new(),
+            format!(
+                "<details><summary>{} within every gate</summary>",
+                within.len()
+            ),
+            String::new(),
+            head,
+            within.join("\n"),
+            String::new(),
+            "</details>".to_string(),
+        ]);
+    }
+    page.join("\n") + "\n"
+}
+
+/// The pages of a run, and its exit code by their verdicts.
 pub struct Pages {
+    pub summary: String,
     pub numbers: String,
     pub gate: String,
     pub bars: String,
@@ -258,7 +448,9 @@ pub fn pages(
     gates: Option<&Path>,
     bars: Option<&Path>,
 ) -> Result<Pages> {
-    let (gate, gate_code) = gate_page(results, gates)?;
+    let rows = verdicts(results, gates)?;
+    let gate_code = i32::from(rows.iter().any(Row::fails));
+    let gate = gate::markdown(results, &rows);
     let bars = match bars {
         Some(path) => Bars::load(path)?,
         None => Bars::builtin()?,
@@ -272,7 +464,13 @@ pub fn pages(
             differing.join(", ")
         )
     };
+    let setup = if results.note.is_empty() {
+        String::new()
+    } else {
+        format!("\nSetup: {}.\n", results.note)
+    };
     Ok(Pages {
+        summary: summary(order, &rows) + &setup + &turned,
         numbers: numbers(results, order) + &turned,
         gate: gate + &turned,
         bars,

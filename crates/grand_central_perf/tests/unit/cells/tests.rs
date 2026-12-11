@@ -28,7 +28,11 @@ fn one_decision_costs_the_difference_of_two_runs_over_the_difference_of_their_le
         allocations: Some([1.5, 1.2]),
         nanos: Some(392.3),
         memory: [memory(5_120, 9), memory(6_144, 30)],
-        instructions: Some([78_234_658.0, 198_734_658.0]),
+        instructions: Some(Executed {
+            counter: Counter::Perf,
+            counts: [20_000, 60_000],
+            instructions: [78_234_658.0, 198_734_658.0],
+        }),
     };
     let values = per_decision(&counted);
     assert_eq!(values["user_instructions_per_decision"], 3_012.5);
@@ -40,6 +44,27 @@ fn one_decision_costs_the_difference_of_two_runs_over_the_difference_of_their_le
     // 1,024 kB more for 40,000 more decisions.
     assert_eq!(values["rss_anon_kb_per_10k_decisions"], 256.0);
     assert_eq!(values.len(), 7);
+}
+
+/// Counted runs by lengths of their own, under valgrind: the instructions are their
+/// difference over those lengths, under valgrind's id, and the calls stay the plain
+/// runs'.
+#[test]
+fn counted_runs_by_lengths_of_their_own_give_the_instructions_by_those() {
+    let counted = Counted {
+        counts: [20_000, 60_000],
+        allocations: Some([1.5, 1.2]),
+        instructions: Some(Executed {
+            counter: Counter::Valgrind,
+            counts: [2_000, 6_000],
+            instructions: [16_000_000.0, 28_050_000.0],
+        }),
+        ..Counted::default()
+    };
+    let values = per_decision(&counted);
+    assert_eq!(values["valgrind_instructions_per_decision"], 3_012.5);
+    assert_eq!(values["allocation_calls_per_decision"], 1.05);
+    assert!(!values.contains_key("user_instructions_per_decision"));
 }
 
 #[test]
@@ -68,7 +93,11 @@ fn two_runs_of_no_longer_a_second_give_no_difference() {
             allocations: Some([1.0, 2.0]),
             nanos: Some(7.5),
             memory: [memory(5_120, 2), memory(6_144, 2)],
-            instructions: Some([10.0, 11.0]),
+            instructions: Some(Executed {
+                counter: Counter::Perf,
+                counts,
+                instructions: [10.0, 11.0],
+            }),
         };
         let values = per_decision(&counted);
         let named: Vec<&str> = values.keys().map(String::as_str).collect();
@@ -170,9 +199,12 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
         cells: Vec::new(),
         sizes: Vec::new(),
         repeats: 2,
-        counters: false,
+        counters: None,
         counters_note: "instructions not counted, by request".to_string(),
         counts: None,
+        counted_counts: None,
+        counted_repeats: None,
+        counted_jobs: None,
         cores: None,
     }
 }
@@ -347,6 +379,26 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     let error = refused(settings(&out, whole, head));
     assert!(error.contains("another run writes this folder"), "{error}");
     drop(held);
+}
+
+/// The commit lives in the build the side's folder names, not at the folder's top.
+#[test]
+fn a_runs_setup_names_the_commit_of_each_sides_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let cells = cell("plain", "", "");
+    let base_dir = dir.path().join("base");
+    let build = base_dir.join(".builds/1");
+    side("base", &build, &cells, &stand_in("1.0000"));
+    fs::write(build.join("commit"), "0123abc\n").unwrap();
+    fs::write(build.join("held.lock"), "").unwrap();
+    fs::write(base_dir.join("current.build"), ".builds/1\n").unwrap();
+    let base = Side::open("base", &base_dir).unwrap();
+    let head = side("pr", &dir.path().join("head"), &cells, &stand_in("1.0000"));
+    let setup = settings(&dir.path().join("out"), base, head).setup_text();
+    assert!(
+        setup.starts_with("base 0123abc, head no commit named, "),
+        "{setup}"
+    );
 }
 
 #[test]

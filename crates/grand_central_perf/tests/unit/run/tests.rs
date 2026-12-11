@@ -141,8 +141,8 @@ fn the_instructions_of_a_count_file_are_the_sum_of_its_instruction_lines() {
 
 #[test]
 fn a_run_asked_for_no_counters_counts_nothing() {
-    let (counts, note) = choose(Counters::Off, None).unwrap();
-    assert!(!counts && note.contains("by request"));
+    let (counter, note) = choose(Counters::Off, None).unwrap();
+    assert!(counter.is_none() && note.contains("by request"));
     // Asked by `auto`, the answer is the machine's: a note either way, never an error.
     let (_, note) = choose(Counters::Auto, None).unwrap();
     assert!(!note.is_empty());
@@ -154,20 +154,20 @@ fn a_run_asked_for_no_counters_counts_nothing() {
 #[test]
 fn a_probe_counts_where_any_instruction_row_holds_a_count() {
     let one = "3012345,,instructions:u,1000,100.00,,\n";
-    assert!(probe_says(one).0);
+    assert!(probe_says(Counter::Perf, one).0);
     let first_kind_idle =
         "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n912345,,cpu_core/instructions:u/,1000,100.00,,\n";
-    let (counts, note) = probe_says(first_kind_idle);
+    let (counts, note) = probe_says(Counter::Perf, first_kind_idle);
     assert!(counts, "{note}");
     // No row with a count: the machine counts none, and the note says so.
     let none_counted =
         "<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n<not supported>,,cpu_core/instructions:u/,0,0.00,,\n";
-    let (counts, note) = probe_says(none_counted);
+    let (counts, note) = probe_says(Counter::Perf, none_counted);
     assert!(!counts && note.contains("no count"), "{note}");
-    let (counts, note) = probe_says("77,,cycles:u,1,100.00,,\n");
+    let (counts, note) = probe_says(Counter::Perf, "77,,cycles:u,1,100.00,,\n");
     assert!(!counts && note.contains("no count"), "{note}");
     // A row that counted nothing is no counter either.
-    let (counts, note) = probe_says("0,,instructions:u,0,100.00,,\n");
+    let (counts, note) = probe_says(Counter::Perf, "0,,instructions:u,0,100.00,,\n");
     assert!(!counts && note.contains("no instruction"), "{note}");
 }
 
@@ -175,8 +175,77 @@ fn a_probe_counts_where_any_instruction_row_holds_a_count() {
 /// event of a counted run.
 #[test]
 fn the_probe_is_pinned_to_the_runs_own_cores() {
-    let bare = probe_words(None).join(" ");
+    let bare = probe_words(Counter::Perf, None).join(" ");
     assert_eq!(bare, "perf stat -x, -e instructions:u -- true");
-    let pinned = probe_words(Some("2-5")).join(" ");
+    let pinned = probe_words(Counter::Perf, Some("2-5")).join(" ");
     assert_eq!(pinned, format!("taskset -c 2-5 {bare}"));
+    let valgrind = probe_words(Counter::Valgrind, Some("2-5")).join(" ");
+    assert_eq!(
+        valgrind,
+        "taskset -c 2-5 valgrind --tool=cachegrind --cache-sim=no --log-fd=2 --cachegrind-out-file=/dev/null true"
+    );
+}
+
+/// A counted run writes its count to a file of its own: `perf stat`'s by `-o`, and
+/// valgrind's log, which holds the count, by `--log-file`.
+#[test]
+fn a_counted_run_writes_its_count_to_the_counters_own_file() {
+    assert_eq!(
+        Counter::Perf.wrapper(Some("/s/perf.csv")).join(" "),
+        "perf stat -x, -e instructions:u -o /s/perf.csv --"
+    );
+    assert_eq!(
+        Counter::Valgrind.wrapper(Some("/s/valgrind.log")).join(" "),
+        "valgrind --tool=cachegrind --cache-sim=no --log-file=/s/valgrind.log --cachegrind-out-file=/dev/null"
+    );
+}
+
+/// The log of a counted run under valgrind 3.22, the cache model off: its count carries
+/// commas, and an older valgrind spaces its name as `I   refs`.
+const CACHEGRIND_LOG: &str = "==3876650== Cachegrind, a high-precision tracing profiler
+==3876650== Copyright (C) 2002-2017, and GNU GPL'd, by Nicholas Nethercote et al.
+==3876650== Using Valgrind-3.22.0 and LibVEX; rerun with -h for copyright info
+==3876650== Command: ./in_process --cell power_of_two --workers 512 --callers 1 --decisions 60000 --entry place --upkeep-thread 0 --limit tenant --limit-mode refused
+==3876650== Parent PID: 3684691
+==3876650== \n==3876650== \n==3876650== I refs:        150,241,437
+";
+
+#[test]
+fn the_instructions_of_a_cachegrind_log_are_its_i_refs_line() {
+    assert_eq!(
+        valgrind_instructions_of(CACHEGRIND_LOG),
+        Some(150_241_437.0)
+    );
+    let older = "==7== I   refs:      1,234\n==7== I1  misses:        10\n";
+    assert_eq!(valgrind_instructions_of(older), Some(1_234.0));
+    assert_eq!(valgrind_instructions_of("I refs: 77\n"), Some(77.0));
+    // A log cut before its summary, and one whose count is no number, give none.
+    let cut = CACHEGRIND_LOG.replace("I refs:        150,241,437", "");
+    assert_eq!(valgrind_instructions_of(&cut), None);
+    assert_eq!(valgrind_instructions_of("==7== I refs: many\n"), None);
+    let (counts, note) = probe_says(Counter::Valgrind, CACHEGRIND_LOG);
+    assert!(counts && note == "valgrind counts instructions", "{note}");
+    let (counts, note) = probe_says(Counter::Valgrind, "valgrind: no such tool\n");
+    assert!(!counts && note.contains("no count"), "{note}");
+}
+
+/// The two counters count apart: each gives an id of its own, and the setup names it.
+#[test]
+fn each_counter_has_an_id_of_its_own() {
+    assert_eq!(Counter::Perf.metric(), "user_instructions_per_decision");
+    assert_eq!(
+        Counter::Valgrind.metric(),
+        "valgrind_instructions_per_decision"
+    );
+    assert!(Counter::Valgrind.text().contains("PMU is absent"));
+}
+
+/// Asked for valgrind by name where it cannot count, a run stops, and says why.
+#[test]
+fn counters_asked_by_name_where_their_tool_cannot_count_are_an_error() {
+    let error = choose(Counters::Valgrind, Some("not-a-cpu-list")).unwrap_err();
+    assert!(
+        format!("{error:#}").starts_with("--counters valgrind, but"),
+        "{error:#}"
+    );
 }
