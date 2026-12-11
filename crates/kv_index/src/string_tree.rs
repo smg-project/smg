@@ -402,6 +402,11 @@ pub struct Tree {
     /// Bumped after [`Tree::clear`] empties the root so parked iterators stop
     /// instead of walking subtrees unlinked by clearing the root.
     clear_epoch: Arc<AtomicU64>,
+    /// Number of in-flight [`Tree::merge_tree`] calls and a monotonic epoch
+    /// bumped on merge entry/exit so [`EntriesIter`] falls back to full
+    /// root-to-node verification whenever a concurrent merge may replace edges.
+    active_merges: Arc<AtomicUsize>,
+    merge_epoch: Arc<AtomicU64>,
 }
 
 // For the heap
@@ -569,6 +574,8 @@ impl Tree {
             total_char_count: AtomicUsize::new(0),
             hashed: DashMap::with_hasher(FxBuildHasher),
             clear_epoch: Arc::new(AtomicU64::new(0)),
+            active_merges: Arc::new(AtomicUsize::new(0)),
+            merge_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -635,10 +642,14 @@ impl Tree {
         if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
-        let path = self.path_of(&node)?;
+        // Snapshot tenants before the final reachability check so a tenant
+        // attached to a detached leaf after path validation can never be returned.
         let tenants = snapshot_tenants(&node);
-        if tenants.is_empty()
-            || node.path_hash.load(Ordering::Relaxed) != path_hash
+        if tenants.is_empty() {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
@@ -891,13 +902,15 @@ impl Tree {
                         for entry in &new_node.tenant_last_access_time {
                             self.add_tenant_chars(entry.key(), NODE_WEIGHT);
                         }
-                        *matched_node.parent.write() = Some(Arc::downgrade(&new_node));
-                        *matched_node_text_write = contracted_text;
-                        drop(matched_node_text_write);
-
+                        // Populate the fresh private split node's child link
+                        // before exposing it via `matched_node.parent` so
+                        // upward readers never observe a half-linked split.
                         new_node
                             .children
                             .insert(first_new_char, Arc::clone(&matched_node));
+                        *matched_node.parent.write() = Some(Arc::downgrade(&new_node));
+                        *matched_node_text_write = contracted_text;
+                        drop(matched_node_text_write);
 
                         // Attach before publication (intermediate - no timestamp
                         // update): the node is unreachable, so the return is
@@ -1922,8 +1935,15 @@ impl Tree {
     /// Clear the tree to empty state. Not synchronized with concurrent
     /// mutation: callers must quiesce writers first.
     pub fn clear(&self) {
+        self.clear_inner(|| {});
+    }
+
+    /// Clear helper accepting an optional test checkpoint between clearing
+    /// `root.children` and clearing `root.tenant_last_access_time`.
+    fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
         // Clear root's children
         self.root.children.clear();
+        between_children_and_tenants();
         // Clear root's tenant timestamps (except keep structure)
         self.root.tenant_last_access_time.clear();
         // Clear tenant char counts
@@ -2093,13 +2113,6 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<String> {
                 .get(&first_char)
                 .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
             if !attached {
-                let same_link = {
-                    let text = current.text.read();
-                    text.first_char() == Some(first_char) && node_parent_is(&current, &parent)
-                };
-                if same_link && !parent.children.contains_key(&first_char) {
-                    return None;
-                }
                 if attempt + 1 < MAX_PATH_REBUILD_RETRIES {
                     std::thread::yield_now();
                     continue 'retry;
@@ -2127,6 +2140,10 @@ pub struct EntriesIter {
     /// Shared clear counter captured at iterator creation.
     clear_epoch: Arc<AtomicU64>,
     expected_clear_epoch: u64,
+    /// Shared merge activity counters captured at iterator creation.
+    active_merges: Arc<AtomicUsize>,
+    merge_epoch: Arc<AtomicU64>,
+    seen_merge_epoch: u64,
     /// DFS frame stack. The top frame's `remaining_children` is
     /// the queue of children we still have to visit at the
     /// current depth.
@@ -2148,6 +2165,9 @@ impl EntriesIter {
     fn new(tree: &Tree) -> Self {
         let clear_epoch = Arc::clone(&tree.clear_epoch);
         let expected_clear_epoch = clear_epoch.load(Ordering::Acquire);
+        let active_merges = Arc::clone(&tree.active_merges);
+        let merge_epoch = Arc::clone(&tree.merge_epoch);
+        let seen_merge_epoch = merge_epoch.load(Ordering::Acquire);
         let root_tenants = snapshot_tenants(&tree.root);
         let pending = (!root_tenants.is_empty()).then(|| (String::new(), root_tenants));
         let children = collect_sorted_children(&tree.root);
@@ -2165,6 +2185,9 @@ impl EntriesIter {
             root,
             clear_epoch,
             expected_clear_epoch,
+            active_merges,
+            merge_epoch,
+            seen_merge_epoch,
             stack,
             path: String::new(),
             pending,
@@ -2193,26 +2216,51 @@ impl Iterator for EntriesIter {
             return Some(entry);
         }
         loop {
-            let Some((frame_node, frame_prefix_len, child)) = self.stack.last_mut().map(|frame| {
-                (
-                    Arc::clone(&frame.node),
-                    frame.prefix_len,
-                    frame.remaining_children.next(),
-                )
-            }) else {
+            let Some((frame_node, mut frame_prefix_len, child)) =
+                self.stack.last_mut().map(|frame| {
+                    (
+                        Arc::clone(&frame.node),
+                        frame.prefix_len,
+                        frame.remaining_children.next(),
+                    )
+                })
+            else {
                 return self.finish();
             };
             let Some(child) = child else {
                 self.stack.pop();
                 if let Some(parent_frame) = self.stack.last() {
-                    self.path.truncate(parent_frame.prefix_len);
+                    if self.path.len() >= parent_frame.prefix_len
+                        && self.path.is_char_boundary(parent_frame.prefix_len)
+                    {
+                        self.path.truncate(parent_frame.prefix_len);
+                    }
                     continue;
                 }
                 return self.finish();
             };
 
-            self.path.truncate(frame_prefix_len);
-            let (parent_matches, first_char) = {
+            if self.path.len() < frame_prefix_len || !self.path.is_char_boundary(frame_prefix_len) {
+                match path_from_root(&root, &frame_node) {
+                    Some(rebuilt) => {
+                        self.path = rebuilt;
+                        frame_prefix_len = self.path.len();
+                        if let Some(top) = self.stack.last_mut() {
+                            top.prefix_len = frame_prefix_len;
+                        }
+                    }
+                    None => {
+                        self.stack.pop();
+                        continue;
+                    }
+                }
+            } else {
+                self.path.truncate(frame_prefix_len);
+            }
+
+            let fast_path_allowed = self.active_merges.load(Ordering::Acquire) == 0
+                && self.merge_epoch.load(Ordering::Acquire) == self.seen_merge_epoch;
+            let (parent_matches, first_char) = if fast_path_allowed {
                 let guard = child.text.read();
                 let first_char = guard.first_char();
                 let parent_matches = node_parent_is(&child, &frame_node);
@@ -2220,14 +2268,23 @@ impl Iterator for EntriesIter {
                     self.path.push_str(guard.as_str());
                 }
                 (parent_matches, first_char)
+            } else {
+                (false, None)
             };
+
+            // Snapshot tenants and children before verifying attachment so
+            // entries or subtrees published under a detached node are skipped.
+            let tenants = snapshot_tenants(&child);
+            let grandchildren = collect_sorted_children(&child);
 
             let live = match (parent_matches, first_char) {
                 (true, Some(fc))
-                    if frame_node
-                        .children
-                        .get(&fc)
-                        .is_some_and(|entry| Arc::ptr_eq(entry.value(), &child)) =>
+                    if self.active_merges.load(Ordering::Acquire) == 0
+                        && self.merge_epoch.load(Ordering::Acquire) == self.seen_merge_epoch
+                        && frame_node
+                            .children
+                            .get(&fc)
+                            .is_some_and(|entry| Arc::ptr_eq(entry.value(), &child)) =>
                 {
                     true
                 }
@@ -2244,9 +2301,7 @@ impl Iterator for EntriesIter {
                 continue;
             }
 
-            let tenants = snapshot_tenants(&child);
             let child_prefix_len = self.path.len();
-            let grandchildren = collect_sorted_children(&child);
             if !grandchildren.is_empty() {
                 self.stack.push(EntryFrame {
                     node: child,
@@ -2261,6 +2316,19 @@ impl Iterator for EntriesIter {
                 return Some((self.path.clone(), tenants));
             }
         }
+    }
+}
+
+/// Guard keeping `active_merges` and `merge_epoch` paired across `merge_tree`.
+struct MergeEpochGuard<'a> {
+    active_merges: &'a AtomicUsize,
+    merge_epoch: &'a AtomicU64,
+}
+
+impl Drop for MergeEpochGuard<'_> {
+    fn drop(&mut self) {
+        self.merge_epoch.fetch_add(1, Ordering::Release);
+        self.active_merges.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -2390,6 +2458,12 @@ impl Tree {
     /// (remote wins on newer epoch) and reconciles children using the
     /// three-case edge comparison.
     pub fn merge_tree(&self, remote: &Tree) {
+        self.active_merges.fetch_add(1, Ordering::AcqRel);
+        self.merge_epoch.fetch_add(1, Ordering::Release);
+        let _guard = MergeEpochGuard {
+            active_merges: &self.active_merges,
+            merge_epoch: &self.merge_epoch,
+        };
         self.merge_nodes(&self.root, &remote.root);
     }
 

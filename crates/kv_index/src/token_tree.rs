@@ -618,10 +618,14 @@ impl TokenTree {
         if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
-        let path = self.path_of(&node)?;
+        // Snapshot tenants before the final reachability check so a tenant
+        // attached to a detached leaf after path validation can never be returned.
         let tenants = snapshot_tenants(&node);
-        if tenants.is_empty()
-            || node.path_hash.load(Ordering::Relaxed) != path_hash
+        if tenants.is_empty() {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
@@ -976,12 +980,14 @@ impl TokenTree {
             path_hash: AtomicU64::new(0),
         });
 
-        child.set_parent(&intermediate_node, suffix_page_key);
-        drop(child_tokens_write);
-
+        // Populate the fresh private intermediate node's child link before
+        // exposing it via `child.parent` so upward readers never see a
+        // half-linked split.
         intermediate_node
             .children
             .insert(suffix_page_key, Arc::clone(child));
+        child.set_parent(&intermediate_node, suffix_page_key);
+        drop(child_tokens_write);
 
         intermediate_node
     }
@@ -1842,7 +1848,14 @@ impl TokenTree {
     /// Clear the tree to empty state. Not synchronized with concurrent
     /// mutation: callers must quiesce writers first.
     pub fn clear(&self) {
+        self.clear_inner(|| {});
+    }
+
+    /// Clear helper accepting an optional test checkpoint between clearing
+    /// `root.children` and clearing `root.tenant_last_access_time`.
+    fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
         self.root.children.clear();
+        between_children_and_tenants();
         self.root.tenant_last_access_time.clear();
         self.tenant_token_count.clear();
         self.total_token_count.store(0, Ordering::Relaxed);
@@ -2160,15 +2173,6 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
                 .get(&page_key)
                 .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
             if !attached {
-                let same_link = current
-                    .parent
-                    .read()
-                    .upgrade()
-                    .is_some_and(|p| Arc::ptr_eq(&p, &parent))
-                    && *current.page_key.read() == Some(page_key);
-                if same_link && !parent.children.contains_key(&page_key) {
-                    return None;
-                }
                 if attempt + 1 < MAX_PATH_REBUILD_RETRIES {
                     std::thread::yield_now();
                     continue 'retry;
@@ -2294,6 +2298,11 @@ impl Iterator for EntriesIter {
                 (parent_matches, page_key)
             };
 
+            // Snapshot tenants and children before verifying attachment so
+            // entries or suffixes published under a detached leaf are skipped.
+            let tenants = snapshot_tenants(&child);
+            let grandchildren = collect_sorted_children(&child);
+
             let live = match (parent_matches, page_key) {
                 (true, Some(pk))
                     if frame_node
@@ -2316,9 +2325,7 @@ impl Iterator for EntriesIter {
                 continue;
             }
 
-            let tenants = snapshot_tenants(&child);
             let child_prefix_len = self.path.len();
-            let grandchildren = collect_sorted_children(&child);
             if !grandchildren.is_empty() {
                 self.stack.push(EntryFrame {
                     node: child,

@@ -1619,10 +1619,12 @@ fn iter_entries_truncates_shared_tokens_across_splits_and_deep_chains() {
 fn iter_entries_skips_detached_and_replaced_queued_children() {
     let tree = TokenTree::new();
     let prefix = make_tokens(1, 1);
+    let mut suffixes = [make_tokens(100, 1), make_tokens(200, 1)];
+    suffixes.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
     let mut left = prefix.clone();
-    left.extend(make_tokens(100, 1));
+    left.extend_from_slice(&suffixes[0]);
     let mut right = prefix.clone();
-    right.extend(make_tokens(200, 1));
+    right.extend_from_slice(&suffixes[1]);
     tree.insert_tokens(&left, "w0");
     tree.insert_tokens(&right, "w1");
 
@@ -1635,10 +1637,22 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         }
     }
     assert!(saw_left, "iterator must reach `left` first");
+    assert!(
+        iter.stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`right` must still be queued on the paused parent frame"
+    );
 
-    // Purge `w1` so `right` detaches, then re-insert a fresh `right` for `w2`.
-    tree.remove_tenant_all(&intern_tenant("w1"));
-    tree.insert_tokens(&right, "w2");
+    // Replace `right` with a fresh node while leaving the old queued node's
+    // tenant map intact so only attachment verification suppresses it.
+    let prefix_key = page_key_of(&prefix, PAGE_SIZE);
+    let right_key = page_key_of(&suffixes[1], PAGE_SIZE);
+    let prefix_node = Arc::clone(tree.root.children.get(&prefix_key).unwrap().value());
+    let replacement = Arc::new(Node::new(suffixes[1].clone()));
+    replacement.set_parent(&prefix_node, right_key);
+    replacement.touch_tenant(&intern_tenant("w2"), 2, false);
+    prefix_node.children.insert(right_key, replacement);
 
     let remaining: Vec<Vec<TokenId>> = iter.map(|(t, _)| t).collect();
     assert!(
@@ -1686,10 +1700,14 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
         "paused iterator must skip children detached by clear()"
     );
 
-    // Pause at a deep interior frame and clear.
-    let deep_a = make_tokens(1, 3);
+    // Pause at a deep interior frame (two edges below root) with a sibling
+    // leaf still queued and clear.
+    let mut deep_leaves = [make_tokens(500, 1), make_tokens(600, 1)];
+    deep_leaves.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
+    let mut deep_a = make_tokens(1, 2);
+    deep_a.extend_from_slice(&deep_leaves[0]);
     let mut deep_b = make_tokens(1, 2);
-    deep_b.extend(make_tokens(500, 1));
+    deep_b.extend_from_slice(&deep_leaves[1]);
     let mut deep_other = make_tokens(1, 1);
     deep_other.extend(make_tokens(900, 1));
     tree.insert_tokens(&deep_a, "w1");
@@ -1705,6 +1723,13 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
         }
     }
     assert!(saw_deep_a);
+    assert!(
+        deep_iter
+            .stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`deep_b` must still be queued on the deep interior frame before clear()"
+    );
     tree.clear();
     assert!(
         deep_iter.next().is_none(),
@@ -1714,34 +1739,35 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
 
 #[test]
 fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
-    for _ in 0..32 {
-        let tree = TokenTree::new();
-        tree.insert_tokens(&make_tokens(1, 1), "w1");
-        let cleared = AtomicBool::new(false);
-        let start = std::sync::Barrier::new(2);
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "w1");
+    let pause_at_root = std::sync::Barrier::new(2);
+    let resume_clear = std::sync::Barrier::new(2);
 
-        let yielded = thread::scope(|scope| {
-            scope.spawn(|| {
-                start.wait();
-                tree.clear();
-                cleared.store(true, Ordering::Release);
+    let yielded = thread::scope(|scope| {
+        scope.spawn(|| {
+            tree.clear_inner(|| {
+                pause_at_root.wait();
+                resume_clear.wait();
             });
-            let handle = scope.spawn(|| {
-                start.wait();
-                let iter = tree.iter_entries();
-                while !cleared.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                iter.collect::<Vec<_>>()
-            });
-            handle.join().unwrap()
         });
-
+        pause_at_root.wait();
+        let iter = tree.iter_entries();
         assert!(
-            yielded.is_empty(),
-            "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+            iter.pending.is_some(),
+            "iterator created before root tenants are cleared must capture pending root"
         );
-    }
+        resume_clear.wait();
+        while tree.clear_epoch.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        iter.collect::<Vec<_>>()
+    });
+
+    assert!(
+        yielded.is_empty(),
+        "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+    );
 }
 
 /// Build the same sequence of operations two ways — `match_prefix_with_counts`

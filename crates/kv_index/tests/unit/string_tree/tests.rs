@@ -1774,11 +1774,28 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         }
     }
     assert!(saw_hello, "iterator must reach 'hello' first");
+    assert!(
+        iter.stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "'p' must still be queued on the paused 'hel' frame"
+    );
 
-    // Purge `w1` so `p` is detached while `iter` still queues old `p`, then
-    // insert a replacement node under `'p'` for `w2`.
-    tree.remove_tenant_all(&intern_tenant("w1"));
-    tree.insert_text("help", "w2");
+    // Replace `'p'` with a fresh node while leaving the old queued node's
+    // tenant map intact so only attachment verification suppresses it.
+    let hel = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+    let replacement = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("p".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&hel))),
+        last_tenant: RwLock::new(Some(intern_tenant("w2"))),
+        path_hash: AtomicU64::new(0),
+    });
+    replacement
+        .tenant_last_access_time
+        .insert(intern_tenant("w2"), 2);
+    hel.children.insert('p', replacement);
 
     let remaining: Vec<(String, Vec<String>)> = iter
         .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
@@ -1849,34 +1866,85 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
 
 #[test]
 fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
-    for _ in 0..32 {
-        let tree = Tree::new();
-        tree.insert_text("alpha", "w1");
-        let cleared = AtomicBool::new(false);
-        let start = std::sync::Barrier::new(2);
+    let tree = Tree::new();
+    tree.insert_text("alpha", "w1");
+    let pause_at_root = std::sync::Barrier::new(2);
+    let resume_clear = std::sync::Barrier::new(2);
 
-        let yielded = thread::scope(|scope| {
-            scope.spawn(|| {
-                start.wait();
-                tree.clear();
-                cleared.store(true, Ordering::Release);
+    let yielded = thread::scope(|scope| {
+        scope.spawn(|| {
+            tree.clear_inner(|| {
+                pause_at_root.wait();
+                resume_clear.wait();
             });
-            let handle = scope.spawn(|| {
-                start.wait();
-                let iter = tree.iter_entries();
-                while !cleared.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                iter.collect::<Vec<_>>()
-            });
-            handle.join().unwrap()
         });
-
+        // Pause deterministically after `root.children.clear()` and before
+        // `root.tenant_last_access_time.clear()` so `iter` snapshots the stale
+        // root tenant; advancing `clear_epoch` afterward must suppress it.
+        pause_at_root.wait();
+        let iter = tree.iter_entries();
         assert!(
-            yielded.is_empty(),
-            "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+            iter.pending.is_some(),
+            "iterator created before root tenants are cleared must capture pending root"
         );
+        resume_clear.wait();
+        // Wait until `clear_inner` finishes advancing `clear_epoch`.
+        while tree.clear_epoch.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        iter.collect::<Vec<_>>()
+    });
+
+    assert!(
+        yielded.is_empty(),
+        "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+    );
+}
+
+#[test]
+fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix() {
+    let tree = Tree::new();
+    tree.insert_text("hello", "w0");
+    tree.insert_text("help", "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_hello = false;
+    for (path, _) in iter.by_ref() {
+        if path == "hello" {
+            saw_hello = true;
+            break;
+        }
     }
+    assert!(saw_hello);
+
+    // Replace root's `'h'` branch directly while simulating a concurrent
+    // `merge_tree` (which bumps `merge_epoch`) so the parked `hel` frame still
+    // owns its old `'p'` child with a live tenant.
+    let remote = Tree::new();
+    remote.insert_text("zzz", "w2");
+    tree.root.children.remove(&'h');
+    tree.merge_tree(&remote);
+
+    let remaining: Vec<String> = iter.map(|(p, _)| p).collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip descendants of a branch replaced during merge_tree, got: {remaining:?}"
+    );
+
+    // Non-char-boundary / shorter `self.path` must rebuild from root instead of
+    // panicking inside `String::truncate`.
+    let utf8_tree = Tree::new();
+    utf8_tree.insert_text("你好世界", "w0");
+    utf8_tree.insert_text("你好朋友", "w1");
+    let mut utf8_iter = utf8_tree.iter_entries();
+    for (path, _) in utf8_iter.by_ref() {
+        if path == "你好世界" {
+            break;
+        }
+    }
+    utf8_iter.path = "你".to_string();
+    let rest: Vec<String> = utf8_iter.map(|(p, _)| p).collect();
+    assert_eq!(rest, vec!["你好朋友"]);
 }
 
 /// Run the same op sequence two ways — `match_prefix_with_counts` +
