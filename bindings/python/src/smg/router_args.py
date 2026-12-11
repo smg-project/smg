@@ -3675,6 +3675,8 @@ class RouterArgs:
             ):
                 for flag in (sources.flag, sources.file_flag):
                     args_dict.pop(flag.lstrip("-").replace("-", "_"), None)
+            # The history store is no part of routing, and its URL was taken out.
+            args_dict.pop("history_backend", None)
             return cls(**args_dict)
 
         # The secrets the environment or a file may give in a flag's place:

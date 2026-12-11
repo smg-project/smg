@@ -185,6 +185,25 @@ def test_the_print_reads_no_secret(source):
     assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
 
 
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_the_print_takes_a_line_of_a_redis_store(source):
+    # A start of this line takes it: the store is no part of the print.
+    url = "redis://cache:6379"
+    line = ["--history-backend", "redis"]
+    line += ["--redis-url", url] if source == "flag" else []
+    env = {**os.environ, "SMG_REDIS_URL": url} if source == "environment" else None
+    answer = launcher(*line, "--print-policy-spec", env=env)
+    assert answer.returncode == 0, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+
+
+def test_the_print_refuses_buckets_that_a_start_refuses():
+    answer = launcher(*WORKER, "--prometheus-duration-buckets", "2", "1", "--print-policy-spec")
+    assert answer.returncode == 1, answer.stderr
+    assert answer.stdout == ""
+    assert "bucket bounds must ascend strictly" in answer.stderr, answer.stderr
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -208,3 +227,10 @@ def test_a_host_that_builds_the_router_itself_meets_the_same_rules(tmp_path):
         _Router(worker_urls=[], print_policy_spec=True, check_policy_spec=True).start()
     with pytest.raises(ValueError, match="check_policy_spec needs policy_spec"):
         _Router(worker_urls=["http://w:8000"], check_policy_spec=True).start()
+
+
+def test_a_host_print_reads_no_key_file(capfd):
+    # A start of these keywords refuses the key file it cannot read.
+    router = _Router(worker_urls=[], print_policy_spec=True, api_key_file="/nonexistent/key")
+    router.start()
+    assert yaml.safe_load(capfd.readouterr().out)["apiVersion"] == "smg.policy/v1"

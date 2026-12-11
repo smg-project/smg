@@ -27,8 +27,8 @@ use self::{
 };
 use crate::{
     config::{
-        AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        validation::ConfigValidator, AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric,
+        TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -2253,14 +2253,17 @@ pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
 /// The answer of `--check-policy-spec` over `config`, the configuration
 /// that a start builds: the spec is checked as a start checks it
 /// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error, so its line is a start's own. A warning
-/// that a start logs in that check is a `WARNING:` row on stderr
+/// stdout. A refusal is the error, so its line is a start's own. A path
+/// whose document was never loaded is refused, as a start refuses it. A
+/// warning that a start logs in that check is a `WARNING:` row on stderr
 /// ([`warning_rows`]): its subscriber stands from here to the answer.
 #[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
 pub(super) fn check_policy_spec(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
+    ConfigValidator::validate_policy_document(&config.router_config)
+        .map_err(|refusal| refusal.to_string())?;
     let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
     let _rows_until_the_answer = tracing::subscriber::set_default(rows);
     server::policy_spec_checked(config, extensions)?;
@@ -6444,3 +6447,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/cli/warning_rows_tests.rs"]
 mod warning_rows_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/check_policy_spec_tests.rs"]
+mod check_policy_spec_tests;

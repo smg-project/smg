@@ -2178,20 +2178,29 @@ impl Router {
             ));
         }
         // A key file keyword names a file this binding reads, as the CLI
-        // reads its own: the key, or the refusal, is the file's.
+        // reads its own: the key, or the refusal, is the file's. The print
+        // reads no key file, as the CLI's print reads none.
         let KeysRead {
             api_key,
             tenant_api_keys,
             control_plane_auth,
-        } = Self::read_key_files(
-            api_key,
-            api_key_file.as_deref(),
-            tenant_api_keys,
-            tenant_api_keys_file.as_deref(),
-            control_plane_auth,
-            control_plane_api_keys_file.as_deref(),
-        )
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        } = if print_policy_spec {
+            KeysRead {
+                api_key,
+                tenant_api_keys,
+                control_plane_auth,
+            }
+        } else {
+            Self::read_key_files(
+                api_key,
+                api_key_file.as_deref(),
+                tenant_api_keys,
+                tenant_api_keys_file.as_deref(),
+                control_plane_auth,
+                control_plane_api_keys_file.as_deref(),
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+        };
         let discovery = discovery
             .as_ref()
             .map(parse_discovery)
@@ -2482,6 +2491,14 @@ impl Router {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         use observability::metrics::PrometheusConfig;
 
+        // Refused before the runtime exists, as the CLI refuses it at parse time,
+        // the print included.
+        if let Some(buckets) = &self.prometheus_duration_buckets {
+            PrometheusConfig::validate_duration_buckets(buckets).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+            })?;
+        }
+
         // The print comes ahead of every other check and reads the routing
         // part of these settings alone. It prints the document that the
         // routing settings mean, so a supplied one is refused beside it. The
@@ -2507,13 +2524,6 @@ impl Router {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "Configuration error: check_policy_spec needs policy_spec",
             ));
-        }
-
-        // Refused before the runtime exists, as the CLI refuses it at parse time.
-        if let Some(buckets) = &self.prometheus_duration_buckets {
-            PrometheusConfig::validate_duration_buckets(buckets).map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
-            })?;
         }
 
         // A policy document replaces the routing settings, and the
@@ -2632,6 +2642,105 @@ impl Router {
             })
             .transpose()?;
 
+        // The launcher hands over the key files' paths alone; the binding
+        // read them at construction: the record names those files, and
+        // the reload reads them again.
+        let secret_files = Self::secret_files(
+            self.api_key_file.as_deref(),
+            self.tenant_api_keys_file.as_deref(),
+            self.control_plane_api_keys_file.as_deref(),
+        );
+        let server_config = server::ServerConfig {
+            router_config,
+            log_dir: self.log_dir.clone(),
+            log_level: self.log_level.clone(),
+            log_json: self.log_json,
+            service_discovery_config,
+            mesh_discovery_config,
+            prometheus_config,
+            shutdown_grace_period_secs: self.shutdown_grace_period_secs,
+            shutdown_settle_secs: self.shutdown_settle_secs,
+            control_plane_auth: self
+                .control_plane_auth
+                .as_ref()
+                .map(|c| c.to_auth_control_plane_config())
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+                })?,
+            mesh_server_config: if self.enable_mesh {
+                let self_name = self.mesh_server_name.clone().unwrap_or_else(|| {
+                    use rand::{distr::Alphanumeric, RngExt};
+                    let random_string: String = (0..4)
+                        .map(|_| rand::rng().sample(Alphanumeric) as char)
+                        .collect();
+                    format!("Mesh_{random_string}")
+                });
+                let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a
+                // socket address but is undialable once gossiped to peers,
+                // and reaches router discovery as the fallback mesh port
+                // for Pods with no usable annotation.
+                if self.mesh_port == 0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Invalid value for mesh_port='0': mesh port cannot be 0; peers dial \
+                         the advertised port, so it must be a fixed, routable one",
+                    ));
+                }
+                let bind_addr =
+                    Self::parse_mesh_socket_addr(&self.mesh_host, self.mesh_port, "mesh_host")?;
+                let (advertise_host, advertise_field) =
+                    if let Some(host) = self.mesh_advertise_host.as_deref() {
+                        (host, "mesh_advertise_host")
+                    } else {
+                        (self.mesh_host.as_str(), "mesh_host")
+                    };
+                let advertise_addr =
+                    Self::parse_mesh_socket_addr(advertise_host, self.mesh_port, advertise_field)?;
+                if advertise_addr.ip().is_unspecified() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid value for {advertise_field}='{advertise_host}': mesh advertise address cannot be unspecified; set mesh_advertise_host to a routable node IP"
+                    )));
+                }
+                Some(smg_mesh::MeshServerConfig {
+                    self_name,
+                    bind_addr,
+                    advertise_addr,
+                    init_peers,
+                    mtls_config: self.mesh_mtls_config()?,
+                })
+            } else {
+                None
+            },
+            webrtc_bind_addr,
+            webrtc_stun_server: self.webrtc_stun_server.clone(),
+            secret_sources: Self::secret_sources(
+                &secret_files,
+                self.api_key.is_some(),
+                self.tenant_api_keys.len(),
+                self.control_plane_auth
+                    .as_ref()
+                    .map_or(0, |auth| auth.api_keys.len()),
+                matches!(self.history_backend, HistoryBackendType::Postgres)
+                    && self
+                        .postgres_config
+                        .as_ref()
+                        .is_some_and(|config| config.db_url.is_some()),
+                matches!(self.history_backend, HistoryBackendType::Redis)
+                    && self.redis_config.is_some(),
+            ),
+            secret_files,
+            secrets_auto_reload: self.secrets_auto_reload,
+        };
+        // The check stands where a start's configuration is whole, so every
+        // refusal ahead of it is a start's own. It needs no runtime: the spec
+        // is checked as the binary's switch checks it, and nothing starts.
+        if self.check_policy_spec {
+            return check_policy_spec(&server_config, server::Extensions::default())
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err);
+        }
+
         // The runtime's default size unless a thread count is given (the
         // validation above refused 0), read from the validated config as the
         // CLI's `serve` reads it.
@@ -2647,112 +2756,9 @@ impl Router {
         // Release the GIL while the server runs so Python threads can make progress.
         py.detach(|| {
             runtime.block_on(async move {
-            // The launcher hands over the key files' paths alone; the binding
-            // read them at construction: the record names those files, and
-            // the reload reads them again.
-            let secret_files = Self::secret_files(
-                self.api_key_file.as_deref(),
-                self.tenant_api_keys_file.as_deref(),
-                self.control_plane_api_keys_file.as_deref(),
-            );
-            let server_config = server::ServerConfig {
-                router_config,
-                log_dir: self.log_dir.clone(),
-                log_level: self.log_level.clone(),
-                log_json: self.log_json,
-                service_discovery_config,
-                mesh_discovery_config,
-                prometheus_config,
-                shutdown_grace_period_secs: self.shutdown_grace_period_secs,
-                shutdown_settle_secs: self.shutdown_settle_secs,
-                control_plane_auth: self
-                    .control_plane_auth
-                    .as_ref()
-                    .map(|c| c.to_auth_control_plane_config())
-                    .transpose()
-                    .map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "Configuration error: {e}"
-                        ))
-                    })?,
-                mesh_server_config: if self.enable_mesh {
-                    let self_name = self.mesh_server_name.clone().unwrap_or_else(|| {
-                        use rand::{distr::Alphanumeric, RngExt};
-                        let random_string: String = (0..4)
-                            .map(|_| rand::rng().sample(Alphanumeric) as char)
-                            .collect();
-                        format!("Mesh_{random_string}")
-                    });
-                    let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
-                        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                    // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a
-                    // socket address but is undialable once gossiped to peers,
-                    // and reaches router discovery as the fallback mesh port
-                    // for Pods with no usable annotation.
-                    if self.mesh_port == 0 {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "Invalid value for mesh_port='0': mesh port cannot be 0; peers dial \
-                             the advertised port, so it must be a fixed, routable one",
-                        ));
-                    }
-                    let bind_addr =
-                        Self::parse_mesh_socket_addr(&self.mesh_host, self.mesh_port, "mesh_host")?;
-                    let (advertise_host, advertise_field) =
-                        if let Some(host) = self.mesh_advertise_host.as_deref() {
-                            (host, "mesh_advertise_host")
-                        } else {
-                            (self.mesh_host.as_str(), "mesh_host")
-                        };
-                    let advertise_addr = Self::parse_mesh_socket_addr(
-                        advertise_host,
-                        self.mesh_port,
-                        advertise_field,
-                    )?;
-                    if advertise_addr.ip().is_unspecified() {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "Invalid value for {advertise_field}='{advertise_host}': mesh advertise address cannot be unspecified; set mesh_advertise_host to a routable node IP"
-                        )));
-                    }
-                    Some(smg_mesh::MeshServerConfig {
-                        self_name,
-                        bind_addr,
-                        advertise_addr,
-                        init_peers,
-                        mtls_config: self.mesh_mtls_config()?,
-                    })
-                } else {
-                    None
-                },
-                webrtc_bind_addr,
-                webrtc_stun_server: self.webrtc_stun_server.clone(),
-                secret_sources: Self::secret_sources(
-                    &secret_files,
-                    self.api_key.is_some(),
-                    self.tenant_api_keys.len(),
-                    self.control_plane_auth
-                        .as_ref()
-                        .map_or(0, |auth| auth.api_keys.len()),
-                    matches!(self.history_backend, HistoryBackendType::Postgres)
-                        && self
-                            .postgres_config
-                            .as_ref()
-                            .is_some_and(|config| config.db_url.is_some()),
-                    matches!(self.history_backend, HistoryBackendType::Redis)
-                        && self.redis_config.is_some(),
-                ),
-                secret_files,
-                secrets_auto_reload: self.secrets_auto_reload,
-            };
-            // The check stands where a start's configuration is whole, so
-            // every refusal ahead of it is a start's own. The spec is
-            // checked as the binary's switch checks it, and nothing starts.
-            if self.check_policy_spec {
-                return check_policy_spec(&server_config, server::Extensions::default())
-                    .map_err(pyo3::exceptions::PyRuntimeError::new_err);
-            }
-            Box::pin(server::startup(server_config))
-                .await
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+                Box::pin(server::startup(server_config))
+                    .await
+                    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
             })
         })
     }
