@@ -452,7 +452,11 @@ impl<G: Generation> LoadState<G> {
                         if Weak::ptr_eq(&slot.get().source, &entry.source)
                             && preserves_local_baseline(&slot.get().load, &entry.load)
                         {
-                            entry.local_at_sample = slot.get().local_at_sample;
+                            entry.local_at_sample =
+                                match (slot.get().local_at_sample, entry.local_at_sample) {
+                                    (Some(prev), Some(current)) => Some(prev.min(current)),
+                                    (prev, _) => prev,
+                                };
                         }
                         let old = slot.insert(entry);
                         if !Weak::ptr_eq(&old.source, &slot.get().source) {
@@ -1116,16 +1120,19 @@ mod tests {
             "replacing an idle sibling rank while a busy rank keeps its sample must preserve local_at_sample"
         );
 
-        // Re-publishing the exact same rows with unchanged per-rank timestamps
-        // must also preserve the baseline instead of resetting it.
-        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replaced_idle_sibling)]);
+        // Re-publishing a separately allocated report with the exact same
+        // per-rank timestamps must also preserve the baseline instead of
+        // resetting it.
+        let replayed_sibling = Arc::new((*replaced_idle_sibling).clone());
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replayed_sibling)]);
         assert_eq!(
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(0)),
             "re-publishing unchanged per-rank timestamps must preserve local_at_sample"
         );
 
-        // Once rank 0 publishes a fresh sample, local_at_sample updates to 10.
+        // Once rank 0 publishes a fresh sample while rank 2 keeps its prior
+        // timestamp `t1b`, the busy-rank update forces local_at_sample to 10.
         let t2 = t1 + std::time::Duration::from_millis(100);
         let serving_refresh = Arc::new(WorkerLoadResponse {
             dp_rank_count: 2,
@@ -1138,9 +1145,9 @@ mod tests {
                     ..Default::default()
                 },
                 SchedulerLoadSnapshot {
-                    dp_rank: 1,
+                    dp_rank: 2,
                     num_running_reqs: 0,
-                    sampled_at: Some(t1),
+                    sampled_at: Some(t1b),
                     ..Default::default()
                 },
             ],
@@ -1150,15 +1157,68 @@ mod tests {
         assert_eq!(
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(10)),
-            "a fresh sample on a serving rank must refresh local_at_sample"
+            "a fresh sample on a serving rank must refresh local_at_sample even when an idle sibling keeps its timestamp"
         );
 
-        // Retracting an old rank ([0, 1] -> [1, 2]) must refresh local_at_sample
-        // even when rank 1 keeps its timestamp and rank 2 arrives idle.
+        // If those 10 local requests finish (worker.load() -> 0) and a publish
+        // drops the idle sibling while retaining rank 0's sample, the preserved
+        // baseline must clamp down to 0 so 10 subsequent sends show net growth.
         for _ in 0..10 {
             worker.decrement_load();
         }
-        let t3 = t2 + std::time::Duration::from_millis(100);
+        let dropped_idle_sibling = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            sampled_at: Some(t2),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 10,
+                sampled_at: Some(t2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), dropped_idle_sibling)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(0)),
+            "dropping an idle rank after local requests finish must clamp local_at_sample to current load"
+        );
+
+        // Retracting a busy rank ([0 busy, 1 idle] -> [1 idle, 2 idle]) must
+        // refresh local_at_sample upward to current load (5 -> 8) even when
+        // rank 1 keeps its timestamp and rank 2 arrives idle.
+        for _ in 0..5 {
+            worker.increment_load();
+        }
+        let t2b = t2 + std::time::Duration::from_millis(50);
+        let two_ranks = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t2b),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 10,
+                    sampled_at: Some(t2b),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t2b),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), two_ranks)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(5))
+        );
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        let t3 = t2b + std::time::Duration::from_millis(50);
         let retracted_rank0 = Arc::new(WorkerLoadResponse {
             dp_rank_count: 2,
             sampled_at: Some(t3),
@@ -1166,7 +1226,7 @@ mod tests {
                 SchedulerLoadSnapshot {
                     dp_rank: 1,
                     num_running_reqs: 0,
-                    sampled_at: Some(t1),
+                    sampled_at: Some(t2b),
                     ..Default::default()
                 },
                 SchedulerLoadSnapshot {
@@ -1181,9 +1241,12 @@ mod tests {
         let _ = state.publish_group(&[], vec![(Arc::clone(&worker), retracted_rank0)]);
         assert_eq!(
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
-            Some(Some(0)),
-            "retracting an old rank must refresh local_at_sample instead of keeping the stale baseline"
+            Some(Some(8)),
+            "retracting a busy rank must refresh local_at_sample to current load"
         );
+        for _ in 0..8 {
+            worker.decrement_load();
+        }
 
         // Pure polled snapshots omit per-rank sampled_at (None); adding a newly
         // idle rank must NOT treat None == None as an unchanged rank.
