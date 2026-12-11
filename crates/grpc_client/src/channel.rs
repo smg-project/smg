@@ -305,11 +305,13 @@ struct Shared {
 
 impl Channel {
     /// A channel to `endpoint` that dials on its first call.
+    #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
         Self::unconnected_with(endpoint, connect_timeout, &EngineDial::default())
     }
 
-    /// [`Self::unconnected`], every call carrying the API key of `dial`.
+    /// A channel to `endpoint` that dials on its first call, every call
+    /// carrying the API key of `dial`.
     pub(crate) fn unconnected_with(
         endpoint: &str,
         connect_timeout: Duration,

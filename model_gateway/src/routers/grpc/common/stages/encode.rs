@@ -52,6 +52,7 @@ use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
     pd::prepared_input,
+    worker::EngineDial,
 };
 use tracing::error;
 use uuid::Uuid;
@@ -312,7 +313,8 @@ impl PreparedEncodeItem {
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(worker.url().to_string(), request).await
+                        let dial = EngineDial::for_key(worker.api_key().map(String::as_str));
+                        send_tokenspeed_encode_rpc(worker.url().to_string(), dial, request).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request).await

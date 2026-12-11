@@ -9,7 +9,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use mock_worker::config::{ApiKey, SchedulerWire};
+use mock_worker::config::{ApiKey, Role, SchedulerWire};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
@@ -29,14 +29,22 @@ pub(crate) async fn mock_engine_on_wire(
     model_id: &str,
     wire: SchedulerWire,
 ) -> (String, JoinHandle<()>) {
-    serve_mock_engine(model_id, wire, None).await
+    serve_mock_engine(model_id, wire, None, None).await
 }
 
 /// A mock engine as [`mock_engine`] makes it, whose every gRPC call must
 /// carry `key` as `authorization: Bearer KEY`.
 pub(crate) async fn mock_engine_asking(model_id: &str, key: &str) -> (String, JoinHandle<()>) {
     let key = ApiKey(key.to_owned());
-    serve_mock_engine(model_id, SchedulerWire::default(), Some(key)).await
+    serve_mock_engine(model_id, SchedulerWire::default(), None, Some(key)).await
+}
+
+/// A TokenSpeed encode worker whose every gRPC call must carry `key` as
+/// `authorization: Bearer KEY`.
+pub(crate) async fn mock_encoder_asking(key: &str) -> (String, JoinHandle<()>) {
+    let key = ApiKey(key.to_owned());
+    let wire = SchedulerWire::TokenSpeed;
+    serve_mock_engine("encoder", wire, Some(Role::Encode), Some(key)).await
 }
 
 #[expect(
@@ -46,6 +54,7 @@ pub(crate) async fn mock_engine_asking(model_id: &str, key: &str) -> (String, Jo
 async fn serve_mock_engine(
     model_id: &str,
     wire: SchedulerWire,
+    role: Option<Role>,
     grpc_api_key: Option<ApiKey>,
 ) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -70,6 +79,7 @@ async fn serve_mock_engine(
         output_tokens: 0,
         realistic: false,
         engine: mock_worker::engine::EngineParams::default(),
+        role,
         grpc_api_key,
         ..mock_worker::config::Config::default()
     });

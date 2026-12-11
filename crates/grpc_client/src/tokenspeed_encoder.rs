@@ -14,6 +14,7 @@ use std::{
     },
 };
 
+use smg_worker::worker::EngineDial;
 use tonic::Request;
 use tracing::{debug, warn};
 
@@ -34,9 +35,19 @@ use crate::{
 /// head-of-line-block on one HTTP/2 connection's write buffer + flow-control
 /// credit. So hold a small POOL of independent connections per endpoint and
 /// round-robin RPCs across them (independent sockets = independent windows).
-fn channel_cache() -> &'static Mutex<HashMap<String, Vec<Channel>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Channel>>>> = OnceLock::new();
+///
+/// A pool sends the API key it was built with on every call, so a call that
+/// brings another key (a worker registered again under the same endpoint
+/// with a new key) replaces the endpoint's pool.
+fn channel_cache() -> &'static Mutex<HashMap<String, KeyedPool>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, KeyedPool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// An endpoint's pool and the API key its channels send.
+struct KeyedPool {
+    api_key: Option<String>,
+    channels: Vec<Channel>,
 }
 
 /// How many independent HTTP/2 connections to keep per encode endpoint.
@@ -62,7 +73,8 @@ pub struct TokenSpeedEncoderClient {
 }
 
 impl TokenSpeedEncoderClient {
-    /// A client over a channel of `endpoint`'s cached pool (see `channel_cache`).
+    /// A client over a channel of `endpoint`'s cached pool (see `channel_cache`),
+    /// whose every call sends the worker's API key of `dial`.
     /// A new endpoint's pool is built under the cache lock, of channels that
     /// dial on their first call: built with the lock released, every request
     /// of a burst dialled a pool of its own and dropped it.
@@ -72,6 +84,7 @@ impl TokenSpeedEncoderClient {
     )]
     pub async fn connect_cached(
         endpoint: &str,
+        dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Round-robin, so concurrent images spread across the pool's sockets.
         let pick = |pool: &[Channel]| {
@@ -81,17 +94,20 @@ impl TokenSpeedEncoderClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
-            return Ok(Self::from_channel(pick(pool)));
+            if pool.api_key.as_deref() == dial.api_key() {
+                return Ok(Self::from_channel(pick(&pool.channels)));
+            }
         }
-        let pool = (0..ENCODE_CONNS_PER_ENDPOINT)
-            .map(|_| Channel::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT))
+        let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
+            .map(|_| Channel::unconnected_with(endpoint, DEFAULT_CONNECT_TIMEOUT, dial))
             .collect::<Result<Vec<_>, _>>()?;
         debug!(
             "pooling {ENCODE_CONNS_PER_ENDPOINT} connections to the TokenSpeed encoder at {}, each dialled on its first call",
-            pool[0].peer()
+            channels[0].peer()
         );
-        let client = Self::from_channel(pick(&pool));
-        cache.insert(endpoint.to_string(), pool);
+        let client = Self::from_channel(pick(&channels));
+        let api_key = dial.api_key().map(str::to_owned);
+        cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
         Ok(client)
     }
 

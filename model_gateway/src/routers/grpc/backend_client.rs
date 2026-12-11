@@ -1085,17 +1085,19 @@ pub(crate) async fn send_tokenspeed_encode_frame(
 }
 
 /// Hand an encode request to a gRPC encode worker over its cached encoder
-/// channel. The worker acknowledges after shipping the embedding to the
-/// prefill side; a request it did not accept is an error.
+/// channel, which sends the worker's API key of `dial` on every call. The
+/// worker acknowledges after shipping the embedding to the prefill side; a
+/// request it did not accept is an error.
 pub(crate) async fn send_tokenspeed_encode_rpc(
     endpoint: String,
+    dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
 ) -> Result<(), String> {
     // The endpoint is the worker's registered address. A failure's text is
     // the dispatch's error line: it names the address masked, rendered only
     // when a send fails.
     let shown = || Endpoint::redacted_url(&endpoint);
-    let client = TokenSpeedEncoderClient::connect_cached(&endpoint)
+    let client = TokenSpeedEncoderClient::connect_cached(&endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
     let response = client
