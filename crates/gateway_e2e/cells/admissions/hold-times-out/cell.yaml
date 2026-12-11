@@ -27,6 +27,9 @@ script:
       as: ahead
       open: true
       body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
+  - until:
+      gateway_reads: { worker: a, running: 1 }
+      within_ms: 2000
   - send:
       as: behind
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
