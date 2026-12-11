@@ -1309,8 +1309,8 @@ impl From<CustomTool> for common::Tool {
 
 impl From<&CustomTool> for common::Tool {
     /// The same tool from a borrowed custom tool: the name, the description
-    /// and the schema are copied once; the fields a chat tool does not carry
-    /// (`extra`, `cache_control`, ...) are not.
+    /// and the schema are copied once. The custom tool's own fields
+    /// (`cache_control`, `defer_loading`, its `extra`) are not.
     fn from(tool: &CustomTool) -> Self {
         Self::from(CustomTool {
             name: tool.name.clone(),
