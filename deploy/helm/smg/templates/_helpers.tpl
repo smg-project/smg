@@ -266,6 +266,38 @@ values of an older release leaves it.
 {{- end }}
 
 {{/*
+The policy spec document of router.policySpec as YAML, and empty where the
+value holds none (absent, null or empty). The document replaces the routing
+flags and the gateway refuses each beside it, so the chart passes none of
+them, and refuses by name a value behind one that is off its default in
+values.yaml.
+*/}}
+{{- define "smg.routerPolicySpec" -}}
+{{- $router := .Values.router -}}
+{{- with $router.policySpec -}}
+{{- $replaced := list -}}
+{{- if and $router.policy (ne $router.policy "cache_aware") -}}
+{{- $replaced = append $replaced "router.policy" -}}
+{{- end -}}
+{{- range $name, $default := dict "cacheThreshold" 0.3 "balanceAbsThreshold" 64 "balanceRelThreshold" 1.5 "evictionIntervalSecs" 120 "maxTreeSize" 67108864 "blockSize" 16 -}}
+{{- $value := index $router $name -}}
+{{- if and (not (kindIs "invalid" $value)) (ne (float64 $value) (float64 $default)) -}}
+{{- $replaced = append $replaced (printf "router.%s" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- range list "prefillPolicy" "decodePolicy" "encodePolicy" -}}
+{{- if index ($router.disaggregation | default dict) . -}}
+{{- $replaced = append $replaced (printf "router.disaggregation.%s" .) -}}
+{{- end -}}
+{{- end -}}
+{{- with $replaced -}}
+{{- fail (printf "%s set beside router.policySpec: the document replaces the routing flags, and the gateway refuses each beside it. Write the setting in the document, or leave the value at its default" (join ", " .)) -}}
+{{- end -}}
+{{- toYaml . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Router CLI arguments -- builds the full args list from values.
 Called from the router Deployment template.
 */}}
@@ -298,19 +330,29 @@ Called from the router Deployment template.
 - {{ . | quote }}
 {{- end }}
 {{- end }}
+{{- $policySpec := include "smg.routerPolicySpec" . }}
+{{- if not $policySpec }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- end }}
 {{- /* A router under a controller: the address of the controller's gateway
-     listener. The gateway takes the address with Grand Central on alone, and
-     the chart has no other value for that switch, so the switch goes with
-     it. What the gateway refuses beside the address (worker URLs, a
-     discovery provider, the mesh) it refuses at its start. Absent when an
-     upgrade reuses the values of a release from before this value. */}}
-{{- with .Values.router.grandCentralAddress }}
+     listener. The gateway takes the address and a policy spec with Grand
+     Central on alone, and the chart has no other value for that switch, so
+     the switch goes with either. What the gateway refuses beside the address
+     (worker URLs, a discovery provider, the mesh) it refuses at its start.
+     Absent when an upgrade reuses the values of a release from before this
+     value. */}}
+{{- if or .Values.router.grandCentralAddress $policySpec }}
 - "--grand-central"
 - "on"
+{{- end }}
+{{- with .Values.router.grandCentralAddress }}
 - "--grand-central-address"
 - {{ . | quote }}
+{{- end }}
+{{- if $policySpec }}
+- "--policy-spec"
+- "/etc/smg/policy-spec/spec.yaml"
 {{- end }}
 {{- /* The root of that controller's certificate, where an existing Secret
      holds one: the file the pod mounts its key as. With none the dial to
@@ -616,6 +658,7 @@ Called from the router Deployment template.
 - "--chat-template"
 - {{ .Values.router.chatTemplate | quote }}
 {{- end }}
+{{- if not $policySpec }}
 - "--cache-threshold"
 - {{ .Values.router.cacheThreshold | quote }}
 - "--balance-abs-threshold"
@@ -628,6 +671,7 @@ Called from the router Deployment template.
 - {{ int .Values.router.maxTreeSize | quote }}
 - "--block-size"
 - {{ .Values.router.blockSize | quote }}
+{{- end }}
 - "--max-payload-size"
 - {{ int .Values.router.maxPayloadSize | quote }}
 - "--request-timeout-secs"

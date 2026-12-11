@@ -54,6 +54,13 @@ spec:
         {{- if include "smg.oracleSecretManaged" . }}
         checksum/oracle-secret: {{ include (print $.Template.BasePath "/secret-oracle.yaml") . | sha256sum }}
         {{- end }}
+        {{- /* Under a controller the gateway watches no spec file, so an
+             edited router.policySpec must roll the pods. */}}
+        {{- if .Values.router.grandCentralAddress }}
+        {{- with include "smg.routerPolicySpec" . }}
+        checksum/policy-spec: {{ . | sha256sum }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.router.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -209,6 +216,11 @@ spec:
               mountPath: /etc/smg/grand-central-ca
               readOnly: true
             {{- end }}
+            {{- if include "smg.routerPolicySpec" . }}
+            - name: policy-spec
+              mountPath: /etc/smg/policy-spec
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -275,6 +287,13 @@ spec:
             items:
               - key: {{ include "smg.grandCentralCaKey" $ | quote }}
                 path: ca.crt
+        {{- end }}
+        {{- /* Whole, not a subPath: the kubelet's symlink swap brings an edit
+             to the file, which a gateway under no controller watches. */}}
+        {{- if include "smg.routerPolicySpec" . }}
+        - name: policy-spec
+          configMap:
+            name: {{ include "smg.fullname" . }}-router-policy-spec
         {{- end }}
       {{- with .Values.router.nodeSelector }}
       nodeSelector:
