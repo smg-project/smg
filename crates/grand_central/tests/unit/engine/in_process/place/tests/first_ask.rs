@@ -109,7 +109,7 @@ impl Reporting {
         let reports: HashMap<_, _> = (0..workers)
             .map(|at| {
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(1_000 * at as i32, 0.1, 1_000.0))
+                (url, one_rank_load(60 * at as i32, 0.1, 60.0))
             })
             .collect();
         let mut channel = None;

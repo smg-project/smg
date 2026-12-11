@@ -121,13 +121,14 @@ A standalone service follows the same rule for a worker that it discovered itsel
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
 | `accounting_ttl_ms` | 0: off | A sent prefix counts for its worker for this many milliseconds, before the worker reports it. |
-| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean of requests in flight. |
+| `spill.rel` | 1.5 | The first spill bound: this multiple of the workers' mean load (requests in flight, or the larger of in-flight and reported running plus queued requests when fresh reports arrive). |
 | `spill.abs` | 64 requests | The cap of the second bound's margin, which is twice the mean's square root, rounded up, and 4 at the least. |
 | `spill.prefix_margin_tokens` | 0 | Raises a holder's margin to one request for every N tokens of its match, N being this setting, under the same cap; at 0 the match is not counted. |
 | `spill.uncached_credit` | `false` | With `true`, a send to a holder counts only its prompt's part outside the match, for `least-load`, the `sent.` terms of `least-cost` and `has-room`, and a stage its host [registers](extending.md#register-a-rust-stage). |
 
-A holder stops being preferred where its requests in flight pass both spill bounds: `spill.rel` times the mean, and the mean plus the margin.
-At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
+A holder stops being preferred where its load passes both count spill bounds — `spill.rel` times the mean, and the mean plus the margin — or where its fresh waiting queue exceeds the pool's least backlog by more than the held prefix (at least 1,024 tokens, and at least one waiting request when only a queue depth is reported).
+At a mean load of 16 requests both count bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
+Fresh reports (at most 6 seconds old, or a profile's stricter `load_report_max_age_ms`) supply each worker's running and queued counts and waiting-queue tokens; workers without a fresh report fall back to local requests in flight.
 Load then decides where the request goes.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).

@@ -29,6 +29,7 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         mean_in_flight: None,
         tree: None,
         cap,
+        drawn_spill: None,
     }
 }
 

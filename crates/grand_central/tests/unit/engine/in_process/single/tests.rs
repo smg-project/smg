@@ -2373,7 +2373,7 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
     let light = (holder + 1) % 4;
     let reports = |pressed: bool| {
         let reports = (0..4_u32).map(|at| {
-            let queued = if at == light { 0 } else { 90_000 };
+            let queued = if at == light { 0 } else { 512 };
             let used = if pressed && at == holder { 0.95 } else { 0.1 };
             let url = format!("http://worker-{at}:8000");
             (url, one_rank_load(queued, used, 1_000.0))
@@ -2439,7 +2439,7 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let reports = || {
             let reports = (0..4_u32).map(|at| {
                 let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                    (2_800, 100_000.0)
                 } else if at == slow {
                     (2_000, 1_000.0)
                 } else {

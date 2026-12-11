@@ -1216,3 +1216,122 @@ fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
     let plain = PoolRecords::new(&fleet(2), &spec, &clock);
     assert!(plain.all_meet(fits) && !plain.all_meet(stays));
 }
+
+/// Whole-worker multi-rank reports mark pushed subsets partial while keeping
+/// single-row unstamped whole-worker aggregates (such as `/metrics` scrapes)
+/// complete, and stamp `load_sampled_at_micros` from the oldest rank in the
+/// sum.
+#[test]
+fn whole_worker_records_track_partial_ranks_and_oldest_rank_timestamp() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::engine::view::LoadReportCutoff;
+
+    let spec = applied("cache_aware");
+    let clock = DecisionClock::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..4)
+        .map(|i| {
+            let url = format!("http://10.0.0.{}:8000", i + 1);
+            Arc::new(
+                <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                    worker_type: WorkerType::Regular,
+                    dp_size: Some(4),
+                    ..WorkerSpec::new(url)
+                })
+                .health_config(no_health_check())
+                .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let origin = Instant::now();
+    let old = origin + Duration::from_secs(1);
+    let fresh = origin + Duration::from_secs(10);
+    let now = origin + Duration::from_secs(11);
+
+    // Worker 0: 1 pushed idle rank out of 4 -> marked partial, but its own rank is fresh.
+    let mut pushed_one = one_rank_load(0, 0.0, 0.0);
+    pushed_one.sampled_at = Some(fresh);
+    pushed_one.loads[0].sampled_at = Some(fresh);
+
+    // Worker 1: HTTP `/metrics` single-row unstamped whole-worker aggregate -> complete.
+    let mut scraped = one_rank_load(0, 0.0, 0.0);
+    scraped.sampled_at = Some(fresh);
+    scraped.loads[0].sampled_at = None;
+
+    // Worker 2: 4-rank push with `sampled_at = fresh` and one stale rank at `old`.
+    let skewed = WorkerLoadResponse {
+        dp_rank_count: 4,
+        sampled_at: Some(fresh),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(fresh),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_waiting_reqs: 4,
+                num_waiting_uncached_tokens: 4_096,
+                sampled_at: Some(old),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                sampled_at: Some(fresh),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 3,
+                sampled_at: Some(fresh),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Worker 3: delayed rank arrived last (`sampled_at = old`); `load_sampled_at_micros`
+    // must preserve `old` so admission / dispatch credit never over-retires dispatches.
+    let mut delayed = skewed.clone();
+    delayed.sampled_at = Some(old);
+
+    let loads = LoadSnapshot::from_loads_for_test(vec![
+        (workers[0].url().to_owned(), pushed_one),
+        (workers[1].url().to_owned(), scraped),
+        (workers[2].url().to_owned(), skewed),
+        (workers[3].url().to_owned(), delayed),
+    ]);
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    let cutoff = LoadReportCutoff::new(clock.micros(now), 6_000);
+
+    let w0 = written[0].load.expect("w0");
+    assert!(
+        cutoff.load(&written[0]).is_some(),
+        "1 of 4 fresh pushed rank remains usable as candidate lower bound"
+    );
+    assert!(
+        !w0.is_complete(),
+        "1 of 4 pushed ranks must be marked partial for pool baselines"
+    );
+    assert!(
+        written[1].load.expect("w1").is_complete(),
+        "single unstamped aggregate report stays complete"
+    );
+    assert!(written[2].load.expect("w2").is_complete());
+    assert_eq!(
+        written[2].load_sampled_at_micros,
+        clock.micros(old),
+        "summed report is stamped by its oldest rank"
+    );
+    assert!(
+        cutoff.load(&written[2]).is_none(),
+        "stale rank exceeds 6 s cutoff"
+    );
+    assert_eq!(
+        written[3].load_sampled_at_micros,
+        clock.micros(old),
+        "delayed report keeps its oldest rank timestamp"
+    );
+}

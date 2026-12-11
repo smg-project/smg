@@ -67,6 +67,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
             mean_in_flight: None,
             tree: None,
             cap: Cap::Unsaid,
+            drawn_spill: None,
         }),
         ..request(&asked, 7, NOW)
     };

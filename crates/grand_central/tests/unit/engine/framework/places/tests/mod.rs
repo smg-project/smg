@@ -525,6 +525,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 mean_in_flight: None,
                 tree: None,
                 cap: Cap::Unsaid,
+                drawn_spill: None,
             }),
             ..facts(seed)
         };

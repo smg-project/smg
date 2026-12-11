@@ -36,13 +36,19 @@ use crate::{
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
-            blocks_within, mean_in_flight, units_within, AffinityFacts, AffinityRows, Candidate,
-            HashKind, LoadRow, Phase, RequestFacts, TreeMatch, WorkerId, TEXT_BYTES_PER_TOKEN,
+            blocks_within, reported_queued_tokens, spill_cutoff, spill_load, spill_stats_with,
+            units_within, AffinityFacts, AffinityRows, Candidate, HashKind, LoadReportCutoff,
+            LoadRow, Phase, RequestFacts, SpillAcc, SpillStats, TreeMatch, WorkerId,
+            TEXT_BYTES_PER_TOKEN,
         },
         warm_up::WarmUpRule,
     },
     policies::standard_filters,
-    stages::{lifecycle::Lifecycle, pickers::tempered_key, scorers::ReadsLoad},
+    stages::{
+        lifecycle::Lifecycle,
+        pickers::tempered_key,
+        scorers::{ReadsLoad, DEFAULT_MEAN_PREFILL_TOKENS},
+    },
     tracking::lease::Membership,
     Draw,
 };
@@ -199,6 +205,16 @@ impl Gates {
         if !self.kv_configured() {
             return false;
         }
+        self.kv_imbalanced_scan(candidates, kept, load)
+    }
+
+    #[inline(never)]
+    fn kv_imbalanced_scan(
+        &self,
+        candidates: &[Candidate],
+        kept: &[u32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+    ) -> bool {
         let mut bounds: Option<(f32, f32)> = None;
         for &i in kept {
             let Some(load) = load(&candidates[i as usize]) else {
@@ -219,24 +235,17 @@ impl Gates {
     /// rounded up) and the held prefix's price, never under the floor unless
     /// the configured part is lower.
     fn margin(&self, avg: f32, held_tokens: f32) -> f32 {
-        let swing = (2.0 * avg.sqrt()).ceil();
+        let swing = ceil_nonneg_f32(2.0 * avg.sqrt());
         let price = if self.prefix_margin_tokens == 0 || held_tokens <= 0.0 {
             0.0
         } else {
-            (held_tokens / self.prefix_margin_tokens as f32).ceil()
+            ceil_nonneg_f32(held_tokens / self.prefix_margin_tokens as f32)
         };
         (self.abs as f32).min(swing.max(MIN_ABSOLUTE_MARGIN).max(price))
     }
 
-    /// Whether a candidate with `load` requests in flight is over the spill
-    /// gate at the mean `avg`.
-    fn over(&self, load: f32, avg: f32, held_tokens: f32) -> bool {
-        load > avg * self.rel && load > avg + self.margin(avg, held_tokens)
-    }
-
     /// The spill gate at the mean `avg` for a candidate holding
-    /// `held_tokens` of the request, as [`Self::over`] tests it: the two
-    /// bounds a pass behind a draw takes once.
+    /// `held_tokens` of the request: the two bounds a pass takes once.
     fn spill(&self, avg: f32, held_tokens: f32) -> Spill {
         Spill {
             rel: avg * self.rel,
@@ -332,13 +341,23 @@ struct Spill {
 }
 
 impl Spill {
-    /// Whether `load` requests in flight are over the gate, as
-    /// [`Gates::over`] answers. Both bounds are tested whatever the first
-    /// says: over rows a draw chose, a test that stops at the first is a
-    /// branch nothing predicts.
-    #[inline]
-    fn over(self, load: f32) -> bool {
-        (load > self.rel) & (load > self.abs)
+    /// Largest integer effective load that stays at or under both bounds of
+    /// [`Spill`], so candidate loops compare with one integer test.
+    #[inline(always)]
+    fn limit(self) -> u32 {
+        let limit = if self.rel >= self.abs {
+            self.rel
+        } else {
+            self.abs
+        };
+        if limit.is_nan() || limit >= u32::MAX as f32 {
+            u32::MAX
+        } else if limit <= 0.0 {
+            0
+        } else {
+            // Non-negative `f32` truncation toward zero equals `floor`.
+            limit as u32
+        }
     }
 }
 
@@ -417,18 +436,156 @@ impl Pass<'_> {
     }
 }
 
-/// The mean in flight the spill gate reads: the drawn rows' where the engine set it
-/// ([`AffinityRows::mean_in_flight`]), else the kept rows'.
-// Forced into the stage's passes with the mean it reads
-// ([`mean_in_flight`]): out of line the mean's walk costs a pass a call.
+/// Narrows `load` by the spill freshness `cutoff`.
 #[inline(always)]
-fn spill_mean(
-    drawn: Option<f32>,
+fn fresh_spill_load(
+    load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    cutoff: LoadReportCutoff,
+) -> impl Fn(&Candidate) -> Option<&LoadRow> + Copy {
+    move |c| load(c).filter(|_| cutoff.keeps(c))
+}
+
+/// Apply drawn-row overrides (`drawn_spill` or legacy `drawn_mean`) over
+/// computed pool baselines.
+#[inline(always)]
+fn resolve_spill_stats(
+    drawn_mean: Option<f32>,
+    drawn_spill: Option<SpillStats>,
+    computed: SpillStats,
+) -> SpillStats {
+    if let Some(stats) = drawn_spill {
+        return stats;
+    }
+    if let Some(avg) = drawn_mean {
+        return SpillStats {
+            avg_local: avg,
+            avg_reported: computed.avg_reported.map(|_| avg),
+            all_reported: computed.all_reported,
+            min_backlog: computed.min_backlog,
+        };
+    }
+    computed
+}
+
+/// Pool-level spill baselines the spill gate reads: the drawn rows' where the
+/// engine set them, else computed over `kept` in one pass.
+#[inline(always)]
+fn spill_stats(
+    drawn_mean: Option<f32>,
+    drawn_spill: Option<SpillStats>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-) -> f32 {
-    drawn.unwrap_or_else(|| mean_in_flight(facts, candidates, kept))
+    load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+) -> SpillStats {
+    if let Some(stats) = drawn_spill {
+        return stats;
+    }
+    let computed = spill_stats_with(facts, candidates, kept, load);
+    resolve_spill_stats(drawn_mean, None, computed)
+}
+
+/// Resolve `(has_report, effective_load, queued_tokens)` for one candidate.
+#[inline(always)]
+fn row_spill_metrics(
+    c: &Candidate,
+    local: u32,
+    load: impl Fn(&Candidate) -> Option<&LoadRow>,
+) -> (bool, u32, u64) {
+    match load(c) {
+        Some(report) => (
+            true,
+            spill_load(local, report),
+            reported_queued_tokens(report),
+        ),
+        None => (false, local, 0),
+    }
+}
+
+/// Inline `f32::ceil` for non-negative values (`avg.sqrt()`, token ratio),
+/// avoiding a `libm::ceilf` PLT call and integer-conversion saturation checks
+/// on the decision hot path. Every finite `f32 >= 2^23` (`8_388_608.0`) is
+/// already an exact integer; for `(0, 2^23)` adding and subtracting `2^23`
+/// rounds to the nearest integer in two SSE instructions.
+#[inline(always)]
+fn ceil_nonneg_f32(x: f32) -> f32 {
+    const TWO_23: f32 = 8_388_608.0;
+    if x <= 0.0 || x >= TWO_23 || x.is_nan() {
+        return x;
+    }
+    let rounded = (x + TWO_23) - TWO_23;
+    if rounded < x {
+        rounded + 1.0
+    } else {
+        rounded
+    }
+}
+
+/// Largest `queued_tokens` that stays at or under the queue-spill gate
+/// (`min_backlog + max(held_tokens, DEFAULT_MEAN_PREFILL_TOKENS)`).
+#[inline(always)]
+fn queue_limit(min_backlog: u64, held_tokens: f32) -> u64 {
+    if held_tokens.is_nan() || held_tokens <= DEFAULT_MEAN_PREFILL_TOKENS as f32 {
+        return min_backlog.saturating_add(u64::from(DEFAULT_MEAN_PREFILL_TOKENS));
+    }
+    if held_tokens.is_finite() {
+        // `held_tokens > 1024.0 > 0.0`, so truncation toward zero equals `floor`.
+        min_backlog.saturating_add(f64::from(held_tokens) as u64)
+    } else {
+        u64::MAX
+    }
+}
+
+/// Precomputed integer spill-gate bounds for one held-prefix price under a
+/// pool's separated fresh-reporter and local-load baselines.
+#[derive(Clone, Copy)]
+struct DualLimits {
+    reported: u32,
+    local_for_reported: u32,
+    local_for_unreported: u32,
+    queue: u64,
+}
+
+impl DualLimits {
+    #[inline(always)]
+    fn of(gates: &Gates, stats: SpillStats, priced_held: f32, held_tokens: f32) -> Self {
+        let reported = stats
+            .avg_reported
+            .map_or(u32::MAX, |avg| gates.spill(avg, priced_held).limit());
+        let local_for_unreported = gates.spill(stats.avg_local, priced_held).limit();
+        let local_for_reported = if stats.all_reported {
+            u32::MAX
+        } else {
+            local_for_unreported
+        };
+        let queue = stats
+            .min_backlog
+            .map_or(u64::MAX, |mb| queue_limit(mb, held_tokens));
+        Self {
+            reported,
+            local_for_reported,
+            local_for_unreported,
+            queue,
+        }
+    }
+
+    #[inline(always)]
+    fn allows_count(self, local: u32, has_report: bool, eff: u32) -> bool {
+        if has_report {
+            (eff <= self.reported) & (local <= self.local_for_reported)
+        } else {
+            local <= self.local_for_unreported
+        }
+    }
+
+    #[inline(always)]
+    fn allows(self, local: u32, has_report: bool, eff: u32, queued: u64) -> bool {
+        if has_report {
+            (eff <= self.reported) & (local <= self.local_for_reported) & (queued <= self.queue)
+        } else {
+            local <= self.local_for_unreported
+        }
+    }
 }
 
 /// Every row scores alike: the stage has nothing to say about this request.
@@ -454,6 +611,518 @@ fn under_gate(out: &mut [f32], best: u32) -> u32 {
         *o = if deepest { 1.0 } else { 0.5 };
     }
     ceilings
+}
+
+/// Pass 2 over packed `out` slots when every row is already known to be under
+/// both spill gates and `best > 0`: reads only the low 16-bit match depth and
+/// writes `1.0` for `best`, `0.5` otherwise.
+#[inline(always)]
+fn under_gate_packed(out: &mut [f32], best: u32) -> u32 {
+    let mut ceilings = 0u32;
+    for o in out.iter_mut() {
+        let deepest = (o.to_bits() & 0xFFFF) == best;
+        ceilings += u32::from(deepest);
+        *o = f32::from_bits(0x3F00_0000 | (u32::from(deepest) << 23));
+    }
+    ceilings
+}
+
+/// Pass 2 over packed `out` slots when `best == 0` and every row is already
+/// known to be under the count spill gate: checks only `(bits >> 8) <= q_cap`.
+#[inline(never)]
+fn score_packed_empty_queue(out: &mut [f32], anyone_q_reqs: u32) {
+    let q_cap = anyone_q_reqs.min(0xFF);
+    for o in out.iter_mut() {
+        let ok = (o.to_bits() >> 8) <= q_cap;
+        *o = f32::from_bits(if ok { 0x3F00_0000 } else { 0 });
+    }
+}
+
+/// Pass 2 over packed `out` slots when `best == 0` (empty column or zero
+/// matches): `SHIFT = 0` reads `eff | (queued << 8)` from [`pack_empty`], and
+/// `SHIFT = 16` reads the upper half written by [`pack_column`].
+#[inline(never)]
+fn score_packed_empty<const SHIFT: u32>(out: &mut [f32], anyone_cnt: u32, anyone_q_reqs: u32) {
+    let cnt_cap = anyone_cnt.min(0xFF);
+    let q_cap = anyone_q_reqs.min(0xFF);
+    for o in out.iter_mut() {
+        let bits = o.to_bits() >> SHIFT;
+        let ok = ((bits & 0xFF) <= cnt_cap) & ((bits >> 8) <= q_cap);
+        *o = f32::from_bits(if ok { 0x3F00_0000 } else { 0 });
+    }
+}
+
+/// Uniform-bound Pass 2 over packed `out` slots (`holder == anyone`, `best > 0`).
+/// Encodes `0.0` (`0`), `0.5` (`0x3F00_0000`), and `1.0` (`0x3F80_0000`) via
+/// branchless bitmask OR so both the SSE2 loop and scalar tail stay branchless.
+#[inline(never)]
+fn score_packed_uniform(out: &mut [f32], best: u32, anyone_cnt: u32, anyone_q_reqs: u32) -> u32 {
+    let cnt_cap = anyone_cnt.min(0xFF);
+    let q_cap = anyone_q_reqs.min(0xFF);
+    let mut ceilings = 0u32;
+    for o in out.iter_mut() {
+        let bits = o.to_bits();
+        let ok = (((bits >> 16) & 0xFF) <= cnt_cap) & ((bits >> 24) <= q_cap);
+        let deepest = ok & ((bits & 0xFFFF) == best);
+        ceilings += u32::from(deepest);
+        let base = if ok { 0x3F00_0000u32 } else { 0 };
+        let top = if deepest { 0x0080_0000u32 } else { 0 };
+        *o = f32::from_bits(base | top);
+    }
+    ceilings
+}
+
+/// Pass 2 over packed `out` slots when `best > 0` and holder bounds differ
+/// from non-holder bounds.
+#[inline(never)]
+fn score_packed_split(
+    out: &mut [f32],
+    best: u32,
+    holder_cnt: u32,
+    holder_q_reqs: u32,
+    anyone_cnt: u32,
+    anyone_q_reqs: u32,
+) -> u32 {
+    let h_cnt = holder_cnt.min(0xFF);
+    let h_q = holder_q_reqs.min(0xFF);
+    let a_cnt = anyone_cnt.min(0xFF);
+    let a_q = anyone_q_reqs.min(0xFF);
+    let mut ceilings = 0u32;
+    for o in out.iter_mut() {
+        let bits = o.to_bits();
+        let eff = (bits >> 16) & 0xFF;
+        let q = bits >> 24;
+        let is_best = (bits & 0xFFFF) == best;
+        let deepest = is_best & (eff <= h_cnt) & (q <= h_q);
+        let ok = !is_best & (eff <= a_cnt) & (q <= a_q);
+        ceilings += u32::from(deepest);
+        *o = if deepest {
+            1.0
+        } else if ok {
+            0.5
+        } else {
+            0.0
+        };
+    }
+    ceilings
+}
+
+/// Compact two-register summary from [`pack_empty`] / [`pack_column`]:
+/// `meta` packs `best` (`0..=15`), `min_backlog_reqs` (`16..=23`), and
+/// `reported_sum` (`24..=55`), using `u64::MAX` as the `None` sentinel;
+/// `hi_eq` holds the bitwise-OR upper bound of `eff | (queued << 8)` when
+/// every row stayed in Loop 1 (`min_backlog_reqs > 0`), or `u32::MAX` when
+/// Loop 2 ran (where `hi_eq >> 8 == 0x00FF_FFFF` exceeds every possible
+/// `anyone_q_reqs <= 256`).
+#[derive(Clone, Copy)]
+struct PackedSummary {
+    meta: u64,
+    hi_eq: u32,
+}
+
+impl PackedSummary {
+    const NONE: Self = Self {
+        meta: u64::MAX,
+        hi_eq: u32::MAX,
+    };
+    /// Largest pool length whose `reported_sum` (`<= len * 255`) fits in `u32`
+    /// without a per-row overflow check.
+    const MAX_ROWS: usize = u32::MAX as usize / 0xFF;
+
+    #[inline(always)]
+    const fn new(best: u32, min_backlog_reqs: u32, reported_sum: u32, hi_eq: u32) -> Self {
+        Self {
+            meta: (best as u64) | ((min_backlog_reqs as u64) << 16) | ((reported_sum as u64) << 24),
+            hi_eq,
+        }
+    }
+
+    #[inline(always)]
+    const fn is_some(self) -> bool {
+        self.meta != u64::MAX
+    }
+
+    #[inline(always)]
+    const fn best(self) -> u32 {
+        (self.meta & 0xFFFF) as u32
+    }
+
+    #[inline(always)]
+    const fn min_backlog_reqs(self) -> u32 {
+        ((self.meta >> 16) & 0xFF) as u32
+    }
+
+    #[inline(always)]
+    const fn reported_sum(self) -> u32 {
+        (self.meta >> 24) as u32
+    }
+
+    #[inline(always)]
+    const fn hi_eff(self) -> u32 {
+        self.hi_eq & 0xFF
+    }
+
+    #[inline(always)]
+    const fn hi_q(self) -> u32 {
+        self.hi_eq >> 8
+    }
+
+    #[inline(always)]
+    const fn all_under(self, cnt_limit: u32, q_limit: u32) -> bool {
+        self.hi_eff() <= cnt_limit && self.hi_q() <= q_limit
+    }
+}
+
+/// Small-pool (`kept.len() <= 16`, unpriced) leaf fast path for an empty
+/// affinity column: verifies all rows are fresh, complete, and under both
+/// `avg * gates_rel` and `min_bl + 1`, then writes `out.fill(0.5)` directly
+/// without packing `out` or computing `sqrt`/`ceil`.
+#[inline(never)]
+fn under_empty_small(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+    gates_rel: f32,
+) -> bool {
+    let len = kept.len().min(out.len());
+    if len == 0 || len > 16 {
+        return false;
+    }
+    let kept = &kept[..len];
+    let mut sum = 0u32;
+    let mut min_bl = u32::MAX;
+    let mut hi_eff = 0u32;
+    let mut hi_q = 0u32;
+    for &row in kept {
+        let Some(c) = candidates.get(row as usize) else {
+            return false;
+        };
+        let Some(report) = &c.load else {
+            return false;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return false;
+        }
+        let running = report.running;
+        let queued = report.queued;
+        let Some(reported) = running.checked_add(queued) else {
+            return false;
+        };
+        let eff = c.in_flight.max(reported);
+        sum = sum.wrapping_add(eff);
+        hi_eff |= eff;
+        hi_q |= queued;
+        min_bl = min_bl.min(eff - running);
+    }
+    // `hi_eff <= 2^24` guarantees both exact `hi_eff as f32` and no `sum`
+    // overflow (`16 * 2^24 = 2^28 < u32::MAX`).
+    if hi_eff <= (1 << 24)
+        && hi_q <= min_bl.saturating_add(1)
+        && (hi_eff as f32) <= (sum as f32 / len as f32) * gates_rel
+    {
+        out[..len].fill(0.5);
+        return true;
+    }
+    false
+}
+
+/// Small-pool (`kept.len() <= 16`, unpriced) leaf fast path for a non-empty
+/// column feed (`Index` or `Merged`): writes raw matches into `out` and
+/// finishes via [`under_gate`] when every row stays under `avg * gates_rel`
+/// and `min_bl + 1`. Returns `ceilings`, or `u32::MAX` to fall through.
+#[inline(never)]
+fn under_column_small<const MERGED: bool>(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+    column: &[AffinityFacts],
+    gates_rel: f32,
+) -> u32 {
+    let len = kept.len().min(out.len());
+    if len == 0 || len > 16 || column.len() != candidates.len() {
+        return u32::MAX;
+    }
+    let col = &column[..candidates.len()];
+    let kept = &kept[..len];
+    let out = &mut out[..len];
+    let mut best = 0u32;
+    let mut sum = 0u32;
+    let mut min_bl = u32::MAX;
+    let mut hi_eff = 0u32;
+    let mut hi_q = 0u32;
+    for (slot, &row) in out.iter_mut().zip(kept) {
+        let row = row as usize;
+        let Some(c) = candidates.get(row) else {
+            return u32::MAX;
+        };
+        let Some(report) = &c.load else {
+            return u32::MAX;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return u32::MAX;
+        }
+        let held = &col[row];
+        let matched = held.overlap_blocks;
+        if MERGED && held.predicted_blocks > matched {
+            return u32::MAX;
+        }
+        let running = report.running;
+        let queued = report.queued;
+        let Some(reported) = running.checked_add(queued) else {
+            return u32::MAX;
+        };
+        let eff = c.in_flight.max(reported);
+        *slot = f32::from_bits(matched);
+        best = best.max(matched);
+        sum = sum.wrapping_add(eff);
+        hi_eff |= eff;
+        hi_q |= queued;
+        min_bl = min_bl.min(eff - running);
+    }
+    if hi_eff <= (1 << 24)
+        && hi_q <= min_bl.saturating_add(1)
+        && (hi_eff as f32) <= (sum as f32 / len as f32) * gates_rel
+    {
+        return under_gate(out, best);
+    }
+    u32::MAX
+}
+
+/// Lean Loop 2 tail for [`pack_empty`] once `min_backlog_reqs` hits `0`:
+/// isolated in its own leaf frame so LLVM allocates all pointers in GP
+/// registers with zero stack reloads. Continues accumulating `hi_eff` so the
+/// caller can skip `sqrt`/`ceil` and count comparisons when all rows satisfy
+/// `eff <= avg * rel`.
+#[inline(never)]
+fn pack_empty_tail(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+    mut reported_sum: u32,
+    mut hi_eff: u32,
+) -> PackedSummary {
+    let len = kept.len().min(out.len());
+    let kept = &kept[..len];
+    let out = &mut out[..len];
+    for i in 0..len {
+        let row = kept[i] as usize;
+        let Some(c) = candidates.get(row) else {
+            return PackedSummary::NONE;
+        };
+        let Some(report) = &c.load else {
+            return PackedSummary::NONE;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return PackedSummary::NONE;
+        }
+        let local = c.in_flight;
+        let running = report.running;
+        let queued = report.queued;
+        let eff = local.max(running.wrapping_add(queued));
+        if ((running | queued | eff) >> 8) != 0 {
+            return PackedSummary::NONE;
+        }
+        out[i] = f32::from_bits(eff | (queued << 8));
+        reported_sum += eff;
+        hi_eff |= eff;
+    }
+    // Upper 24 bits all 1s (`hi_q == 0x00FF_FFFF > 256`) so queue-under checks
+    // stay false while `hi_eff` remains exact across the whole pool.
+    PackedSummary::new(0, 0, reported_sum, 0xFFFF_FF00 | hi_eff)
+}
+
+/// Pure-integer single-pass leaf scan for an empty affinity column
+/// (`best == 0`). Ordering `cutoff_micros` first keeps all in-loop inputs in
+/// the six System V argument registers; once `min_backlog_reqs` hits `0`,
+/// remaining rows tail-call [`pack_empty_tail`] so neither loop spills.
+#[inline(never)]
+fn pack_empty(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+) -> PackedSummary {
+    let len = kept.len().min(out.len());
+    if len == 0 || len > PackedSummary::MAX_ROWS {
+        return PackedSummary::NONE;
+    }
+    let kept = &kept[..len];
+    let out = &mut out[..len];
+    let mut reported_sum = 0u32;
+    let mut min_backlog_reqs = 0xFFu32;
+    let mut hi_eq = 0u32;
+    for i in 0..len {
+        let row = kept[i] as usize;
+        let Some(c) = candidates.get(row) else {
+            return PackedSummary::NONE;
+        };
+        let Some(report) = &c.load else {
+            return PackedSummary::NONE;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return PackedSummary::NONE;
+        }
+        let local = c.in_flight;
+        let running = report.running;
+        let queued = report.queued;
+        let eff = local.max(running.wrapping_add(queued));
+        if ((running | queued | eff) >> 8) != 0 {
+            return PackedSummary::NONE;
+        }
+        let eq = eff | (queued << 8);
+        out[i] = f32::from_bits(eq);
+        reported_sum += eff;
+        hi_eq |= eq;
+        // Since `eff = max(local, running + queued)` with all three <= 255,
+        // `queued + local.saturating_sub(running + queued) == eff - running`.
+        let bl = eff - running;
+        if bl == 0 {
+            return pack_empty_tail(
+                cutoff_micros,
+                candidates,
+                &kept[i + 1..],
+                &mut out[i + 1..],
+                reported_sum,
+                hi_eq & 0xFF,
+            );
+        }
+        min_backlog_reqs = min_backlog_reqs.min(bl);
+    }
+    PackedSummary::new(0, min_backlog_reqs, reported_sum, hi_eq)
+}
+
+/// Lean Loop 2 tail for [`pack_column`] once `min_backlog_reqs` hits `0`:
+/// isolated in its own leaf frame so LLVM keeps loop pointers in registers.
+#[inline(never)]
+fn pack_column_tail<const MERGED: bool>(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+    column: &[AffinityFacts],
+    mut best: u32,
+    mut reported_sum: u32,
+) -> PackedSummary {
+    let len = kept.len().min(out.len());
+    if column.len() != candidates.len() {
+        return PackedSummary::NONE;
+    }
+    let col = &column[..candidates.len()];
+    let kept = &kept[..len];
+    let out = &mut out[..len];
+    for i in 0..len {
+        let row = kept[i] as usize;
+        let Some(c) = candidates.get(row) else {
+            return PackedSummary::NONE;
+        };
+        let Some(report) = &c.load else {
+            return PackedSummary::NONE;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return PackedSummary::NONE;
+        }
+        let held = &col[row];
+        let matched = held.overlap_blocks;
+        if MERGED && held.predicted_blocks > matched {
+            return PackedSummary::NONE;
+        }
+        let local = c.in_flight;
+        let running = report.running;
+        let queued = report.queued;
+        let eff = local.max(running.wrapping_add(queued));
+        if ((running | queued | eff) >> 8) != 0 || matched > 0xFFFF {
+            return PackedSummary::NONE;
+        }
+        out[i] = f32::from_bits(matched | ((eff | (queued << 8)) << 16));
+        best = best.max(matched);
+        reported_sum += eff;
+    }
+    PackedSummary::new(best, 0, reported_sum, u32::MAX)
+}
+
+/// Pure-integer single-pass leaf scan for a non-empty column feed on
+/// non-tempered `PrefixAffinity` (`Index` or `Merged`). Ordering
+/// `cutoff_micros` first keeps `cutoff_micros`, `candidates`, `kept`, and
+/// `out.ptr` in registers; once `min_backlog_reqs` hits `0`, remaining rows
+/// tail-call [`pack_column_tail`] so Loop 1 and Loop 2 do not fight for
+/// registers.
+#[inline(never)]
+fn pack_column<const MERGED: bool>(
+    cutoff_micros: u64,
+    candidates: &[Candidate],
+    kept: &[u32],
+    out: &mut [f32],
+    column: &[AffinityFacts],
+) -> PackedSummary {
+    let len = kept.len().min(out.len());
+    if len == 0 || len > PackedSummary::MAX_ROWS || column.len() != candidates.len() {
+        return PackedSummary::NONE;
+    }
+    let col = &column[..candidates.len()];
+    let kept = &kept[..len];
+    let out = &mut out[..len];
+    let mut best = 0u32;
+    let mut reported_sum = 0u32;
+    let mut min_backlog_reqs = 0xFFu32;
+    let mut hi_eq = 0u32;
+    for i in 0..len {
+        let row = kept[i] as usize;
+        let Some(c) = candidates.get(row) else {
+            return PackedSummary::NONE;
+        };
+        let Some(report) = &c.load else {
+            return PackedSummary::NONE;
+        };
+        if (u32::from(report.partial_ranks) | report.waiting_uncached_tokens) != 0
+            || c.load_sampled_at_micros < cutoff_micros
+        {
+            return PackedSummary::NONE;
+        }
+        let held = &col[row];
+        let matched = held.overlap_blocks;
+        if MERGED && held.predicted_blocks > matched {
+            return PackedSummary::NONE;
+        }
+        let local = c.in_flight;
+        let running = report.running;
+        let queued = report.queued;
+        let eff = local.max(running.wrapping_add(queued));
+        if ((running | queued | eff) >> 8) != 0 || matched > 0xFFFF {
+            return PackedSummary::NONE;
+        }
+        let eq = eff | (queued << 8);
+        out[i] = f32::from_bits(matched | (eq << 16));
+        best = best.max(matched);
+        reported_sum += eff;
+        hi_eq |= eq;
+        let bl = eff - running;
+        if bl == 0 {
+            return pack_column_tail::<MERGED>(
+                cutoff_micros,
+                candidates,
+                &kept[i + 1..],
+                &mut out[i + 1..],
+                col,
+                best,
+                reported_sum,
+            );
+        }
+        min_backlog_reqs = min_backlog_reqs.min(bl);
+    }
+    PackedSummary::new(best, min_backlog_reqs, reported_sum, hi_eq)
 }
 
 // ---------------------------------------------------------------- prefix affinity
@@ -579,8 +1248,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// Leaves what this pass judges by for the word of the pick
     /// ([`keep_prefix_pass`]). The first stage to judge on a thread keeps
     /// the slot, and a later pass of its own writes over it.
-    fn judge(&self, best: u32, mean: f32) {
-        keep_prefix_pass(self.id, best, mean);
+    fn judge(&self, best: u32, stats: SpillStats) {
+        keep_prefix_pass(self.id, best, stats);
     }
 
     /// This pass orders nothing: what an earlier pass of this stage left
@@ -616,10 +1285,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     }
 
     /// The stage's scores over the kept rows, `out` holding one slot a kept row. `feed` says
-    /// whether anybody holds anything and carries the drawn rows' mean where the engine set one;
-    /// `reads` hands the first pass its reader. Each row's entry is read once: its match rides the
-    /// row's slot, bit for bit, to the pass that scores. Returns the band and the count of rows
-    /// written the ceiling, which [`Scorer::score_front`] reads; other entries drop it.
+    /// whether anybody holds anything and carries the drawn rows' baselines where the engine set
+    /// them; `reads` hands the first pass its reader. Each row's entry is read once: its match
+    /// rides the row's slot, bit for bit, to the pass that scores. Returns the band and the count
+    /// of rows written the ceiling, which [`Scorer::score_front`] reads; other entries drop it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load-report inputs beside the decision slices"
+    )]
     #[inline(always)]
     fn rank<R: FnMut(u32) -> AffinityFacts>(
         &self,
@@ -628,29 +1301,234 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         feed: Feed<'_>,
+        spill_cutoff: Option<LoadReportCutoff>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         reads: impl FnOnce() -> R,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
+        // Single-pass leaf fast path for non-tempered column feeds where
+        // every row is complete, fresh, reports queue depth without explicit
+        // `waiting_uncached_tokens` or deeper predicted placements, and fits
+        // in the packed 32-bit slot. Computing `whole` is deferred to
+        // `rank_general`, and Pass 2 (`score_packed`) scores solely from `out`.
+        if !TEMPERED {
+            if let (Some(cutoff), Feed::Column(column)) = (spill_cutoff, feed) {
+                if column.is_empty() {
+                    if !kept.is_empty()
+                        && kept.len() <= 16
+                        && !self.priced(facts)
+                        && under_empty_small(
+                            cutoff.as_micros(),
+                            candidates,
+                            kept,
+                            out,
+                            self.gates.rel,
+                        )
+                    {
+                        return (TieBand(0.0), 0);
+                    }
+                    let packed = pack_empty(cutoff.as_micros(), candidates, kept, out);
+                    if packed.is_some() {
+                        let avg_reported = packed.reported_sum() as f32 / kept.len() as f32;
+                        let min_backlog_reqs = packed.min_backlog_reqs();
+                        let anyone_q_reqs = min_backlog_reqs.saturating_add(1);
+                        if self.priced(facts) {
+                            self.judge(
+                                0,
+                                SpillStats {
+                                    avg_local: 0.0,
+                                    avg_reported: Some(avg_reported),
+                                    all_reported: true,
+                                    min_backlog: Some(
+                                        u64::from(min_backlog_reqs)
+                                            * u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+                                    ),
+                                },
+                            );
+                        }
+                        // `hi_eff <= avg * rel` already implies every row is
+                        // under the count spill gate without `sqrt`/`ceil`.
+                        if (packed.hi_eff() as f32) <= avg_reported * self.gates.rel {
+                            if packed.hi_q() <= anyone_q_reqs {
+                                out.fill(0.5);
+                            } else {
+                                score_packed_empty_queue(out, anyone_q_reqs);
+                            }
+                            return (TieBand(0.0), 0);
+                        }
+                        let anyone_cnt = self.gates.spill(avg_reported, 0.0).limit();
+                        if packed.all_under(anyone_cnt, anyone_q_reqs) {
+                            out.fill(0.5);
+                        } else {
+                            score_packed_empty::<0>(out, anyone_cnt, anyone_q_reqs);
+                        }
+                        return (TieBand(0.0), 0);
+                    }
+                } else {
+                    if !kept.is_empty() && kept.len() <= 16 && !self.priced(facts) {
+                        let ceilings = match self.source {
+                            AffinitySource::Merged => under_column_small::<true>(
+                                cutoff.as_micros(),
+                                candidates,
+                                kept,
+                                out,
+                                column,
+                                self.gates.rel,
+                            ),
+                            AffinitySource::Index => under_column_small::<false>(
+                                cutoff.as_micros(),
+                                candidates,
+                                kept,
+                                out,
+                                column,
+                                self.gates.rel,
+                            ),
+                            AffinitySource::Predictor => u32::MAX,
+                        };
+                        if ceilings != u32::MAX {
+                            return (TieBand(0.0), ceilings);
+                        }
+                    }
+                    let packed = match self.source {
+                        AffinitySource::Merged => {
+                            pack_column::<true>(cutoff.as_micros(), candidates, kept, out, column)
+                        }
+                        AffinitySource::Index => {
+                            pack_column::<false>(cutoff.as_micros(), candidates, kept, out, column)
+                        }
+                        AffinitySource::Predictor => PackedSummary::NONE,
+                    };
+                    if packed.is_some() {
+                        let avg_reported = packed.reported_sum() as f32 / kept.len() as f32;
+                        let min_backlog_reqs = packed.min_backlog_reqs();
+                        let best = packed.best();
+                        let anyone_q_reqs = min_backlog_reqs.saturating_add(1);
+                        let priced = self.priced(facts);
+                        // Fast rel-only under-gate check: skips `sqrt`, `ceil`,
+                        // and `Spill::limit` whenever every row stays under
+                        // `avg * rel` and `anyone_q_reqs` (since holder bounds
+                        // are always >= non-holder bounds).
+                        if packed.hi_q() <= anyone_q_reqs
+                            && (packed.hi_eff() as f32) <= avg_reported * self.gates.rel
+                        {
+                            if priced {
+                                self.judge(
+                                    best,
+                                    SpillStats {
+                                        avg_local: 0.0,
+                                        avg_reported: Some(avg_reported),
+                                        all_reported: true,
+                                        min_backlog: Some(
+                                            u64::from(min_backlog_reqs)
+                                                * u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+                                        ),
+                                    },
+                                );
+                            }
+                            let ceilings = if best == 0 {
+                                out.fill(0.5);
+                                0
+                            } else {
+                                under_gate_packed(out, best)
+                            };
+                            return (TieBand(0.0), ceilings);
+                        }
+                        let anyone_cnt = self.gates.spill(avg_reported, 0.0).limit();
+                        let (holder_cnt, holder_q_reqs) = if !priced
+                            && (facts.phase == Phase::Decode
+                                || best.saturating_mul(self.gates.block_size_of(facts))
+                                    <= DEFAULT_MEAN_PREFILL_TOKENS)
+                        {
+                            (anyone_cnt, anyone_q_reqs)
+                        } else {
+                            let min_backlog = u64::from(min_backlog_reqs)
+                                * u64::from(DEFAULT_MEAN_PREFILL_TOKENS);
+                            let held_tokens = if facts.phase == Phase::Decode {
+                                0.0
+                            } else {
+                                self.gates.tokens_of(best, facts)
+                            };
+                            let h_cnt = if priced {
+                                self.judge(
+                                    best,
+                                    SpillStats {
+                                        avg_local: 0.0,
+                                        avg_reported: Some(avg_reported),
+                                        all_reported: true,
+                                        min_backlog: Some(min_backlog),
+                                    },
+                                );
+                                if held_tokens > 0.0 {
+                                    self.gates.spill(avg_reported, held_tokens).limit()
+                                } else {
+                                    anyone_cnt
+                                }
+                            } else {
+                                anyone_cnt
+                            };
+                            let h_q = if held_tokens > DEFAULT_MEAN_PREFILL_TOKENS as f32 {
+                                (queue_limit(min_backlog, held_tokens)
+                                    / u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+                                .min(u64::from(u32::MAX)) as u32
+                            } else {
+                                anyone_q_reqs
+                            };
+                            (h_cnt, h_q)
+                        };
+                        let ceilings = if packed
+                            .all_under(anyone_cnt.min(holder_cnt), anyone_q_reqs.min(holder_q_reqs))
+                        {
+                            if best == 0 {
+                                out.fill(0.5);
+                                0
+                            } else {
+                                under_gate_packed(out, best)
+                            }
+                        } else if best == 0 {
+                            score_packed_empty::<16>(out, anyone_cnt, anyone_q_reqs);
+                            0
+                        } else if holder_cnt == anyone_cnt && holder_q_reqs == anyone_q_reqs {
+                            score_packed_uniform(out, best, anyone_cnt, anyone_q_reqs)
+                        } else {
+                            score_packed_split(
+                                out,
+                                best,
+                                holder_cnt,
+                                holder_q_reqs,
+                                anyone_cnt,
+                                anyone_q_reqs,
+                            )
+                        };
+                        return (TieBand(0.0), ceilings);
+                    }
+                }
+            }
+        }
         let whole = self.gates.whole(facts);
-        // The kept rows' counts in flight: their sum (for the mean [`mean_in_flight`] takes)
-        // and the largest.
-        let (mut in_flight, mut most) = (0u64, 0u32);
-        let mut count = |row: u32| {
-            let load = facts.in_flight(&candidates[row as usize]);
-            in_flight += u64::from(load);
-            most = most.max(load);
-        };
+        self.rank_general(facts, candidates, kept, out, feed, whole, load, reads)
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "out-of-line general ranking path for tempered, named, partial, stale, or wide-range pools"
+    )]
+    fn rank_general<R: FnMut(u32) -> AffinityFacts>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        feed: Feed<'_>,
+        whole: Whole,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        reads: impl FnOnce() -> R,
+    ) -> (TieBand, u32) {
         let mut best = 0;
         // The shallowest match above zero: read where the stage draws.
         let mut low = u32::MAX;
-        if feed.is_empty() {
-            // Nobody holding anything, the deepest match is zero and no
-            // entry is read.
-            for &i in kept {
-                count(i);
-            }
-        } else {
-            // Any other feed answers for every kept row.
+        if !feed.is_empty() {
+            // Any non-empty feed answers for every kept row.
             let mut entry = reads();
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(entry(i), whole);
@@ -659,51 +1537,88 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 if TEMPERED && matched > 0 {
                     low = low.min(matched);
                 }
-                count(i);
             }
         }
+        let acc = SpillAcc::gather_with::<false>(facts, candidates, kept, load);
         // Holders of two matches or more: the one that takes the ceiling
         // is drawn, and what follows reads it as the deepest: the price of
         // the held prefix, and each way the pool is scored.
         if TEMPERED && low < best {
             best = self.drawn(facts, candidates, kept, out, low, best);
         }
-        // The mean of the kept rows, zero over none, where no draw set one.
-        let avg = feed.drawn_mean().unwrap_or_else(|| {
-            if kept.is_empty() {
-                0.0
-            } else {
-                in_flight as f32 / kept.len() as f32
-            }
-        });
-        let held = if self.priced(facts) {
-            self.judge(best, avg);
+        let stats = resolve_spill_stats(feed.drawn_mean(), feed.drawn_spill(), acc.finish());
+        // A decode worker prefills nothing again: its held prefix is neither
+        // priced in the count margin nor weighed against a waiting queue.
+        let held_tokens = if facts.phase == Phase::Decode {
+            0.0
+        } else {
             self.gates.tokens_of(best, facts)
+        };
+        let priced_held = if self.priced(facts) {
+            self.judge(best, stats);
+            held_tokens
         } else {
             0.0
         };
-        // Both bounds test a row's count alone and a held prefix only widens the margin
-        // ([`Gates::margin`]): where the most loaded row is not over the gate at no held prefix,
-        // no row is over it at any. Other pools read the counts again.
-        if !self.gates.over(most as f32, avg, 0.0) {
-            return (TieBand(0.0), under_gate(out, best));
+        let all_complete = acc.unreported_count() == 0 && stats.all_reported;
+        let uniform_reporting = (acc.reported_count() == 0 && !acc.has_partial()) || all_complete;
+        if uniform_reporting {
+            let (most_cnt, anyone_cnt) = if acc.reported_count() == 0 {
+                (
+                    acc.most_unreported(),
+                    self.gates.spill(stats.avg_local, 0.0).limit(),
+                )
+            } else {
+                (
+                    acc.most_reported(),
+                    stats
+                        .avg_reported
+                        .map_or(u32::MAX, |avg| self.gates.spill(avg, 0.0).limit()),
+                )
+            };
+            let anyone_q = stats
+                .min_backlog
+                .map_or(u64::MAX, |mb| queue_limit(mb, 0.0));
+            if most_cnt <= anyone_cnt && acc.most_queued() <= anyone_q {
+                return (TieBand(0.0), under_gate(out, best));
+            }
         }
+        let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
+        if best == 0 {
+            for (o, &i) in out.iter_mut().zip(kept) {
+                let c = &candidates[i as usize];
+                let local = facts.in_flight(c);
+                let (has_report, eff, queued) = row_spill_metrics(c, local, load);
+                *o = if anyone.allows(local, has_report, eff, queued) {
+                    0.5
+                } else {
+                    0.0
+                };
+            }
+            return (TieBand(0.0), 0);
+        }
+        let holder = DualLimits::of(&self.gates, stats, priced_held, held_tokens);
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
-            let load = facts.in_flight(c) as f32;
+            let local = facts.in_flight(c);
+            let (has_report, eff, queued) = row_spill_metrics(c, local, load);
             // Where the deepest match is above zero, the pass above wrote
             // this row's match into its slot.
-            *o = if best > 0 && o.to_bits() == best && !self.gates.over(load, avg, held) {
-                // Counted where it is written: a row under the ceiling
-                // adds nothing to the pass.
-                ceilings += 1;
-                1.0
-            } else if !self.gates.over(load, avg, 0.0) {
-                0.5
+            if o.to_bits() == best {
+                if holder.allows(local, has_report, eff, queued) {
+                    ceilings += 1;
+                    *o = 1.0;
+                } else {
+                    *o = 0.0;
+                }
             } else {
-                0.0
-            };
+                *o = if anyone.allows(local, has_report, eff, queued) {
+                    0.5
+                } else {
+                    0.0
+                };
+            }
         }
         (TieBand(0.0), ceilings)
     }
@@ -721,6 +1636,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, u32) {
         let whole = self.gates.whole(facts);
         // Nobody holding anything, the deepest match is zero without a
@@ -744,24 +1660,40 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         if TEMPERED && low < best {
             best = self.drawn(facts, candidates, kept, out, low, best);
         }
-        let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
-        let held = if self.priced(facts) {
-            self.judge(best, avg);
+        let stats = spill_stats(
+            named.mean_in_flight,
+            named.drawn_spill.copied(),
+            facts,
+            candidates,
+            kept,
+            load,
+        );
+        let held_tokens = if facts.phase == Phase::Decode {
+            0.0
+        } else {
             self.gates.tokens_of(best, facts)
+        };
+        let priced_held = if self.priced(facts) {
+            self.judge(best, stats);
+            held_tokens
         } else {
             0.0
         };
-        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
+        let holder = DualLimits::of(&self.gates, stats, priced_held, held_tokens);
+        let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
-            let load = facts.in_flight(&candidates[i as usize]) as f32;
+            let c = &candidates[i as usize];
+            let local = facts.in_flight(c);
+            let (has_report, eff, queued) = row_spill_metrics(c, local, load);
             // A match above zero was read into this slot.
             let deepest = (best > 0) & (o.to_bits() == best);
-            let own = deepest & !holder.over(load);
+            let own = deepest & holder.allows(local, has_report, eff, queued);
             if FRONT {
                 ceilings += u32::from(own);
             }
-            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
+            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1
+                | usize::from(anyone.allows(local, has_report, eff, queued))];
         }
         (TieBand(0.0), ceilings)
     }
@@ -788,6 +1720,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// its whole blocks, and scores `1.0` under the spill gate at the match's price. One pass,
     /// reading no row's entry. Rows are found as in [`Self::rank_drawn`] behind a draw, else by a
     /// walk beside the kept rows; `FRONT` as there.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load-report inputs beside the tree match"
+    )]
     #[inline(never)]
     fn rank_tree<const FRONT: bool>(
         &self,
@@ -797,26 +1733,45 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         tree: TreeMatch,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
-        let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
-        let held = if self.priced(facts) {
-            self.judge(units, avg);
+        let stats = spill_stats(
+            named.mean_in_flight,
+            named.drawn_spill.copied(),
+            facts,
+            candidates,
+            kept,
+            load,
+        );
+        // A decode worker prefills nothing again: its held prefix is neither
+        // priced in the count margin nor weighed against a waiting queue.
+        let held_tokens = if facts.phase == Phase::Decode {
+            0.0
+        } else {
             price
+        };
+        let priced_held = if self.priced(facts) {
+            self.judge(units, stats);
+            held_tokens
         } else {
             0.0
         };
-        let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
+        let holder = DualLimits::of(&self.gates, stats, priced_held, held_tokens);
+        let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
         let (drawn, mut walk) = (named.drawn(), named.walk());
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
-            let load = facts.in_flight(&candidates[i as usize]) as f32;
+            let c = &candidates[i as usize];
+            let local = facts.in_flight(c);
+            let (has_report, eff, queued) = row_spill_metrics(c, local, load);
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
-            let own = holds & !holder.over(load);
+            let own = holds & holder.allows(local, has_report, eff, queued);
             if FRONT {
                 ceilings += u32::from(own);
             }
-            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
+            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1
+                | usize::from(anyone.allows(local, has_report, eff, queued))];
         }
         (TieBand(0.0), ceilings)
     }
@@ -833,7 +1788,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let feed = facts.feed();
@@ -923,26 +1879,42 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 }
             }
         }
-        let avg = spill_mean(feed.drawn_mean(), facts, candidates, kept);
+        let stats = spill_stats(
+            feed.drawn_mean(),
+            feed.drawn_spill(),
+            facts,
+            candidates,
+            kept,
+            spill_report,
+        );
+        let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
+        // A decode worker prefills nothing again: its held prefix is neither
+        // priced in the count margin nor weighed against a waiting queue.
         let priced = self.priced(facts);
+        let is_decode = facts.phase == Phase::Decode;
         let (mut ceilings, mut deepest) = (0u32, 0u32);
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
-            let count = facts.in_flight(candidate) as f32;
+            let local = facts.in_flight(candidate);
+            let (has_report, eff, queued) = row_spill_metrics(candidate, local, spill_report);
             let slot = o.to_bits();
             let matched = slot & !SPARED;
             let leads = slot > 0 && standing(slot, candidate) == lead;
             // A holder that leads is held to the gate at its own match's
             // price, as the classic policy gates each holder of the group.
-            let held = match tree {
-                _ if !(leads && priced) => 0.0,
+            let held_tokens = match tree {
+                _ if !leads || is_decode => 0.0,
                 Some((_, (_, price))) => price,
                 None => self.gates.tokens_of(matched, facts),
             };
-            *o = if leads && !self.gates.over(count, avg, held) {
+            let priced_held = if priced { held_tokens } else { 0.0 };
+            let allowed_holder = leads
+                && DualLimits::of(&self.gates, stats, priced_held, held_tokens)
+                    .allows(local, has_report, eff, queued);
+            *o = if allowed_holder {
                 ceilings += 1;
                 1.0
-            } else if !self.gates.over(count, avg, 0.0) {
+            } else if anyone.allows(local, has_report, eff, queued) {
                 0.5
             } else {
                 0.0
@@ -954,7 +1926,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         if priced {
             // The deepest match among the holders that lead is the pass's
             // word.
-            self.judge(deepest, avg);
+            self.judge(deepest, stats);
         }
         (TieBand(0.0), ceilings)
     }
@@ -970,11 +1942,21 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, u32) {
-        let (band, ceilings) = self.rank(facts, candidates, kept, out, Feed::Named(named), || {
-            let mut walk = named.walk();
-            move |i: u32| walk.entry(i)
-        });
+        let (band, ceilings) = self.rank(
+            facts,
+            candidates,
+            kept,
+            out,
+            Feed::Named(named),
+            None,
+            load,
+            || {
+                let mut walk = named.walk();
+                move |i: u32| walk.entry(i)
+            },
+        );
         (band, if FRONT { ceilings } else { 0 })
     }
 
@@ -989,11 +1971,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, u32) {
         match named.tree {
-            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree),
-            None if named.drawn() => self.rank_drawn::<FRONT>(facts, candidates, kept, out, named),
-            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named),
+            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree, load),
+            None if named.drawn() => {
+                self.rank_drawn::<FRONT>(facts, candidates, kept, out, named, load)
+            }
+            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named, load),
         }
     }
 
@@ -1002,6 +1987,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// caller of the first target, who would read the count off the scores ([`ScoreFront::of`]),
     /// and asks a caller of more as if nothing were said. Said, a larger count would change which
     /// rows a caller of more is asked of. Under the fleet's KV gate nothing is said.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading load and spill closures beside the named rows"
+    )]
     #[inline(never)]
     fn front_named(
         &self,
@@ -1011,6 +2000,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
         if self.gates.kv_imbalanced(candidates, kept, load) {
             self.unjudge();
@@ -1018,9 +2008,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         }
         let (band, ceilings) = if self.decays() {
             // One pass of its own, whatever feeds the decision.
-            self.rank_decayed(facts, candidates, kept, out, load)
+            self.rank_decayed(facts, candidates, kept, out, load, spill_report)
         } else {
-            self.rank_rows::<true>(facts, candidates, kept, out, named)
+            self.rank_rows::<true>(facts, candidates, kept, out, named, spill_report)
         };
         let said = if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
             ScoreFront::At(ceilings)
@@ -1028,6 +2018,152 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             ScoreFront::Unsaid
         };
         (band, said)
+    }
+
+    fn said_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Overlap {
+        let held = facts.feed().entry_or_default(row);
+        let tree = facts
+            .named_alone()
+            .and_then(|named| Some((named, named.tree?)));
+        // What the row holds as the pass that decided read it, and that
+        // prefix's price in tokens.
+        let (depth, price) = match tree {
+            Some((named, tree)) if named.names(row) => self.followed(tree, facts.hash_kind),
+            Some(_) => (0, 0.0),
+            None => {
+                let blocks = self.matched(held, self.gates.whole(facts));
+                (blocks, self.gates.tokens_of(blocks, facts))
+            }
+        };
+        // The pass's word is taken whichever row is asked about: it is
+        // the word of one decision.
+        let judged = take_prefix_pass(self.id);
+        let margin_held = depth > 0
+            && judged.is_some_and(|(best, stats)| {
+                best == depth
+                    && candidates.get(row as usize).is_some_and(|candidate| {
+                        let local = facts.in_flight(candidate);
+                        let (has_report, eff, queued) =
+                            row_spill_metrics(candidate, local, spill_report);
+                        let held_tokens = if facts.phase == Phase::Decode {
+                            0.0
+                        } else {
+                            price
+                        };
+                        let swing = DualLimits::of(&self.gates, stats, 0.0, 0.0);
+                        let priced = DualLimits::of(&self.gates, stats, price, held_tokens);
+                        !swing.allows_count(local, has_report, eff)
+                            && priced.allows(local, has_report, eff, queued)
+                    })
+            });
+        if let Some((_, tree)) = tree.filter(|_| depth > 0) {
+            return Overlap::in_tree(depth, tree.of, margin_held);
+        }
+        let request_blocks = self.gates.request_blocks(facts);
+        let indexed = self.source != AffinitySource::Predictor && held.overlap_blocks == depth;
+        // In blocks: the source is read from the two block readings.
+        Overlap::of(depth, indexed, request_blocks, margin_held)
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal front scorer threading optional direct cutoff beside load closures"
+    )]
+    fn score_front_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        asked: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: Option<LoadReportCutoff>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> (TieBand, ScoreFront) {
+        if let Some(named) = facts.named_alone() {
+            return self.front_named(facts, candidates, asked, out, named, load, spill_report);
+        }
+        if self.gates.kv_imbalanced(candidates, asked, load) {
+            self.unjudge();
+            return (neutral(out), ScoreFront::Alike);
+        }
+        let column = facts.affinity;
+        let (band, ceilings) = if self.decays() {
+            self.rank_decayed(facts, candidates, asked, out, load, spill_report)
+        } else {
+            self.rank(
+                facts,
+                candidates,
+                asked,
+                out,
+                Feed::Column(column),
+                spill_cut,
+                spill_report,
+                || |i: u32| column[i as usize],
+            )
+        };
+        // The values are the ceiling, a half and nothing: every row not
+        // counted stands a level or more under the rows that are.
+        let said = if ceilings as usize == out.len() {
+            ScoreFront::Alike
+        } else {
+            ScoreFront::At(ceilings)
+        };
+        (band, said)
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal scorer threading optional direct cutoff beside load closures"
+    )]
+    fn score_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_cut: Option<LoadReportCutoff>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> TieBand {
+        if self.gates.kv_imbalanced(candidates, kept, load) {
+            self.unjudge();
+            return neutral(out);
+        }
+        if self.decays() {
+            // One pass of its own, whatever feeds the decision.
+            return self
+                .rank_decayed(facts, candidates, kept, out, load, spill_report)
+                .0;
+        }
+        // What the rows hold is taken once a pass: a read by index tests
+        // the feed and its bound for every row. The rows a host named
+        // answer out of line, so a pass over a column keeps the code it
+        // had: one entry a candidate, and a kept row reads its own.
+        if let Some(named) = facts.named_alone() {
+            return self
+                .rank_rows::<false>(facts, candidates, kept, out, named, spill_report)
+                .0;
+        }
+        let column = facts.affinity;
+        self.rank(
+            facts,
+            candidates,
+            kept,
+            out,
+            Feed::Column(column),
+            spill_cut,
+            spill_report,
+            || |i: u32| column[i as usize],
+        )
+        .0
     }
 }
 
@@ -1083,41 +2219,11 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     /// The row's match by the stage's source, of the request's blocks (`Overlap::of` halves both
     /// while the request's is too large), and whether the held prefix's price kept it in front
     /// (never under the fleet's KV gate): a deepest holder of the deciding pass, over the swing's
-    /// margin and under the priced one at its mean. A followed tree's match is said to the rows it
-    /// named ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)), a miss to others.
+    /// margin and under the priced one at the baselines that pass judged by. A followed tree's
+    /// match is said to the rows it named
+    /// ([`OverlapSource::Tree`](crate::engine::OverlapSource::Tree)), a miss to others.
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
-        let held = facts.feed().entry_or_default(row);
-        let tree = facts
-            .named_alone()
-            .and_then(|named| Some((named, named.tree?)));
-        // What the row holds as the pass that decided read it, and that
-        // prefix's price in tokens.
-        let (depth, price) = match tree {
-            Some((named, tree)) if named.names(row) => self.followed(tree, facts.hash_kind),
-            Some(_) => (0, 0.0),
-            None => {
-                let blocks = self.matched(held, self.gates.whole(facts));
-                (blocks, self.gates.tokens_of(blocks, facts))
-            }
-        };
-        // The pass's word is taken whichever row is asked about: it is
-        // the word of one decision.
-        let judged = take_prefix_pass(self.id);
-        let margin_held = depth > 0
-            && judged.is_some_and(|(best, mean)| {
-                best == depth
-                    && candidates.get(row as usize).is_some_and(|candidate| {
-                        let load = facts.in_flight(candidate) as f32;
-                        self.gates.over(load, mean, 0.0) && !self.gates.over(load, mean, price)
-                    })
-            });
-        if let Some((_, tree)) = tree.filter(|_| depth > 0) {
-            return Overlap::in_tree(depth, tree.of, margin_held);
-        }
-        let request_blocks = self.gates.request_blocks(facts);
-        let indexed = self.source != AffinitySource::Predictor && held.overlap_blocks == depth;
-        // In blocks: the source is read from the two block readings.
-        Overlap::of(depth, indexed, request_blocks, margin_held)
+        self.said_with_cutoff(facts, candidates, row, LoadReportCutoff::ANY_AGE)
     }
 
     fn score_front(
@@ -1128,7 +2234,14 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         asked: &[u32],
         out: &mut [f32],
     ) -> (TieBand, ScoreFront) {
-        self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
+        self.score_front_with_cutoff(
+            facts,
+            candidates,
+            kept,
+            asked,
+            out,
+            LoadReportCutoff::ANY_AGE,
+        )
     }
 
     fn score(
@@ -1138,7 +2251,7 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
+        self.score_with_cutoff(facts, candidates, kept, out, LoadReportCutoff::ANY_AGE)
     }
 
     fn needs(&self) -> Needs {
@@ -1158,15 +2271,37 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
             // A sent prefix's share is taken of the prompt's size: a host
             // that can send a request on unread reads it under this stage.
             prompt_size: true,
-            // The KV gate reads every row's report, and a decay each
-            // holder's.
-            loads: self.gates.kv_configured() || self.decays(),
+            // The spill gate reads each row's backend concurrency and waiting
+            // queue alongside the KV gate and decay.
+            loads: true,
             ..Needs::default()
         }
     }
 }
 
 impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
+    fn said_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Overlap {
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        self.said_in(facts, candidates, row, fresh_spill_load(load, spill_cut))
+    }
+
+    fn said_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        cutoff: LoadReportCutoff,
+    ) -> Overlap {
+        let spill_cut = spill_cutoff(facts.now_micros, None).strictest(cutoff);
+        self.said_in(facts, candidates, row, |c| spill_cut.load(c))
+    }
+
     /// The pass counts the rows it writes the ceiling. Under the fleet's
     /// KV gate every row stands alike. Of the rows a host named the stage
     /// says a count under a decision's targets alone
@@ -1180,35 +2315,40 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
-        if let Some(named) = facts.named_alone() {
-            return self.front_named(facts, candidates, asked, out, named, load);
-        }
-        if self.gates.kv_imbalanced(candidates, asked, load) {
-            self.unjudge();
-            return (neutral(out), ScoreFront::Alike);
-        }
-        let column = facts.affinity;
-        let (band, ceilings) = if self.decays() {
-            self.rank_decayed(facts, candidates, asked, out, load)
-        } else {
-            self.rank(facts, candidates, asked, out, Feed::Column(column), || {
-                |i: u32| column[i as usize]
-            })
-        };
-        // The values are the ceiling, a half and nothing: every row not
-        // counted stands a level or more under the rows that are.
-        let said = if ceilings as usize == out.len() {
-            ScoreFront::Alike
-        } else {
-            ScoreFront::At(ceilings)
-        };
-        (band, said)
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        self.score_front_in(
+            facts,
+            candidates,
+            asked,
+            out,
+            load,
+            None,
+            fresh_spill_load(load, spill_cut),
+        )
     }
 
-    // Out of line: the plain entry's whole body, one call behind the
-    // trait's method, so a change around that caller leaves this code
-    // as it is.
-    #[inline(never)]
+    #[inline(always)]
+    fn score_front_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &[u32],
+        asked: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> (TieBand, ScoreFront) {
+        let spill_cut = spill_cutoff(facts.now_micros, None).strictest(cutoff);
+        self.score_front_in(
+            facts,
+            candidates,
+            asked,
+            out,
+            |c| cutoff.load(c),
+            Some(spill_cut),
+            |c| spill_cut.load(c),
+        )
+    }
+
     fn score_with(
         &self,
         facts: &RequestFacts<'_>,
@@ -1217,26 +2357,36 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        if self.gates.kv_imbalanced(candidates, kept, load) {
-            self.unjudge();
-            return neutral(out);
-        }
-        if self.decays() {
-            // One pass of its own, whatever feeds the decision.
-            return self.rank_decayed(facts, candidates, kept, out, load).0;
-        }
-        // The feed is chosen once a pass, not tested at each row's read. The rows a host named
-        // answer out of line, so a pass over a column keeps its code.
-        if let Some(named) = facts.named_alone() {
-            return self
-                .rank_rows::<false>(facts, candidates, kept, out, named)
-                .0;
-        }
-        let column = facts.affinity;
-        self.rank(facts, candidates, kept, out, Feed::Column(column), || {
-            |i: u32| column[i as usize]
-        })
-        .0
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        self.score_in(
+            facts,
+            candidates,
+            kept,
+            out,
+            load,
+            None,
+            fresh_spill_load(load, spill_cut),
+        )
+    }
+
+    fn score_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> TieBand {
+        let spill_cut = spill_cutoff(facts.now_micros, None).strictest(cutoff);
+        self.score_in(
+            facts,
+            candidates,
+            kept,
+            out,
+            |c| cutoff.load(c),
+            Some(spill_cut),
+            |c| spill_cut.load(c),
+        )
     }
 }
 
@@ -1392,6 +2542,7 @@ impl WarmupSlice {
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         if named.warming.is_empty() {
             return neutral(out);
@@ -1403,15 +2554,35 @@ impl WarmupSlice {
         // Behind a draw the pass reads the rows named by a search: one
         // body a read, the read chosen where the body is entered.
         if named.drawn() {
-            return self.turn::<true>(facts, candidates, kept, out, Feed::Named(named), warm);
+            return self.turn::<true>(
+                facts,
+                candidates,
+                kept,
+                out,
+                Feed::Named(named),
+                warm,
+                spill_report,
+            );
         }
-        self.turn::<false>(facts, candidates, kept, out, Feed::Named(named), warm)
+        self.turn::<false>(
+            facts,
+            candidates,
+            kept,
+            out,
+            Feed::Named(named),
+            warm,
+            spill_report,
+        )
     }
 
     /// One pass where somebody warms: the request is a miss the slice may
     /// take or a hit the divert may take, and the row that takes it scores
     /// alone. `DRAWN` is a pass behind a draw: it reads the rows named by a
     /// search and keeps no cursor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper threading spill load closure beside the decision slices"
+    )]
     #[inline(always)]
     fn turn<const DRAWN: bool>(
         &self,
@@ -1421,6 +2592,7 @@ impl WarmupSlice {
         out: &mut [f32],
         feed: Feed<'_>,
         warm: Warm<'_>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         let request_blocks = self.gates.request_blocks(facts);
         let mut reads = feed.reads();
@@ -1442,7 +2614,7 @@ impl WarmupSlice {
             draw: Draw::new(facts.seed ^ 0x77a7_2d5e_6f1c_3b09),
         };
         let slot = if thin_overlap {
-            self.slice::<DRAWN>(&mut pass)
+            self.slice::<DRAWN>(&mut pass, spill_report)
         } else if warm.thin() {
             self.divert::<DRAWN>(&mut pass, facts.now_micros)
         } else {
@@ -1526,16 +2698,30 @@ impl WarmupSlice {
     }
 
     /// The slot of the kept row the slice sends this miss to, if it is due.
-    fn slice<const DRAWN: bool>(&self, pass: &mut Pass<'_>) -> Option<usize> {
-        let avg = spill_mean(
+    fn slice<const DRAWN: bool>(
+        &self,
+        pass: &mut Pass<'_>,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Option<usize> {
+        let stats = spill_stats(
             pass.feed.drawn_mean(),
+            pass.feed.drawn_spill(),
             pass.facts,
             pass.candidates,
             pass.kept,
+            spill_report,
         );
+        let anyone = DualLimits::of(&self.gates, stats, 0.0, 0.0);
         let mut warming = self.warming::<DRAWN>(pass.warm, pass.feed);
-        let slot =
-            pass.least_loaded(|i, _, load| warming(i) && !self.gates.over(load as f32, avg, 0.0))?;
+        let facts = pass.facts;
+        let slot = pass.least_loaded(|i, c, _| {
+            if !warming(i) {
+                return false;
+            }
+            let local = facts.in_flight(c);
+            let (has_report, eff, queued) = row_spill_metrics(c, local, spill_report);
+            anyone.allows(local, has_report, eff, queued)
+        })?;
         let seen = self.misses.fetch_add(1, Ordering::Relaxed);
         seen.is_multiple_of(self.period()).then_some(slot)
     }
@@ -1664,7 +2850,14 @@ impl Scorer for WarmupSlice {
         asked: &[u32],
         out: &mut [f32],
     ) -> (TieBand, ScoreFront) {
-        self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
+        self.score_front_with_cutoff(
+            facts,
+            candidates,
+            kept,
+            asked,
+            out,
+            LoadReportCutoff::ANY_AGE,
+        )
     }
 
     fn score(
@@ -1674,7 +2867,7 @@ impl Scorer for WarmupSlice {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
+        self.score_with_cutoff(facts, candidates, kept, out, LoadReportCutoff::ANY_AGE)
     }
 
     fn needs(&self) -> Needs {
@@ -1695,20 +2888,65 @@ impl Scorer for WarmupSlice {
     }
 }
 
-impl ReadsLoad for WarmupSlice {
-    /// A slice either scores every row alike or gives one row the ceiling.
-    /// The first two scores tell those answers apart. A lone row stands at
-    /// the ceiling either way. The rows a host named say nothing.
-    fn score_front_with(
+impl WarmupSlice {
+    #[inline(always)]
+    fn score_in(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
-        _: &[u32],
+        kept: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> TieBand {
+        // No turn without token ids: a request hashed by its text, or with neither a prompt size
+        // nor a block (ids under one block keep their turn). The classic policy warms only on its
+        // cache events, and the index's blocks would make such a request a miss on every row.
+        let no_ids = facts.hash_kind == HashKind::Text
+            || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
+        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept, load) {
+            return neutral(out);
+        }
+        // The rows a host named answer out of line, so a pass over a column
+        // keeps the code it had.
+        if let Some(named) = facts.named_alone() {
+            return self.score_named(facts, candidates, kept, out, named, spill_report);
+        }
+        // A decision fed no column has nothing to slice: every row reads as
+        // just admitted with nothing indexed, a young fleet, and a young
+        // fleet slices nothing.
+        if facts.affinity.is_empty() {
+            return neutral(out);
+        }
+        // The column is taken once: one entry a candidate, walked by the pool's passes and indexed
+        // by a kept row's reads. One shorter than the candidates is a host's mistake and fails
+        // here, as an index past its end does.
+        let column = &facts.affinity[..candidates.len()];
+        let Some(warm) = self.ruled(column) else {
+            return neutral(out);
+        };
+        self.turn::<false>(
+            facts,
+            candidates,
+            kept,
+            out,
+            Feed::Column(column),
+            warm,
+            spill_report,
+        )
+    }
+
+    #[inline(always)]
+    fn score_front_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
         asked: &[u32],
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        spill_report: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
-        let band = self.score_with(facts, candidates, asked, out, load);
+        let band = self.score_in(facts, candidates, asked, out, load, spill_report);
         if facts.named_alone().is_some() {
             return (band, ScoreFront::Unsaid);
         }
@@ -1725,6 +2963,52 @@ impl ReadsLoad for WarmupSlice {
             },
         )
     }
+}
+
+impl ReadsLoad for WarmupSlice {
+    /// A slice either scores every row alike or gives one row the ceiling.
+    /// The first two scores tell those answers apart. A lone row stands at
+    /// the ceiling either way. The rows a host named say nothing.
+    fn score_front_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &[u32],
+        asked: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> (TieBand, ScoreFront) {
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        self.score_front_in(
+            facts,
+            candidates,
+            asked,
+            out,
+            load,
+            fresh_spill_load(load, spill_cut),
+        )
+    }
+
+    #[inline(always)]
+    fn score_front_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        _: &[u32],
+        asked: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> (TieBand, ScoreFront) {
+        let spill_cut = spill_cutoff(facts.now_micros, None).strictest(cutoff);
+        self.score_front_in(
+            facts,
+            candidates,
+            asked,
+            out,
+            |c| cutoff.load(c),
+            |c| spill_cut.load(c),
+        )
+    }
 
     fn score_with(
         &self,
@@ -1734,33 +3018,34 @@ impl ReadsLoad for WarmupSlice {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        // No turn without token ids: a request hashed by its text, or with neither a prompt size
-        // nor a block (ids under one block keep their turn). The classic policy warms only on its
-        // cache events, and the index's blocks would make such a request a miss on every row.
-        let no_ids = facts.hash_kind == HashKind::Text
-            || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
-        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept, load) {
-            return neutral(out);
-        }
-        // The rows a host named answer out of line, so a pass over a column
-        // keeps the code it had.
-        if let Some(named) = facts.named_alone() {
-            return self.score_named(facts, candidates, kept, out, named);
-        }
-        // A decision fed no column has nothing to slice: every row reads as
-        // just admitted with nothing indexed, a young fleet, and a young
-        // fleet slices nothing.
-        if facts.affinity.is_empty() {
-            return neutral(out);
-        }
-        // The column is taken once: one entry a candidate, walked by the pool's passes and indexed
-        // by a kept row's reads. One shorter than the candidates is a host's mistake and fails
-        // here, as an index past its end does.
-        let column = &facts.affinity[..candidates.len()];
-        let Some(warm) = self.ruled(column) else {
-            return neutral(out);
-        };
-        self.turn::<false>(facts, candidates, kept, out, Feed::Column(column), warm)
+        let spill_cut = spill_cutoff(facts.now_micros, None);
+        self.score_in(
+            facts,
+            candidates,
+            kept,
+            out,
+            load,
+            fresh_spill_load(load, spill_cut),
+        )
+    }
+
+    fn score_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> TieBand {
+        let spill_cut = spill_cutoff(facts.now_micros, None).strictest(cutoff);
+        self.score_in(
+            facts,
+            candidates,
+            kept,
+            out,
+            |c| cutoff.load(c),
+            |c| spill_cut.load(c),
+        )
     }
 }
 

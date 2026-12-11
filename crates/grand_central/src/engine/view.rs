@@ -10,7 +10,10 @@
 use std::sync::atomic::AtomicU64;
 
 use super::demands::DemandFacts;
-use crate::{load::signals, policies::consistent_hashing::LentRing};
+use crate::{
+    load::signals, policies::consistent_hashing::LentRing,
+    stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
+};
 
 /// The identity of a candidate, as its host states it. A controller's
 /// membership states a hash of the registration key and the incarnation
@@ -341,6 +344,7 @@ pub(crate) fn threshold_permille(usage: f64) -> u16 {
 /// The record gains fields: code outside this crate starts from the default
 /// and assigns what it knows, and a pattern of it ends with `..`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 #[non_exhaustive]
 pub struct LoadRow {
     /// Requests running on the engine.
@@ -350,33 +354,54 @@ pub struct LoadRow {
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
-    /// KV-cache usage, in permille.
-    pub kv_usage_permille: u16,
-    /// The share of the KV cache the running requests hold, in permille.
-    pub active_kv_permille: u16,
     /// Tokens per second the worker drains; `0` when unknown, and a known
     /// rate under one reads as `1`.
     pub live_rate: u32,
-    /// Context tokens resident for the running requests; `0` too when the
-    /// engine does not count them.
-    pub resident_tokens: u32,
+    /// Whether the report covers only a subset of its worker's ranks.
+    /// Host-only, in no plugin's view. Placed in the first 20 bytes of
+    /// `LoadRow` (`Candidate` offsets `0x2c..0x3f`, cache line 0) alongside
+    /// `running`, `queued`, `waiting_uncached_tokens`, and the
+    /// `Option<LoadRow>` niche so the cache-aware spill gate reads only
+    /// cache line 0 while the trailing 16 bytes (`0x40..0x4f`) stay
+    /// 16-byte aligned for view-build zeroing.
+    pub(crate) partial_ranks: bool,
     /// Whether the report counts resident tokens: an engine that does not
     /// count them sends none, which is not a count of zero. The host's own
     /// reading of the report, in no plugin's view.
     pub resident_counted: bool,
+    /// Where the row came from.
+    pub source: SignalSource,
+    /// Context tokens resident for the running requests; `0` too when the
+    /// engine does not count them.
+    pub resident_tokens: u32,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's
     /// `load_sampled_at_micros` gives the age on either form of the row.
     pub report_age_ms: u32,
-    /// Where the row came from.
-    pub source: SignalSource,
     /// The engine's admission window (maximum running requests); `0` when
     /// unknown.
     pub max_running: u32,
+    /// The share of the KV cache the running requests hold, in permille.
+    pub active_kv_permille: u16,
+    /// KV-cache usage, in permille.
+    pub kv_usage_permille: u16,
 }
 
 impl LoadRow {
+    /// Mark this report as covering only a subset of its worker's ranks.
+    #[cfg(any(feature = "in-process", test))]
+    #[inline(always)]
+    pub(crate) fn mark_partial(&mut self) {
+        self.partial_ranks = true;
+    }
+
+    /// Whether the report covers every rank of its worker.
+    #[inline(always)]
+    pub(crate) const fn is_complete(&self) -> bool {
+        !self.partial_ranks
+    }
+
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
     pub fn kv_usage(&self) -> f32 {
         f32::from(self.kv_usage_permille) / 1000.0
@@ -604,6 +629,10 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+    /// Pool-level spill baselines of the drawn rows behind a draw
+    /// (`order_joined`). Set by the engine; a host leaves `None`, and a
+    /// debug build asserts that it did.
+    pub(crate) drawn_spill: Option<&'a SpillStats>,
 }
 
 /// What a host says of the cap on the holders it names
@@ -1070,13 +1099,34 @@ impl LoadReportCutoff {
     pub(crate) const ANY_AGE: Self = Self(0);
 
     pub(crate) fn new(now_micros: u64, max_age_ms: u64) -> Self {
-        Self(now_micros.saturating_sub(max_age_ms * 1_000))
+        Self(now_micros.saturating_sub(max_age_ms.saturating_mul(1_000)))
     }
 
+    #[inline(always)]
     pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
-        row.load
-            .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
+        row.load.as_ref().filter(|_| self.keeps(row))
+    }
+
+    /// The stricter (later) of two cutoffs.
+    #[inline(always)]
+    pub(crate) const fn strictest(self, other: Self) -> Self {
+        if self.0 >= other.0 {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Raw cutoff timestamp in microseconds since host origin.
+    #[inline(always)]
+    pub(crate) const fn as_micros(self) -> u64 {
+        self.0
+    }
+
+    /// Whether `row`'s report sample is fresh under this cutoff.
+    #[inline(always)]
+    pub(crate) fn keeps(self, row: &Candidate) -> bool {
+        row.load_sampled_at_micros >= self.0
     }
 }
 
@@ -1119,24 +1169,343 @@ pub struct Header<'a> {
     pub value: &'a str,
 }
 
-/// The mean of the in-flight counts of `rows` of `candidates`; zero over no
+/// Maximum age (in milliseconds) of a backend load report consumed by the
+/// cache-aware spill gate. Pushed load streams tick every 100 ms with a 1 s
+/// idle heartbeat that backs off to 5 s; 6 s keeps idle peers as spill
+/// targets while rejecting default 10 s HTTP polls and stale carry-over.
+pub(crate) const SPILL_REPORT_MAX_AGE_MS: u64 = 6_000;
+
+/// Freshness cutoff the spill gate applies to backend reports: the stricter
+/// of any profile-configured `max_age_ms` and [`SPILL_REPORT_MAX_AGE_MS`].
+#[inline(always)]
+pub(crate) fn spill_cutoff(now_micros: u64, max_age_ms: Option<u64>) -> LoadReportCutoff {
+    let ms = max_age_ms.map_or(SPILL_REPORT_MAX_AGE_MS, |ms| {
+        ms.min(SPILL_REPORT_MAX_AGE_MS)
+    });
+    LoadReportCutoff::new(now_micros, ms)
+}
+
+/// Queued token-work stated by a backend report: `waiting_uncached_tokens`
+/// when positive, else `queued * DEFAULT_MEAN_PREFILL_TOKENS`.
+#[inline(always)]
+pub(crate) fn reported_queued_tokens(report: &LoadRow) -> u64 {
+    if report.waiting_uncached_tokens > 0 {
+        u64::from(report.waiting_uncached_tokens)
+    } else {
+        u64::from(report.queued) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS)
+    }
+}
+
+/// Request load the spill gate reads for a reporting candidate: the larger of
+/// `local` in-flight count and `running + queued`, so multi-replica routers
+/// observe real engine concurrency while local bursts show up immediately and
+/// completed requests drop out as soon as `local` decrements.
+#[inline(always)]
+pub(crate) fn spill_load(local: u32, report: &LoadRow) -> u32 {
+    local.max(report.running.saturating_add(report.queued))
+}
+
+/// Pool-level spill-gate baselines gathered once over the kept or drawn rows:
+/// `avg_local` over every row, `avg_reported` over completely and freshly
+/// reporting rows, `all_reported` whether every row reported completely and
+/// freshly, and `min_backlog` across complete fresh reporters (`None` when
+/// none reported).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SpillStats {
+    pub(crate) avg_local: f32,
+    pub(crate) avg_reported: Option<f32>,
+    pub(crate) all_reported: bool,
+    pub(crate) min_backlog: Option<u64>,
+}
+
+impl SpillStats {
+    /// Empty baselines: no rows, no reports.
+    pub(crate) const NONE: Self = Self {
+        avg_local: 0.0,
+        avg_reported: None,
+        all_reported: false,
+        min_backlog: None,
+    };
+}
+
+/// Single-pass accumulator for [`SpillStats`] and the row-level maxima used
+/// to short-circuit scoring when no candidate trips the spill gate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpillAcc {
+    rows: usize,
+    local_sum: u64,
+    reported_sum: u64,
+    reported_count: usize,
+    any_partial: bool,
+    most_unreported: u32,
+    most_reported: u32,
+    most_queued: u64,
+    min_backlog: u64,
+}
+
+impl Default for SpillAcc {
+    fn default() -> Self {
+        Self {
+            rows: 0,
+            local_sum: 0,
+            reported_sum: 0,
+            reported_count: 0,
+            any_partial: false,
+            most_unreported: 0,
+            most_reported: 0,
+            most_queued: 0,
+            min_backlog: u64::MAX,
+        }
+    }
+}
+
+impl SpillAcc {
+    /// Gather spill statistics over `rows` in one pass. Kept out-of-line with
+    /// an all-complete fast path so the hot loop stays register-resident with
+    /// zero stack spills on uniformly reporting pools; any unreported, stale,
+    /// or partial row hands off to [`Self::gather_with_slow`] for the tail.
+    /// When `NEED_LOCAL_SUM` is `false`, `local_sum` is skipped on the
+    /// all-complete fast path (and backfilled only if the slow tail runs).
+    #[inline(never)]
+    pub(crate) fn gather_with<const NEED_LOCAL_SUM: bool>(
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Self {
+        let mut local_sum = 0u64;
+        let mut reported_sum = 0u64;
+        let mut most_reported = 0u64;
+        let mut most_queued = 0u64;
+        let mut min_backlog = u64::MAX;
+        let mut idx = 0usize;
+        let len = rows.len();
+        while idx < len {
+            let c = &candidates[rows[idx] as usize];
+            let Some(report) = load(c) else {
+                return Self::gather_with_slow::<NEED_LOCAL_SUM>(
+                    facts,
+                    candidates,
+                    rows,
+                    idx,
+                    local_sum,
+                    reported_sum,
+                    most_reported.min(u64::from(u32::MAX)) as u32,
+                    most_queued,
+                    min_backlog,
+                    load,
+                );
+            };
+            if !report.is_complete() {
+                return Self::gather_with_slow::<NEED_LOCAL_SUM>(
+                    facts,
+                    candidates,
+                    rows,
+                    idx,
+                    local_sum,
+                    reported_sum,
+                    most_reported.min(u64::from(u32::MAX)) as u32,
+                    most_queued,
+                    min_backlog,
+                    load,
+                );
+            }
+            let local = u64::from(facts.in_flight(c));
+            if NEED_LOCAL_SUM {
+                local_sum += local;
+            }
+            let reported = u64::from(report.running) + u64::from(report.queued);
+            let eff = local.max(reported);
+            let queued = reported_queued_tokens(report);
+            if eff > most_reported {
+                most_reported = eff;
+            }
+            if queued > most_queued {
+                most_queued = queued;
+            }
+            if min_backlog != 0 {
+                let unaccounted = local.saturating_sub(reported);
+                let backlog = queued.saturating_add(
+                    unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
+                );
+                if backlog < min_backlog {
+                    min_backlog = backlog;
+                }
+            }
+            reported_sum += eff;
+            idx += 1;
+        }
+        Self {
+            rows: len,
+            local_sum,
+            reported_sum,
+            reported_count: len,
+            any_partial: false,
+            most_unreported: 0,
+            most_reported: most_reported.min(u64::from(u32::MAX)) as u32,
+            most_queued,
+            min_backlog,
+        }
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold tail continuing register accumulators from gather_with"
+    )]
+    fn gather_with_slow<const NEED_LOCAL_SUM: bool>(
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        start: usize,
+        mut local_sum: u64,
+        reported_sum: u64,
+        most_reported: u32,
+        most_queued: u64,
+        min_backlog: u64,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Self {
+        if !NEED_LOCAL_SUM {
+            for &i in &rows[..start] {
+                local_sum += u64::from(facts.in_flight(&candidates[i as usize]));
+            }
+        }
+        let mut acc = Self {
+            rows: start,
+            local_sum,
+            reported_sum,
+            reported_count: start,
+            any_partial: false,
+            most_unreported: 0,
+            most_reported,
+            most_queued,
+            min_backlog,
+        };
+        for &i in &rows[start..] {
+            let c = &candidates[i as usize];
+            acc.push(facts.in_flight(c), load(c));
+        }
+        acc
+    }
+
+    /// Record one candidate into the pool's spill statistics. `report` must
+    /// already have passed freshness filtering. A partial
+    /// report still updates the candidate-side maxima so the worker can spill,
+    /// while staying out of the pool baselines so it never lowers `min_backlog`
+    /// or `avg_reported`.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, local: u32, report: Option<&LoadRow>) {
+        self.rows += 1;
+        self.local_sum += u64::from(local);
+        if let Some(report) = report {
+            let reported = report.running.saturating_add(report.queued);
+            let eff = local.max(reported);
+            let queued = reported_queued_tokens(report);
+            self.most_queued = self.most_queued.max(queued);
+            self.most_reported = self.most_reported.max(eff);
+            if report.is_complete() {
+                if self.min_backlog > 0 {
+                    let unaccounted = u64::from(local.saturating_sub(reported));
+                    let backlog = queued.saturating_add(
+                        unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
+                    );
+                    self.min_backlog = self.min_backlog.min(backlog);
+                }
+                self.reported_sum += u64::from(eff);
+                self.reported_count += 1;
+            } else {
+                self.any_partial = true;
+                self.most_unreported = self.most_unreported.max(local);
+            }
+        } else {
+            self.most_unreported = self.most_unreported.max(local);
+        }
+    }
+
+    /// Number of completely and freshly reporting rows accumulated.
+    #[inline(always)]
+    pub(crate) fn reported_count(&self) -> usize {
+        self.reported_count
+    }
+
+    /// Number of rows without a complete fresh report.
+    #[inline(always)]
+    pub(crate) fn unreported_count(&self) -> usize {
+        self.rows - self.reported_count
+    }
+
+    /// Whether any row carried a partial report.
+    #[inline(always)]
+    pub(crate) fn has_partial(&self) -> bool {
+        self.any_partial
+    }
+
+    /// Maximum local load among rows without a complete fresh report.
+    #[inline(always)]
+    pub(crate) fn most_unreported(&self) -> u32 {
+        self.most_unreported
+    }
+
+    /// Maximum effective load among reporting rows.
+    #[inline(always)]
+    pub(crate) fn most_reported(&self) -> u32 {
+        self.most_reported
+    }
+
+    /// Maximum reported queued token-work among reporting rows.
+    #[inline(always)]
+    pub(crate) fn most_queued(&self) -> u64 {
+        self.most_queued
+    }
+
+    /// Finalize accumulated counts into [`SpillStats`].
+    #[inline(always)]
+    pub(crate) fn finish(&self) -> SpillStats {
+        if self.rows == 0 {
+            return SpillStats::NONE;
+        }
+        let all_reported = self.reported_count == self.rows;
+        SpillStats {
+            avg_local: if all_reported && self.local_sum == 0 {
+                0.0
+            } else {
+                self.local_sum as f32 / self.rows as f32
+            },
+            avg_reported: (self.reported_count > 0)
+                .then(|| self.reported_sum as f32 / self.reported_count as f32),
+            all_reported,
+            min_backlog: (self.reported_count > 0).then_some(self.min_backlog),
+        }
+    }
+}
+
+/// Pool-level spill baselines over `rows` in one pass.
+#[inline(always)]
+pub(crate) fn spill_stats_with(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    rows: &[u32],
+    load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+) -> SpillStats {
+    SpillAcc::gather_with::<true>(facts, candidates, rows, load).finish()
+}
+
+/// The mean effective request load of `rows` of `candidates`; zero over no
 /// row.
-// Forced into its callers: out of line the walk cost an affinity pass a call
-// and one instruction a row more than the loop that stood inside the pass.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn mean_in_flight(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     rows: &[u32],
 ) -> f32 {
-    if rows.is_empty() {
-        return 0.0;
+    let cut = spill_cutoff(facts.now_micros, None);
+    let stats = spill_stats_with(facts, candidates, rows, |c| cut.load(c));
+    if stats.all_reported {
+        stats.avg_reported.unwrap_or(stats.avg_local)
+    } else {
+        stats.avg_local
     }
-    let sum: u64 = rows
-        .iter()
-        .map(|&i| u64::from(facts.in_flight(&candidates[i as usize])))
-        .sum();
-    sum as f32 / rows.len() as f32
 }
 
 /// Where a worker's object counts the requests of a request's session

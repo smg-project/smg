@@ -61,6 +61,57 @@ pub(crate) trait ReadsLoad: Scorer {
             ScoreFront::Unsaid,
         )
     }
+
+    /// As [`Scorer::said`], reading each candidate's report through `load`.
+    fn said_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> Overlap {
+        let _ = load;
+        self.said(facts, candidates, row)
+    }
+
+    /// As [`Self::score_with`], handing the stage the configured report-age
+    /// `cutoff` so stages that check per-rank lag enforce the same limit.
+    fn score_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> TieBand {
+        self.score_with(facts, candidates, kept, out, |row| cutoff.load(row))
+    }
+
+    /// As [`Self::score_front_with`], handing the stage the configured
+    /// report-age `cutoff`.
+    fn score_front_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        asked: &[u32],
+        out: &mut [f32],
+        cutoff: LoadReportCutoff,
+    ) -> (TieBand, ScoreFront) {
+        self.score_front_with(facts, candidates, kept, asked, out, |row| cutoff.load(row))
+    }
+
+    /// As [`Self::said_with`], handing the stage the configured report-age
+    /// `cutoff`.
+    fn said_with_cutoff(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        row: u32,
+        cutoff: LoadReportCutoff,
+    ) -> Overlap {
+        self.said_with(facts, candidates, row, |candidate| cutoff.load(candidate))
+    }
 }
 
 #[derive(Debug)]
@@ -142,7 +193,7 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
     ) -> TieBand {
         let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
         self.stage
-            .score_with(facts, candidates, kept, out, |row| cutoff.load(row))
+            .score_with_cutoff(facts, candidates, kept, out, cutoff)
     }
 
     fn score_front(
@@ -155,7 +206,11 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
     ) -> (TieBand, ScoreFront) {
         let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
         self.stage
-            .score_front_with(facts, candidates, kept, asked, out, |row| cutoff.load(row))
+            .score_front_with_cutoff(facts, candidates, kept, asked, out, cutoff)
+    }
+
+    fn load_report_max_age_ms(&self) -> Option<u64> {
+        Some(self.max_age_ms)
     }
 
     fn row_wise(&self) -> bool {
@@ -226,7 +281,8 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
     }
 
     fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
-        self.stage.said(facts, candidates, row)
+        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
+        self.stage.said_with_cutoff(facts, candidates, row, cutoff)
     }
 }
 

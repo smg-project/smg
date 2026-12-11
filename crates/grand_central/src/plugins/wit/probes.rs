@@ -195,7 +195,8 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("load", before [], LoadRow {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
             live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
-        } host [resident_counted], &load),
+            partial_ranks,
+        } host [resident_counted, partial_ranks], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,

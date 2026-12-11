@@ -65,13 +65,16 @@ script:
           - *question
 
   # Now `c` is the one worker not busy, and the later turns return to
-  # their first turn's worker all the same: a holder under the spill gate
-  # ranks first, and the gate counts the requests in flight, which stay
-  # under one here.
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # their first turn's worker all the same: `a` and `b` carry running work
+  # (so least load alone would pick `c`) while staying under the spill gate
+  # with no waiting queue.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      gateway_reads: { worker: b, waiting: 4 }
+      gateway_reads: { worker: a, running: 2, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 2, waiting: 0 }
   - until:
       gateway_reads: { worker: c, running: 0, waiting: 0 }
   - send:
