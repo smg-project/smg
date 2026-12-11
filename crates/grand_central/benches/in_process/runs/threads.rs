@@ -93,24 +93,22 @@ const LOOK: u64 = 32;
 /// The turns of the read that says what the clock itself takes.
 const CLOCK_TURNS: u64 = 1_000_000;
 
-/// Stops a run that states its tenants where its line would not say them
-/// or its requests would not state them: anywhere but by the clock, at
-/// the entry `place`, with no ticket, under a limit by tenant that passes,
-/// or in a queue of tickets (`enforced-queue`).
+/// Stops a run that states its tenants where its requests would not state
+/// them: anywhere but at the entry `place`, with no ticket, under a limit
+/// by tenant that passes, or in a queue of tickets (`enforced-queue`).
 /// And a run by the clock that this file cannot make: on a cell whose
 /// callers make turns of their own or whose run is another file's, or
 /// under a switch whose word a counted run's line says and this one's
 /// does not. And a second engine beside `enforced-mix` or `enforced-queue`,
 /// whose callers ask one.
 pub(super) fn fits(run: &Run) {
-    let states = run.seconds != 0
-        && run.entry == "place"
+    let states = run.entry == "place"
         && run.ticketed == Ticketed::No
         && admitted::states_tenants(run)
         && !admitted::refuses(run);
     assert!(
         run.tenants == 0 || states || run.ticketed == Ticketed::Queue,
-        "--tenants: a run by the clock (--seconds) at the entry `place`: with no ticket, under --limit tenant or both in a mode that passes, or a run of enforced-queue"
+        "--tenants: a run at the entry `place`: with no ticket, under --limit tenant or both in a mode that passes, or a run of enforced-queue"
     );
     if run.seconds == 0 {
         return;
@@ -632,9 +630,6 @@ pub(super) fn measured<'h>(
                 spans.at(0.99)
             );
         }
-    }
-    if run.tenants != 0 {
-        print!(" tenants={}", run.tenants);
     }
     print!("{}{}", admitted::word(run), place::word());
     println!("{}", (run.cell.words)());

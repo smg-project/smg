@@ -1331,7 +1331,8 @@ pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     }
 }
 
-/// The words a run that names an admission adds to its result line.
+/// The words a run's admission and limits, its tenants among them, add to
+/// its result line.
 pub(super) fn word(run: &Run) -> String {
     let admission = match run.admission {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",
@@ -1419,7 +1420,11 @@ pub(super) fn word(run: &Run) -> String {
         0 => String::new(),
         queues => format!(" queues={queues}"),
     };
+    let tenants = match run.tenants {
+        0 => String::new(),
+        tenants => format!(" tenants={tenants}"),
+    };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
+        "{tenants}{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
     )
 }

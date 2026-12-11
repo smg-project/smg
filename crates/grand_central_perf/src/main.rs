@@ -21,7 +21,7 @@ use grand_central_perf::{
     programs::{build_base, build_head, Side},
     report,
     run::{choose, memory_readable, Counters},
-    table::Table,
+    table::{CellSet, Table},
 };
 
 /// The folder the harness keeps its builds and its runs under, in a checkout.
@@ -94,6 +94,9 @@ struct RunCmd {
     /// Comma-separated cells [every cell of the head's table]
     #[arg(long, value_delimiter = ',')]
     cells: Vec<String>,
+    /// The cells of one set of the head's table, in the place of `--cells` [every set]
+    #[arg(long, value_enum, conflicts_with = "cells")]
+    set: Option<CellSet>,
     /// Comma-separated pool sizes [the head's table's]
     #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
     sizes: Vec<u32>,
@@ -165,11 +168,21 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
+    let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
+    // A set is its cells by name: a run of one set reads no cell the head's table
+    // dropped, as a run of named cells reads none.
+    let cells = match cmd.set {
+        Some(set) => head.table.of_set(set),
+        None => cmd.cells.clone(),
+    };
+    if cells.is_empty() && cmd.set.is_some() {
+        bail!("--set: the head's table holds no cell of that set");
+    }
     Ok(Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
-        head: Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?,
-        cells: cmd.cells.clone(),
+        head,
+        cells,
         sizes: cmd.sizes.clone(),
         repeats,
         counters,
@@ -210,8 +223,13 @@ fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
         let own = cell
             .counts
             .map_or_else(String::new, |counts| format!(" [run lengths {counts:?}]"));
+        let nightly = if cell.set == CellSet::Nightly {
+            " [nightly]"
+        } else {
+            ""
+        };
         println!(
-            "{}{beside}{own}: {}\n    {} {}",
+            "{}{beside}{own}{nightly}: {}\n    {} {}",
             cell.name, cell.part, cell.program, cell.args
         );
     }

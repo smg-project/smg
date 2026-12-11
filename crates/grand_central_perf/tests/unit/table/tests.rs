@@ -53,6 +53,54 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("eviction", None),
             ("sessions", None),
             ("sessions-first", None),
+            ("pick-random", None),
+            ("pick-round-robin", Some("pick-random")),
+            ("pick-passthrough", Some("pick-random")),
+            ("pick-best", Some("pick-random")),
+            ("pick-best-sample", Some("pick-best")),
+            ("pick-best-with-temperature", Some("pick-best")),
+            ("pick-count-first", Some("pick-best")),
+            ("pick-power-of-two", Some("pick-random")),
+            ("pick-power-of-two-count-first", Some("pick-power-of-two")),
+            ("filter-healthy", Some("pick-best")),
+            ("filter-not-overloaded", Some("pick-best")),
+            ("filter-has-capacity", Some("pick-best")),
+            ("filter-has-room", Some("pick-best")),
+            ("filter-not-tried", Some("pick-best")),
+            ("score-least-load", Some("pick-best")),
+            ("score-least-requests", Some("pick-best")),
+            ("score-fewest-sessions", Some("pick-best")),
+            ("score-session-affinity", Some("pick-best")),
+            ("score-prefix-affinity", Some("pick-best")),
+            ("score-kv-pressure", Some("pick-best")),
+            ("score-warmup-slice", Some("pick-best")),
+            ("score-bucket", Some("pick-best")),
+            ("score-consistent-hash", Some("pick-best")),
+            ("score-resident-work", Some("pick-best")),
+            ("score-least-cost", Some("pick-best")),
+            ("plugins-1", Some("pick-best")),
+            ("plugins-4", Some("pick-best")),
+            ("plugins-16", Some("pick-best")),
+            ("filters-16", Some("pick-best")),
+            ("plugins-16-plain-stages", Some("plugins-16")),
+            ("compose-prefix-least-load-sample", Some("plain")),
+            ("limit-requests", Some("plain")),
+            ("limit-tokens", Some("limit-requests")),
+            ("limit-kinds", Some("limit-tokens")),
+            ("limit-both", Some("plain")),
+            ("tenants-1", Some("plain")),
+            ("tenants-1000", Some("plain")),
+            ("tenants-100000", Some("plain")),
+            ("tenants-new", Some("tenants-1")),
+            ("canary-half", Some("decide-at")),
+            ("shadow-twin", Some("plain")),
+            ("bindings-16", Some("plain")),
+            ("bindings-256", Some("bindings-16")),
+            ("decide-at", None),
+            ("spec-validate", Some("decide-at")),
+            ("spec-apply", Some("spec-validate")),
+            ("list-new", Some("decide-at")),
+            ("sessions-million", None),
         ]
     );
     // A cell that meets a new key at every counted decision runs past the untimed
@@ -70,6 +118,24 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
     for cell in table.cells.iter().filter(fresh) {
         assert!(table.counts_of(cell, short)[0] > untimed, "{}", cell.name);
     }
+}
+
+#[test]
+fn a_cell_runs_for_every_pull_request_unless_its_set_says_nightly() {
+    let text = table(&format!(
+        "{}{}",
+        cell("plain", LINE, ""),
+        cell("long", LINE, "set = \"nightly\"")
+    ));
+    let table = Table::parse(&text).unwrap();
+    assert_eq!(table.of_set(CellSet::PullRequest), ["plain"]);
+    assert_eq!(table.of_set(CellSet::Nightly), ["long"]);
+    let unknown = text.replace("\"nightly\"", "\"weekly\"");
+    assert!(
+        refused(&unknown).contains("unknown variant"),
+        "{}",
+        refused(&unknown)
+    );
 }
 
 #[test]
@@ -236,6 +302,50 @@ fn every_switch_of_a_line_is_one_its_bench_program_reads() {
                 }
             }
         }
+    }
+}
+
+/// The files under `dir`, at any depth, whose text holds `text`, in order.
+fn files_saying(dir: &Path, text: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_saying(&path, text));
+        } else if fs::read_to_string(&path).is_ok_and(|source| source.contains(text)) {
+            files.push(path.display().to_string());
+        }
+    }
+    files.sort();
+    files
+}
+
+/// A run's `--tenants` word is said by the one file that says its limit's words, on a
+/// counted line and on a line by the clock alike.
+#[test]
+fn the_tenants_word_is_said_by_the_file_of_the_limits_words() {
+    let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
+    let limits = files_saying(&benches, "\" limit=tenant\"");
+    assert_eq!(limits.len(), 1, "{limits:?}");
+    assert_eq!(files_saying(&benches, "\" tenants="), limits);
+}
+
+/// A cell whose requests a canary takes by a share runs at the engine's own entry,
+/// whose requests state the run's seeds, so its count repeats. The one call draws a
+/// seed of its own at each request, and the share with it.
+#[test]
+fn a_cell_split_by_a_share_runs_at_the_entry_that_states_the_runs_seeds() {
+    let table = Table::builtin().unwrap();
+    for cell in &table.cells {
+        let words: Vec<&str> = cell.args.split_whitespace().collect();
+        let share = words
+            .windows(2)
+            .any(|pair| pair[0] == "--canary" && pair[1] != "100");
+        assert!(
+            !share || !words.contains(&"--entry"),
+            "cell {}: a share drawn at an entry that draws its own seed",
+            cell.name
+        );
     }
 }
 
