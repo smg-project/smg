@@ -1,0 +1,149 @@
+shows: Under a binding of the cache_aware preset's scorers the later turns of a conversation return to the worker of its first turn though another worker is less loaded, and a new conversation leaves a filled worker.
+
+workers:
+  - name: a
+    args: [--model, llama-chat]
+  - name: b
+    args: [--model, llama-chat]
+  - name: c
+    args: [--model, llama-chat]
+
+# Mock workers send no cache events, so `prefix-affinity` reads the
+# gateway's record of the prompts it sent. A request's head names its
+# conversation, so two conversations share only the head's first words,
+# under the default prefix threshold of 0.3.
+script:
+  # Three conversations of alpha start on `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      gateway_reads: { worker: b, waiting: 4 }
+  - until:
+      gateway_reads: { worker: c, waiting: 4 }
+  - send:
+      as: alpha-first
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages:
+          - &alpha-head { role: system, content: "You answer the questions of conversation alpha ${n}." }
+          - &question
+            role: user
+            content: >-
+              A walking group plans a day on the coast path. They start at the harbour at
+              eight, walk north past the lighthouse and the old lifeboat station, and stop
+              for lunch at the village with the stone bridge. In the afternoon they follow
+              the cliff top to the bay, where a bus takes them back to the harbour. The
+              group has twelve walkers, two of them new to long walks, and one dog. The
+              forecast gives light rain in the morning and sun after noon, with a fresh wind
+              from the west. The tide is low at eleven and high at five. The path above the
+              bay is closed for repairs between two and four. Each walker carries water,
+              lunch and a coat. The leader carries a map, a first aid kit and the bus times.
+              Plan the day hour by hour, say where the group should rest, and say what to do
+              if the two new walkers tire before the bay.
+
+  # Three conversations of beta start on `b`, now the one worker not busy.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      gateway_reads: { worker: a, waiting: 4 }
+  - until:
+      gateway_reads: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: beta-first
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages:
+          - &beta-head { role: system, content: "You answer the questions of conversation beta ${n}." }
+          - *question
+
+  # Now `c` is the one worker not busy, and the later turns return to
+  # their first turn's worker all the same: a holder under the spill gate
+  # ranks first, and the gate counts the requests in flight, which stay
+  # under one here.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      gateway_reads: { worker: b, waiting: 4 }
+  - until:
+      gateway_reads: { worker: c, running: 0, waiting: 0 }
+  - send:
+      as: alpha-second
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages:
+          - *alpha-head
+          - *question
+          - &answer { role: assistant, content: mock }
+          - &second { role: user, content: "Which rest stop has shelter if the rain lasts?" }
+  - send:
+      as: beta-second
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages: [*beta-head, *question, *answer, *second]
+  - send:
+      as: alpha-third
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages:
+          - *alpha-head
+          - *question
+          - *answer
+          - *second
+          - *answer
+          - &third { role: user, content: "And how long is the walk from the bridge to the bay?" }
+  - send:
+      as: beta-third
+      count: 3
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages: [*beta-head, *question, *answer, *second, *answer, *third]
+
+  # `a` holds the alpha conversations and is filled: a long queue and most
+  # of its KV cache in use, under the overload thresholds. `b` and `c` are
+  # idle, so a new conversation, which no worker holds, goes to them.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 6, num_waiting_uncached_tokens: 200000, token_usage: 0.7 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      gateway_reads: { worker: a, running: 4, waiting: 6 }
+  - until:
+      gateway_reads: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: gamma-first
+      count: 4
+      body:
+        model: llama-chat
+        max_tokens: 1
+        messages:
+          - { role: system, content: "You answer the questions of conversation gamma ${n}." }
+          - *question
+
+expect:
+  - answers: { of: alpha-first, status: 200, worker: { a: 3 } }
+  - answers: { of: beta-first, status: 200, worker: { b: 3 } }
+  # Least load alone would send every later turn to `c`.
+  - answers: { of: alpha-second, status: 200, worker: { a: 3 } }
+  - answers: { of: beta-second, status: 200, worker: { b: 3 } }
+  - answers: { of: alpha-third, status: 200, worker: { a: 3 } }
+  - answers: { of: beta-third, status: 200, worker: { b: 3 } }
+  - answers: { of: gamma-first, status: 200, worker: { a: 0 } }
+  - received: { a: 9 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: cache }
+      is: 22
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 22
