@@ -1,0 +1,729 @@
+//! The gRPC listener under TLS: who connects, what each client may call,
+//! and what a change of the files does to a connection.
+//!
+//! Each test starts the vLLM servicer over the mock engine, with the files
+//! of a test authority. The router dials it as the gateway does, through
+//! the gateway's own channel.
+
+use std::{collections::BTreeSet, time::Instant};
+
+use engine_zmq_client::{
+    mock_engine::{
+        connect_to_frontend, default_ready_response, EngineInbound, MockEngineInput,
+        MockEngineOutput,
+    },
+    protocol::vllm::output::{
+        EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    },
+    EngineId,
+};
+use smg_grpc_client::{
+    common_proto as common, connect_channel_with_tls, vllm_proto as vllm,
+    vllm_proto::vllm_engine_client::VllmEngineClient, Channel,
+};
+use smg_peer_tls::{
+    testing::{
+        any_name, bare_client, lines, Authority, Issued, Pair, PlainFiles, ENGINE, H2, ROUTER,
+    },
+    Connector, POLL_INTERVAL,
+};
+use tokio::io::AsyncReadExt;
+use tokio_rustls::TlsConnector;
+use tonic::Code;
+use tonic_health::pb::{health_client::HealthClient, HealthCheckRequest};
+
+use super::*;
+use crate::{
+    testing::{handshake_address, servicer_config, Bounded},
+    ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+};
+
+/// A client that is no router: an operator, with a list of its own.
+const OPERATOR: &str = "spiffe://example/operator";
+/// A client the listener has no rule for.
+const STRANGER: &str = "spiffe://example/gateway";
+
+const GENERATE: &str = "/vllm.grpc.engine.VllmEngine/Generate";
+const FLUSH_CACHE: &str = "/vllm.grpc.engine.VllmEngine/FlushCache";
+
+/// What a router calls on an engine: every method of the service but the
+/// three that change the engine for everyone (the cache flush and the two
+/// of the profiler).
+const ROUTER_METHODS: [&str; 9] = [
+    GENERATE,
+    "/vllm.grpc.engine.VllmEngine/Embed",
+    "/vllm.grpc.engine.VllmEngine/Abort",
+    "/vllm.grpc.engine.VllmEngine/HealthCheck",
+    "/vllm.grpc.engine.VllmEngine/GetModelInfo",
+    "/vllm.grpc.engine.VllmEngine/GetServerInfo",
+    "/vllm.grpc.engine.VllmEngine/GetLoads",
+    "/vllm.grpc.engine.VllmEngine/GetTokenizer",
+    "/vllm.grpc.engine.VllmEngine/SubscribeKvEvents",
+];
+
+/// How long a change of the files may take to close a connection in a
+/// test: the watch's poll, for a system whose file events come late, and a
+/// margin for a busy machine.
+const CHANGE_LIMIT: Duration = Duration::from_secs(POLL_INTERVAL.as_secs() + 10);
+
+/// A client of the listener: its certificate, and its own files.
+struct Client {
+    issued: Issued,
+    files: PlainFiles,
+}
+
+impl Client {
+    /// A client named `name` under `authority`, which trusts `engine`.
+    fn new(authority: &Authority, name: &str, engine: &Issued) -> Self {
+        let issued = authority.issue(name);
+        let files = PlainFiles::new(authority, &issued, &[&issued.serial, &engine.serial]);
+        Self { issued, files }
+    }
+
+    fn connector(&self) -> Connector {
+        self.files
+            .trust()
+            .connector(Names::one_of([ENGINE]).expect("names"), H2)
+            .expect("a connector")
+    }
+}
+
+/// The servicer under TLS over a mock engine, and the two sides' files.
+struct Bed {
+    pair: Pair,
+    server: VllmServicerServer,
+    engine_in: MockEngineInput,
+    engine_out: MockEngineOutput,
+    _dir: tempfile::TempDir,
+}
+
+impl Bed {
+    /// The servicer with the router's rule alone.
+    async fn start() -> Self {
+        Self::start_with(Pair::new(), |_| {}).await
+    }
+
+    /// The servicer over the listener's files of `pair`, with the router's
+    /// rule and what `change` makes of the setting.
+    async fn start_with(pair: Pair, change: impl FnOnce(&mut ServicerTls)) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let handshake = handshake_address(dir.path());
+        let mut tls = ServicerTls::new(
+            pair.listener_files.files(),
+            vec![CallerRule::new(ROUTER, ROUTER_METHODS)],
+        );
+        change(&mut tls);
+        let server = VllmServicerServer::start(config(dir.path(), &handshake, tls))
+            .expect("the servicer starts");
+        let engine = connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+        )
+        .await
+        .expect("the mock engine handshakes");
+        while !server.engine_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (engine_in, engine_out) = engine.split();
+        Self {
+            pair,
+            server,
+            engine_in,
+            engine_out,
+            _dir: dir,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("grpcs://{}", self.server.address())
+    }
+
+    /// The router's channel, dialed as the gateway dials a worker.
+    async fn router(&self) -> Channel {
+        self.channel(&self.pair.connector(&[ENGINE])).await
+    }
+
+    async fn channel(&self, connector: &Connector) -> Channel {
+        connect_channel_with_tls(&self.endpoint(), Duration::from_secs(10), connector)
+            .await
+            .expect("the dial passes")
+    }
+
+    /// A bare TCP connection to the listener.
+    async fn tcp(&self) -> TcpStream {
+        TcpStream::connect(self.server.address())
+            .await
+            .expect("a TCP connection")
+    }
+}
+
+fn config(dir: &std::path::Path, handshake: &str, tls: ServicerTls) -> VllmServicerConfig {
+    VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer: ServicerConfig {
+            tls: Some(tls),
+            ..servicer_config(dir, handshake)
+        },
+        model: VllmModelInfo {
+            model_path: "org/model-a".to_string(),
+            served_model_name: "served".to_string(),
+            tokenizer_path: "org/model-a".to_string(),
+            is_generation: true,
+            max_context_length: 4096,
+            vocab_size: 1024,
+            data_parallel_size: 1,
+            ..Default::default()
+        },
+        media_processor: None,
+    }
+}
+
+fn generate_request(id: &str) -> vllm::GenerateRequest {
+    vllm::GenerateRequest {
+        request_id: id.to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1, 2, 3],
+            },
+        )),
+        sampling_params: Some(vllm::SamplingParams {
+            max_tokens: Some(8),
+            ..Default::default()
+        }),
+        stream: true,
+        ..Default::default()
+    }
+}
+
+/// One step of the mock engine for `request_id`: `tokens`, and the end of
+/// the request with `finish`.
+fn step(
+    request_id: &str,
+    tokens: Vec<u32>,
+    finish: Option<EngineCoreFinishReason>,
+) -> EngineCoreOutputs {
+    EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: request_id.into(),
+            new_token_ids: tokens,
+            finish_reason: finish,
+            ..Default::default()
+        }],
+        finished_requests: finish.map(|_| BTreeSet::from([request_id.to_string()])),
+        ..Default::default()
+    })
+}
+
+fn chunk_tokens(response: vllm::GenerateResponse) -> Vec<u32> {
+    match response.response {
+        Some(vllm::generate_response::Response::Chunk(chunk)) => chunk.token_ids,
+        other => panic!("expected a chunk, got {other:?}"),
+    }
+}
+
+/// Whether the listener turned the connection away: the read ends or fails
+/// with no byte of an answer.
+async fn turned_away(stream: &mut (impl AsyncReadExt + Unpin)) -> bool {
+    let mut byte = [0_u8; 1];
+    !matches!(stream.read(&mut byte).bounded().await, Ok(read) if read > 0)
+}
+
+/// The code a call ended with, where it did not pass.
+fn code_of<T>(answer: Result<T, Status>) -> Option<Code> {
+    answer.err().map(|status| status.code())
+}
+
+/// The router's whole list reaches the handlers: a streamed generation
+/// comes back token by token from the engine, and each other method is
+/// answered by its handler, whatever the handler says.
+#[tokio::test]
+async fn every_method_of_the_router_list_reaches_its_handler() {
+    let mut bed = Bed::start().await;
+    let mut client = VllmEngineClient::new(bed.router().await);
+
+    let mut stream = client
+        .generate(generate_request("r1"))
+        .await
+        .expect("the call is accepted")
+        .into_inner();
+    match bed.engine_in.recv().bounded().await.expect("inbound") {
+        EngineInbound::Add(request) => assert_eq!(request.request_id, "r1"),
+        other => panic!("expected the request, got {other:?}"),
+    }
+    bed.engine_out
+        .send_outputs(&step("r1", vec![10], None))
+        .await
+        .expect("a step");
+    assert_eq!(
+        chunk_tokens(
+            stream
+                .message()
+                .bounded()
+                .await
+                .expect("a chunk")
+                .expect("one")
+        ),
+        [10]
+    );
+    bed.engine_out
+        .send_outputs(&step("r1", vec![11], Some(EngineCoreFinishReason::Length)))
+        .await
+        .expect("the last step");
+    assert_eq!(
+        chunk_tokens(
+            stream
+                .message()
+                .bounded()
+                .await
+                .expect("a chunk")
+                .expect("one")
+        ),
+        [11]
+    );
+    while stream.message().bounded().await.expect("the end").is_some() {}
+
+    let info = client
+        .get_model_info(vllm::GetModelInfoRequest::default())
+        .await
+        .expect("the model info")
+        .into_inner();
+    assert_eq!(info.model_path, "org/model-a");
+    client
+        .health_check(vllm::HealthCheckRequest::default())
+        .await
+        .expect("the health check");
+    client
+        .get_server_info(vllm::GetServerInfoRequest::default())
+        .await
+        .expect("the server info");
+    client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("the loads");
+    client
+        .abort(vllm::AbortRequest::default())
+        .await
+        .expect("the abort of nothing");
+
+    // The three whose handlers refuse this engine's request: the refusal
+    // is the handler's own, not the listener's.
+    let embed = code_of(client.embed(vllm::EmbedRequest::default()).await);
+    assert_ne!(embed, Some(Code::PermissionDenied));
+    let tokenizer = code_of(
+        client
+            .get_tokenizer(common::GetTokenizerRequest::default())
+            .await,
+    );
+    assert_ne!(tokenizer, Some(Code::PermissionDenied));
+    let events = code_of(
+        client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+            .await,
+    );
+    assert_ne!(events, Some(Code::PermissionDenied));
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// A call outside the list of its client's name is refused before any
+/// handler, with the client and the method by name. Each name has its own
+/// list, and a name with an empty one connects and calls nothing.
+#[tokio::test]
+async fn a_router_call_to_a_method_outside_the_list_is_refused() {
+    let pair = Pair::new();
+    let operator = Client::new(&pair.authority, OPERATOR, &pair.listener);
+    let idle = Client::new(&pair.authority, "spiffe://example/idle", &pair.listener);
+    pair.listener_files.put(
+        "allow.txt",
+        &lines(&[
+            &pair.dialer.serial,
+            &operator.issued.serial,
+            &idle.issued.serial,
+        ]),
+    );
+    let mut bed = Bed::start_with(pair, |tls| {
+        tls.callers.push(CallerRule::new(OPERATOR, [FLUSH_CACHE]));
+        tls.callers
+            .push(CallerRule::new("spiffe://example/idle", [] as [&str; 0]));
+    })
+    .await;
+
+    let channel = bed.router().await;
+    let mut router = VllmEngineClient::new(channel.clone());
+    let refused = router
+        .flush_cache(common::FlushCacheRequest::default())
+        .await
+        .expect_err("a flush by a router");
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(
+        refused.message(),
+        format!("{ROUTER} may not call {FLUSH_CACHE}")
+    );
+    for outside in [
+        code_of(
+            router
+                .start_profile(common::StartProfileRequest::default())
+                .await,
+        ),
+        code_of(
+            router
+                .stop_profile(common::StopProfileRequest::default())
+                .await,
+        ),
+        // The health service is a method like any other: a rule that does
+        // not list it does not serve it.
+        code_of(
+            HealthClient::new(channel)
+                .check(HealthCheckRequest::default())
+                .await,
+        ),
+    ] {
+        assert_eq!(outside, Some(Code::PermissionDenied));
+    }
+    // The connection is the router's still, for what it may call.
+    router
+        .health_check(vllm::HealthCheckRequest::default())
+        .await
+        .expect("the health check");
+    // No refused call reached the engine.
+    let quiet = timeout(Duration::from_millis(200), bed.engine_in.recv()).await;
+    assert!(
+        quiet.is_err(),
+        "the engine heard of a refused call: {quiet:?}"
+    );
+
+    // The operator's list is its own: the same flush reaches the handler,
+    // which asks the engine, and a generation is what the operator may not
+    // call. The flush is left there: the mock engine does not answer it.
+    let mut operator = VllmEngineClient::new(bed.channel(&operator.connector()).await);
+    {
+        let flush = operator.flush_cache(common::FlushCacheRequest::default());
+        tokio::pin!(flush);
+        let heard = tokio::select! {
+            answer = &mut flush => panic!("the flush ended before the engine heard of it: {answer:?}"),
+            inbound = bed.engine_in.recv().bounded() => inbound.expect("inbound"),
+        };
+        assert!(
+            matches!(&heard, EngineInbound::Utility(call) if call.method == "reset_prefix_cache"),
+            "{heard:?}"
+        );
+    }
+    let refused = operator
+        .generate(generate_request("r2"))
+        .await
+        .expect_err("a generation by an operator");
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(
+        refused.message(),
+        format!("{OPERATOR} may not call {GENERATE}")
+    );
+
+    let mut idle = VllmEngineClient::new(bed.channel(&idle.connector()).await);
+    let nothing = code_of(idle.health_check(vllm::HealthCheckRequest::default()).await);
+    assert_eq!(nothing, Some(Code::PermissionDenied));
+
+    // No refused call reached the engine: the flush was the last it heard.
+    let quiet = timeout(Duration::from_millis(200), bed.engine_in.recv()).await;
+    assert!(
+        quiet.is_err(),
+        "the engine heard of a refused call: {quiet:?}"
+    );
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// The listener serves no client outside the peer rules: one with no
+/// certificate, one of another authority, one that is not on the allow
+/// list, and one whose name has no rule. The router beside them is served.
+#[tokio::test]
+async fn a_client_without_a_certificate_is_refused() {
+    let pair = Pair::new();
+    let unlisted = Client::new(&pair.authority, ROUTER, &pair.listener);
+    let stranger = Client::new(&pair.authority, STRANGER, &pair.listener);
+    let other_authority = Authority::new();
+    let foreign = other_authority.issue(ROUTER);
+    let foreign_files = PlainFiles::new(
+        &pair.authority,
+        &foreign,
+        &[&foreign.serial, &pair.listener.serial],
+    );
+    // The stranger and the router of the other authority are on the allow
+    // list: the one is refused by its name alone, the other by its chain.
+    pair.listener_files.put(
+        "allow.txt",
+        &lines(&[
+            &pair.dialer.serial,
+            &stranger.issued.serial,
+            &foreign.serial,
+        ]),
+    );
+    let bed = Bed::start_with(pair, |_| {}).await;
+
+    // TLS 1.3 lets a client finish its side before the listener reads its
+    // certificate: the refusal reaches it as the end of the connection.
+    match TlsConnector::from(bare_client())
+        .connect(any_name(), bed.tcp().await)
+        .await
+    {
+        Err(_) => {}
+        Ok(mut stream) => assert!(turned_away(&mut stream).await, "no certificate"),
+    }
+
+    let foreign_dial = foreign_files
+        .trust()
+        .connector(Names::one_of([ENGINE]).expect("names"), H2)
+        .expect("a connector");
+    for (case, connector) in [
+        ("another authority", foreign_dial),
+        ("not on the allow list", unlisted.connector()),
+        ("a name with no rule", stranger.connector()),
+    ] {
+        match connector.connect(bed.tcp().await).await {
+            Err(_) => {}
+            Ok((mut stream, _live)) => assert!(turned_away(&mut stream).await, "{case}"),
+        }
+    }
+
+    let mut router = VllmEngineClient::new(bed.router().await);
+    router
+        .health_check(vllm::HealthCheckRequest::default())
+        .await
+        .expect("the router is served");
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// A connection that sends nothing is dropped when the handshake's time is
+/// up, and not before.
+#[tokio::test]
+async fn a_connection_that_never_handshakes_is_dropped_at_the_timeout() {
+    let limit = Duration::from_millis(400);
+    let bed = Bed::start_with(Pair::new(), |tls| tls.handshake_timeout = limit).await;
+    let mut silent = bed.tcp().await;
+    let opened = Instant::now();
+    assert!(turned_away(&mut silent).await);
+    let held = opened.elapsed();
+    assert!(
+        held >= limit - Duration::from_millis(50),
+        "dropped after {held:?}"
+    );
+    assert!(held < Duration::from_secs(10), "dropped after {held:?}");
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// No more handshakes run at once than the bound. With every place held by
+/// a connection that sends nothing, a router's dial waits, and it is served
+/// once the silent ones ran out of time.
+#[tokio::test]
+async fn the_handshakes_in_flight_have_a_bound() {
+    let limit = Duration::from_millis(1500);
+    let bed = Bed::start_with(Pair::new(), |tls| {
+        tls.handshake_timeout = limit;
+        tls.max_handshakes = 2;
+    })
+    .await;
+    let _silent = (bed.tcp().await, bed.tcp().await);
+    let held = Instant::now();
+    // Both are in their handshake before the router dials.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let connector = bed.pair.connector(&[ENGINE]);
+    let Err(waited) =
+        connect_channel_with_tls(&bed.endpoint(), Duration::from_millis(400), &connector).await
+    else {
+        panic!("a third handshake ran beside the two of the bound");
+    };
+    assert!(held.elapsed() < limit, "{waited}");
+
+    let mut router = VllmEngineClient::new(bed.router().await);
+    assert!(held.elapsed() >= limit - Duration::from_millis(50));
+    router
+        .health_check(vllm::HealthCheckRequest::default())
+        .await
+        .expect("the router is served");
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// A router whose serial number goes on the deny list loses its connection
+/// with the call in flight on it, and connects no more. The servicer goes
+/// on serving a router that passes.
+#[tokio::test]
+async fn a_revoked_router_loses_its_connection() {
+    let pair = Pair::new();
+    let second = Client::new(&pair.authority, ROUTER, &pair.listener);
+    pair.listener_files.put(
+        "allow.txt",
+        &lines(&[&pair.dialer.serial, &second.issued.serial]),
+    );
+    let mut bed = Bed::start_with(pair, |_| {}).await;
+    let mut revoked = VllmEngineClient::new(bed.router().await);
+    let mut kept = VllmEngineClient::new(bed.channel(&second.connector()).await);
+    let mut stream = revoked
+        .generate(generate_request("r1"))
+        .await
+        .expect("the call is accepted")
+        .into_inner();
+    assert!(matches!(
+        bed.engine_in.recv().bounded().await,
+        Ok(EngineInbound::Add(_))
+    ));
+
+    bed.pair
+        .listener_files
+        .put("deny.txt", &lines(&[&bed.pair.dialer.serial]));
+    let ended = timeout(CHANGE_LIMIT, stream.message())
+        .await
+        .expect("the call ends within the limit");
+    assert!(ended.is_err(), "the call ended as if served: {ended:?}");
+
+    // A new connection of the same router: the handshake is refused, which
+    // a TLS 1.3 client learns at its first call.
+    let again = connect_channel_with_tls(
+        &bed.endpoint(),
+        Duration::from_secs(10),
+        &bed.pair.connector(&[ENGINE]),
+    )
+    .await;
+    if let Ok(channel) = again {
+        let call = VllmEngineClient::new(channel)
+            .health_check(vllm::HealthCheckRequest::default())
+            .await;
+        assert!(call.is_err(), "a denied router is served");
+    }
+
+    kept.health_check(vllm::HealthCheckRequest::default())
+        .await
+        .expect("the other router keeps its connection");
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// The gateway's keep-alive is an HTTP/2 ping: the listener answers one
+/// under TLS as the plain one does.
+#[tokio::test]
+async fn a_keep_alive_ping_is_answered_over_tls() {
+    let bed = Bed::start().await;
+    let (stream, _live) = bed
+        .pair
+        .connector(&[ENGINE])
+        .connect(bed.tcp().await)
+        .await
+        .expect("the handshake passes");
+    let (_requests, mut connection) = h2::client::handshake(stream)
+        .await
+        .expect("the HTTP/2 preface");
+    let mut pings = connection.ping_pong().expect("the connection's pings");
+    for _ in 0..3 {
+        tokio::select! {
+            ended = &mut connection => panic!("the connection ended under a ping: {ended:?}"),
+            pong = pings.ping(h2::Ping::opaque()).bounded() => {
+                pong.expect("the listener answers the ping");
+            }
+        }
+    }
+    bed.server
+        .stop(Duration::from_secs(5))
+        .expect("a clean stop");
+}
+
+/// A servicer whose TLS files do not read does not start, and says which
+/// file.
+#[test]
+fn files_that_do_not_read_refuse_the_start() {
+    let pair = Pair::new();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut files = pair.listener_files.files();
+    files.private_key = dir.path().join("no-key.pem");
+    let tls = ServicerTls::new(files, vec![CallerRule::new(ROUTER, ROUTER_METHODS)]);
+    let config = config(dir.path(), &handshake_address(dir.path()), tls);
+    let Err(ServicerError::Startup(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer without its key starts");
+    };
+    assert!(
+        reason.starts_with("the TLS files of the gRPC listener: "),
+        "{reason}"
+    );
+    assert!(reason.contains("no-key.pem"), "{reason}");
+}
+
+/// The setting is checked before anything is read or bound: a client to
+/// serve, names that are rules, full method names, positive bounds.
+#[test]
+fn a_setting_that_cannot_serve_is_refused_by_name() {
+    let pair = Pair::new();
+    let valid = || {
+        ServicerTls::new(
+            pair.listener_files.files(),
+            vec![CallerRule::new(ROUTER, ROUTER_METHODS)],
+        )
+    };
+    valid().validate().expect("the router's rule");
+    ServicerTls {
+        callers: vec![
+            CallerRule::new("spiffe://example/engine/{model}", [GENERATE]),
+            CallerRule::new("spiffe://example/*", [] as [&str; 0]),
+        ],
+        ..valid()
+    }
+    .validate()
+    .expect("a pattern, a prefix and an empty list");
+
+    let refused = |change: fn(&mut ServicerTls)| {
+        let mut tls = valid();
+        change(&mut tls);
+        let dir = tempfile::tempdir().expect("a directory");
+        let config = config(dir.path(), &handshake_address(dir.path()), tls);
+        match config.servicer.validate() {
+            Err(ServicerError::InvalidConfig(reason)) => reason,
+            other => panic!("expected a refused setting, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(|tls| tls.callers.clear()),
+        "tls.callers must name at least one client"
+    );
+    assert_eq!(
+        refused(|tls| tls.handshake_timeout = Duration::ZERO),
+        "tls.handshake_timeout must be positive"
+    );
+    assert_eq!(
+        refused(|tls| tls.max_handshakes = 0),
+        "tls.max_handshakes must be positive"
+    );
+    let name = refused(|tls| tls.callers[0].name = "spiffe://example/*/router".to_string());
+    assert!(
+        name.starts_with("tls.callers: \"spiffe://example/*/router\": "),
+        "{name}"
+    );
+    for method in [
+        "Generate",
+        "/Generate",
+        "/vllm.grpc.engine.VllmEngine/",
+        "//Generate",
+        "/a/b/c",
+    ] {
+        let mut tls = valid();
+        tls.callers[0].methods = vec![method.to_string()];
+        let Err(ServicerError::InvalidConfig(reason)) = tls.validate() else {
+            panic!("{method} passes for a full method name");
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "tls.callers: {ROUTER:?}: {method:?} is no full method name \
+                 (/package.Service/Method)"
+            )
+        );
+    }
+}

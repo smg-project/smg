@@ -1203,6 +1203,7 @@ impl PyVllmGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
+            tls: None,
         };
         let parallel_config = parallel_config
             .map(|dp| dp.into_parallel_config(engine_count))
@@ -1502,6 +1503,7 @@ impl PyTokenSpeedGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
+            tls: None,
         };
         let config = TokenSpeedServicerConfig { servicer, model };
         let inner = py
@@ -1885,6 +1887,7 @@ impl PyTrtllmGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
+            tls: None,
         };
         let config = TrtllmServicerConfig { servicer, model };
         let inner = py
@@ -2132,6 +2135,7 @@ impl PySglangGrpcServer {
             engine_prefill_tokens_per_sec: prefill_tokens_per_sec(engine_prefill_tokens_per_sec)?,
             metrics_bind_address,
             warmup_nonce,
+            tls: None,
         };
         let mut config = SglangServicerConfig {
             servicer,

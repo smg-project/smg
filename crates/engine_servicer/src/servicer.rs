@@ -32,6 +32,7 @@ use crate::{
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
     requests::RequestRegistry,
+    tls::{CallerLayer, TlsListener},
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
@@ -531,6 +532,9 @@ impl Server {
         );
         let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
+        // The files are read before the listener binds: a servicer whose
+        // TLS files do not read does not start.
+        let tls = config.tls.as_ref().map(TlsListener::load).transpose()?;
         let ServicerConfig {
             bind_address,
             ipc_base_url,
@@ -574,13 +578,13 @@ impl Server {
                     silence,
                     last_error,
                 }));
-                info!(%address, "{engine} gRPC servicer listening");
+                info!(%address, tls = tls.is_some(), "{engine} gRPC servicer listening");
                 // Graceful first: stop accepting, let open streams finish. A
                 // connected client's idle keepalive connection would hold a
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = transport::Server::builder()
+                let mut builder = transport::Server::builder()
                     // Router-preprocessed media arrives as multi-megabyte
                     // inline tensors; hyper's server defaults (1 MiB stream
                     // and connection windows, 16 KiB frames) would stall each
@@ -589,24 +593,42 @@ impl Server {
                     // Python servicer there on its own).
                     .initial_stream_window_size(Some(16 * 1024 * 1024))
                     .initial_connection_window_size(Some(64 * 1024 * 1024))
-                    .max_frame_size(Some(1024 * 1024))
-                    .add_routes(routes)
-                    .add_service(HealthServer::new(health))
-                    .serve_with_incoming_shutdown(
-                        // tonic sets TCP_NODELAY only on listeners it owns; on
-                        // this one Nagle would coalesce per-token frames into
-                        // bursts whenever a connection is lightly loaded.
-                        TcpListenerStream::new(listener).map(|conn| {
-                            if let Ok(stream) = &conn {
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                }
-                            }
-                            conn
-                        }),
-                        shutdown.clone().map(|_| ()),
-                    );
-                let result = serve_with_grace(graceful, shutdown).await;
+                    .max_frame_size(Some(1024 * 1024));
+                let stop_accepting = shutdown.clone().map(|_| ());
+                let result = match tls {
+                    None => {
+                        let graceful = builder
+                            .add_routes(routes)
+                            .add_service(HealthServer::new(health))
+                            .serve_with_incoming_shutdown(
+                                // tonic sets TCP_NODELAY only on listeners it owns; on
+                                // this one Nagle would coalesce per-token frames into
+                                // bursts whenever a connection is lightly loaded.
+                                TcpListenerStream::new(listener).map(|conn| {
+                                    if let Ok(stream) = &conn {
+                                        if let Err(error) = stream.set_nodelay(true) {
+                                            warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+                                        }
+                                    }
+                                    conn
+                                }),
+                                stop_accepting,
+                            );
+                        serve_with_grace(graceful, shutdown).await
+                    }
+                    // Under TLS every connection passes the peer rules at its
+                    // handshake, and every call the method list of its client.
+                    // The files are watched until the server ends.
+                    Some(tls) => {
+                        let _watch = tls.watch();
+                        let graceful = builder
+                            .layer(CallerLayer)
+                            .add_routes(routes)
+                            .add_service(HealthServer::new(health))
+                            .serve_with_incoming_shutdown(tls.incoming(listener), stop_accepting);
+                        serve_with_grace(graceful, shutdown).await
+                    }
+                };
                 // The handshake endpoint goes with the server, not with the
                 // runtime: a connect still waiting for its engine is ended
                 // here, so its socket drops while the runtime can still run

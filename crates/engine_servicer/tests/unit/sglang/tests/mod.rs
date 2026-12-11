@@ -4795,6 +4795,38 @@ fn managed_test_config(role: &str) -> ManagedConfig {
     }
 }
 
+/// A managed pool's media comes through the encoder server, whose listener
+/// has no TLS: the pool's servicer refuses a TLS setting by that reason,
+/// before it reads a file or binds.
+#[test]
+fn a_managed_pool_refuses_tls() {
+    use crate::{CallerRule, PeerTlsFiles, ServicerTls};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
+    config.servicer.tls = Some(ServicerTls::new(
+        PeerTlsFiles {
+            cert_chain: dir.path().join("chain.pem"),
+            private_key: dir.path().join("key.pem"),
+            roots: vec![dir.path().join("roots.pem")],
+            deny_list: None,
+            allow_list: None,
+        },
+        vec![CallerRule::new(
+            "spiffe://example/router",
+            ["/sglang.grpc.scheduler.SglangScheduler/Generate"],
+        )],
+    ));
+    let Err(ServicerError::InvalidConfig(reason)) =
+        SglangServicerServer::start_managed(config, managed_test_config("decode"))
+    else {
+        panic!("a managed pool under TLS starts");
+    };
+    assert_eq!(
+        reason,
+        "managed workers cannot serve under TLS: the managed encoder's listener has none"
+    );
+}
+
 fn prepared_binding(prefill_rid: &str, decode_rid: &str) -> InputBinding {
     use smg_grpc_client::sglang_managed::{proto, LAYOUT};
     InputBinding {

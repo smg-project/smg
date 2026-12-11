@@ -9,8 +9,8 @@ use std::time::Duration;
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
 use crate::{
-    ServicerError, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
-    DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
+    ServicerError, ServicerTls, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
+    DEFAULT_ENGINE_SILENCE_TIMEOUT, DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
 };
 
 /// How a servicer binds, where its engines dial in, how long their start may
@@ -70,6 +70,10 @@ pub struct ServicerConfig {
     /// `smg-warmup-<ordinal>`, the form of a launcher that draws no nonce.
     /// ASCII letters and digits.
     pub warmup_nonce: Option<String>,
+    /// The TLS of the gRPC listener: with `Some`, it serves only clients
+    /// whose certificate passes the peer rules, and each of them only the
+    /// methods of its rule. `None` serves the plain listener.
+    pub tls: Option<ServicerTls>,
 }
 
 impl ServicerConfig {
@@ -96,6 +100,7 @@ impl ServicerConfig {
             engine_prefill_tokens_per_sec: DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
             metrics_bind_address: None,
             warmup_nonce: None,
+            tls: None,
         }
     }
 
@@ -162,6 +167,9 @@ impl ServicerConfig {
             nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_alphanumeric())
         }) {
             return Err(invalid("warmup_nonce must be ASCII letters and digits"));
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
         }
         Ok(())
     }

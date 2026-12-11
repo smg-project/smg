@@ -377,6 +377,15 @@ impl SglangServicerServer {
                 "managed workers cannot install legacy media dispatch or processing".into(),
             ));
         }
+        // A managed pool's media reaches its workers through the encoder
+        // server, whose listener has no TLS: half of a request's path under
+        // TLS would read as all of it.
+        if config.servicer.tls.is_some() {
+            return Err(ServicerError::InvalidConfig(
+                "managed workers cannot serve under TLS: the managed encoder's listener has none"
+                    .into(),
+            ));
+        }
         Self::start_inner(config, None, false, Some(managed))
     }
 
