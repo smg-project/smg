@@ -1953,6 +1953,38 @@ fn a_drawn_pair_is_the_whole_pass_s_under_every_filter_and_fullness() {
     }
 }
 
+/// A draw that meets a full place no filter of its side reads writes its four records alone.
+#[test]
+fn a_draw_past_a_full_place_no_filter_reads_writes_four_records() {
+    let host = filtered_over([false, false]);
+    let every_prefill: Vec<u32> = (0..16).collect();
+    let start = Instant::now();
+    for (side, seed) in [(0, 6), (1, 17)] {
+        let case = format!("side {side}, seed {seed}");
+        stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+        let mut full = [false; 2];
+        full[side] = true;
+        let drawn_gates = FullSides {
+            full,
+            ..FullSides::default()
+        };
+        let (written, drawn) = written_by(&host, &drawn_gates, seed);
+        assert!(
+            drawn_gates.asked_full[side].load(Ordering::Relaxed),
+            "{case}"
+        );
+        assert_eq!(written, 4, "{case}: {drawn:?}");
+        let whole_gates = FullSides {
+            full,
+            ..FullSides::default()
+        };
+        let places = [Some(&every_prefill[..]), None];
+        let cx = Constraints::default();
+        let whole = host.decide_vetoed(&whole_gates, (seed, None), cx, places, UNMASKED);
+        assert_eq!(format!("{drawn:?}"), format!("{whole:?}"), "{case}");
+    }
+}
+
 /// A prefill draw that went past a full prefill counts no survivors.
 #[test]
 fn a_prefill_draw_past_a_full_prefill_counts_no_survivors() {
