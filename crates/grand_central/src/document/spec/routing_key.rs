@@ -227,7 +227,7 @@ impl<'a> DerivedKeys<'a> {
 /// A header's name in the form an HTTP server's map of headers finds it
 /// by, parsed once where a document is applied: a reader that holds such a
 /// map finds the header by it, and no name is parsed at a request
-/// ([`SourceRead::by_parsed`]).
+/// (`SourceRead::by_parsed`).
 ///
 /// It holds no such form for a name the map would write another way than
 /// the document does, and none in a build that holds no such map: the
