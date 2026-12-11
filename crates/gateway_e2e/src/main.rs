@@ -68,8 +68,8 @@ struct RunCmd {
     #[arg(long)]
     mock_worker_bin: Option<PathBuf>,
 
-    /// The run folder, for each cell's logs and what it saw (default: a new
-    /// folder under the system's temporary folder)
+    /// The run folder, for each cell's logs and what it saw (default on a
+    /// Unix: a new private folder under the system's temporary folder)
     #[arg(long)]
     out: Option<PathBuf>,
 

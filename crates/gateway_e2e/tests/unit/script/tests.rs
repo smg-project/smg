@@ -294,6 +294,12 @@ async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an
         .unwrap();
     for answer in [
         json!({ "choices": [{ "index": 0, "finish_reason": "error" }] }),
+        json!({ "choices": [{ "index": 0, "finish_reason": "abort" }] }),
+        json!({ "choices": [{ "index": 0, "finish_reason": "failed" }] }),
+        json!({ "choices": [
+            { "index": 0, "finish_reason": "stop" },
+            { "index": 1, "finish_reason": "abort" },
+        ] }),
         json!({ "error": { "message": "injected", "type": "fault" } }),
         json!({ "type": "error" }),
     ] {
@@ -303,13 +309,17 @@ async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an
             "{answer}"
         );
     }
-    // The read is bounded, and a body that is no JSON states nothing it
-    // can be held to.
-    let long = json!({ "text": "x".repeat(EVENT_KEPT) });
+    // A whole answer is bounded by its own size, not by an event's: one
+    // over 64 KiB passes, and one over 4 MiB fails. A body that is no JSON
+    // states nothing it can be held to.
+    held(json!({ "text": "x".repeat(EVENT_KEPT) }))
+        .await
+        .unwrap();
+    let long = json!({ "text": "x".repeat(ANSWER_KEPT) });
     let ended = format!("{:#}", held(long).await.unwrap_err());
     assert_eq!(
         ended,
-        "`backlog`: open request 1 ended with an answer over 64 KiB"
+        "`backlog`: open request 1 ended with an answer over 4 MiB"
     );
     let typed = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                  content-length: 3\r\n\r\nnot";

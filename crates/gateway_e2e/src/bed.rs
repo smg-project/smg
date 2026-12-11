@@ -195,9 +195,11 @@ impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
     /// waits until the gateway reads every worker as healthy. A start that
     /// fails leaves no program behind. Only a run starts a bed, behind its
-    /// checks of every run folder. A run folder whose spec is the cell's own
-    /// is still refused here before any file is removed: the copy would
-    /// remove the only spec of the cell.
+    /// checks of every run folder. A run folder that is the cell's own
+    /// folder is still refused here before any file is removed: the copy
+    /// would remove the only spec of the cell. A spec of another run folder
+    /// that is a link to the cell's spec is no such case: only the run
+    /// folder's own entry is removed.
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
@@ -205,13 +207,13 @@ impl Bed {
         client: &Client,
     ) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        let spec = dir.join(SPEC_FILE);
         ensure!(
-            !suite::same(&spec, &cell.spec())?,
-            "the run folder {} holds the spec of the cell {} itself",
+            !suite::same(dir, &cell.dir)?,
+            "the run folder {} is the folder of the cell {} itself",
             dir.display(),
             cell.name
         );
+        let spec = dir.join(SPEC_FILE);
         make_way(&spec)?;
         fs::copy(cell.spec(), &spec)
             .with_context(|| format!("copying the spec of {}", cell.name))?;

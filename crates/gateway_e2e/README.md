@@ -52,7 +52,8 @@ A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
+Without `--out`, on a Unix the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
+On another system a run makes no default folder, since it could not be kept private, and must name its folder with `--out`.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.

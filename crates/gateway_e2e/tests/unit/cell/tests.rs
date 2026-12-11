@@ -600,6 +600,30 @@ fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
     assert!(find(root.path()).unwrap().is_empty());
 }
 
+/// A link that leads to nothing where a cell folder could stand fails the
+/// search by its path: a run of every cell would leave out what it stands
+/// for. A link that leads to a file is no folder, and is passed over.
+#[cfg(unix)]
+#[test]
+fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let plans = root.path().join("plans");
+    fs::create_dir_all(&plans).unwrap();
+    fs::write(root.path().join("notes.txt"), "").unwrap();
+    symlink(root.path().join("notes.txt"), plans.join("notes")).unwrap();
+    assert!(find(root.path()).unwrap().is_empty());
+
+    let gone = plans.join("gone");
+    symlink(root.path().join("nowhere"), &gone).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert!(
+        refusal.starts_with(&format!("reading {}: ", gone.display())),
+        "{refusal}"
+    );
+}
+
 /// A link to a folder above it would have the search find the same cells
 /// again and again: the search fails and names the folder.
 #[cfg(unix)]

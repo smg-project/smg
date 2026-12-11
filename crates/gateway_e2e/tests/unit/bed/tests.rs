@@ -313,7 +313,7 @@ expect: [{ answers: { of: one, status: 200 } }]
         assert_eq!(
             refused,
             format!(
-                "the run folder {} holds the spec of the cell plans/only itself",
+                "the run folder {} is the folder of the cell plans/only itself",
                 dir.display()
             )
         );
@@ -323,6 +323,61 @@ expect: [{ answers: { of: one, status: 200 } }]
         "apiVersion: smg.policy/v1\n"
     );
     assert!(!own.join("worker-only.log").exists());
+}
+
+/// A run folder of its own whose spec is a link to the cell's spec, by a
+/// symbolic or a hard link, is no folder of the cell: the bed starts there,
+/// the link makes way for a copy, and the cell's spec is whole.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bed_starts_where_the_run_folders_spec_is_a_link_to_the_cells_spec() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    let source = own.join(SPEC_FILE);
+    fs::write(&source, "apiVersion: smg.policy/v1\n").unwrap();
+    let only = cell::load(&own, &own).unwrap();
+    // Stand-in programs that end at once: the start fails at its first
+    // worker, after the spec was copied.
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    for kind in ["symbolic", "hard"] {
+        let dir = root.path().join(format!("run-{kind}"));
+        fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join(SPEC_FILE);
+        match kind {
+            "symbolic" => symlink(&source, &spec).unwrap(),
+            _ => fs::hard_link(&source, &spec).unwrap(),
+        }
+        let Err(ended) = Bed::start(&only, &programs, &dir, &client).await else {
+            panic!("{kind}: a stand-in worker came up");
+        };
+        let ended = format!("{ended:#}");
+        assert!(ended.starts_with("worker-only ended: "), "{kind}: {ended}");
+        assert!(!spec.is_symlink(), "{kind}");
+        assert_eq!(
+            fs::read_to_string(&spec).unwrap(),
+            "apiVersion: smg.policy/v1\n",
+            "{kind}"
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "apiVersion: smg.policy/v1\n",
+            "{kind}"
+        );
+    }
 }
 
 #[tokio::test]

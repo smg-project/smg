@@ -45,6 +45,12 @@ const EVENT: &[u8] = b"data:";
 /// The most of one event of an open request's answer that is kept. An
 /// event of a stream the harness asks for is far shorter.
 const EVENT_KEPT: usize = 64 * 1024;
+/// The most of an open request's whole JSON answer that is read. A whole
+/// answer holds every choice at once, so it may be far longer than an event.
+const ANSWER_KEPT: usize = 4 * 1024 * 1024;
+/// The finish reasons of a choice that say its generation failed: the
+/// engines' own words, which the gateway passes on to its callers.
+const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -193,8 +199,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 /// an event that states an error or is longer than is kept, is an error
 /// that names it: a request that was refused or that failed did not stand
 /// open, and no entry reads its answer. An answer whose body is JSON is
-/// one whole answer, not a stream: it is read up to `EVENT_KEPT` bytes and
-/// held to the same error fields as an event.
+/// one whole answer, not a stream: it is read up to `ANSWER_KEPT` bytes
+/// and held to the same error fields as an event.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let mut response = request.send().await.with_context(|| ended("no answer"))?;
@@ -205,8 +211,8 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         let mut body = Vec::new();
         while let Some(part) = response.chunk().await.with_context(cut)? {
             ensure!(
-                body.len() + part.len() <= EVENT_KEPT,
-                ended("an answer over 64 KiB")
+                body.len() + part.len() <= ANSWER_KEPT,
+                ended("an answer over 4 MiB")
             );
             body.extend_from_slice(&part);
         }
@@ -233,7 +239,7 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
 
 /// Whether a line of a streamed answer is an event that states an error:
 /// its JSON is of the type `error`, holds an `error` that is not null, or
-/// holds a choice whose finish reason is `error`. The gateway ends the
+/// holds a choice whose finish reason says it failed. The gateway ends the
 /// stream of a worker that failed with an event of the second kind and a
 /// whole end, under a status of success. A worker that ends a choice on an
 /// error of its generation says so in the third.
@@ -246,9 +252,12 @@ fn states_error(line: &[u8]) -> bool {
 
 /// Whether an event, or a whole answer, states an error: it is of the type
 /// `error`, holds an `error` that is not null, or holds a choice whose
-/// finish reason is `error`.
+/// finish reason is one of `FAILED_REASONS`.
 fn fails(answer: &Value) -> bool {
-    let failed = |choice: &Value| choice["finish_reason"] == "error";
+    let failed = |choice: &Value| {
+        let reason = choice["finish_reason"].as_str();
+        reason.is_some_and(|reason| FAILED_REASONS.contains(&reason))
+    };
     let choices = answer["choices"].as_array();
     answer["type"] == "error"
         || !answer["error"].is_null()

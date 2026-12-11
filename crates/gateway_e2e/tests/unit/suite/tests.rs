@@ -107,6 +107,7 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
 /// name already, of another user or an earlier run, is passed over and kept
 /// as it is. The folder is open to its owner alone, and stays after the
 /// run.
+#[cfg(unix)]
 #[test]
 fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -130,7 +131,6 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
             root.path().display()
         )
     );
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&made).unwrap().permissions().mode();
@@ -143,12 +143,24 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     assert_ne!(one, other);
     for dir in [one, other] {
         assert!(
-            dir.starts_with(env::temp_dir()) && dir.is_dir(),
+            dir.starts_with(std::env::temp_dir()) && dir.is_dir(),
             "{}",
             dir.display()
         );
         fs::remove_dir(&dir).unwrap();
     }
+}
+
+/// Elsewhere than on a Unix no default run folder is made: it would not be
+/// its owner's alone.
+#[cfg(not(unix))]
+#[test]
+fn no_default_run_folder_is_made_where_it_cannot_be_private() {
+    let refused = format!("{:#}", new_run_folder().unwrap_err());
+    assert!(
+        refused.ends_with("name a run folder with `--out`"),
+        "{refused}"
+    );
 }
 
 #[tokio::test]

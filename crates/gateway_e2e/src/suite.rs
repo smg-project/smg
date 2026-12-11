@@ -3,16 +3,12 @@
 
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     hash::Hash,
-    io::{
-        self,
-        ErrorKind::{AlreadyExists, NotFound},
-    },
+    io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
-    process,
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -34,6 +30,7 @@ const SEEN_FILE: &str = "seen.json";
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
 /// How many names a new run folder is tried at before the run gives up.
+#[cfg(unix)]
 const NEW_FOLDER_TRIES: u32 = 16;
 /// The exit code of a run in which every cell passed.
 pub const ALL_PASSED: u8 = 0;
@@ -288,7 +285,12 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
 /// A new run folder under the system's temporary folder, made for this run
 /// alone, open to its owner alone, and kept after the run. Its name holds
 /// the time and the process, and it is made where nothing stands yet.
+#[cfg(unix)]
 pub fn new_run_folder() -> Result<PathBuf> {
+    use std::{
+        env, process,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     let names = (0..NEW_FOLDER_TRIES).map(|_| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -299,20 +301,23 @@ pub fn new_run_folder() -> Result<PathBuf> {
     new_folder(&env::temp_dir(), names)
 }
 
+/// A system other than a Unix makes no default run folder: a folder made
+/// there takes the access rules of the folder above it, so it is not known
+/// to be its owner's alone.
+#[cfg(not(unix))]
+pub fn new_run_folder() -> Result<PathBuf> {
+    bail!("the default run folder is private on Unix only: name a run folder with `--out`")
+}
+
 /// The first of `names` that a folder could be made at under `under`, made
 /// there, open to its owner alone. A name where anything stands already is
 /// passed over: the folder is made by this call, and no folder that stood
 /// before it, of another user or another run, is taken for it.
+#[cfg(unix)]
 fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<PathBuf> {
-    #[cfg(unix)]
-    let maker = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut maker = fs::DirBuilder::new();
-        maker.mode(0o700);
-        maker
-    };
-    #[cfg(not(unix))]
-    let maker = fs::DirBuilder::new();
+    use std::{io::ErrorKind::AlreadyExists, os::unix::fs::DirBuilderExt};
+    let mut maker = fs::DirBuilder::new();
+    maker.mode(0o700);
     for name in names {
         let dir = under.join(name);
         match maker.create(&dir) {

@@ -479,9 +479,11 @@ pub fn parse(text: &str) -> Result<Cell> {
 /// Every cell folder under `root`, in name order: a folder that holds a cell
 /// file, at any depth. A cell folder holds no cell folder. A cell file that
 /// stands but cannot be read as a file, as a link that leads to nothing,
-/// fails the search with its path: a run would leave its cell out. So does a
-/// folder that is one of the folders above it, which a link can make: the
-/// search would find the same cells again and again.
+/// fails the search with its path: a run would leave its cell out. So does
+/// a link that leads to nothing, whatever it was meant to lead to: it may
+/// stand for a cell folder. So does a folder that is one of the folders
+/// above it, which a link can make: the search would find the same cells
+/// again and again.
 pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     // Each folder to read, with the folders on its path from `root`, by what
@@ -502,14 +504,26 @@ pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
         }
         let entries = fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
         for entry in entries {
-            let path = entry?.path();
-            if path.is_dir() {
-                open.push((path, above.clone()));
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            if is_folder(&entry)? {
+                open.push((entry.path(), above.clone()));
             }
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether an entry of a folder is a folder, or a link that leads to one.
+/// A link whose end cannot be read is an error that names the link.
+fn is_folder(entry: &fs::DirEntry) -> Result<bool> {
+    let path = entry.path();
+    let reading = || format!("reading {}", path.display());
+    let kind = entry.file_type().with_context(reading)?;
+    if !kind.is_symlink() {
+        return Ok(kind.is_dir());
+    }
+    Ok(fs::metadata(&path).with_context(reading)?.is_dir())
 }
 
 /// Whether `dir` holds a cell file. Nothing at its path is no cell file. A
