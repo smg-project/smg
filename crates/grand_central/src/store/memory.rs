@@ -2216,21 +2216,14 @@ pub(crate) enum Listed {
 #[cfg(feature = "controller")]
 type Replaced = (DecodeSide, Instant);
 
-/// What a decode call reads of the lease it names
-/// ([`MemoryStore::held_pair`]), in order:
-/// 1. the held prefill's worker;
-/// 2. the worker and rank of the decode its first decision chose;
-/// 3. that decision's claim for the decode side: its key, and the worker
-///    it claimed (`WorkerId(0)` for none);
-/// 4. the instant the lease was issued;
-/// 5. whether the side is kept from its profile ([`DecodeSide::untold`]),
-///    as its first decision filed it: a decode decided again keeps that
-///    where it names the same decode;
-/// 6. whether the binding's canary decided the pair, as that decision
-///    said: a decode decided again follows it;
-/// 7. that decision's value for the held prefill's row
-///    ([`FiledDecode::prefill_row`]), `0` for none, which the call checks
-///    the prefill's row against.
+/// What a decode call reads of the lease it names ([`MemoryStore::held_pair`]), in order: the held
+/// prefill's worker; the worker and rank of the decode its first decision chose; that decision's
+/// claim for the decode side (its key, and the worker it claimed, `WorkerId(0)` for none); the
+/// instant the lease was issued; whether the side is kept from its profile ([`DecodeSide::untold`])
+/// as its first decision filed it, which a decode decided again keeps where it names the same
+/// decode; whether the binding's canary decided the pair, as that decision said, which a decode
+/// decided again follows; and that decision's value for the held prefill's row
+/// ([`FiledDecode::prefill_row`], `0` for none), which the call checks the prefill's row against.
 #[cfg(feature = "controller")]
 pub(crate) type HeldPair = (
     WorkerId,
