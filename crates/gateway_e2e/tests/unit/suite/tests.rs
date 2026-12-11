@@ -527,3 +527,18 @@ fn what_a_run_saw_is_written_through_no_link() {
         assert!(!dir.join(SEEN_FILE).is_symlink());
     }
 }
+
+/// What a run saw is written open to its owner alone, whatever the umask.
+#[cfg(unix)]
+#[test]
+fn what_a_run_saw_is_open_to_its_owner_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    write_seen(root.path(), &Seen::default()).unwrap();
+    let mode = fs::metadata(root.path().join(SEEN_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

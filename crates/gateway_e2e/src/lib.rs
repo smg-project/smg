@@ -23,6 +23,7 @@
 pub mod bed;
 pub mod cell;
 pub mod expect;
+mod files;
 pub mod http;
 pub mod metrics;
 pub mod script;

@@ -9,7 +9,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs,
     io::{ErrorKind, Write},
     net::TcpListener,
     path::{Path, PathBuf},
@@ -23,12 +23,12 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::{
     process::{Child, Command},
-    time::sleep,
+    time::{sleep, timeout_at},
 };
 
 use crate::{
     cell::{self, Loaded, ATTEMPTS, SPEC_FILE},
-    http, suite,
+    files, http, suite,
 };
 
 /// The file that marks a run folder as one the harness made.
@@ -216,16 +216,17 @@ impl Bed {
         );
         own_run_folder(dir)?;
         // Read ahead of making way: the run folder may be another path to the spec's own.
-        let text =
-            fs::read(cell.spec()).with_context(|| format!("reading the spec of {}", cell.name))?;
+        let text = files::read_document(&cell.spec())
+            .with_context(|| format!("the spec of {}", cell.name))?;
         let spec = dir.join(SPEC_FILE);
         make_way(&spec)?;
-        File::create_new(&spec)
+        files::create_own_file(&spec)
             .and_then(|mut file| file.write_all(&text))
             .with_context(|| format!("writing {}", spec.display()))?;
+        let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
-            match Self::start_once(&cell.cell, programs, dir, client).await {
+            match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
                 Ok(bed) => return Ok(bed),
                 Err(error) if tries < START_TRIES && format!("{error:#}").contains(PORT_TAKEN) => {
                     tries += 1;
@@ -262,12 +263,14 @@ impl Bed {
         command
     }
 
-    /// One start. A failure drops the bed, which ends what had started.
+    /// One start, by `deadline`. A failure drops the bed, which ends what
+    /// had started.
     async fn start_once(
         cell: &cell::Cell,
         programs: &Programs,
         dir: &Path,
         client: &Client,
+        deadline: Instant,
     ) -> Result<Self> {
         let ports = HANDED.pick(2 * cell.workers.len() + 2)?;
         let mut numbers = ports.numbers.clone().into_iter();
@@ -280,15 +283,9 @@ impl Bed {
             programs: Vec::new(),
             _ports: ports,
         };
-        let deadline = Instant::now() + START_TIMEOUT;
         for worker in &cell.workers {
             let (worker_port, admin_port) = (port()?, port()?);
-            let mut command = Command::new(&programs.mock_worker);
-            command
-                .args(["--http-base-port", &worker_port.to_string()])
-                .args(["--http-count", "1"])
-                .args(["--admin-port", &admin_port.to_string()])
-                .args(&worker.args);
+            let command = mock_worker(&programs.mock_worker, worker, (worker_port, admin_port));
             bed.spawn(format!("worker-{}", worker.name), command, dir)?;
             bed.workers.push(Worker {
                 name: worker.name.clone(),
@@ -330,7 +327,8 @@ impl Bed {
     fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
         make_way(&log)?;
-        let out = File::create_new(&log).with_context(|| format!("creating {}", log.display()))?;
+        let out =
+            files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone()?;
         for name in NOT_HANDED {
             command.env_remove(name);
@@ -348,7 +346,8 @@ impl Bed {
     }
 
     /// Waits until `url` answers and `ready` takes the answer. It fails
-    /// when a program has ended, or when the bed's time to come up ran out.
+    /// when a program has ended, or at `deadline`, the bed's time to come
+    /// up, whatever a probe still on its way would answer.
     async fn until_ready(
         &mut self,
         client: &Client,
@@ -356,26 +355,29 @@ impl Bed {
         deadline: Instant,
         ready: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        loop {
-            if let Ok(answer) = http::get_text(client, url).await {
-                if ready(&answer) {
-                    return Ok(());
+        let waited = timeout_at(deadline.into(), async {
+            loop {
+                if let Ok(answer) = http::get_text(client, url).await {
+                    if ready(&answer) {
+                        return Ok(());
+                    }
                 }
+                self.all_alive()?;
+                // A program can live on without a port it could not bind. The
+                // bed is then started again at once, as for one that ended.
+                self.on_their_ports()?;
+                sleep(POLL).await;
             }
-            self.all_alive()?;
-            // A program can live on without a port it could not bind. The
-            // bed is then started again at once, as for one that ended.
-            self.on_their_ports()?;
-            if Instant::now() >= deadline {
-                let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
-                bail!(
-                    "the bed was not up within {} s: {url} not ready\n{}",
-                    START_TIMEOUT.as_secs(),
-                    logs.join("\n")
-                );
-            }
-            sleep(POLL).await;
-        }
+        })
+        .await;
+        waited.unwrap_or_else(|_| {
+            let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+            bail!(
+                "the bed was not up within {} s: {url} not ready\n{}",
+                START_TIMEOUT.as_secs(),
+                logs.join("\n")
+            )
+        })
     }
 
     /// Fails where a program's log says that a port it was given was taken.
@@ -451,14 +453,14 @@ impl Bed {
 impl Program {
     /// Whether the program's log says that a port it was given was taken.
     fn port_taken(&self) -> bool {
-        fs::read_to_string(&self.log).is_ok_and(|log| log.contains(PORT_TAKEN))
+        files::log_holds(&self.log, PORT_TAKEN)
     }
 
     /// The end of the program's log, for a failure's text.
     fn tail(&self) -> String {
         const LINES: usize = 20;
         const WIDTH: usize = 300;
-        let text = fs::read_to_string(&self.log).unwrap_or_default();
+        let text = files::log_end(&self.log);
         let lines: Vec<&str> = text.lines().collect();
         let tail: Vec<String> = lines
             .iter()
@@ -471,6 +473,20 @@ impl Program {
             tail.join("\n")
         )
     }
+}
+
+/// The command of the mock worker `program` for a worker of a cell, on
+/// loopback, a port and an admin port: the harness's own words, then the
+/// worker's.
+fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(["--host", HOST])
+        .args(["--http-base-port", &ports.0.to_string()])
+        .args(["--http-count", "1"])
+        .args(["--admin-port", &ports.1.to_string()])
+        .args(&worker.args);
+    command
 }
 
 /// Makes sure the harness owns the run folder `dir` before it removes or
@@ -495,7 +511,10 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("reading {}", marker.display())),
     }
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    files::own_folders()
+        .recursive(true)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     if entries
         .next()
@@ -505,8 +524,8 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
     {
         return Err(refused());
     }
-    let mut file =
-        File::create_new(&marker).with_context(|| format!("creating {}", marker.display()))?;
+    let mut file = files::create_own_file(&marker)
+        .with_context(|| format!("creating {}", marker.display()))?;
     file.write_all(RUN_MARKER_TEXT.as_bytes())
         .with_context(|| format!("writing {}", marker.display()))
 }

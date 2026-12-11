@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -40,11 +40,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long the workers may take to count the open requests of a step. A
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How a line of a streamed answer begins that holds an event.
+/// How a line of a streamed answer begins that holds an event's data.
 const EVENT: &[u8] = b"data:";
 /// The most of one event of an open request's answer that is kept. An
 /// event of a stream the harness asks for is far shorter.
 const EVENT_KEPT: usize = 64 * 1024;
+const EVENT_OVER: &str = "an event over 64 KiB";
 /// The most of an open request's whole JSON answer that is read. A whole
 /// answer holds every choice at once, so it may be far longer than an event.
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
@@ -194,17 +195,16 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     Ok(seen)
 }
 
-/// Sends a request that stays open. Its answer is read to the end, so that
-/// a streamed answer is not cut at its first bytes. Of what was read, the
-/// one event that has not ended yet is kept alone, up to `EVENT_KEPT`
-/// bytes, and of a line that is no event only its first bytes. The request
-/// ends with the cell at the latest. One that ends by itself with no
-/// answer, with a status that is no success, with its answer cut, or with
-/// an event that states an error or is longer than is kept, is an error
-/// that names it: a request that was refused or that failed did not stand
-/// open, and no entry reads its answer. An answer whose body is JSON is
-/// one whole answer, not a stream: it is read up to `ANSWER_KEPT` bytes
-/// and held to the same error fields as an event.
+/// Sends a request that stays open. Its answer is read to the end, a whole
+/// event at a time, so that a streamed answer is not cut at its first
+/// bytes. The request ends with the cell at the latest. One that ends by
+/// itself with no answer, with a status that is no success, with its answer
+/// cut, inside an event too, or with an event that states an error or is
+/// longer than is kept, is an error that names it: a request that was
+/// refused or that failed did not stand open, and no entry reads its
+/// answer. An answer whose body is JSON is one whole answer, not a stream:
+/// it is read up to `ANSWER_KEPT` bytes and held to the same error fields
+/// as an event.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let mut response = request.send().await.with_context(|| ended("no answer"))?;
@@ -226,43 +226,76 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         ensure!(!fails(&answer), ended("an error answer"));
         return Ok(());
     }
-    let (mut line, mut done) = (Vec::new(), false);
+    let (mut events, mut done) = (Events::default(), false);
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
-            if byte == b'\n' {
-                ensure!(!states_error(&line), ended("an error event"));
-                done |= is_done(&line);
-                line.clear();
-            } else if line.len() < EVENT.len() || line.starts_with(EVENT) {
-                ensure!(line.len() < EVENT_KEPT, ended("an event over 64 KiB"));
-                line.push(byte);
+            let whole = events.read(byte).map_err(|how| anyhow!(ended(how)))?;
+            if let Some(data) = whole {
+                ensure!(!states_error(&data), ended("an error event"));
+                done |= data.trim_ascii() == b"[DONE]";
             }
         }
     }
-    ensure!(!states_error(&line), ended("an error event"));
-    ensure!(
-        !done_due || done || is_done(&line),
-        ended("no `data: [DONE]` line")
-    );
+    ensure!(!events.begun(), cut());
+    ensure!(!done_due || done, ended("no `data: [DONE]` line"));
     Ok(())
 }
 
-fn is_done(line: &[u8]) -> bool {
-    line.strip_prefix(EVENT)
-        .is_some_and(|event| event.trim_ascii() == b"[DONE]")
+/// The events of a streamed answer. An event is whole at the blank line
+/// that ends it; its data is its `data:` lines, joined by line breaks.
+#[derive(Debug, Default)]
+struct Events {
+    line: Vec<u8>,
+    data: Option<Vec<u8>>,
 }
 
-/// Whether a line of a streamed answer is an event that states an error:
-/// its JSON is of the type `error`, holds an `error` that is not null, or
-/// holds a choice whose finish reason says it failed. The gateway ends the
-/// stream of a worker that failed with an event of the second kind and a
-/// whole end, under a status of success. A worker that ends a choice on an
-/// error of its generation says so in the third.
-fn states_error(line: &[u8]) -> bool {
-    let event = line.strip_prefix(EVENT);
-    event
-        .and_then(|event| serde_json::from_slice::<Value>(event).ok())
-        .is_some_and(|event| fails(&event))
+impl Events {
+    /// Reads one byte: the data of the event it makes whole, if any.
+    fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
+        if byte != b'\n' {
+            if self.line.len() < EVENT.len() || self.line.starts_with(EVENT) {
+                if self.line.len() >= EVENT_KEPT {
+                    return Err(EVENT_OVER);
+                }
+                self.line.push(byte);
+            }
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.line);
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if line.is_empty() {
+            return Ok(self.data.take());
+        }
+        if let Some(value) = line.strip_prefix(EVENT) {
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            let joined = self.data.is_some();
+            let data = self.data.get_or_insert_with(Vec::new);
+            if joined {
+                data.push(b'\n');
+            }
+            if data.len() + value.len() > EVENT_KEPT {
+                return Err(EVENT_OVER);
+            }
+            data.extend_from_slice(value);
+        }
+        Ok(None)
+    }
+
+    /// Whether an event has begun and not ended.
+    fn begun(&self) -> bool {
+        let head = &self.line[..self.line.len().min(EVENT.len())];
+        self.data.is_some() || (!head.is_empty() && EVENT.starts_with(head))
+    }
+}
+
+/// Whether an event's data states an error: its JSON is of the type
+/// `error`, holds an `error` that is not null, or holds a choice whose
+/// finish reason says it failed. The gateway ends the stream of a worker
+/// that failed with an event of the second kind and a whole end, under a
+/// status of success. A worker that ends a choice on an error of its
+/// generation says so in the third.
+fn states_error(data: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(data).is_ok_and(|event| fails(&event))
 }
 
 /// Whether an event, or a whole answer, states an error: it is of the type

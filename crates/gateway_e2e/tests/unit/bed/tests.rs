@@ -727,3 +727,108 @@ async fn the_client_follows_no_redirect() {
     assert_eq!(answer.status(), 302);
     assert_eq!(answer.headers()["location"], "/next");
 }
+
+#[test]
+fn a_mock_workers_command_binds_it_to_loopback() {
+    let worker = cell::Worker {
+        name: "only".to_string(),
+        args: vec!["--engine".to_string(), "realistic".to_string()],
+    };
+    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "--host",
+            HOST,
+            "--http-base-port",
+            "7001",
+            "--http-count",
+            "1",
+            "--admin-port",
+            "7002",
+            "--engine",
+            "realistic"
+        ]
+    );
+}
+
+/// A probe whose healthy answer comes after the bed's deadline does not
+/// bring the bed up: the wait ends at the deadline.
+#[tokio::test]
+async fn a_healthy_answer_that_comes_after_the_deadline_does_not_bring_the_bed_up() {
+    let late = writing(|_| {
+        thread::sleep(Duration::from_millis(1500));
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(300);
+    let waited = bed.until_ready(&client, &late, deadline, |_| true).await;
+    let Err(late) = waited else {
+        panic!("the bed came up {:?} after its start", start.elapsed());
+    };
+    let late = format!("{late:#}");
+    assert!(late.starts_with("the bed was not up within"), "{late}");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// A spec over the size the gateway reads is refused before the run folder
+/// is touched: the spec an earlier run left there stays.
+#[tokio::test]
+async fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = format!("apiVersion: smg.policy/v1\n#{}\n", "x".repeat(128 * 1024));
+    let only = cell_in(&root.path().join("cells/only"), &spec);
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    fs::write(dir.join(SPEC_FILE), "earlier\n").unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+    assert_eq!(
+        fs::read_to_string(dir.join(SPEC_FILE)).unwrap(),
+        "earlier\n"
+    );
+    assert!(!dir.join("worker-only.log").exists());
+}
+
+/// What a run writes under a folder a user named is its owner's alone,
+/// whatever the umask and whatever the source's own mode: the run folder,
+/// its marker, the spec's copy and every log.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_run_writes_is_open_to_its_owner_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let source = only.spec();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let dir = root.path().join("out/run");
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&root.path().join("out")), 0o700);
+    assert_eq!(mode(&dir), 0o700);
+    for file in [RUN_MARKER, SPEC_FILE, "worker-only.log"] {
+        assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+    }
+}

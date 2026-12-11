@@ -29,7 +29,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::suite;
+use crate::{files, suite};
 
 /// The file of a cell's workers, script and expected answers.
 pub const CELL_FILE: &str = "cell.yaml";
@@ -422,7 +422,8 @@ impl Loaded {
 pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let name = name_of(root, dir)?;
     let file = dir.join(CELL_FILE);
-    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let text = String::from_utf8(files::read_document(&file)?)
+        .with_context(|| format!("reading {}", file.display()))?;
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
     let loaded = Loaded {
         name,

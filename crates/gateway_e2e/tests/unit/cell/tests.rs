@@ -753,3 +753,16 @@ fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
         );
     }
 }
+
+/// A cell file over the size the harness reads whole is refused, though
+/// what it holds would parse.
+#[test]
+fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let padded = format!("{CELL}#{}\n", "x".repeat(128 * 1024));
+    parse(&padded).unwrap();
+    fs::write(root.path().join(CELL_FILE), padded).unwrap();
+    fs::write(root.path().join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+    let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+}

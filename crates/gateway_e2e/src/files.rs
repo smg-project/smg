@@ -1,0 +1,80 @@
+//! Files the harness reads, in bounded parts, and files and folders it
+//! makes, open to their owner alone.
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::{
+    fs::{DirBuilder, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use anyhow::{ensure, Context, Result};
+
+/// The most of a cell file or a spec read: the gateway's own bound.
+const DOCUMENT_BYTES: u64 = 128 * 1024;
+/// The most of a program's log read at once.
+const LOG_PART: u64 = 64 * 1024;
+
+/// The whole text of the file at `path`, of `DOCUMENT_BYTES` at most.
+pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
+    let reading = || format!("reading {}", path.display());
+    let file = File::open(path).with_context(reading)?;
+    let mut text = Vec::new();
+    file.take(DOCUMENT_BYTES + 1)
+        .read_to_end(&mut text)
+        .with_context(reading)?;
+    ensure!(
+        text.len() as u64 <= DOCUMENT_BYTES,
+        "{} is over {DOCUMENT_BYTES} bytes",
+        path.display()
+    );
+    Ok(text)
+}
+
+/// The last `LOG_PART` bytes of the log at `path`, or none where unreadable.
+pub(crate) fn log_end(path: &Path) -> String {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(LOG_PART)))?;
+        let mut end = Vec::new();
+        file.take(LOG_PART).read_to_end(&mut end)?;
+        Ok(end)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
+}
+
+/// Whether the log at `path` holds `text` anywhere, read a part at a time.
+pub(crate) fn log_holds(path: &Path, text: &str) -> bool {
+    let (text, Ok(mut file)) = (text.as_bytes(), File::open(path)) else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    loop {
+        // The tail of the part before is kept, for a `text` that spans two.
+        seen.drain(..seen.len().saturating_sub(text.len()));
+        match (&mut file).take(LOG_PART).read_to_end(&mut seen) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) if seen.windows(text.len()).any(|at| at == text) => return true,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// A new file at `path`, open to its owner alone; a link there is an error.
+pub(crate) fn create_own_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+/// The builder of folders open to their owner alone.
+pub(crate) fn own_folders() -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+}

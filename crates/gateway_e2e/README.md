@@ -52,6 +52,7 @@ A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+On a Unix every folder and file a run makes is open to its owner alone.
 Without `--out`, on a Unix the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
 On another system a run makes no default folder, since it could not be kept private, and must name its folder with `--out`.
 The first line names the run folder as the run writes to it, with every link on its path followed.
@@ -118,6 +119,7 @@ expect:
 ```
 
 A cell file that holds a word the format does not have, or a name that nothing defines, is refused before any program starts.
+So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is refused before the copy in its run folder is replaced.
 
 ### The top of the file
 
@@ -167,9 +169,10 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
-A stream on `/v1/chat/completions`, `/v1/completions` or `/generate` that ends short of its `data: [DONE]` line is cut too.
+A stream that stops inside an event, before the blank line that ends it, is cut too.
+So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` that ends short of its `data: [DONE]` event.
 So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
-Such an event is a `data:` line whose JSON is of the type `error`, or holds an `error` that is not null.
+Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `error`.
 An event of more than 64 KiB fails its request too: the harness keeps no more of one.
 A line that is no event is read past.

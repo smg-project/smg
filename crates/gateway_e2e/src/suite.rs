@@ -18,7 +18,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 use crate::{
     bed::{self, Bed, Programs},
     cell::{self, Loaded, CELL_FILE},
-    expect, http,
+    expect, files, http,
     script::{self, Seen},
 };
 
@@ -315,9 +315,8 @@ pub fn new_run_folder() -> Result<PathBuf> {
 /// before it, of another user or another run, is taken for it.
 #[cfg(unix)]
 fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<PathBuf> {
-    use std::{io::ErrorKind::AlreadyExists, os::unix::fs::DirBuilderExt};
-    let mut maker = fs::DirBuilder::new();
-    maker.mode(0o700);
+    use std::io::ErrorKind::AlreadyExists;
+    let maker = files::own_folders();
     for name in names {
         let dir = under.join(name);
         match maker.create(&dir) {
@@ -457,7 +456,7 @@ fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
     // Made new, so that a link that stands there is not followed.
     let mut handle =
-        fs::File::create_new(&file).with_context(|| format!("creating {}", file.display()))?;
+        files::create_own_file(&file).with_context(|| format!("creating {}", file.display()))?;
     handle
         .write_all(text.as_bytes())
         .with_context(|| format!("writing {}", file.display()))

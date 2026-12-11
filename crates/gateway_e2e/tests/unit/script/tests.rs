@@ -255,7 +255,7 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
             "`backlog`: open request 2 ended with an error event",
         ),
         (
-            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"error\", \"message\": \"x\"}",
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"error\", \"message\": \"x\"}\n\n",
             "`backlog`: open request 2 ended with an error event",
         ),
         (
@@ -549,4 +549,32 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         format!("{refused:#}"),
         "`backlog`: open request 1 ended with status 500 Internal Server Error"
     );
+}
+
+/// An event is whole at the blank line that ends it. A stream that stops
+/// inside an event was cut, though the event's data is `[DONE]`; and the
+/// data of an event's several lines is read as one.
+#[tokio::test]
+async fn an_open_stream_is_read_by_whole_events_alone() {
+    let client = http::client().unwrap();
+    let held = |answer: &'static str, route: &str| {
+        let url = format!("{}{route}", hanging_up(answer));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    for answer in [
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: [DONE]\n",
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: [DONE]",
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: {\"id\":",
+    ] {
+        let ended = format!("{:#}", held(answer, CHAT).await.unwrap_err());
+        assert!(
+            ended.starts_with("`backlog`: open request 1 ended with its answer cut"),
+            "{answer:?}: {ended}"
+        );
+    }
+    let split = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\":\ndata: {\"type\": \"x\"}}\n\n";
+    let ended = format!("{:#}", held(split, "/v1/messages").await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+    let crlf = "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\r\n\r\ndata: [DONE]\r\n\r\n";
+    held(crlf, CHAT).await.unwrap();
 }
