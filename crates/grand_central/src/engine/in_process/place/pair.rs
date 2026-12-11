@@ -327,8 +327,9 @@ pub(super) fn sides<const RULE: bool>(
 ///
 /// # Errors
 ///
-/// The hold's refusal of a list lent wrong ([`Ahead::of`]), and [`Unplaced::NoWorkers`] where
-/// no target of the call's last ask holds.
+/// What an ask answers ([`asks`]), the refusal of a list lent wrong where the walk of a hard
+/// demand reads it ([`meeting`]), and [`Unplaced::NoWorkers`] where no target of the call's
+/// last ask holds.
 pub(super) fn place<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -968,10 +969,10 @@ const fn sided(shed: Unplaced, side: Option<PairSide>) -> Unplaced {
 /// holds the next ask to the workers it takes ([`Call::again`]). Places of the encoders alone,
 /// and an encode pass that leaves a prefill or a decode out, hold no part of the pair's lists.
 ///
-/// Behind a refused named prefill the gateway, which asks the rule of every prefill it can
-/// pair, judges the prefills left and can place the pair on one, by its fallback over a veto
-/// too. Where a prefill left is open and none pairs with an open decode, it refuses for the
-/// decode's role unless that fallback finds a pair. This call sheds instead (below).
+/// Behind a refused named prefill the gateway, asking the rule of every prefill it can pair,
+/// judges the prefills left and can place the pair on one, by its fallback over a veto too; it
+/// refuses for the decode's role where a prefill left is open and none pairs with an open decode,
+/// unless that fallback finds a pair. This call sheds instead, as its errors say.
 ///
 /// # Errors
 ///
@@ -983,8 +984,8 @@ const fn sided(shed: Unplaced, side: Option<PairSide>) -> Unplaced {
 ///   names a side, for that side; else a shed with no endpoint, or one decision more.
 /// - The one decision more, held to the rule's prefills with no decode lent, answers by its
 ///   refusal or its shed as saturated not over the encoders; else the no-endpoint shed stands.
-/// - The shed with no endpoint is the first decision's own, with its stage and no side, where
-///   it shed so, else the rule's under `admits`. It stands under places the host states too.
+/// - The no-endpoint shed is the first decision's own (its stage) where it shed so, else the
+///   rule's under `admits`; it names the side the rule emptied for a named prefill's pair alone.
 ///
 /// # Invariants
 ///
@@ -1056,9 +1057,9 @@ pub(super) fn again<'a>(
             [lists.prefill_places, lists.decode_places]
         };
         let prefill = lists.prefill;
-        // A first decision's shed with no endpoint, which stands where
-        // the rule takes no worker of a list, and names no side there: the
-        // rule narrowed the lists that decision judged.
+        // A no-endpoint shed, the first decision's or else the rule's, stands where the rule
+        // takes no worker of a list, under stated places too, with no side but a named
+        // prefill's (`emptied`): the rule narrowed the lists that decision judged.
         let no_endpoint = shed.filter(|shed| reason_of(shed) == Some(ShedReason::NoEndpoints));
         let no_endpoint = no_endpoint.map(|shed| sided(shed, None));
         let names_prefill = call.named == super::Named::Prefill;
