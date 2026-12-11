@@ -633,9 +633,8 @@ impl Tree {
     /// Look up the live root-to-node text path and sorted `(tenant, epoch)`
     /// pairs for `path_hash` without walking the tree from the root. Returns
     /// `None` if no live node currently owns `path_hash`, its ancestor chain
-    /// was detached or cleared, it holds no active tenants, or bounded
-    /// concurrent-split retries were exhausted (callers treat contention like
-    /// any concurrent miss).
+    /// was detached or cleared, it holds no active tenants, or an active
+    /// `merge_tree` exhausts the bounded merge-transition retries.
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
         if path_hash == 0 {
             return None;
@@ -2093,8 +2092,8 @@ impl Tree {
     }
 }
 
-/// Bounded retries for [`path_from_root`] when a concurrent split reparents an
-/// edge between reading its `text`/`parent` and checking `parent.children`.
+/// Bounded retries for [`path_from_root_status`] when an active [`Tree::merge_tree`]
+/// leaves a link unresolved across a hop without changing `(parent, first_char)`.
 const MAX_PATH_REBUILD_RETRIES: usize = 8;
 
 /// Outcome of walking parent pointers from a node back to `root`.
@@ -2104,17 +2103,18 @@ enum PathLookup {
     Found(String),
     /// Node or an ancestor was confirmed detached or replaced.
     Detached,
-    /// Concurrent splits exhausted the bounded retry budget without confirming
-    /// detachment.
+    /// An active `merge_tree` exhausted the bounded merge-transition retry
+    /// budget without confirming detachment.
     RetryExhausted,
 }
 
 /// Reconstruct and verify the root-to-`node` text by walking parent pointers
 /// upward and confirming `parent.children` still points to each node via
-/// `Arc::ptr_eq`. Reading `text` + `parent` under `text.read()` before releasing
-/// `text` and probing `parent.children` matches the split lock order
-/// (`parent.children` then `node.text.write()`). Retries on concurrent splits;
-/// distinguishes confirmed detachment/replacement from retry exhaustion.
+/// `Arc::ptr_eq`. Retries only the affected hop when a concurrent split
+/// reparents `current` (bounded by the path's finite character length); uses a
+/// bounded retry budget for unresolved active-merge transitions and returns
+/// [`PathLookup::Detached`] immediately when a merge-idle hop confirms
+/// detachment or replacement.
 fn path_from_root_status(
     root: &NodeRef,
     node: &NodeRef,
@@ -2122,64 +2122,79 @@ fn path_from_root_status(
     merge_epoch: &AtomicU64,
 ) -> PathLookup {
     #[cfg(test)]
-    let max_retries = PATH_LOOKUP_RETRY_OVERRIDE
+    let max_merge_retries = PATH_LOOKUP_RETRY_OVERRIDE
         .with(std::cell::Cell::take)
         .unwrap_or(MAX_PATH_REBUILD_RETRIES);
     #[cfg(not(test))]
-    let max_retries = MAX_PATH_REBUILD_RETRIES;
+    let max_merge_retries = MAX_PATH_REBUILD_RETRIES;
 
-    'retry: for attempt in 0..max_retries {
-        let mut edges: Vec<String> = Vec::new();
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, root) {
-            let merge_epoch_before = merge_epoch.load(Ordering::Acquire);
-            let merge_idle_before = active_merges.load(Ordering::Acquire) == 0;
-            let (edge, first_char, parent) = {
-                let text = current.text.read();
-                let Some(parent) = current.parent.read().as_ref().and_then(Weak::upgrade) else {
-                    return PathLookup::Detached;
-                };
-                let Some(first_char) = text.first_char() else {
-                    return PathLookup::Detached;
-                };
-                (text.as_str().to_string(), first_char, parent)
-            };
-            let attached = parent
-                .children
-                .get(&first_char)
-                .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
-            if !attached {
-                // When no `merge_tree` is active across this hop, the only
-                // split writer is `insert_from`, which updates `current.parent`
-                // while holding `parent.children.entry(first_char)`. Thus an
-                // unchanged `(parent, first_char)` link proves `current` was
-                // detached or replaced rather than split.
-                let same_link = {
-                    let text = current.text.read();
-                    text.first_char() == Some(first_char) && node_parent_is(&current, &parent)
-                };
-                let merge_idle = merge_idle_before
-                    && active_merges.load(Ordering::Acquire) == 0
-                    && merge_epoch.load(Ordering::Acquire) == merge_epoch_before;
-                if same_link && merge_idle {
-                    return PathLookup::Detached;
-                }
-                if attempt + 1 < max_retries {
-                    std::thread::yield_now();
-                    continue 'retry;
-                }
-                return PathLookup::RetryExhausted;
-            }
-            edges.push(edge);
-            current = parent;
-        }
-        let mut path = String::with_capacity(edges.iter().map(String::len).sum());
-        for edge in edges.iter().rev() {
-            path.push_str(edge);
-        }
-        return PathLookup::Found(path);
+    if max_merge_retries == 0 {
+        return PathLookup::RetryExhausted;
     }
-    PathLookup::RetryExhausted
+
+    let mut edges: Vec<String> = Vec::new();
+    let mut current = Arc::clone(node);
+    let mut merge_retries = 0usize;
+    while !Arc::ptr_eq(&current, root) {
+        let merge_epoch_before = merge_epoch.load(Ordering::Acquire);
+        let merge_idle_before = active_merges.load(Ordering::Acquire) == 0;
+        let (first_char, parent) = {
+            let text = current.text.read();
+            let Some(parent) = current.parent.read().as_ref().and_then(Weak::upgrade) else {
+                return PathLookup::Detached;
+            };
+            let Some(first_char) = text.first_char() else {
+                return PathLookup::Detached;
+            };
+            (first_char, parent)
+        };
+        // Lock order matches `insert_from`: `parent.children` read guard then
+        // `current.text.read()` -> `current.parent.read()`. Re-checking
+        // `node_parent_is` also guards against an in-flight `merge_nodes`
+        // Case 3 split that reparented `current` before updating `parent.children`.
+        let edge = parent
+            .children
+            .get(&first_char)
+            .filter(|child| Arc::ptr_eq(child.value(), &current))
+            .and_then(|_| {
+                let text = current.text.read();
+                node_parent_is(&current, &parent).then(|| text.as_str().to_string())
+            });
+        let Some(edge) = edge else {
+            // When no `merge_tree` is active across this hop, the only
+            // split writer is `insert_from`, which updates `current.parent`
+            // while holding `parent.children.entry(first_char)`. Thus an
+            // unchanged `(parent, first_char)` link proves `current` was
+            // detached or replaced rather than split.
+            let same_link = {
+                let text = current.text.read();
+                text.first_char() == Some(first_char) && node_parent_is(&current, &parent)
+            };
+            let merge_idle = merge_idle_before
+                && active_merges.load(Ordering::Acquire) == 0
+                && merge_epoch.load(Ordering::Acquire) == merge_epoch_before;
+            if same_link {
+                if merge_idle {
+                    return PathLookup::Detached;
+                }
+                merge_retries += 1;
+                if merge_retries >= max_merge_retries {
+                    return PathLookup::RetryExhausted;
+                }
+            }
+            // Retry only this hop: verified edges below `current` remain valid
+            // because splits only shorten `current` and insert a parent above it.
+            std::thread::yield_now();
+            continue;
+        };
+        edges.push(edge);
+        current = parent;
+    }
+    let mut path = String::with_capacity(edges.iter().map(String::len).sum());
+    for edge in edges.iter().rev() {
+        path.push_str(edge);
+    }
+    PathLookup::Found(path)
 }
 
 /// Convenience wrapper returning `Some(path)` only when `node` was verified

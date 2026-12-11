@@ -2148,57 +2148,59 @@ impl TokenTree {
 
 /// Reconstruct and verify the root-to-`node` token sequence by walking parent
 /// pointers upward and confirming `parent.children` still points to each node
-/// via `Arc::ptr_eq`. Reading metadata under `tokens.read()` before probing
-/// `parent.children` matches the split lock order (`parent.children` then
-/// `node.tokens.write()`).
+/// via `Arc::ptr_eq`.
 ///
 /// Every token split holds `parent.children.entry(page_key)` across
 /// `split_child` (updating `child.parent`/`page_key` inside `tokens.write()`
 /// before releasing the slot) and strictly shortens an ancestor edge by at
 /// least one page. Thus an unchanged `(parent, page_key)` link after a missed
 /// probe confirms detachment/replacement and returns `None` immediately, while
-/// retries only occur on real splits and are bounded by the finite page count
-/// of the path.
+/// retries only re-check the affected hop on real splits (bounded by the finite
+/// page count of the path).
 fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
-    'retry: loop {
-        let mut edges: Vec<Vec<TokenId>> = Vec::new();
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, root) {
-            let (edge, page_key, parent) = {
-                let tokens = current.tokens.read();
-                let parent = current.parent.read().upgrade()?;
-                let page_key = (*current.page_key.read())?;
-                (tokens.clone(), page_key, parent)
+    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+    let mut current = Arc::clone(node);
+    while !Arc::ptr_eq(&current, root) {
+        let (page_key, parent) = {
+            let _tokens = current.tokens.read();
+            let parent = current.parent.read().upgrade()?;
+            let page_key = (*current.page_key.read())?;
+            (page_key, parent)
+        };
+        // Lock order matches `split_child`: `parent.children` read guard then
+        // `current.tokens.read()`. Copying tokens only after confirming the
+        // parent slot avoids allocating on detached or retried hops.
+        let edge = parent
+            .children
+            .get(&page_key)
+            .filter(|child| Arc::ptr_eq(child.value(), &current))
+            .map(|_| current.tokens.read().clone());
+        let Some(edge) = edge else {
+            let same_link = {
+                let _tokens = current.tokens.read();
+                current
+                    .parent
+                    .read()
+                    .upgrade()
+                    .is_some_and(|p| Arc::ptr_eq(&p, &parent))
+                    && *current.page_key.read() == Some(page_key)
             };
-            let attached = parent
-                .children
-                .get(&page_key)
-                .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
-            if !attached {
-                let same_link = {
-                    let _tokens = current.tokens.read();
-                    current
-                        .parent
-                        .read()
-                        .upgrade()
-                        .is_some_and(|p| Arc::ptr_eq(&p, &parent))
-                        && *current.page_key.read() == Some(page_key)
-                };
-                if same_link {
-                    return None;
-                }
-                std::thread::yield_now();
-                continue 'retry;
+            if same_link {
+                return None;
             }
-            edges.push(edge);
-            current = parent;
-        }
-        let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
-        for edge in edges.iter().rev() {
-            path.extend_from_slice(edge);
-        }
-        return Some(path);
+            // Retry only this hop: verified edges below `current` remain valid
+            // because splits only shorten `current` and insert a parent above it.
+            std::thread::yield_now();
+            continue;
+        };
+        edges.push(edge);
+        current = parent;
     }
+    let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
+    for edge in edges.iter().rev() {
+        path.extend_from_slice(edge);
+    }
+    Some(path)
 }
 
 /// Iterator yielded by [`TokenTree::iter_entries`]. Owns
