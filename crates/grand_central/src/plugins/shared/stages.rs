@@ -58,14 +58,14 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fallback;
 
-/// A plugin bound to one profile, as its stage adapters read it: the
-/// decision opened through [`DecisionScope`] answers all three stages. Of
-/// the scorers and pickers made through one binder, one forwards the
-/// lifecycle: one `observe_` call per event of a kind the plugin's row
-/// lists, none for another kind, and none for a load report told to a stage
-/// whose fallback said, where the stage was made, that it keeps reports.
-/// This crate's plugin kinds implement it and only these adapters call it;
-/// it is public for their bounds and no public path names it.
+/// A plugin bound to one profile, as its stage adapters read it: the decision
+/// opened through [`DecisionScope`] answers all three stages. Of the scorers and
+/// pickers made through one binder, one forwards the lifecycle: one `observe_`
+/// call per event of a kind the plugin's row lists, none for another kind, none
+/// for an issue whose pick names no prefill worker, and none for a load report
+/// told to a stage whose fallback said, where the stage was made, that it keeps
+/// reports. This crate's plugin kinds implement it and only these adapters call
+/// it; it is public for their bounds and no public path names it.
 pub trait BoundPlugin: DecisionScope + 'static {
     /// The plugin's name: the trace and a shed carry it as the stage.
     fn name(&self) -> &'static str;
