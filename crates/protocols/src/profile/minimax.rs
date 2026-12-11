@@ -143,8 +143,8 @@ fn hoist_roots(req: &mut ChatCompletionRequest, root_count: usize) {
 /// The root messages as one: the first one's name, the contents joined in
 /// order, and for the date and for the location the first one a root names
 /// (the template prints one of each, and no line for an empty text, so an
-/// empty one names none); of a key the roots carry beside their own, the
-/// first value.
+/// empty one names none). A key the roots carry beside their own takes the
+/// first value a root gives it.
 fn merge_roots(roots: Vec<ChatMessage>) -> Option<ChatMessage> {
     let mut merged: Option<(MessageContent, Option<String>)> = None;
     let (mut date, mut location) = (None, None);

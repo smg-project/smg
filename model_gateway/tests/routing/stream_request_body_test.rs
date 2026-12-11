@@ -592,12 +592,11 @@ async fn oversized_streamed_body_is_rejected_with_413() {
     ctx.shutdown().await;
 }
 
-/// Issue #10949: a chat request with a key its types do not model at each
-/// nested object the issue names (an image's `min_pixels` and `max_pixels`,
-/// a video's `max_frames`, an audio's `sample_rate`, a message's, a part's,
-/// a tool's and a tool choice's vendor key). Streamed, it reaches the worker
-/// as it came (the issue's workaround, `--max-buffered-request-bytes 0`);
-/// buffered, the worker is sent the typed request as it is written back.
+/// A chat request with a key its types do not model in each nested object
+/// that #10949 names: an image's `min_pixels`, a video's `max_frames`, an
+/// audio's `sample_rate`, and a vendor key on a message, a part, a tool and a
+/// tool choice. Only the buffered path writes it back from its types. A
+/// streamed body reaches the worker as it came.
 fn chat_with_nested_extensions() -> Value {
     json!({
         "model": "mock-model",
@@ -674,17 +673,15 @@ async fn relay_buffered_chat_with_nested_extensions(
     }
 }
 
-/// A policy that reads the request's text keeps the body here at any size,
-/// and the typed request it reads is what the worker is sent: the nested
-/// objects must reach it whole.
+/// A policy that reads the request's text buffers a body of any size, and the
+/// worker is sent the typed request it read.
 #[tokio::test]
 async fn a_text_needing_policy_forwards_the_nested_extension_fields() {
     relay_buffered_chat_with_nested_extensions(cache_aware_policy(), 0).await;
 }
 
-/// Under a policy that reads no text, a body under the retry buffer is kept
-/// here so it can be sent again: the default configuration's path for a
-/// small request.
+/// A policy that reads no text buffers a body under the retry buffer, as the
+/// default configuration does for a small request.
 #[tokio::test]
 async fn a_body_kept_for_retry_forwards_the_nested_extension_fields() {
     relay_buffered_chat_with_nested_extensions(PolicyConfig::RoundRobin, 64 * 1024).await;

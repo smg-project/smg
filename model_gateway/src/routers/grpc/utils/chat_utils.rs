@@ -1300,8 +1300,8 @@ fn process_content_format_keyed(
     let values = messages
         .iter()
         .map(|message| {
-            // The keys a message or a part does not model are kept for an
-            // upstream; the engines' chat utils hand their template none.
+            // The engines' chat utils pass their template no key a message
+            // or a part does not model, so this template gets none either.
             let mut message_json = ExtraFields::left_out(|| {
                 drops_media_text
                     .then(|| without_media_text(message))

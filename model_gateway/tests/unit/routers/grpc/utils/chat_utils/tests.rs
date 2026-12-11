@@ -325,10 +325,8 @@ fn a_replayed_refusal_audio_and_function_call_stay_out_of_the_template() {
     }
 }
 
-/// The keys a client sends beside a message's own and beside a part's own
-/// stay out of the template's messages, as the engines' own chat utils leave
-/// them out: they are kept for an upstream, and the template gets the same
-/// messages as it would without them.
+/// The keys a message or a part does not model stay out of the template, as
+/// the engines' own chat utils leave them out.
 #[test]
 fn a_messages_and_its_parts_unmodelled_keys_stay_out_of_the_template() {
     let with: Vec<ChatMessage> = serde_json::from_value(json!([

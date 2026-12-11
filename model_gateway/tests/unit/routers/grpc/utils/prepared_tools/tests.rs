@@ -208,8 +208,7 @@ fn a_tool_without_a_schema_reaches_the_template_with_a_null_schema_in_its_place(
 }
 
 /// A key beside a tool's `function` reaches the template, as a key beside a
-/// function's schema does: the template reads the tools as the client sent
-/// them.
+/// function's schema does.
 #[test]
 fn a_key_beside_a_tools_function_reaches_the_template() {
     let _serial = SERIAL.lock().unwrap();

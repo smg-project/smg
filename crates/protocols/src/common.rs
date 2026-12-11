@@ -554,16 +554,17 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
 }
 
 // ============================================================================
-// Keys a nested object's type does not model
+// Extra Fields (for nested extension keys)
 // ============================================================================
 
-/// The keys of a nested object of a request that its type does not model, in
-/// the client's order, written back beside the modelled ones as `other` is at
-/// the top level. It holds no key its type models, and it is declared after
-/// every other flattened field of its type: a flattened struct takes its own
-/// keys, a flattened map takes every key left. Empty, it is one pointer wide
-/// and holds no allocation, since every message and every part carries one;
-/// a request's clones share it.
+/// The keys of a nested object of a request that its type does not model,
+/// written back in the client's order beside the modelled ones, as `other` is
+/// at the top level.
+///
+/// It is the last flattened field of its type: a flattened struct takes its
+/// own keys, and a flattened map takes every key left. Empty, it holds no
+/// allocation, since every message and every part carries one. A request's
+/// clones share it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "Map<String, Value>")]
 pub struct ExtraFields(Option<Arc<Map<String, Value>>>);
@@ -573,9 +574,9 @@ thread_local! {
 }
 
 impl ExtraFields {
-    /// Runs `f` with every `ExtraFields` written as no key, for a reader that
-    /// takes none: a chat template, which the engines' own chat utils hand no
-    /// key a message or a part does not model. Nothing is copied to be left out.
+    /// Runs `f` with every `ExtraFields` written as no key, and copies nothing
+    /// to do it. A chat template is rendered so: the engines' own chat utils
+    /// pass it no key a message or a part does not model.
     pub fn left_out<R>(f: impl FnOnce() -> R) -> R {
         /// Puts the switch back when `f` ends, also by a panic.
         struct Restore(bool);

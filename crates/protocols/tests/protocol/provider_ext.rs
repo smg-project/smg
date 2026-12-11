@@ -1940,17 +1940,9 @@ fn another_vendors_name_for_kimi_k3_takes_its_sampling_rules() {
     );
 }
 
-// Issue #10949: a nested object of a chat request keeps the keys its type
-// does not model through the round trip, as the request's top level does
-// (`other`) and a tool's function does (`Function::extra`). The HTTP router
-// forwards a buffered request as it writes it back, so a key dropped here
-// never reaches the engine, and the request still succeeds.
-
-/// A part of every kind the gateway knows keeps a key beside its body, and
-/// the keys of its body the type does not model (an image's or a video's
-/// pixel bounds, a video's frame cap, an audio's sample rate), and is still
-/// read as its kind: a part read as unknown gives the router no text and is
-/// refused on the gRPC path.
+/// A part of every kind the gateway knows keeps a key beside its body and the
+/// keys of its body the type does not model, and is still read as its kind
+/// (#10949).
 #[test]
 fn every_known_content_part_keeps_its_unmodelled_keys() {
     let parts = [
@@ -1995,7 +1987,6 @@ fn every_known_content_part_keeps_its_unmodelled_keys() {
     );
 }
 
-/// A message keeps the keys its role does not model, whatever its role.
 #[test]
 fn every_roles_message_keeps_its_unmodelled_keys() {
     let messages = [
@@ -2019,8 +2010,6 @@ fn every_roles_message_keeps_its_unmodelled_keys() {
     assert!(dropped.is_empty(), "dropped for the roles {dropped:?}");
 }
 
-/// A tool definition and a named tool choice's `function` keep the keys
-/// their types do not model.
 #[test]
 fn a_tool_and_a_named_tool_choice_keep_their_unmodelled_keys() {
     let tool = json!({
