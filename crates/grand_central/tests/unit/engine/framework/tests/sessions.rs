@@ -1516,14 +1516,7 @@ fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl()
     }
 }
 
-/// The release of a new key's one decision, in a table with room. A
-/// failed commit's release and a late decision's take the claim back.
-/// Under a rule without a TTL the key then keeps no row, and under a TTL
-/// its row stands behind the release with no pin. Where another request
-/// of the key read it at a later instant, ahead of the release, the row
-/// stands under either rule, with no pin. Under any other reason the
-/// release takes no claim back: the row stands with its pin, and a failed
-/// commit's release behind it still finds the claim.
+/// Only a failed commit's or a late decision's release takes a new key's claim back, and its row under no TTL.
 #[test]
 fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
     // The fewest requests place the key on the first worker.
