@@ -5,6 +5,10 @@
 //! rename of that link. So a reader takes `..data` once and then reads its
 //! files in the directory it names: a key then always fits its certificate,
 //! and two lists are always of one set. Plain files are read as they are.
+//!
+//! A volume that projects its files under directories links each top
+//! directory into `..data` in place of each file. A file below such a
+//! directory is read in the same way, from the directory `..data` names.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -46,7 +50,13 @@ impl PeerTlsFiles {
             .chain(&self.roots)
             .chain(&self.deny_list)
             .chain(&self.allow_list)
-            .map(|path| directory_of(path).to_path_buf())
+            .map(|path| {
+                // A volume hands over a new set in the directory that
+                // holds its `..data`, wherever below it the file is.
+                in_volume(path)
+                    .map_or_else(|| directory_of(path), |(volume, _)| volume)
+                    .to_path_buf()
+            })
             .collect()
     }
 }
@@ -92,26 +102,42 @@ fn read_once(files: &PeerTlsFiles) -> Result<RawSet, String> {
     })
 }
 
-/// The content of `path`. A file that is a link into `..data` is read in the
-/// directory `sets` holds for its own directory, which is taken from the
+/// The content of `path`. A file of a mounted volume is read in the
+/// directory `sets` holds for the volume, which is taken from the volume's
 /// link `..data` at the first such file.
 fn read_in_set(path: &Path, sets: &mut HashMap<PathBuf, PathBuf>) -> io::Result<Vec<u8>> {
-    let inside = fs::read_link(path)
-        .ok()
-        .and_then(|target| target.strip_prefix(DATA_LINK).map(Path::to_path_buf).ok());
-    let Some(inside) = inside else {
+    let Some((volume, inside)) = in_volume(path) else {
         return fs::read(path);
     };
-    let directory = directory_of(path);
-    let set = match sets.get(directory) {
+    let set = match sets.get(volume) {
         Some(set) => set,
         None => {
-            let named = fs::read_link(directory.join(DATA_LINK))?;
-            sets.entry(directory.to_path_buf())
-                .or_insert_with(|| directory.join(named))
+            let named = fs::read_link(volume.join(DATA_LINK))?;
+            sets.entry(volume.to_path_buf())
+                .or_insert_with(|| volume.join(named))
         }
     };
     fs::read(set.join(inside))
+}
+
+/// Where `path` stands in a mounted volume: the directory that holds the
+/// volume's `..data`, and the file's path inside the directory `..data`
+/// names. `None` for a file of no such volume.
+///
+/// The link into `..data` is the file itself, or a directory above it.
+fn in_volume(path: &Path) -> Option<(&Path, PathBuf)> {
+    path.ancestors().find_map(|link| {
+        let target = fs::read_link(link).ok()?;
+        let inside = target.strip_prefix(DATA_LINK).ok()?;
+        let below = path.strip_prefix(link).ok()?;
+        // Joining an empty path would end the file's name in a separator.
+        let inside = if below.as_os_str().is_empty() {
+            inside.to_path_buf()
+        } else {
+            inside.join(below)
+        };
+        Some((directory_of(link), inside))
+    })
 }
 
 /// The directory that holds `path`: its parent, or the working directory

@@ -127,6 +127,60 @@ fn the_link_is_taken_once_for_all_the_files_of_a_directory() {
     );
 }
 
+/// A volume that projects its files under a directory links the directory
+/// into `..data`, and each file below it is a plain file. The link is
+/// still taken once: the key comes from the set its certificate came from
+/// though the link moved between the two reads. The directory to watch is
+/// the volume's, where the link moves.
+#[cfg(unix)]
+#[test]
+fn a_file_below_a_linked_directory_is_read_in_its_volumes_set() {
+    use std::os::unix::fs::symlink;
+
+    let mounted = MountedFiles::new(&[]);
+    let stage = |chain: &str, key: &str| {
+        let name = mounted.stage(&[]);
+        let tls = mounted.path(&name).join("tls");
+        fs::create_dir(&tls).expect("a directory");
+        fs::write(tls.join("chain.pem"), chain).expect("a write");
+        fs::write(tls.join("key.pem"), key).expect("a write");
+        name
+    };
+    mounted.point_at(&stage("chain 1", "key 1"));
+    symlink("..data/tls", mounted.path("tls")).expect("a link");
+    let next = stage("chain 2", "key 2");
+    let (chain_path, key_path) = (
+        mounted.path("tls").join("chain.pem"),
+        mounted.path("tls").join("key.pem"),
+    );
+    let mut sets = HashMap::new();
+
+    let chain = read_in_set(&chain_path, &mut sets).expect("a read");
+    mounted.point_at(&next);
+    let key = read_in_set(&key_path, &mut sets).expect("a read");
+    assert_eq!((chain, key), (b"chain 1".to_vec(), b"key 1".to_vec()));
+    assert_eq!(
+        fs::read(&key_path).expect("a read"),
+        b"key 2",
+        "the path itself names the new set by now"
+    );
+
+    let files = PeerTlsFiles {
+        cert_chain: chain_path.clone(),
+        private_key: key_path,
+        roots: vec![chain_path],
+        deny_list: None,
+        allow_list: None,
+    };
+    let directories: Vec<_> = files.directories().into_iter().collect();
+    assert_eq!(directories, [mounted.directory.path().to_path_buf()]);
+    let both = read(&files).expect("files that read");
+    assert_eq!(
+        (both.cert_chain, both.private_key),
+        (b"chain 2".to_vec(), b"key 2".to_vec())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_set_whose_directory_is_gone_does_not_read() {

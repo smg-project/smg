@@ -39,7 +39,8 @@ date is closed.
 
 A directory in the form of a Kubernetes mounted volume is read as one set:
 the link `..data` is followed once, and every file is then read from the
-directory it named, so a key always belongs to its certificate.
+directory it named, so a key always belongs to its certificate. The same
+holds for a volume that projects its files under directories.
 
 ## Use
 
