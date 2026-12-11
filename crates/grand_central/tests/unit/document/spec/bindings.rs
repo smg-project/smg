@@ -32,7 +32,11 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         r#"{"profile":"p","overload":{"waiting_requests":null,"token_usage":null}}"#,
         r#"{"profile":"p","overload":{"enabled":false,"shed_when_all_vetoed":true}}"#,
     ] {
-        assert!(spec_with_binding(block).validate().is_ok(), "{block}");
+        let mut spec = spec_with_binding(block);
+        if let Some(p) = spec.profiles.get_mut("p") {
+            p.filter.push("not-overloaded".into());
+        }
+        assert!(spec.validate().is_ok(), "{block}");
     }
 
     let sessions = spec_with_rule(
@@ -846,4 +850,74 @@ fn a_number_in_a_bindings_overload_block_is_refused_by_its_path() {
             "bindings[0].overload.token_usage = 0.9 is not {STATED}"
         ))
     );
+}
+
+/// The refusal of a document whose binding's overload block is on, or none
+/// where it loads, under the profiles `profiles` writes as YAML.
+fn overload_refusal(binding: &str, profiles: &str) -> Option<SpecError> {
+    let text =
+        format!("apiVersion: smg.policy/v1\nbindings:\n  - {binding}\nprofiles:\n{profiles}");
+    let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+    spec.validate().err()
+}
+
+fn lacking(index: usize, profile: &str) -> SpecError {
+    SpecError::OverloadWithoutFilter {
+        index,
+        profile: profile.to_owned(),
+    }
+}
+
+#[test]
+fn an_overload_block_that_is_on_is_refused_where_its_profile_lists_no_not_overloaded() {
+    let binding = "{ profile: chat, overload: { enabled: true, shed_when_all_vetoed: false } }";
+    let refused = overload_refusal(binding, "  chat:\n    pick: round-robin\n");
+    assert_eq!(refused, Some(lacking(0, "chat")));
+    assert_eq!(
+        refused.map(|refusal| refusal.to_string()),
+        Some(
+            "bindings[0].overload is on, and profiles.chat.filter lists no `not-overloaded`: \
+             the overload veto runs in that filter alone"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
+fn an_overload_block_that_is_on_loads_where_its_profile_lists_not_overloaded() {
+    for block in ["{}", "{ shed_when_all_vetoed: true }"] {
+        let binding = format!("{{ profile: chat, overload: {block} }}");
+        let profiles = "  chat:\n    filter: [healthy, not-overloaded]\n    pick: round-robin\n";
+        assert_eq!(overload_refusal(&binding, profiles), None, "{block}");
+    }
+}
+
+#[test]
+fn a_binding_that_asks_no_overload_veto_loads_without_the_filter() {
+    for binding in [
+        "{ profile: chat }",
+        "{ profile: chat, overload: { enabled: false } }",
+        "{ profile: chat, overload: { enabled: false, shed_when_all_vetoed: true } }",
+    ] {
+        let profiles = "  chat:\n    pick: round-robin\n";
+        assert_eq!(overload_refusal(binding, profiles), None, "{binding}");
+    }
+}
+
+/// A request is decided by its binding's profile, its canary's, or under
+/// `override: allowed` by any profile of the document. A shadow decides none.
+#[test]
+fn an_overload_block_that_is_on_needs_the_filter_in_each_profile_a_request_can_be_decided_by() {
+    let profiles = "  chat:\n    filter: [not-overloaded]\n    pick: round-robin\n  \
+                    spare:\n    pick: random\n";
+    let on = "overload: { shed_when_all_vetoed: true }";
+    let refused =
+        |rest: &str| overload_refusal(&format!("{{ profile: chat, {on}, {rest} }}"), profiles);
+    assert_eq!(refused("override: allowed"), Some(lacking(0, "spare")));
+    assert_eq!(
+        refused("canary: { profile: spare, percent: 5 }"),
+        Some(lacking(0, "spare"))
+    );
+    assert_eq!(refused("shadow: spare"), None);
+    assert_eq!(refused("override: locked"), None);
 }

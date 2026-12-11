@@ -1709,6 +1709,11 @@ It also says what a decision does when the overload veto refuses every usable wo
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
+**The block needs the filter.**
+The veto runs only in the `not-overloaded` filter.
+A spec is refused where a binding's block is on and a profile that can decide its requests lists no such filter.
+Those profiles are the binding's own and its canary's, and every profile under `override: allowed`.
+
 **No threshold in a spec.**
 The block names no threshold.
 A spec that names a number under `waiting_requests` or `token_usage` is refused when it is applied, by the field's path.

@@ -14,6 +14,7 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
+    overload::check_overload_filters,
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
@@ -49,6 +50,7 @@ use crate::{
 mod admission;
 #[cfg(feature = "in-process")]
 mod load_limits;
+mod overload;
 mod profile;
 mod refusal;
 
@@ -2952,6 +2954,7 @@ impl PolicySpec {
                 bindings.push(built);
             }
         }
+        check_overload_filters(&self.bindings, &self.profiles)?;
         if let Some(missing) = deferred.0 {
             return Err(missing);
         }
