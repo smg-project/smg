@@ -29,7 +29,7 @@
 //! own registration.
 //!
 //! The standby listens at a second loopback address, which a Linux host
-//! answers with no alias made. A host that does not answer it skips each
+//! answers with no alias made. Another host that does not answer it skips each
 //! case ([`loopback_alias`]). The pair's replication
 //! port is one of the pairs' own numbers ([`pair::ports`]): the leader's
 //! own bind takes it, where nothing holds it on the standby's address
@@ -68,6 +68,7 @@ mod replicas;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
+    io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     time::{Duration, Instant},
@@ -1735,4 +1736,36 @@ async fn a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead()
     tokio::time::timeout(CASE, Box::pin(case))
         .await
         .expect("the case ends inside its outer bound");
+}
+
+#[test]
+fn a_case_skips_only_where_its_address_is_missing_and_never_on_linux_loopback() {
+    let standby = IpAddr::from([127, 0, 0, 2]);
+    let elsewhere = IpAddr::from([192, 0, 2, 1]);
+    let missing = Some(ErrorKind::AddrNotAvailable);
+    let in_use = Some(ErrorKind::AddrInUse);
+    for (on_linux, ip, refused, skips) in [
+        (false, standby, None, false),
+        (false, standby, missing, true),
+        (false, standby, in_use, false),
+        (false, elsewhere, missing, true),
+        (true, standby, None, false),
+        (true, standby, missing, false),
+        (true, standby, in_use, false),
+        (true, elsewhere, missing, true),
+    ] {
+        assert_eq!(
+            loopback_alias::skips(on_linux, ip, refused),
+            skips,
+            "on Linux: {on_linux}, {ip}, refused with {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn the_first_loopback_address_answers() {
+    assert!(loopback_alias::answers_or_skip(
+        IpAddr::from([127, 0, 0, 1]),
+        "the_first_loopback_address_answers"
+    ));
 }

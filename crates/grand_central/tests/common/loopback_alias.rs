@@ -7,38 +7,27 @@ use std::{
     net::{IpAddr, TcpListener},
 };
 
-/// Whether `ip` is an address of this host. Where it is not, says on stderr
-/// that `test` is skipped and how to make it one. A bind refused for another
-/// reason counts as answered: the case's own bind then fails with it.
+/// Whether a case that binds `ip` runs here ([`skips`]). Where it skips,
+/// says on stderr that `test` is skipped and how to add `ip`.
 #[expect(
     clippy::print_stderr,
     reason = "a skip says so; the harness shows it under --nocapture"
 )]
 pub fn answers_or_skip(ip: IpAddr, test: &str) -> bool {
-    let absent =
-        TcpListener::bind((ip, 0)).is_err_and(|error| error.kind() == ErrorKind::AddrNotAvailable);
-    if absent {
+    let refused = TcpListener::bind((ip, 0)).err().map(|error| error.kind());
+    let skip = skips(cfg!(target_os = "linux"), ip, refused);
+    if skip {
         eprintln!(
             "{ip} is no address of this host: skipping {test}. \
              On macOS, `sudo ifconfig lo0 alias {ip} up` adds it."
         );
     }
-    !absent
+    !skip
 }
 
-#[test]
-fn the_first_loopback_address_answers() {
-    assert!(answers_or_skip(
-        IpAddr::from([127, 0, 0, 1]),
-        "the_first_loopback_address_answers"
-    ));
-}
-
-#[test]
-fn an_address_no_interface_holds_is_skipped() {
-    // 192.0.2.0/24 is reserved for documentation: no host holds it.
-    assert!(!answers_or_skip(
-        IpAddr::from([192, 0, 2, 1]),
-        "an_address_no_interface_holds_is_skipped"
-    ));
+/// Whether a case that binds `ip` skips, given the error of a probe bind
+/// there, if any. Only a missing address skips, and never a loopback one on
+/// Linux: the case runs and its own bind fails, rather than passing unrun.
+pub fn skips(on_linux: bool, ip: IpAddr, refused: Option<ErrorKind>) -> bool {
+    refused == Some(ErrorKind::AddrNotAvailable) && !(on_linux && ip.is_loopback())
 }

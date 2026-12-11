@@ -17,7 +17,7 @@ These tests check the second address before they start anything:
 
 Where the host does not answer the address, each of them passes at once and says on stderr that it skipped.
 Run the tests with `--nocapture` to see that line.
-CI runs them on Linux, where none of them skips.
+CI runs them on Linux, where none of them skips: a Linux host that lacks the address fails the case instead.
 
 To run them on macOS, add the alias once:
 
