@@ -3,7 +3,7 @@ shows: Without shed_when_all_vetoed, a request that finds every worker overloade
 workers:
   # A slow engine: the request it is sent stays open for the cell's whole length.
   - name: a
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "30000"]
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
   - name: b
 
 script:
