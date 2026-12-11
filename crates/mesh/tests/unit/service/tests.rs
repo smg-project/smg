@@ -1194,3 +1194,33 @@ async fn a_listener_on_another_address_fails_the_preparation() {
         "the error does not name the mismatch: {error}"
     );
 }
+
+/// Every lock that writes the membership table writes through the rule,
+/// `write_member`: no writer stands outside it.
+#[test]
+fn every_write_into_the_membership_table_goes_through_the_rule() {
+    let files = [
+        ("service.rs", include_str!("../../../src/service.rs")),
+        (
+            "gossip_service.rs",
+            include_str!("../../../src/gossip_service.rs"),
+        ),
+        (
+            "gossip_controller.rs",
+            include_str!("../../../src/gossip_controller.rs"),
+        ),
+    ];
+    let mut outside = Vec::new();
+    for (file, source) in files {
+        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let locks = code.matches("state.write()").count();
+        let rules =
+            code.matches("write_member(").count() - code.matches("fn write_member(").count();
+        if locks != rules {
+            outside.push(format!(
+                "{file}: {locks} write locks, {rules} through the rule"
+            ));
+        }
+    }
+    assert!(outside.is_empty(), "{outside:?}");
+}

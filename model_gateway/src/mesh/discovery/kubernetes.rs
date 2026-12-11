@@ -1,6 +1,6 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
-//! Router peers are applied straight to the mesh `ClusterState`: the mesh
+//! Router peers are applied straight to the mesh's membership table: the mesh
 //! SWIM/CRDT layer owns convergence, so this is edge-triggered off the watch
 //! stream and keeps no store of its own for the mesh; it keeps the Ready
 //! pods for the count of gateways.
@@ -23,7 +23,7 @@ use kube::{
 use rustls::crypto::ring;
 use smg_mesh::{
     gossip::{NodeState, NodeStatus},
-    member_transition_line, status_of, write_discovered, ClusterState,
+    member_transition_line, status_of, MemberTable,
 };
 use smg_service_discovery::{
     build_watcher_config, matches_selector, pod_ip, pod_is_ready, selector_string, watch_client,
@@ -183,17 +183,16 @@ impl RouterPods {
     }
 }
 
-/// Apply one router-watcher event to the mesh cluster state. A hard delete
-/// or a set deletion timestamp marks the node Down; the mesh SWIM/CRDT layer
-/// owns convergence, so no store snapshot is needed here. A ready pod is a
-/// discovery's word, which a live member's own word under the pod's name
-/// outranks (`write_discovered`). A status change
+/// Apply one router-watcher event to the mesh's membership table: a ready
+/// pod is written `Alive` at its address, a pod not ready `Suspected` and a
+/// deleted or terminating pod `Down`, each where the mesh's rule lets it
+/// ([`MemberTable`]). A status change
 /// writes the membership's transition line, as the gossip loop and the
 /// probe handler do; an event that changes no status writes nothing at info.
 fn apply_router_event(
     event: &Event<Pod>,
     config: &MeshDiscoveryConfig,
-    cluster_state: &ClusterState,
+    members: &MemberTable,
     default_mesh_port: u16,
 ) {
     let (pod, is_delete) = match event {
@@ -209,98 +208,48 @@ fn apply_router_event(
         return;
     };
 
-    if is_delete || pod.metadata.deletion_timestamp.is_some() {
-        let mut state = cluster_state.write();
-        if let Some(node) = state.get_mut(&pod_info.name) {
-            let held = status_of(node);
-            node.status = NodeStatus::Down as i32;
-            node.version += 1;
-            if held != NodeStatus::Down {
-                info!(
-                    "{}",
-                    member_transition_line(node, format_args!("a deleted pod; was {held:?}"))
-                );
-            }
-            debug!("Router node {} marked as Down (pod deleted)", pod_info.name);
-        } else {
-            debug!(
-                "Router node {} not found in cluster state (already removed)",
-                pod_info.name
-            );
-        }
+    let name = &pod_info.name;
+    let written = if is_delete || pod.metadata.deletion_timestamp.is_some() {
+        members.pod_deleted(name)
     } else if pod_info.is_healthy() {
         let mesh_port = pod_info.mesh_port.unwrap_or(default_mesh_port);
-        let node_address = SocketAddr::new(pod_info.ip, mesh_port).to_string();
-        let mut state = cluster_state.write();
-        let existing = state.get(&pod_info.name);
-        let held = existing.map(|node| (status_of(node), node.address.clone()));
-        let existing_version = existing.map_or(0, |node| node.version);
-
-        let node_state = NodeState {
-            name: pod_info.name.clone(),
-            address: node_address,
-            status: NodeStatus::Alive as i32,
-            version: existing_version + 1,
-            metadata: HashMap::new(),
-        };
-        if !write_discovered(&mut state, node_state.clone()) {
-            debug!("Router node {} stands on its own word", pod_info.name);
-            return;
-        }
-        // A ready pod seen again at its address changes nothing. One at another
-        // address while the table held it `Alive` is a change the peers dial
-        // (a pod replaced while the watch was away: the relist brings the new
-        // pod and no delete of the old), so it is written, naming the address
-        // held before.
-        let unchanged = held.as_ref().is_some_and(|(status, address)| {
-            *status == NodeStatus::Alive && *address == node_state.address
-        });
-        if !unchanged {
-            info!(
-                "{}",
-                member_transition_line(
-                    &node_state,
-                    format_args!(
-                        "a ready pod at {}{}",
-                        node_state.address,
-                        was(held.as_ref(), &node_state.address)
-                    )
-                )
-            );
-        }
-        debug!(
-            "Router node {} added/updated in mesh cluster (address: {})",
-            pod_info.name, node_state.address
-        );
+        members.pod_ready(name, SocketAddr::new(pod_info.ip, mesh_port).to_string())
     } else {
-        let mut state = cluster_state.write();
-        if let Some(node) = state.get_mut(&pod_info.name) {
-            if node.status != NodeStatus::Down as i32 {
-                let held = status_of(node);
-                node.status = NodeStatus::Suspected as i32;
-                node.version += 1;
-                if held != NodeStatus::Suspected {
-                    info!(
-                        "{}",
-                        member_transition_line(node, format_args!("a pod not ready; was {held:?}"))
-                    );
-                }
-                debug!(
-                    "Router node {} marked as Suspected (pod not healthy)",
-                    pod_info.name
-                );
-            }
-        }
+        members.pod_not_ready(name)
+    };
+    let Some((held, node)) = written else {
+        debug!("Router pod {name}: the entry held stands");
+        return;
+    };
+    // A ready pod seen again at its address changes nothing. One at another
+    // address while the table held it `Alive` is a change the peers dial
+    // (a pod replaced while the watch was away: the relist brings the new
+    // pod and no delete of the old), so it is written, naming the address
+    // held before.
+    let unchanged = held
+        .as_ref()
+        .is_some_and(|held| held.status == node.status && held.address == node.address);
+    if !unchanged {
+        let how = match status_of(&node) {
+            NodeStatus::Alive => format!("a ready pod at {}", node.address),
+            NodeStatus::Suspected => "a pod not ready".to_owned(),
+            _ => "a deleted pod".to_owned(),
+        };
+        let was = was(held.as_ref(), &node.address);
+        info!(
+            "{}",
+            member_transition_line(&node, format_args!("{how}{was}"))
+        );
     }
 }
 
 /// The `was` clause of a transition line: the status held before, when the
 /// member was in the table, and the address held before, when it moved.
-fn was(held: Option<&(NodeStatus, String)>, address: &str) -> String {
+fn was(held: Option<&NodeState>, address: &str) -> String {
     match held {
         None => String::new(),
-        Some((status, held_address)) if held_address == address => format!("; was {status:?}"),
-        Some((status, held_address)) => format!("; was {status:?} at {held_address}"),
+        Some(held) if held.address == address => format!("; was {:?}", status_of(held)),
+        Some(held) => format!("; was {:?} at {}", status_of(held), held.address),
     }
 }
 
@@ -311,11 +260,11 @@ fn was(held: Option<&(NodeStatus, String)>, address: &str) -> String {
 /// LIST/WATCH every Pod in scope — cluster-wide when no namespace is set — and
 /// then discard all of them, so refusing is safer than starting a watch that
 /// can never produce a router.
-/// `hosts` takes each count of gateways; with no `cluster_state` no member
-/// is written.
+/// `hosts` takes each count of gateways; with no `members` no member is
+/// written.
 pub async fn start_mesh_discovery(
     config: MeshDiscoveryConfig,
-    cluster_state: Option<ClusterState>,
+    members: Option<MemberTable>,
     default_mesh_port: u16,
     hosts: Option<Box<dyn Fn(NonZeroU32) + Send>>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
@@ -333,7 +282,7 @@ pub async fn start_mesh_discovery(
     let inferred = kube::Config::infer()
         .await
         .map_err(kube::Error::InferConfig)?;
-    start_mesh_discovery_on(inferred, config, cluster_state, default_mesh_port, hosts)
+    start_mesh_discovery_on(inferred, config, members, default_mesh_port, hosts)
 }
 
 /// Run router discovery on the client configuration `inferred`, for a config
@@ -345,7 +294,7 @@ pub async fn start_mesh_discovery(
 pub fn start_mesh_discovery_on(
     inferred: kube::Config,
     config: MeshDiscoveryConfig,
-    cluster_state: Option<ClusterState>,
+    members: Option<MemberTable>,
     default_mesh_port: u16,
     hosts: Option<Box<dyn Fn(NonZeroU32) + Send>>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
@@ -380,8 +329,8 @@ pub fn start_mesh_discovery_on(
         while let Some(item) = stream.next().await {
             match item {
                 Ok(event) => {
-                    if let Some(cluster_state) = &cluster_state {
-                        apply_router_event(&event, &config, cluster_state, default_mesh_port);
+                    if let Some(members) = &members {
+                        apply_router_event(&event, &config, members, default_mesh_port);
                     }
                     if let Some(state) = &hosts {
                         if let Some(count) = routers.heard(&event, &config) {

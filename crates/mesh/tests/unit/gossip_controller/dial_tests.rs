@@ -15,6 +15,13 @@ use super::{
     RetryManager, INIT_PEER_NAME,
 };
 
+/// A watch's ready pod `name` at `address`, written as the rule lets it.
+fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
+    let address = address.to_string();
+    let pod = crate::service::Write::Ready { name, address };
+    crate::service::write_member(&mut state.write(), "self", pod).is_some()
+}
+
 fn node(name: &str) -> NodeState {
     NodeState {
         name: name.to_string(),
@@ -429,7 +436,7 @@ fn a_probe_answer_makes_a_discovered_entry_the_members_own() {
     use super::NodeUpdate;
 
     let state = Arc::new(RwLock::new(BTreeMap::new()));
-    crate::write_discovered(&mut state.write(), node("peer-a"));
+    ready_pod(&state, "peer-a", "127.0.0.1:1");
     assert!(crate::is_discovered(&state.read()["peer-a"]));
     let answer = NodeUpdate {
         name: "peer-a".to_string(),
@@ -447,7 +454,7 @@ fn a_discovered_entry_answered_under_another_name_turns_down() {
     use super::NodeUpdate;
 
     let state = Arc::new(RwLock::new(BTreeMap::new()));
-    crate::write_discovered(&mut state.write(), node("r1"));
+    ready_pod(&state, "r1", "127.0.0.1:1");
     state.write().insert("peer-b".to_string(), node("peer-b"));
     let answer = |name: &str| NodeUpdate {
         name: name.to_string(),
@@ -455,9 +462,9 @@ fn a_discovered_entry_answered_under_another_name_turns_down() {
         status: NodeStatus::Alive as i32,
     };
     let probed = state.read()["r1"].clone();
-    GossipController::retire_alias(&state, &probed, &answer("r1"));
+    GossipController::retire_alias(&state, "self", &probed, &answer("r1"));
     let peer_b = state.read()["peer-b"].clone();
-    GossipController::retire_alias(&state, &peer_b, &answer("Mesh_ab"));
+    GossipController::retire_alias(&state, "self", &peer_b, &answer("Mesh_ab"));
     let status = |name: &str| state.read()[name].status;
     assert_eq!(status("r1"), NodeStatus::Alive as i32, "its own name");
     assert_eq!(
@@ -465,8 +472,52 @@ fn a_discovered_entry_answered_under_another_name_turns_down() {
         NodeStatus::Alive as i32,
         "not a discovery's"
     );
-    GossipController::retire_alias(&state, &probed, &answer("Mesh_ab"));
+    GossipController::retire_alias(&state, "self", &probed, &answer("Mesh_ab"));
     assert_eq!(status("r1"), NodeStatus::Down as i32, "another name");
+}
+
+/// A retirement writes only over the entry the probe read: a member's word
+/// that took its place at the same version while the probe ran stands.
+#[test]
+fn a_retirement_leaves_a_members_word_that_replaced_the_probed_entry() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "r1", "127.0.0.1:1");
+    let probed = state.read()["r1"].clone();
+    let word = NodeState {
+        address: "127.0.0.1:2".to_string(),
+        ..node("r1")
+    };
+    state.write().insert("r1".to_string(), word.clone());
+    let answer = NodeUpdate {
+        name: "Mesh_zz".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::retire_alias(&state, "self", &probed, &answer);
+    assert_eq!(state.read()["r1"], word);
+}
+
+/// A retired alias stays `Down` when the watch writes its pod again at its
+/// address; a pod at another address is a new pod, and is written.
+#[test]
+fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
+    use super::NodeUpdate;
+
+    let state = Arc::new(RwLock::new(BTreeMap::new()));
+    ready_pod(&state, "r1", "127.0.0.1:1");
+    let probed = state.read()["r1"].clone();
+    let answer = NodeUpdate {
+        name: "Mesh_ab".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::retire_alias(&state, "self", &probed, &answer);
+    assert!(!ready_pod(&state, "r1", "127.0.0.1:1"));
+    assert_eq!(state.read()["r1"].status, NodeStatus::Down as i32);
+    assert!(ready_pod(&state, "r1", "127.0.0.1:3"));
+    assert_eq!(state.read()["r1"].status, NodeStatus::Alive as i32);
 }
 
 /// A failed probe writes its verdict only over the entry it read: a leave
@@ -745,4 +796,28 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
     let _ = shutdown_tx.send(());
     let _ = server_task.await;
     drop(dead_socket);
+}
+
+/// A probe's answer leaves a member's leave, unless it answers a leave: an
+/// answer sent before the leave and read after it is older than the leave.
+#[test]
+fn a_probe_answer_leaves_a_members_leave() {
+    use super::NodeUpdate;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        "r1".to_string(),
+        leave.clone(),
+    )])));
+    let answer = NodeUpdate {
+        name: "r1".to_string(),
+        address: leave.address.clone(),
+        status: NodeStatus::Alive as i32,
+    };
+    GossipController::record_in_table(&state, "self", &answer);
+    assert_eq!(state.read()["r1"], leave);
 }

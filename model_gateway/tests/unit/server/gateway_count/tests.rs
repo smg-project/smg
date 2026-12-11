@@ -7,7 +7,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
-use smg_mesh::{gossip::NodeState, write_discovered};
+use smg_mesh::{gossip::NodeState, MemberTable};
 
 use super::*;
 
@@ -111,10 +111,7 @@ fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers(
 #[test]
 fn a_discovered_entry_counts_only_by_its_members_own_word() {
     let state = table(&[("g1", NodeStatus::Alive)]);
-    write_discovered(
-        &mut state.write(),
-        member("r2", "10.1.0.2:7000", NodeStatus::Alive).1,
-    );
+    MemberTable::new(Arc::clone(&state), "g1").pod_ready("r2", "10.1.0.2:7000".to_string());
     assert_eq!(
         mesh_count(&state, "g1", true),
         None,

@@ -56,7 +56,7 @@ use super::{
             gossip_server::{Gossip, GossipServer},
             GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
         },
-        is_discovered, member_transition_line, status_of, ClusterState,
+        member_transition_line, status_of, write_member, ClusterState, Write,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -251,59 +251,33 @@ impl GossipService {
         })
     }
 
-    /// Takes a peer's table into this node's: a member it does not hold
-    /// joins, a member it holds is replaced by a later version. A `Leaving`
-    /// entry also replaces a held `Suspected` one of the same version: a
-    /// member that missed the leave and then probed the stopped node writes
-    /// that version too, and the leave is the node's own word. So does a
-    /// member's own word replace a discovery's of the same version. The entry
-    /// under this node's own name keeps the status and address this node
-    /// wrote: where a peer holds a later version of it, this node raises its
-    /// own version one past that one, so its entry and its next write (the
-    /// leave) win over the peer's.
+    /// Takes a peer's table into this node's, each entry as the rule of
+    /// [`Write`] lets it: a member that missed a leave and then probed the
+    /// stopped node holds a suspicion at the leave's version, and this node
+    /// raises its own version past a peer's later one, so its entry and its
+    /// next write (the leave) win over the peer's.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
         for node in incoming_nodes {
-            if node.name == self.self_name {
-                if let Some(own) = state.get_mut(&node.name) {
-                    if node.version > own.version {
-                        own.version = node.version.saturating_add(1);
-                        updated = true;
-                    }
-                }
+            let Some((held, entry)) = write_member(&mut state, &self.self_name, Write::Peer(node))
+            else {
                 continue;
-            }
-            match state.get_mut(&node.name) {
-                None => {
-                    log::info!(
-                        "{}",
-                        member_transition_line(&node, "joined this node's table")
-                    );
-                    state.insert(node.name.clone(), node);
-                    updated = true;
-                }
-                Some(entry)
-                    if node.version > entry.version
-                        || (node.version == entry.version
-                            && node.status == NodeStatus::Leaving as i32
-                            && entry.status == NodeStatus::Suspected as i32)
-                        || (node.version == entry.version
-                            && is_discovered(entry)
-                            && !is_discovered(&node)) =>
-                {
-                    if node.status != entry.status {
-                        log::info!(
-                            "{}",
-                            member_transition_line(
-                                &node,
-                                format_args!("a peer's table; was {:?}", status_of(entry))
-                            )
-                        );
-                    }
-                    *entry = node;
-                    updated = true;
-                }
+            };
+            updated = true;
+            match held {
+                _ if entry.name == self.self_name => {}
+                None => log::info!(
+                    "{}",
+                    member_transition_line(&entry, "joined this node's table")
+                ),
+                Some(held) if held.status != entry.status => log::info!(
+                    "{}",
+                    member_transition_line(
+                        &entry,
+                        format_args!("a peer's table; was {:?}", status_of(&held))
+                    )
+                ),
                 Some(_) => {}
             }
         }

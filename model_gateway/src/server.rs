@@ -47,7 +47,7 @@ use openai_protocol::{
 use serde::Deserialize;
 use smg_grand_central::stages::StageRegistry;
 use smg_mesh::{
-    ClusterState, MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler,
+    ClusterState, MemberTable, MeshServer, MeshServerBuilder, MeshServerConfig, MeshServerHandler,
     PreparedMeshServer,
 };
 use smg_worker::metrics::series as worker_series;
@@ -1221,7 +1221,7 @@ impl ServerConfig {
     /// The watch of router pods this gateway would start ([`watch_handed`]).
     fn count_watch(&self) -> Option<MeshDiscoveryConfig> {
         let told = self.router_config.router_watch();
-        let handed = watch_handed(self.mesh_discovery_config.clone(), told, None);
+        let handed = watch_handed::<()>(self.mesh_discovery_config.clone(), told, None);
         handed.map(|(watch, _)| watch)
     }
 
@@ -2284,7 +2284,10 @@ async fn start_discovery(
 
     let engine = app_context.policy_registry.engine();
     let watch = engine.and_then(|_| app_context.router_config.router_watch());
-    let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state.clone());
+    let own_name = mesh_name.as_ref().map(|(name, _)| name.clone());
+    let members = mesh_cluster_state.clone().zip(own_name);
+    let members = members.map(|(state, name)| MemberTable::new(state, name));
+    let handed = watch_handed(mesh_discovery_config, watch, members);
     let mesh = mesh_cluster_state.zip(mesh_name);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, (name, sought)), engine)) = mesh.zip(engine) {
@@ -2293,19 +2296,15 @@ async fn start_discovery(
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
-    if let Some((mesh_discovery_config, mesh_cluster_state)) = handed {
+    if let Some((mesh_discovery_config, members)) = handed {
         let pods = engine.filter(|_| source == CountSource::Pods);
         let hosts = pods.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
             let count = GatewayCount::new("Kubernetes", move |hosts| engine.set_hosts(hosts));
             Box::new(move |hosts| count.counted(hosts))
         });
-        match (
-            mesh_discovery_config.is_enabled(),
-            mesh_cluster_state,
-            mesh_port,
-        ) {
-            (true, state @ Some(_), Some(port)) => {
-                match start_mesh_discovery(mesh_discovery_config, state, port, hosts).await {
+        match (mesh_discovery_config.is_enabled(), members, mesh_port) {
+            (true, members @ Some(_), Some(port)) => {
+                match start_mesh_discovery(mesh_discovery_config, members, port, hosts).await {
                     Ok(handle) => {
                         info!("Mesh router discovery started");
                         discovery_tasks
@@ -2343,11 +2342,11 @@ async fn start_discovery(
 
 /// The watch's settings and the mesh state it writes: the router settings'
 /// watch, with no mesh state, where the server's settings name no selector.
-fn watch_handed(
+fn watch_handed<Mesh>(
     own: Option<MeshDiscoveryConfig>,
     told: Option<MeshDiscoveryConfig>,
-    mesh: Option<ClusterState>,
-) -> Option<(MeshDiscoveryConfig, Option<ClusterState>)> {
+    mesh: Option<Mesh>,
+) -> Option<(MeshDiscoveryConfig, Option<Mesh>)> {
     let selects = own.as_ref().is_some_and(MeshDiscoveryConfig::is_enabled);
     match told {
         Some(told) if !selects => Some((told, None)),

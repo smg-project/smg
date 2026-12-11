@@ -1078,7 +1078,10 @@ async fn mesh_router_discovery_runs_without_worker_discovery() {
     let handle = start_mesh_discovery_on(
         fake.config(),
         router_discovery_config(),
-        Some(cluster_state.clone()),
+        Some(smg_mesh::MemberTable::new(
+            cluster_state.clone(),
+            "this-gateway",
+        )),
         7000,
         None,
     )
@@ -1215,7 +1218,10 @@ async fn a_router_watch_lists_again_by_its_own_backoff_after_a_refusal() {
     let handle = start_mesh_discovery_on(
         fake.config(),
         router_discovery_config(),
-        Some(cluster_state.clone()),
+        Some(smg_mesh::MemberTable::new(
+            cluster_state.clone(),
+            "this-gateway",
+        )),
         7000,
         Some(hosts),
     )

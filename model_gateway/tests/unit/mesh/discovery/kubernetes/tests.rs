@@ -1,10 +1,16 @@
 use std::sync::Arc;
 
-use k8s_openapi::{api::core::v1::PodCondition, apimachinery::pkg::apis::meta::v1::Time};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use smg_mesh::ClusterState;
 use smg_service_discovery::testing::make_labeled_pod;
 use tracing_test::traced_test;
 
 use super::*;
+
+/// The membership table of a gateway the tests' pods are not.
+fn members(state: &ClusterState) -> MemberTable {
+    MemberTable::new(Arc::clone(state), "this-gateway")
+}
 
 fn router_config_and_pod() -> (MeshDiscoveryConfig, Pod) {
     let mut router_selector = HashMap::new();
@@ -27,7 +33,12 @@ fn test_apply_router_event_apply_then_delete() {
     let (config, pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     {
         let state = cluster_state.read();
         let node = state.get("r1").unwrap();
@@ -35,7 +46,7 @@ fn test_apply_router_event_apply_then_delete() {
         assert_eq!(node.address, "10.1.0.1:7100");
     }
 
-    apply_router_event(&Event::Delete(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Delete(pod), &config, &members(&cluster_state), 7000);
     assert_eq!(
         cluster_state.read().get("r1").unwrap().status,
         NodeStatus::Down as i32
@@ -46,8 +57,7 @@ fn test_apply_router_event_apply_then_delete() {
 /// transition line as the gossip loop and the probe handler, once per
 /// change and naming the status held before: a ready pod that joins, a
 /// ready pod at another address (the address held before is named), a
-/// pod no longer ready, a pod ready again at its address, a deleted pod,
-/// a replacement pod at another address after a delete. A ready pod seen
+/// deleted pod, a replacement pod at another address after a delete. A ready pod seen
 /// again at its address changes nothing and writes no second line.
 #[test]
 fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
@@ -56,9 +66,19 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
     let (config, mut pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     assert!(logs.contain("Member r1 is Alive at version 1 (a ready pod at 10.1.0.1:7100)"));
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     logs.assert(|lines: &[&str]| {
         match lines
             .iter()
@@ -73,49 +93,30 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
     if let Some(status) = pod.status.as_mut() {
         status.pod_ip = Some("10.1.0.2".to_string());
     }
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     assert!(logs.contain(
         "Member r1 is Alive at version 3 (a ready pod at 10.1.0.2:7100; was Alive at 10.1.0.1:7100)"
     ));
 
-    if let Some(status) = pod.status.as_mut() {
-        status.conditions = Some(vec![PodCondition {
-            type_: "Ready".to_string(),
-            status: "False".to_string(),
-            last_probe_time: None,
-            last_transition_time: None,
-            message: None,
-            reason: None,
-            observed_generation: None,
-        }]);
-    }
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs.contain("Member r1 is Suspected at version 4 (a pod not ready; was Alive)"));
-
-    if let Some(status) = pod.status.as_mut() {
-        status.conditions = Some(vec![PodCondition {
-            type_: "Ready".to_string(),
-            status: "True".to_string(),
-            last_probe_time: None,
-            last_transition_time: None,
-            message: None,
-            reason: None,
-            observed_generation: None,
-        }]);
-    }
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs
-        .contain("Member r1 is Alive at version 5 (a ready pod at 10.1.0.2:7100; was Suspected)"));
-
-    apply_router_event(&Event::Delete(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs.contain("Member r1 is Down at version 6 (a deleted pod; was Alive)"));
+    apply_router_event(
+        &Event::Delete(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
+    assert!(logs.contain("Member r1 is Down at version 4 (a deleted pod; was Alive)"));
 
     if let Some(status) = pod.status.as_mut() {
         status.pod_ip = Some("10.1.0.3".to_string());
     }
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Apply(pod), &config, &members(&cluster_state), 7000);
     assert!(logs.contain(
-        "Member r1 is Alive at version 7 (a ready pod at 10.1.0.3:7100; was Down at 10.1.0.2:7100)"
+        "Member r1 is Alive at version 5 (a ready pod at 10.1.0.3:7100; was Down at 10.1.0.2:7100)"
     ));
 }
 
@@ -124,37 +125,53 @@ fn test_apply_router_event_terminating_marks_down() {
     let (config, mut pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(pod.clone()),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     pod.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Apply(pod), &config, &members(&cluster_state), 7000);
     assert_eq!(
         cluster_state.read().get("r1").unwrap().status,
         NodeStatus::Down as i32
     );
 }
 
+/// A pod not ready suspects an `Alive` member at its name, whatever its
+/// address, at the event, as main does; a suspicion or a leave stands.
 #[test]
-fn test_apply_router_event_unready_marks_suspected() {
-    let (config, mut pod) = router_config_and_pod();
-    let cluster_state: ClusterState = Arc::default();
-
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    if let Some(status) = pod.status.as_mut() {
-        status.conditions = Some(vec![PodCondition {
-            type_: "Ready".to_string(),
-            status: "False".to_string(),
-            last_probe_time: None,
-            last_transition_time: None,
-            message: None,
-            reason: None,
-            observed_generation: None,
-        }]);
+fn a_pod_not_ready_suspects_its_live_member() {
+    let (config, pod) = router_config_and_pod();
+    let mut wrong = Vec::new();
+    for (status, address, after) in [
+        (NodeStatus::Alive, "10.1.0.1:7100", NodeStatus::Suspected),
+        (NodeStatus::Alive, "10.9.0.1:7100", NodeStatus::Suspected),
+        (
+            NodeStatus::Suspected,
+            "10.1.0.1:7100",
+            NodeStatus::Suspected,
+        ),
+        (NodeStatus::Leaving, "10.1.0.1:7100", NodeStatus::Leaving),
+    ] {
+        let word = NodeState {
+            name: "r1".to_string(),
+            address: address.to_string(),
+            status: status as i32,
+            version: 3,
+            ..NodeState::default()
+        };
+        let cluster_state: ClusterState = Arc::default();
+        cluster_state.write().insert(word.name.clone(), word);
+        let event = Event::Apply(not_ready(pod.clone()));
+        apply_router_event(&event, &config, &members(&cluster_state), 7000);
+        let held = status_of(&cluster_state.read()["r1"]);
+        if held != after {
+            wrong.push(format!("{status:?} at {address}: {held:?}"));
+        }
     }
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
-    assert_eq!(
-        cluster_state.read().get("r1").unwrap().status,
-        NodeStatus::Suspected as i32
-    );
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
@@ -165,7 +182,7 @@ fn test_apply_router_event_brackets_ipv6_addresses() {
     }
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Apply(pod), &config, &members(&cluster_state), 7000);
     assert_eq!(
         cluster_state.read().get("r1").unwrap().address,
         "[fd00::1]:7100"
@@ -192,7 +209,7 @@ fn test_invalid_mesh_port_annotation_warns_and_falls_back() {
     );
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Apply(pod), &config, &members(&cluster_state), 7000);
     assert_eq!(
         cluster_state.read().get("r1").unwrap().address,
         "10.1.0.1:7000",
@@ -212,7 +229,7 @@ fn test_zero_mesh_port_annotation_is_rejected() {
     );
     let cluster_state: ClusterState = Arc::default();
 
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
+    apply_router_event(&Event::Apply(pod), &config, &members(&cluster_state), 7000);
     assert_eq!(
         cluster_state.read().get("r1").unwrap().address,
         "10.1.0.1:7000"
@@ -226,7 +243,12 @@ fn test_apply_router_event_ignores_non_router_pods() {
     let cluster_state: ClusterState = Arc::default();
     let worker = make_labeled_pod("w1", "10.1.0.9", &[("app", "sglang")]);
 
-    apply_router_event(&Event::Apply(worker), &config, &cluster_state, 7000);
+    apply_router_event(
+        &Event::Apply(worker),
+        &config,
+        &members(&cluster_state),
+        7000,
+    );
     assert!(cluster_state.read().is_empty());
 }
 
@@ -445,32 +467,140 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     ));
 }
 
-/// A gateway named for its pod, as the chart names it, keeps its own entry:
-/// the watch writes the pod over no live member's own word, the watching
-/// gateway's included, and writes it where the member is gone.
+/// A member's word at its pod's address stands while its pod is ready: a
+/// gateway named for its pod, as the chart names it, keeps its entry, and
+/// so does a gateway that is leaving.
 #[test]
-fn the_watch_writes_a_pod_over_no_live_members_own_word() {
+fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     let (config, pod) = router_config_and_pod();
-    let own = NodeState {
-        name: "r1".to_string(),
-        address: "10.9.0.1:7100".to_string(),
-        status: NodeStatus::Alive as i32,
-        version: 1,
-        ..NodeState::default()
-    };
-    let cluster_state: ClusterState = Arc::default();
-    cluster_state.write().insert(own.name.clone(), own.clone());
-    apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert_eq!(cluster_state.read()["r1"], own);
-
-    if let Some(gone) = cluster_state.write().get_mut("r1") {
-        gone.status = NodeStatus::Down as i32;
+    let mut moved = Vec::new();
+    for status in [
+        NodeStatus::Alive,
+        NodeStatus::Suspected,
+        NodeStatus::Leaving,
+    ] {
+        let word = NodeState {
+            name: "r1".to_string(),
+            address: "10.1.0.1:7100".to_string(),
+            status: status as i32,
+            version: 3,
+            ..NodeState::default()
+        };
+        let cluster_state: ClusterState = Arc::default();
+        cluster_state
+            .write()
+            .insert(word.name.clone(), word.clone());
+        let events = [
+            ("ready", Event::Apply(pod.clone())),
+            ("ready again", Event::Apply(pod.clone())),
+        ];
+        for (what, event) in events {
+            apply_router_event(&event, &config, &members(&cluster_state), 7000);
+            let held = status_of(&cluster_state.read()["r1"]);
+            if cluster_state.read()["r1"] != word {
+                moved.push(format!("{status:?} after a pod {what}: {held:?}"));
+            }
+        }
     }
-    apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
-    let written = cluster_state.read()["r1"].clone();
-    assert_eq!(
-        (written.address.as_str(), written.status),
-        ("10.1.0.1:7100", NodeStatus::Alive as i32)
-    );
-    assert!(smg_mesh::is_discovered(&written));
+    assert!(moved.is_empty(), "{moved:?}");
+}
+
+/// A ready pod replaces a member's word under its name that is `Down` or
+/// holds another address: that word is about a pod that is gone, such as
+/// one a relist replaced with no delete.
+#[test]
+fn a_ready_pod_replaces_a_members_word_that_is_down_or_elsewhere() {
+    let (config, pod) = router_config_and_pod();
+    let words = [
+        (NodeStatus::Alive, "10.9.0.1:7100"),
+        (NodeStatus::Leaving, "10.9.0.1:7100"),
+        (NodeStatus::Down, "10.1.0.1:7100"),
+    ];
+    for (status, address) in words {
+        let cluster_state: ClusterState = Arc::default();
+        let word = NodeState {
+            name: "r1".to_string(),
+            address: address.to_string(),
+            status: status as i32,
+            version: 1,
+            ..NodeState::default()
+        };
+        cluster_state.write().insert(word.name.clone(), word);
+        apply_router_event(
+            &Event::Apply(pod.clone()),
+            &config,
+            &members(&cluster_state),
+            7000,
+        );
+        let written = cluster_state.read()["r1"].clone();
+        assert_eq!(
+            (written.address.as_str(), status_of(&written)),
+            ("10.1.0.1:7100", NodeStatus::Alive),
+            "{status:?} at {address}"
+        );
+        assert!(smg_mesh::is_discovered(&written));
+    }
+}
+
+/// The watch writes nothing over this gateway's own entry, nor a pod at its
+/// address: its pod ready at another address than the one it advertises,
+/// or under another name at its address, leaves the table as it was.
+#[test]
+fn a_ready_pod_leaves_this_gateways_own_entry() {
+    let (config, pod) = router_config_and_pod();
+    for (name, address) in [("r1", "10.9.0.1:7100"), ("Mesh_ab", "10.1.0.1:7100")] {
+        let own = NodeState {
+            name: name.to_string(),
+            address: address.to_string(),
+            status: NodeStatus::Alive as i32,
+            version: 1,
+            ..NodeState::default()
+        };
+        let cluster_state: ClusterState = Arc::default();
+        cluster_state.write().insert(own.name.clone(), own.clone());
+        let members = MemberTable::new(Arc::clone(&cluster_state), name);
+        apply_router_event(&Event::Apply(pod.clone()), &config, &members, 7000);
+        let table: Vec<_> = cluster_state.read().values().cloned().collect();
+        assert_eq!(table, vec![own], "this gateway named {name} at {address}");
+    }
+}
+
+/// A deleted or terminating pod ends the member at its name at the event,
+/// whoever wrote the entry and whatever address it advertises, as main does.
+#[test]
+fn a_deleted_pod_ends_the_member_at_its_name_whatever_its_address() {
+    let (config, pod) = router_config_and_pod();
+    let mut terminating = pod.clone();
+    terminating.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+    let events = [
+        ("deleted", Event::Delete(pod)),
+        ("terminating", Event::Apply(terminating)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, event) in events {
+        for address in ["10.1.0.1:7100", "10.9.0.1:7100"] {
+            let word = NodeState {
+                name: "r1".to_string(),
+                address: address.to_string(),
+                status: NodeStatus::Alive as i32,
+                version: 3,
+                ..NodeState::default()
+            };
+            let cluster_state: ClusterState = Arc::default();
+            cluster_state
+                .write()
+                .insert(word.name.clone(), word.clone());
+            apply_router_event(&event, &config, &members(&cluster_state), 7000);
+            let held = cluster_state.read()["r1"].clone();
+            let expected = NodeState {
+                status: NodeStatus::Down as i32,
+                version: 4,
+                ..word
+            };
+            if held != expected {
+                wrong.push(format!("a pod {what}, the member at {address}: {held:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

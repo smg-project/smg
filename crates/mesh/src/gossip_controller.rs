@@ -52,7 +52,7 @@ use super::{
             gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
             PingReq, StateSync, StreamMessage,
         },
-        is_discovered, member_transition_line, status_of, ClusterState, DISCOVERED,
+        member_transition_line, status_of, write_member, ClusterState, Write,
     },
 };
 use crate::{
@@ -387,43 +387,18 @@ impl GossipController {
     }
 
     /// A peer's answer to a probe, direct or relayed, written into the
-    /// table: an `Alive` or `Leaving` status and the address it advertises
-    /// go in and the entry comes back, with one info line when the status
-    /// held for the member changed (the member's own word, so an entry a
-    /// discovery wrote becomes the member's); any other
-    /// status is left to the verdict path and `None` comes back. An answer
-    /// under `self_name`, the name of this node, is left out as well: this
-    /// node alone writes its own entry.
+    /// table as the rule of [`Write`] lets it: an `Alive` or `Leaving`
+    /// status and the address it advertises go in and the entry comes back,
+    /// with one info line when the status held for the member changed; any
+    /// other status is left to the verdict path and `None` comes back.
     pub(crate) fn record_in_table(
         state: &ClusterState,
         self_name: &str,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
-        if node_update.status != NodeStatus::Alive as i32
-            && node_update.status != NodeStatus::Leaving as i32
-        {
-            return None;
-        }
-        if node_update.name == self_name {
-            return None;
-        }
-        let mut s = state.write();
-        let held = s.get(&node_update.name).map(status_of);
-        let entry = s
-            .entry(node_update.name.clone())
-            .and_modify(|e| {
-                e.status = node_update.status;
-                e.address.clone_from(&node_update.address);
-                e.metadata.remove(DISCOVERED);
-            })
-            .or_insert_with(|| NodeState {
-                name: node_update.name.clone(),
-                address: node_update.address.clone(),
-                status: node_update.status,
-                version: 1,
-                metadata: HashMap::new(),
-            });
-        let entry = entry.clone();
+        let mut table = state.write();
+        let (held, entry) = write_member(&mut table, self_name, Write::Answer(node_update))?;
+        let held = held.as_ref().map(status_of);
         if held != Some(status_of(&entry)) {
             log::info!(
                 "{}",
@@ -474,25 +449,23 @@ impl GossipController {
         true
     }
 
-    /// A discovery's entry that a member answers under another name (its own,
-    /// or this node's) names that member a second time: the entry, as the
-    /// probe read it, turns `Down`, so one gateway is one live member.
-    pub(crate) fn retire_alias(state: &ClusterState, probed: &NodeState, answer: &NodeUpdate) {
-        if answer.name == probed.name || !is_discovered(probed) {
-            return;
-        }
+    /// A ready pod's entry that a member answers under another name (its
+    /// own, or this node's) names that member a second time: the entry,
+    /// while the table still holds it as the probe read it, turns `Down` as
+    /// a retired alias, so one gateway is one live member.
+    pub(crate) fn retire_alias(
+        state: &ClusterState,
+        self_name: &str,
+        probed: &NodeState,
+        answer: &NodeUpdate,
+    ) {
+        let answered = &answer.name;
+        let retire = Write::Retire { probed, answered };
         let mut table = state.write();
-        let Some(entry) = table.get_mut(&probed.name) else {
-            return;
-        };
-        if entry.version != probed.version || entry.status == NodeStatus::Down as i32 {
-            return;
+        if let Some((Some(held), entry)) = write_member(&mut table, self_name, retire) {
+            let how = format_args!("answered as {answered}; was {:?}", status_of(&held));
+            log::info!("{}", member_transition_line(&entry, how));
         }
-        let held = status_of(entry);
-        entry.status = NodeStatus::Down as i32;
-        entry.version += 1;
-        let how = format_args!("answered as {}; was {held:?}", answer.name);
-        log::info!("{}", member_transition_line(entry, how));
     }
 
     /// Record a peer's answer to a direct probe: its status and address
@@ -529,7 +502,7 @@ impl GossipController {
     /// table took while the probe ran stands, and the next round probes the
     /// member again while it is still one to probe) or where `entry` is
     /// already `Down` or `Leaving`, so a failed probe never turns `Down` or
-    /// `Leaving` back into `Suspected`.
+    /// `Leaving` back into `Suspected`. The verdict keeps the entry's mark.
     pub(crate) fn probe_verdict(entry: &NodeState, probed: &NodeState) -> Option<NodeState> {
         if entry.version != probed.version || entry.status != probed.status {
             return None;
@@ -567,7 +540,7 @@ impl GossipController {
             .await
         {
             Ok(node_update) => {
-                Self::retire_alias(&self.state, &peer, &node_update);
+                Self::retire_alias(&self.state, &self.self_name, &peer, &node_update);
                 self.record_answer(node_update).await;
             }
             Err(e) => {
