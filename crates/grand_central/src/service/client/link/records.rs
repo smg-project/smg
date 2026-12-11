@@ -44,11 +44,11 @@ pub(super) struct Pinned {
 /// The session pins a link lists: for each session key, where its last request was sent
 /// ([`Pinned`]). A pin follows the dispatch and stays after the request ends, however long the
 /// session idles; the controller restores none past its rules' idle time.
-/// A dispatch writes the younger of two generations. Once that holds [`PIN_GENERATION`] keys and
-/// a key outside it is sent, it replaces the older one, whose keys leave, so the two
-/// hold 65,536 keys at most, what a hello counts. That turn makes one map and frees the older one
-/// whole; no pass walks the table. The pins live in the link's state, under the lock a report
-/// already takes, and leave with the link.
+///
+/// A dispatch writes the younger of two generations. Once that holds [`PIN_GENERATION`] keys and a
+/// key outside it is sent, it replaces the older one, whose keys leave, so the two hold 65,536
+/// keys at most, what a hello counts. That turn frees the older map whole; no pass walks the
+/// table. The pins live in the link's state, under the lock a report already takes.
 #[derive(Debug, Default)]
 pub(super) struct Pins {
     pub(super) young: FxHashMap<u64, Pinned>,

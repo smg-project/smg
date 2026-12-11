@@ -168,15 +168,14 @@ impl Prober {
         move || counts.totals()
     }
 
-    /// Runs one loop per term this replica leads and none while it leads
-    /// none, until `stop` reads true. `led` holds the term led, if any; a
-    /// take under another term starts a new loop however soon it follows a
-    /// release. The ended term's loop is shut down and awaited first: two
-    /// loops never run at once.
-    /// An outcome that comes back after its term's end moves nothing: the
-    /// adapter checks the lead ([`ElectedLead`]) before handing it on and
-    /// again under the object's lock, the store checks behind its own lock,
-    /// and a move the store does not take is undone under the same hold of
+    /// Runs one loop per term this replica leads and none while it leads none, until `stop` reads
+    /// true. `led` holds the term led, if any; a take under another term starts a new loop however
+    /// soon it follows a release. The ended term's loop is shut down and awaited first: two loops
+    /// never run at once.
+    ///
+    /// An outcome that comes back after its term's end moves nothing: the adapter checks the lead
+    /// ([`ElectedLead`]) before handing it on and again under the object's lock, the store checks
+    /// behind its own lock, and a move the store does not take is undone under the same hold of
     /// the object's lock (the object takes the status its row holds).
     ///
     /// Only the stop ends the task: once `led`'s sender is gone, the loop ends and the task waits.
