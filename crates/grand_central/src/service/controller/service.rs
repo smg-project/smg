@@ -527,12 +527,6 @@ impl Shared {
         self.lead.leading(now)
     }
 
-    /// The term of the last lease this replica held, `0` before any
-    /// ([`Leadership::held_term`]).
-    pub(crate) fn held_term(&self) -> u64 {
-        self.lead.held_term()
-    }
-
     /// Who leads, by the fence's verdict at `now`
     /// ([`Leadership::leader`]).
     pub(crate) fn leader(&self, now: Instant) -> Leader {

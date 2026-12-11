@@ -328,7 +328,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
-| Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, and then takes the lease itself. |
+| Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, then takes the lease itself. One out of sync waits two renew periods more. |
 | Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |

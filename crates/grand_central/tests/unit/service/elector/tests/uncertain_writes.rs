@@ -542,11 +542,13 @@ fn a_term_told_while_a_take_is_in_doubt_stands_over_the_take_that_landed() {
     let t0 = Instant::now() + AHEAD;
     a.tick(t0).expect_err("the answer was lost");
     assert!(!a.step_down(Some(7), t0).expect("no holder is known"));
+    a.took_unsynced = true;
     assert_eq!(
         a.tick(t0 + S).expect("the landed take is left"),
         TickOutcome::Waiting { term: 7 }
     );
     assert!(!a.is_holder());
+    assert!(!a.took_unsynced(), "the take left is no take out of sync");
     assert_eq!(a.fence().leader_term(t0 + S), None);
     // The take had no holder to wait for and never led: its release
     // says the term told and hands the take's wait on.
@@ -1238,4 +1240,32 @@ fn a_renewal_adopted_at_a_releases_read_after_a_moved_write_is_no_stranger() {
             term: 2
         }
     );
+}
+
+#[test]
+fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
+    let lease = MemoryLease::new();
+    let fails = Arc::new(AtomicU32::new(0));
+    let backend = LandsThenErrors {
+        lease: lease.clone(),
+        fails: Arc::clone(&fails),
+    };
+    let mut b = Elector::new(Box::new(backend), "b@host:2", settings()).expect("settings");
+    b.unsynced_at(|_| true);
+    let t0 = Instant::now() + AHEAD;
+    candidate(&lease, "a@host:1").lead_at(t0);
+    let saw = t0 + S / 2;
+    assert!(matches!(
+        b.tick(saw).expect("a look"),
+        TickOutcome::Following { .. }
+    ));
+    // The leader is silent: the take comes at the duration and two renew
+    // periods, lands, and its answer is lost.
+    fails.store(1, Ordering::Relaxed);
+    b.tick(saw + 5 * S).expect_err("the answer was lost");
+    assert_eq!(
+        b.tick(saw + 6 * S).expect("the landed take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(b.took_unsynced());
 }

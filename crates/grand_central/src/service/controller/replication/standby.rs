@@ -39,12 +39,13 @@ use super::{
         service::Shared,
         workers::worker_wire::{self, Refused},
     },
-    election::{ElectionObservation, Leader},
+    election::{identity, ElectionObservation, Leader},
     BEAT,
 };
 use crate::{
     engine::view::fingerprint,
     service::{
+        elector::{Elector, Take},
         proto::{
             self, grand_central_client::GrandCentralClient, replica_frame::Frame,
             replication_event::Event as Sent,
@@ -188,14 +189,13 @@ impl Follower {
     }
 
     /// A frame of a stream under the leader's `term` left this replica at its leader's head; a sync
-    /// that starts compares the file. The term's write is sequenced before the frame's `Release`
+    /// that starts here is compared by [`Generations::compares_at_syncs`], as one the elector's
+    /// read of the take starts. The term's write is sequenced before the frame's `Release`
     /// store, so a reader whose `Acquire` load saw the frame sees a term at least that new.
     pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
         let generations = self.generations.as_deref();
         generations.inspect(|generations| generations.streams_under(term));
-        if lag.applied(now) {
-            generations.inspect(|generations| generations.compare_now());
-        }
+        lag.applied(now);
     }
 
     /// One batch applied at `now`: each event at its position under the
@@ -371,8 +371,7 @@ pub(crate) struct Lag {
     /// The lag this replica reads synced under ([`synced_within`]).
     within: Duration,
     /// The last frame at the head, in microseconds past the origin plus one;
-    /// `0` before any, and once this replica has led since or its lease
-    /// has named another leader's term.
+    /// `0` before any, and once a frame of another take came.
     frame: AtomicU64,
     /// The frame the last forget took, in the same word; `0` before any.
     /// The sync reads no such frame. Its one reader is the seed of this
@@ -380,12 +379,18 @@ pub(crate) struct Lag {
     left: AtomicU64,
     /// Whether the serve runs a standby that writes this lag.
     follows: AtomicBool,
+    /// The take that sent the frame, as the stream's holder and its stamp.
+    take: Mutex<Option<Take>>,
+    /// The take the lease records, as this replica's elector last read it.
+    lease: Mutex<Option<Take>>,
     /// How many times the standby asked its leader to be restored.
     asked: AtomicU64,
     /// The turns a reader may have missed, which looks again at each: a
     /// frame written after no frame, or when the frame before was as old
     /// as the bound by the clock of the write, and a frame forgotten.
     turns: watch::Sender<u64>,
+    /// The starts of the sync ([`Lag::syncs`]).
+    syncs: watch::Sender<u64>,
 }
 
 impl Lag {
@@ -399,8 +404,11 @@ impl Lag {
             frame: AtomicU64::new(0),
             left: AtomicU64::new(0),
             follows: AtomicBool::new(false),
+            take: Mutex::new(None),
+            lease: Mutex::new(None),
             asked: AtomicU64::new(0),
             turns: watch::Sender::new(0),
+            syncs: watch::Sender::new(0),
         });
         let writer = LagWriter {
             lag: Arc::clone(&lag),
@@ -414,10 +422,28 @@ impl Lag {
     /// its sync has lapsed: its `Leader` call's `synced` and, while it
     /// serves, its readiness are this read.
     ///
+    /// The frame counts only while its take is the one the lease records
+    /// ([`Take::counts_for`]): every reader of the sync reads it here. The
+    /// take's lock is held across the frame's read, so the two are one
+    /// take's. The lease's is taken inside it: the two are taken in that
+    /// order alone, and [`Lag::tell`] never holds the lease's while it
+    /// reads.
+    pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
+        let take = self.take.lock();
+        let read = self.kept(now)?;
+        let lease = self.lease.lock();
+        let counts = take.as_ref().zip(lease.as_ref());
+        counts
+            .is_some_and(|(take, lease)| take.counts_for(lease))
+            .then_some(read)
+    }
+
+    /// The last frame at the head at `now`, whatever its take.
+    ///
     /// The sync lapses at the frame's instant as the lag keeps it, a whole
     /// microsecond, plus the bound. A bound the clock cannot add to that
     /// instant does not lapse on this clock ([`Lapse::Never`]).
-    pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
+    fn kept(&self, now: Instant) -> Option<(Duration, Lapse)> {
         let frame = self.frame.load(Ordering::Acquire).checked_sub(1)?;
         let applied = self.origin + Duration::from_micros(frame);
         let age = now.saturating_duration_since(applied);
@@ -434,10 +460,8 @@ impl Lag {
     /// ([`LagWriter::forget`]). `None` before any such frame.
     ///
     /// The seed of this replica's probes reads it at a take
-    /// ([`Prober`](super::super::workers::worker_objects::Prober)). That take's own forget
-    /// runs in the standby's task, ahead of the seed or behind it. So the
-    /// forget keeps the instant it takes, and the seed reads it in either
-    /// order.
+    /// ([`Prober`](super::super::workers::worker_objects::Prober)), whether
+    /// or not a forget took the frame first.
     pub(crate) fn heard(&self) -> Option<Instant> {
         let frame = match self.frame.load(Ordering::Acquire) {
             0 => self.left.load(Ordering::Relaxed),
@@ -457,6 +481,45 @@ impl Lag {
         self.follows.load(Ordering::Relaxed)
     }
 
+    /// Whether this replica runs a standby that is not synced at `at`.
+    pub(crate) fn unsynced_at(&self, at: Instant) -> bool {
+        self.follows() && !self.read(at).is_some_and(|(_, lapse)| lapse.synced())
+    }
+
+    /// The take the lease records now, as this replica's elector read it;
+    /// a change tells a turn, and may start the sync ([`Lag::syncs`]).
+    pub(crate) fn tell(&self, lease: Option<&Take>) {
+        let synced = self.synced_at(Instant::now());
+        let mut told = self.lease.lock();
+        if told.as_ref() != lease {
+            *told = lease.cloned();
+            drop(told);
+            self.turns.send_modify(|turns| *turns += 1);
+            self.started(synced);
+        }
+    }
+
+    /// Whether the sync stands at `now` ([`Lag::read`]).
+    fn synced_at(&self, now: Instant) -> bool {
+        self.read(now).is_some_and(|(_, lapse)| lapse.synced())
+    }
+
+    /// The one place a start of the sync is told: a read before a write
+    /// found it `synced` or not, and one now finds it standing. A frame at
+    /// the head starts it, and so does the elector's read of the frame's
+    /// take after the frame.
+    fn started(&self, synced: bool) {
+        if !synced && self.synced_at(Instant::now()) {
+            self.syncs.send_modify(|syncs| *syncs += 1);
+        }
+    }
+
+    /// A reader's view of the starts of the sync: the spec file is compared
+    /// at each ([`Generations::compares_at_syncs`]).
+    pub(crate) fn syncs(&self) -> watch::Receiver<u64> {
+        self.syncs.subscribe()
+    }
+
     /// A reader's view of the turns: it changes when a frame ends a
     /// silence that had ended the sync.
     pub(crate) fn turns(&self) -> watch::Receiver<u64> {
@@ -473,19 +536,19 @@ pub(crate) struct LagWriter {
 
 impl LagWriter {
     /// A frame of the leader's stream, or the last part of its snapshot,
-    /// left this replica at the head at `at`. `true` where it tells a turn
-    /// ([`Self::turn`]): the sync starts.
-    pub(crate) fn applied(&self, at: Instant) -> bool {
+    /// left this replica at the head at `at`; it may start the sync
+    /// ([`Lag::syncs`]).
+    pub(crate) fn applied(&self, at: Instant) {
+        let synced = self.lag.synced_at(Instant::now());
         let before = self.store(at);
         // The clock is read after the write: whoever read the frame before
         // this one read it no later.
-        self.turn(before, Instant::now())
+        self.turn(before, Instant::now());
+        self.lag.started(synced);
     }
 
     /// Forgets the last frame at the head, and tells a turn where there was
-    /// one. The standby loop's call once this replica has held the lease,
-    /// and once its lease names another leader's term: a frame it applied
-    /// before says nothing of the leader it follows next.
+    /// one: the first frame of another take does ([`Self::follow_take`]).
     ///
     /// The instant it takes is kept for [`Lag::heard`], and written there
     /// first: a reader between the two writes finds it in one word or the
@@ -496,6 +559,16 @@ impl LagWriter {
             self.lag.left.store(frame, Ordering::Relaxed);
             self.lag.frame.store(0, Ordering::Release);
             self.lag.turns.send_modify(|turns| *turns += 1);
+        }
+    }
+
+    /// The next frames come from `take`; another take's frame is
+    /// forgotten first.
+    pub(crate) fn follow_take(&self, take: Take) {
+        let mut kept = self.lag.take.lock();
+        if kept.as_ref() != Some(&take) {
+            self.forget();
+            *kept = Some(take);
         }
     }
 
@@ -520,7 +593,7 @@ impl LagWriter {
     /// reader judges the sync by the clock at its read, so one may have
     /// read it gone whatever instant the new frame carries: an apply that
     /// straddles the lapse writes a frame dated before it.
-    fn turn(&self, before: u64, wrote: Instant) -> bool {
+    fn turn(&self, before: u64, wrote: Instant) {
         let silent = before.checked_sub(1).is_none_or(|before| {
             let last = self.lag.origin + Duration::from_micros(before);
             wrote.saturating_duration_since(last) >= self.lag.within
@@ -528,7 +601,6 @@ impl LagWriter {
         if silent {
             self.lag.turns.send_modify(|turns| *turns += 1);
         }
-        silent
     }
 
     /// The standby asks its leader to be restored: an event of the
@@ -583,6 +655,13 @@ impl Lapse {
 /// state names beside it are left at zero, and narrow nothing.
 pub(crate) fn synced_within(load_poll_interval: Duration) -> Duration {
     load_poll_interval.max(2 * BEAT)
+}
+
+/// Hands `elector` the sync `lag` reads, so a synced standby takes first.
+pub(crate) fn elect_synced_first(elector: &mut Elector, lag: &Arc<Lag>) {
+    let (read, told) = (Arc::clone(lag), Arc::clone(lag));
+    elector.unsynced_at(move |at| read.unsynced_at(at));
+    elector.tells_take(move |lease| told.tell(lease));
 }
 
 /// How long a dial may take; a leader that does not accept within it is
@@ -774,39 +853,19 @@ impl Standby {
     /// applied nothing is said once, by its reason, and waits longer a
     /// stream ([`backoff`]); the lease naming another holder ends the wait,
     /// and the stream wherever it stands, the leader's answer not waited
-    /// for. A replica that has held the lease is synced again at the next
-    /// frame at the head ([`Lag`]) of the leader it follows then, and so
-    /// is one whose lease names another leader, or the same one under
-    /// another term: the sync is with one leader's term
-    /// ([`LagWriter::forget`]).
+    /// for. A kept frame counts only for its own take ([`Lag::read`]): the
+    /// loop forgets nothing when the lease or the role moves.
     ///
     /// A lease that names nobody under a stream's own term ends no stream
     /// that stands: its leader does ([`Self::turned`]).
     pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut steps = self.shared.steps();
         let mut streak = Streak::default();
-        let mut led = self.shared.held_term();
-        // The term of the leader the last stream was opened against.
-        let mut followed = None;
         loop {
             let leader = self.shared.leader(Instant::now());
-            // The fence's term moves at a take alone: this replica has
-            // held the lease since the loop's last look.
-            let term = self.shared.held_term();
-            if term != led {
-                self.lag.forget();
-                led = term;
-            }
             let next = if leader.is_leader || leader.address.is_empty() {
                 Next::Lease
             } else {
-                // A term names one leader. A frame applied under another
-                // says nothing of the one the lease names now: this
-                // replica reads not synced until that leader's next frame
-                // at the head, as `Lag` reads one.
-                if followed.replace(leader.term) != Some(leader.term) {
-                    self.lag.forget();
-                }
                 let applied = AtomicBool::new(false);
                 let ended = tokio::select! {
                     ended = self.stream(&leader, &applied) => ended,
@@ -1136,6 +1195,10 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
+                self.lag.follow_take(Take {
+                    holder: identity(&leader.controller_id, Some(&leader.address)),
+                    stamp: batch.acquired_at_micros,
+                });
                 self.follower.at_head(&self.lag, leader.term, now);
             }
         }

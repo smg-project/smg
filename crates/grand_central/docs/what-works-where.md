@@ -123,6 +123,7 @@ This list adds the limits that no table row holds.
   A standby copies it only where the controllers start without `--tls-cert`.
 - A claim on the lease past one renew period, for the standby that a `StepDown` call names as its successor.
   Every other standby that read the name waits one renew period for it, and then takes the lease itself.
+  One out of sync waits two renew periods more.
 - A gateway's liveness veto of a worker, sent to the controller.
   Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
 - A dry run of an audit.

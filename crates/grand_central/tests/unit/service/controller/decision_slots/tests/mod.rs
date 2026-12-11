@@ -234,6 +234,7 @@ pub(crate) fn written(standing: watch::Receiver<ElectionObservation>) -> (RunSid
     static UNTOLD: OnceLock<(watch::Sender<bool>, watch::Sender<Option<u64>>)> = OnceLock::new();
     let (stop, role) = UNTOLD.get_or_init(|| (watch::Sender::new(false), watch::Sender::new(None)));
     let (writer, lag) = Lag::new(standby::synced_within(Duration::ZERO));
+    writer.of_one_take();
     ((standing, stop.subscribe(), role.subscribe(), lag), writer)
 }
 

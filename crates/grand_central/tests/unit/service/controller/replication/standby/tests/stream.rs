@@ -2,10 +2,15 @@
 //! what it says of a streak of streams that applied nothing, when the next
 //! snapshot may be asked, and its streams with a scripted leader.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use super::*;
-use crate::service::controller::{
-    replication::election::tests::Said,
-    service::{names_successor, not_leader},
+use crate::service::{
+    controller::{
+        replication::election::tests::Said,
+        service::{names_successor, not_leader},
+    },
+    elector::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord, MemoryLease},
 };
 
 #[test]
@@ -21,10 +26,102 @@ fn the_lag_is_the_age_of_the_last_applied_frame() {
     assert_eq!(millis(at + Duration::from_millis(250)), Some(50));
 }
 
+/// The take of `holder` stamped `stamp`.
+fn take(holder: &str, stamp: u64) -> Take {
+    Take {
+        holder: holder.to_owned(),
+        stamp,
+    }
+}
+
+/// Every reader's one rule, over the frame's take, the take the lease
+/// records and the frame's age: the frame counts where the holders and the
+/// stamps agree, or it states no stamp and the holders agree, and it is
+/// within the bound.
+#[test]
+fn a_kept_frame_counts_only_for_its_own_take_and_inside_the_bound() {
+    let within = Duration::from_secs(10);
+    let (a1, a2, c1) = (take("a", 11), take("a", 22), take("c", 11));
+    let frames = [Some(a1.clone()), Some(take("a", 0)), None];
+    let leases = [Some(a1.clone()), Some(a2), Some(c1), None];
+    for (f, frame) in frames.iter().enumerate() {
+        for (l, lease) in leases.iter().enumerate() {
+            for (age, fresh) in [(9, true), (30, false)] {
+                let (writer, lag) = Lag::new(within);
+                let at = Instant::now();
+                writer.follow();
+                if let Some(frame) = frame {
+                    writer.follow_take(frame.clone());
+                    writer.applied(at);
+                }
+                lag.tell(lease.as_ref());
+                let read = lag.read(at + Duration::from_secs(age));
+                let synced = read.is_some_and(|(_, lapse)| lapse.synced());
+                // One holder, and its stamp or none: a's frame of stamp 11
+                // counts for a1 alone, a's frame of no stamp for a1 and a2.
+                let counts = fresh && matches!((f, l), (0, 0) | (1, 0 | 1));
+                assert_eq!(synced, counts, "frame {f}, lease {l}, {age} s");
+                assert_eq!(lag.unsynced_at(at + Duration::from_secs(age)), !counts);
+            }
+        }
+    }
+    let (_, lag) = Lag::new(within);
+    assert!(!lag.unsynced_at(Instant::now()), "no standby runs");
+}
+
+/// A standby over `lease` that reads its sync from `lag`, as the bind hands it.
+fn standby_reading(lease: &MemoryLease, lag: &Arc<Lag>) -> Elector {
+    let settings = ElectionSettings::default();
+    let mut standby =
+        Elector::new(Box::new(lease.clone()), "b@host:2", settings).expect("valid settings");
+    elect_synced_first(&mut standby, lag);
+    standby
+}
+
+#[test]
+fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_one_at_once() {
+    let settings = ElectionSettings::default();
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    let word = t0 + Duration::from_millis(500);
+    let look = word + Duration::from_millis(1);
+    // Synced: the leader's last frame reached the head as it left.
+    // Unsynced: no frame ever did, and only a named standby takes at once.
+    for (synced, named) in [(true, false), (true, true), (false, true)] {
+        let lease = MemoryLease::new();
+        let mut a =
+            Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid settings");
+        a.lead_at(t0);
+        let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+        writer.follow();
+        writer.follow_take(take_of(&lease).1);
+        let mut b = standby_reading(&lease, &lag);
+        let following = b.tick(t0).expect("a look");
+        assert!(matches!(following, TickOutcome::Following { term: 1, .. }));
+        if synced {
+            writer.applied(word);
+        }
+        assert_eq!(lag.unsynced_at(look), !synced);
+        if named {
+            assert!(a.names_a_successor());
+            assert!(a.step_down(None, word).expect("the leave"));
+            b.named_successor_under(1);
+        } else {
+            assert!(a.release().expect("the release"));
+        }
+        assert_eq!(
+            b.tick(look).expect("the take"),
+            TickOutcome::Acquired { term: 2 },
+            "synced: {synced}, named: {named}"
+        );
+        assert!(!b.took_unsynced());
+    }
+}
+
 #[test]
 fn the_sync_holds_under_the_bound_and_turns_by_the_clock_of_the_write() {
     let bound = Duration::from_secs(1);
     let (writer, lag) = Lag::new(bound);
+    writer.of_one_take();
     assert_eq!(lag.within(), bound);
     let turns = lag.turns();
     let turned = || *turns.borrow();
@@ -72,6 +169,7 @@ fn a_bound_the_clock_cannot_add_to_a_frame_never_lapses() {
     // The longest bound there is: no clock holds a frame's instant plus
     // it.
     let (writer, lag) = Lag::new(Duration::MAX);
+    writer.of_one_take();
     let turns = lag.turns();
     let at = Instant::now();
     writer.applied(at);
@@ -117,6 +215,7 @@ fn a_bound_the_clock_adds_to_the_lags_origin_and_not_to_its_frame_never_lapses()
     let writer = LagWriter {
         lag: Arc::clone(&lag),
     };
+    writer.of_one_take();
     let at = origin + Duration::from_secs(1);
     writer.applied(at);
     assert_eq!(lag.read(at), Some((Duration::ZERO, Lapse::Never)));
@@ -130,6 +229,7 @@ fn a_frame_at_or_past_the_most_microseconds_the_lag_counts_is_kept_at_them() {
     // whose count they do not hold: each on a lag that holds no frame.
     for past in [0, 1, 1_000].map(Duration::from_micros) {
         let (writer, lag) = Lag::new(bound);
+        writer.of_one_take();
         // The frame's word is its count of microseconds past the origin,
         // plus one: the most the lag counts is one under the most the word
         // holds.
@@ -152,6 +252,7 @@ fn an_applied_frame_dated_before_the_lapse_and_written_after_it_tells_a_turn() {
     // gone, not the instant the frame carries.
     let bound = Duration::from_millis(50);
     let (writer, lag) = Lag::new(bound);
+    writer.of_one_take();
     let turns = lag.turns();
     let first = Instant::now();
     writer.applied(first);
@@ -166,6 +267,7 @@ fn an_applied_frame_dated_before_the_lapse_and_written_after_it_tells_a_turn() {
 #[test]
 fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
     let (writer, lag) = Lag::new(Duration::from_secs(1));
+    writer.of_one_take();
     let turns = lag.turns();
     let now = Instant::now();
     // Nothing to forget: no turn told.
@@ -189,6 +291,7 @@ fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
 #[test]
 fn a_forgotten_frame_still_says_when_a_leader_was_last_heard() {
     let (writer, lag) = Lag::new(Duration::from_secs(1));
+    writer.of_one_take();
     assert_eq!(lag.heard(), None, "no frame yet");
     // Whole microseconds past the lag's origin: the lag keeps no less.
     let first = lag.origin + Duration::from_secs(5);
@@ -401,7 +504,7 @@ macro_rules! scripted {
                 request: Request<Streaming<proto::ReplicaFrame>>,
             ) -> Result<Response<Self::ReplicateStream>, Status> {
                 self.named(&request);
-                if self.mute.load(Ordering::Relaxed) {
+                if self.mute.load(Relaxed) {
                     pending::<()>().await;
                 }
                 let (batches, sent) = mpsc::channel(16);
@@ -488,28 +591,33 @@ impl Bed {
 
 const OWN: &str = "standby-0@127.0.0.1:1";
 
+/// The standby's election as a case drives it: each sight it sends, with
+/// the take the lease records told to the lag as an elector tells it. The
+/// stamp told is none: a frame of no stamp counts for its holder.
+struct Standing {
+    sender: watch::Sender<ElectionObservation>,
+    lag: Arc<Lag>,
+}
+
+impl Standing {
+    fn send_replace(&self, seen: ElectionObservation) {
+        let named = (!seen.holder.is_empty()).then(|| take(&seen.holder, 0));
+        self.lag.tell(named.as_ref());
+        self.sender.send_replace(seen);
+    }
+}
+
 /// A replica that follows: its candidate, its election's writer and
 /// its loop, which dials the port of `bed` and holds a stream quiet
 /// for `quiet` at most.
-fn standing_by(
-    bed: &Bed,
-    quiet: Duration,
-) -> (Elector, watch::Sender<ElectionObservation>, Standby) {
+fn standing_by(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby) {
     let (elector, standing, standby, _) = standing_by_over(bed, quiet);
     (elector, standing, standby)
 }
 
 /// The same, with the store and the log the replica's own journal made:
 /// the two its shared state is built over.
-fn standing_by_over(
-    bed: &Bed,
-    quiet: Duration,
-) -> (
-    Elector,
-    watch::Sender<ElectionObservation>,
-    Standby,
-    Replica,
-) {
+fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, Replica) {
     let elector = Elector::alone(OWN, ElectionSettings::default())
         .expect("the default settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
@@ -533,7 +641,16 @@ fn standing_by_over(
     // so one late beat is not a silent leader.
     assert_eq!(standby.quiet, 3 * BEAT);
     standby.quiet = quiet;
-    (elector, standing, standby, own)
+    let lag = Arc::clone(standby.lag.lag());
+    (
+        elector,
+        Standing {
+            sender: standing,
+            lag,
+        },
+        standby,
+        own,
+    )
 }
 
 fn resync() -> proto::ReplicationBatch {
@@ -1305,7 +1422,7 @@ async fn a_first_batch_that_lands_in_part_ends_its_stream_as_one_that_applied() 
     let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Join, true));
     assert!(ended.why.is_none(), "{:?}", ended.why);
-    assert!(!applied.load(Ordering::Relaxed), "no whole frame landed");
+    assert!(!applied.load(Relaxed), "no whole frame landed");
     assert_eq!(standby.follower.place(), lands.at);
     assert_eq!(standby.lag.lag().asks(), 1);
 }
@@ -1323,7 +1440,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
     assert_eq!(place.term, 9);
     standing.send_replace(bed.holds("leader-1", 7));
     let named = standby.shared.leader_elsewhere();
-    standby.asks.store(true, Ordering::Relaxed);
+    standby.asks.store(true, Relaxed);
     let applied = AtomicBool::new(false);
     let script = async {
         let mut opened = bed.opened().await;
@@ -1361,7 +1478,7 @@ async fn a_restore_ends_the_ask_and_the_next_hello_names_the_place_restored() {
         }))
     };
     // An event did not land: the hello asks, and the snapshot answers.
-    standby.asks.store(true, Ordering::Relaxed);
+    standby.asks.store(true, Relaxed);
     let asking = standby.follower.asking();
     assert!(asking.seq > 0 && asking.term == 0, "{asking:?}");
     let applied = AtomicBool::new(false);
@@ -1429,7 +1546,7 @@ async fn a_replica_that_leads_by_now_asks_no_restore() {
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
     // An event did not land, and the replica took its own lease since.
-    standby.asks.store(true, Ordering::Relaxed);
+    standby.asks.store(true, Relaxed);
     let took = elector.tick(Instant::now());
     assert!(matches!(took, Ok(TickOutcome::Acquired { .. })), "{took:?}");
     let applied = AtomicBool::new(false);
@@ -1542,6 +1659,184 @@ async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_i
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
 
+/// Guards that a leader's release forgets no sync: the standby that
+/// followed it to its head takes the lease at its next look.
+#[tokio::test]
+async fn a_standby_keeps_its_sync_through_its_leaders_release_and_takes_at_its_next_look() {
+    let far = Duration::from_secs(60);
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let lag = Arc::clone(standby.lag.lag());
+    let lease = MemoryLease::new();
+    let holds = bed.holds("leader-1", 1);
+    let settings = ElectionSettings::default();
+    let mut a =
+        Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
+    a.lead_at(Instant::now() + Duration::from_secs(3));
+    let mut b = standby_reading(&lease, &lag);
+    let mut turns = lag.turns();
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(holds);
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    let mut opened = bed.opened().await;
+    assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+    let _ = turns.borrow_and_update();
+    // The frame states a's take, as a's stream would.
+    opened
+        .says(proto::ReplicationBatch {
+            acquired_at_micros: take_of(&lease).1.stamp,
+            ..proto::ReplicationBatch::default()
+        })
+        .await;
+    let turned = timeout(far, turns.changed()).await;
+    assert!(matches!(turned, Ok(Ok(()))), "the frame at the head");
+    // b reads a's take held, then its release.
+    let held = b.tick(Instant::now()).expect("a look");
+    assert!(matches!(held, TickOutcome::Following { term: 1, .. }));
+    assert!(a.release().expect("the release"));
+    standing.send_replace(nobody(1));
+    let left = Status::aborted("this replica no longer leads term 1");
+    opened.refuses(left).await;
+    assert_eq!(opened.frame().await, None, "the leader's end is read");
+    let look = Instant::now();
+    assert_eq!(
+        b.tick(look).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(!b.took_unsynced());
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// A leader's own feed, admitted as production admits a hello and relayed
+/// to the standby's loop, to the standby's election (#11615). The stream is
+/// dialed under term 1 and lands on the leader's take of term 2: that
+/// take's frame makes the standby synced with its release, though no frame
+/// states the term the dial named.
+#[tokio::test]
+async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_take() {
+    use crate::service::controller::{
+        decision_slots::tests::holder,
+        floor::Floors,
+        replication::{election::taken, Feed, Replication, Step, Wakes, BEAT},
+    };
+    let far = Duration::from_secs(60);
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let lag = Arc::clone(standby.lag.lag());
+    let lease = MemoryLease::new();
+    let holds = bed.holds("leader-1", 1);
+    let settings = ElectionSettings::default();
+    let p = settings.renew_period;
+    let mut a =
+        Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
+    let leader = replica();
+    // The take whose term the log starts, and its renewals to its lead.
+    let t0 = Instant::now() + Duration::from_secs(3);
+    let took = a.tick_taking(t0 - 2 * p, |term| taken(&leader.0, term));
+    assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 1 });
+    for at in [t0 - p, t0] {
+        assert_eq!(
+            a.tick(at).expect("a renewal"),
+            TickOutcome::Renewed { term: 1 }
+        );
+    }
+    leader.0.upsert(facts("http://a:8000", 1));
+    let replication = Replication::new(
+        Arc::clone(&leader.0),
+        Arc::clone(&leader.1),
+        a.fence(),
+        holder(&leader.0),
+        Wakes::none(),
+    );
+    follow(&standby.follower, &leader.1, Instant::now());
+    let place = standby.follower.place();
+    let floors = Floors::default();
+    let admit = |term, at| -> Feed {
+        replication.serves(term).expect("the log leads the term");
+        let hello = proto::ReplicaHello {
+            replica_id: "standby-0".to_owned(),
+            last_applied_seq: place.seq,
+            last_applied_term: place.term,
+            ..proto::ReplicaHello::default()
+        };
+        replication
+            .joins(&floors, term, "standby-0", &hello, at)
+            .expect("the hello is admitted")
+    };
+    let heartbeat = |feed: &mut Feed, at| match feed.look(at) {
+        Step::Batch(batch) => batch,
+        step => panic!("a heartbeat, not {step:?}"),
+    };
+    let mut b = standby_reading(&lease, &lag);
+    let mut turns = lag.turns();
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(holds.clone());
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    // Term 1's feed: its heartbeat leaves the standby at the head.
+    let mut first = bed.opened().await;
+    assert!(matches!(first.frame().await, Some(Frame::Hello(_))));
+    let mut feed = admit(1, t0);
+    let take = feed.take;
+    let _ = turns.borrow_and_update();
+    first.says(heartbeat(&mut feed, t0 + BEAT)).await;
+    let turned = timeout(far, turns.changed()).await;
+    assert!(matches!(turned, Ok(Ok(()))), "term 1's frame");
+    // The leader leaves and takes term 2; term 1's feed ends.
+    let retake = t0 + BEAT + BEAT / 2;
+    assert!(a.release().expect("the release"));
+    let took = a.tick_taking(retake, |term| taken(&leader.0, term));
+    assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 2 });
+    assert!(
+        !matches!(feed.look(retake), Step::Batch(_)),
+        "term 1's feed"
+    );
+    first
+        .refuses(Status::aborted("this replica no longer leads term 1"))
+        .await;
+    assert_eq!(first.frame().await, None, "the leader's end is read");
+    let mut feed = admit(2, retake);
+    assert_ne!(feed.take, take);
+    // b reads term 2's take held: term 1's frame does not count for it.
+    let held = b.tick(Instant::now()).expect("a look");
+    assert!(matches!(held, TickOutcome::Following { term: 2, .. }));
+    assert!(lag.unsynced_at(Instant::now()), "no frame of term 2");
+    // The standby dials again under the term it read, 1.
+    standing.send_replace(holds);
+    let mut second = bed.opened().await;
+    assert!(matches!(second.frame().await, Some(Frame::Hello(_))));
+    // Its frame is applied once the lag holds a frame younger than the send.
+    let sent = Instant::now();
+    second.says(heartbeat(&mut feed, retake + BEAT)).await;
+    let applied = async {
+        while lag
+            .age(Instant::now())
+            .and_then(|age| Instant::now().checked_sub(age))
+            .is_none_or(|at| at < sent)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(timeout(far, applied).await.is_ok(), "term 2's frame");
+    let look = Instant::now();
+    assert!(matches!(
+        b.tick(look).expect("a look"),
+        TickOutcome::Following { term: 2, .. }
+    ));
+    assert!(a.release().expect("the release"));
+    assert_eq!(
+        b.tick(Instant::now()).expect("the take"),
+        TickOutcome::Acquired { term: 3 }
+    );
+    assert!(!b.took_unsynced());
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
 /// Nobody named under another term is no sight of the stream's leader
 /// under its own: a release a candidate raised, or a term said above the
 /// record. The stream is left at once, as at another holder's name.
@@ -1562,42 +1857,61 @@ async fn a_lease_that_names_nobody_under_another_term_ends_the_stream() {
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
 
-/// The sync is with one leader's term: once the lease names another
-/// leader, or the same one's next term, the frame applied before is
-/// forgotten, and the replica is synced again at that leader's next frame
-/// at the head, as the lag reads one.
+/// A frame counts for the take whose stamp it states, never for the term
+/// a stream was dialed under. A stream dialed under term 2 that lands on
+/// term 3's take stays synced once the lease is read at term 3: a dial
+/// under another term of one holder forgets nothing.
 #[tokio::test]
-async fn a_standby_forgets_its_sync_once_its_lease_names_another_leaders_term() {
+async fn a_standby_is_synced_by_the_take_its_frame_states_not_the_term_it_dialed() {
     let far = Duration::from_secs(60);
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let shared = Arc::clone(&standby.shared);
-    let mut turns = standby.lag.lag().turns();
-    let holds = || shared.sync(Instant::now()).is_some();
+    let lag = Arc::clone(standby.lag.lag());
+    let mut turns = lag.turns();
     let (stop, stopped) = watch::channel(false);
     let mut running = JoinSet::new();
     running.spawn(standby.run(stopped));
-    for (leader, term) in [("leader-1", 1), ("leader-2", 2), ("leader-2", 3)] {
+    let addr = bed.addr;
+    // Whether the kept frame counts once the lease is read naming `leader`'s
+    // take stamped `stamp`.
+    let synced = |leader: &str, stamp| {
+        lag.tell(Some(&take(&format!("{leader}@{addr}"), stamp)));
+        !lag.unsynced_at(Instant::now())
+    };
+    let stamped = |take| proto::ReplicationBatch {
+        acquired_at_micros: take,
+        ..proto::ReplicationBatch::default()
+    };
+    // Term 1's take, then a dial under term 2 that lands on term 3's.
+    for (leader, term, take) in [("leader-1", 1, 11), ("leader-2", 2, 33)] {
         standing.send_replace(bed.holds(leader, term));
         let mut opened = bed.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        // The stream stands and no frame of it came: what the last
-        // leader's left is forgotten before the dial.
-        assert!(!holds(), "{leader} under term {term}, before its frame");
-        // A heartbeat that states no head: the frame is at the head.
+        // No frame of this take came: the last take's counts for no other.
+        assert!(!synced(leader, take), "take {take}, before its frame");
         let _ = turns.borrow_and_update();
-        opened.says(proto::ReplicationBatch::default()).await;
+        opened.says(stamped(take)).await;
         let turned = timeout(far, turns.changed()).await;
-        assert!(matches!(turned, Ok(Ok(()))), "{leader} under term {term}");
-        assert!(holds(), "{leader} under term {term}, at its frame");
+        assert!(matches!(turned, Ok(Ok(()))), "take {take}");
+        assert!(synced(leader, take), "take {take}, at its frame");
+        assert!(!synced(leader, 22), "term 2's take sent no frame");
     }
+    // The lease is read at term 3, the take the frame came from: the
+    // stream is dialed again and the frame still counts.
+    standing.send_replace(bed.holds("leader-2", 3));
+    let mut again = bed.opened().await;
+    assert!(matches!(again.frame().await, Some(Frame::Hello(_))));
+    assert!(
+        synced("leader-2", 33),
+        "the read of term 3 forgot term 3's frame"
+    );
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
 
-/// The sync is with one leader's term: a stream that ends and is dialed
-/// again under that term keeps the instant its last frame left.
+/// A stream that ends and is dialed again under one term keeps the
+/// instant its last frame left.
 #[tokio::test]
 async fn a_standby_keeps_its_sync_across_a_dial_under_one_term() {
     let far = Duration::from_secs(60);
@@ -1786,7 +2100,7 @@ async fn a_leader_that_says_nothing_is_left_at_the_quiet_bound() {
         standby.quiet = 2 * quiet;
     }
     // A leader that opens no stream.
-    bed.mute.store(true, Ordering::Relaxed);
+    bed.mute.store(true, Relaxed);
     let quiet = standby.quiet;
     let applied = AtomicBool::new(false);
     let left = standby.stream(&named, &applied);
@@ -1890,4 +2204,438 @@ async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
         assert_eq!(ended.why.as_deref(), Some(why.as_str()));
         assert_eq!(said.names(), says);
     }
+}
+
+/// What a standby's lag holds when the lease's record changes.
+#[derive(Clone, Copy, Debug)]
+enum LagHolds {
+    /// A recent frame of the take the record names.
+    ThisHolder,
+    /// A recent frame of the take before it.
+    EarlierHolder,
+    /// No frame.
+    Never,
+    /// No standby runs: replication is off.
+    Off,
+}
+
+/// How the record the standby reads came to change.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    ReleaseNamingMe,
+    ReleaseNamingAnother,
+    ReleaseNamingNone,
+    /// The holder's release under a higher term it was told.
+    ReleaseUnderHigherTerm,
+    SilentExpiry,
+    CameAndWent,
+    RecordLost,
+    /// The holder leaves and takes again while the standby dials it.
+    ReconnectToReacquired,
+    /// The record is lost and another holder takes its term again.
+    ReusedTerm,
+}
+
+/// Whether the lag's kept frame counts now, for every reader.
+/// Whether the lag's kept frame counts at `at`, for every reader.
+fn counts(lag: &Lag, at: Instant) -> bool {
+    lag.read(at).is_some_and(|(_, lapse)| lapse.synced())
+}
+
+/// The same holder takes the lease again: its first take's frame counts
+/// for no reader once the lease records the second, and the second take's
+/// frame counts, come before the read of that take or after it.
+#[test]
+fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
+    let p = Duration::from_secs(1);
+    let lease = MemoryLease::new();
+    let settings = ElectionSettings::default();
+    let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    a.lead_at(t0);
+    let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+    writer.follow();
+    let mut b = standby_reading(&lease, &lag);
+    let look = |b: &mut Elector, at, term| {
+        let seen = b.tick(at).expect("a look");
+        assert!(matches!(seen, TickOutcome::Following { term: t, .. } if t == term));
+    };
+    let retake = |a: &mut Elector, at, term| {
+        assert!(a.release().expect("the release"));
+        assert_eq!(
+            a.tick(at).expect("the take"),
+            TickOutcome::Acquired { term }
+        );
+        take_of(&lease).1
+    };
+    writer.follow_take(take_of(&lease).1);
+    writer.applied(t0);
+    look(&mut b, t0, 1);
+    assert!(counts(&lag, t0), "a frame of the take the lease records");
+    let second = retake(&mut a, t0 + p, 2);
+    let at = t0 + p + p / 10;
+    look(&mut b, at, 2);
+    assert!(
+        !counts(&lag, at),
+        "the first take's frame, read at the second"
+    );
+    writer.follow_take(second);
+    writer.applied(at);
+    assert!(counts(&lag, at), "the second take's frame");
+    // A frame of a third take, applied before the lease is read at it.
+    let third = retake(&mut a, t0 + 2 * p, 3);
+    let at = t0 + 2 * p;
+    writer.follow_take(third);
+    writer.applied(at);
+    assert!(!counts(&lag, at), "the lease still read at the second take");
+    let at = t0 + 2 * p + p / 10;
+    look(&mut b, at, 3);
+    assert!(
+        counts(&lag, at),
+        "a frame that came before the read of its take"
+    );
+}
+
+/// The gap a frame of no stamp leaves: a leader of an older build states
+/// no take, so its frame is matched by holder alone, and one of its takes'
+/// frame counts for its next take until the sync bound lapses. It closes
+/// once no leader of an older build is left.
+#[test]
+fn an_older_builds_frame_counts_for_its_holders_next_take_until_the_bound() {
+    let p = Duration::from_secs(1);
+    let stamp = 1_000_000;
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+    writer.follow();
+    let mut b = standby_reading(&lease, &lag);
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    write(&lease, "a@host:1", 1, stamp);
+    assert!(matches!(
+        b.tick(t0).expect("a look"),
+        TickOutcome::Following { .. }
+    ));
+    writer.follow_take(take("a@host:1", 0));
+    writer.applied(t0);
+    // a restarts and takes again under a later stamp; no frame of it came.
+    write(&lease, "", 1, stamp);
+    write(&lease, "a@host:1", 2, stamp + 1);
+    let at = t0 + p;
+    assert!(matches!(
+        b.tick(at).expect("a look"),
+        TickOutcome::Following { term: 2, .. }
+    ));
+    assert!(
+        counts(&lag, at),
+        "the first take's frame, read at the second"
+    );
+}
+
+/// A lease whose reads fail while `fails` is set.
+struct FailsReads {
+    lease: MemoryLease,
+    fails: Arc<AtomicBool>,
+}
+
+impl LeaseBackend for FailsReads {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        if self.fails.load(Relaxed) {
+            return Err(ElectError::Io {
+                place: self.place(),
+                source: io::Error::other("the lease is away"),
+            });
+        }
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        self.lease.write(expected, record)
+    }
+
+    fn place(&self) -> String {
+        "fails-reads".to_owned()
+    }
+}
+
+/// A standby whose last lease read failed does not lead first on the
+/// release it reads next: the take it last read held may have been
+/// replaced unseen, so its frame counts for no release.
+#[test]
+fn a_release_read_after_a_failed_lease_read_counts_no_frame() {
+    let p = Duration::from_secs(1);
+    let lease = MemoryLease::new();
+    let settings = ElectionSettings::default();
+    let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    a.lead_at(t0);
+    let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+    writer.follow();
+    let fails = Arc::new(AtomicBool::new(false));
+    let backend = FailsReads {
+        lease: lease.clone(),
+        fails: Arc::clone(&fails),
+    };
+    let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid");
+    elect_synced_first(&mut b, &lag);
+    writer.follow_take(take_of(&lease).1);
+    writer.applied(t0);
+    assert!(matches!(
+        b.tick(t0).expect("a look"),
+        TickOutcome::Following { .. }
+    ));
+    fails.store(true, Relaxed);
+    assert!(b.tick(t0 + p).is_err(), "the read fails");
+    fails.store(false, Relaxed);
+    assert!(a.release().expect("the release"));
+    let sight = t0 + 2 * p;
+    let took = (0..10).find(|&k| {
+        matches!(
+            b.tick(sight + p * k).expect("a step"),
+            TickOutcome::Acquired { .. }
+        )
+    });
+    assert_eq!((took, b.took_unsynced()), (Some(2), true));
+}
+
+/// A record written straight to the lease.
+fn write(lease: &MemoryLease, holder: &str, term: u64, stamp: u64) {
+    let mut backend = lease.clone();
+    let current = backend.read().expect("read");
+    let record = LeaseRecord {
+        holder: holder.to_owned(),
+        term,
+        acquired_at_micros: stamp,
+        renewed_at_micros: stamp + term,
+        duration_ms: if holder.is_empty() { 0 } else { 3_000 },
+    };
+    backend.write(current.as_ref(), &record).expect("the write");
+}
+
+/// a's take, then after a lost record c's take of the same stamp, then
+/// its release; the standby holds a's frame and reads c's take held or
+/// not. The renew periods from its first sight of the release to its take,
+/// and whether the take waited for its sync.
+fn takes_after_equal_stamps(sees_c: bool) -> (u32, bool) {
+    let p = Duration::from_secs(1);
+    let stamp = 1_000_000;
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+    writer.follow();
+    let mut b = standby_reading(&lease, &lag);
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    write(&lease, "a@host:1", 1, stamp);
+    assert!(matches!(
+        b.tick(t0).expect("a look"),
+        TickOutcome::Following { .. }
+    ));
+    writer.follow_take(take("a@host:1", stamp));
+    writer.applied(t0 + p / 2);
+    lease.lose();
+    write(&lease, "c@host:3", 2, stamp);
+    if sees_c {
+        let seen = b.tick(t0 + p).expect("a look");
+        assert!(matches!(seen, TickOutcome::Following { term: 2, .. }));
+    }
+    write(&lease, "", 2, stamp);
+    let sight = t0 + 2 * p;
+    for k in 0..10 {
+        if let TickOutcome::Acquired { .. } = b.tick(sight + p * k).expect("a step") {
+            return (k, b.took_unsynced());
+        }
+    }
+    panic!("no take in ten periods");
+}
+
+/// A take read held between the frame's take and the release ends the
+/// frame's count: c's release of a's stamp counts no frame of a's.
+#[test]
+fn a_take_read_held_since_the_frames_take_ends_its_count_for_a_release() {
+    assert_eq!(takes_after_equal_stamps(true), (2, true));
+}
+
+/// The gap a release leaves, naming no holder: c's take of a's stamp, never
+/// read held, lets a's frame count for c's release. A unique id per take
+/// turns this around (#11642).
+#[test]
+fn an_unseen_take_of_an_equal_stamp_lets_another_holders_frame_count_until_11642() {
+    assert_eq!(takes_after_equal_stamps(false), (0, false));
+}
+
+/// The term of the lease's record now, and the take it names.
+fn take_of(lease: &MemoryLease) -> (u64, Take) {
+    let record = lease.clone().read().expect("read").expect("a record");
+    (record.term, take(&record.holder, record.acquired_at_micros))
+}
+
+/// The record's stamps moved an hour ahead.
+fn ahead_an_hour(lease: &MemoryLease) {
+    let mut backend = lease.clone();
+    let record = backend.read().expect("read").expect("a record");
+    let hour = 3_600_000_000;
+    let ahead = LeaseRecord {
+        acquired_at_micros: record.acquired_at_micros + hour,
+        renewed_at_micros: record.renewed_at_micros + hour,
+        ..record.clone()
+    };
+    backend.write(Some(&record), &ahead).expect("the write");
+}
+
+/// One cell: the renew periods from the standby's first sight of the
+/// changed record to its take, and whether the take waited for its sync.
+fn takes(held: LagHolds, event: Change) -> (u32, bool) {
+    let p = Duration::from_secs(1);
+    let lease = MemoryLease::new();
+    let leader = |id: &str| {
+        Elector::new(Box::new(lease.clone()), id, ElectionSettings::default())
+            .expect("valid settings")
+    };
+    // z leads term 1 and leaves; a leads term 2.
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    let mut z = leader("z@host:9");
+    z.lead_at(t0);
+    let zs = take_of(&lease);
+    assert!(z.release().expect("the release"));
+    // z's clock ran an hour ahead: a seeds its stamp above z's, d never saw
+    // either, so the reused term's two takes differ with the clock still.
+    ahead_an_hour(&lease);
+    let t1 = t0 + 10 * p;
+    let mut a = leader("a@host:1");
+    // A holder's release is taken at once, and the take leads at once.
+    let took = a.tick(t1).expect("the take");
+    assert_eq!(took, TickOutcome::Acquired { term: 2 });
+    let first = take_of(&lease);
+    let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+    let mut b = standby_reading(&lease, &lag);
+    let looked = t1 + p / 10;
+    assert!(matches!(
+        b.tick(looked).expect("a look"),
+        TickOutcome::Following { term: 2, .. }
+    ));
+    let word = t1 + p / 2;
+    // The instant b first sees the record, the take it names and the take
+    // before, and when the standby's frame of either came.
+    let (sight, this, before, framed) = match event {
+        Change::ReleaseNamingMe | Change::ReleaseNamingAnother => {
+            assert!(a.names_a_successor());
+            assert!(a.step_down(None, word).expect("the leave"));
+            if matches!(event, Change::ReleaseNamingMe) {
+                b.named_successor_under(2);
+                (word, first, zs, looked)
+            } else {
+                // The election steps one renew period after another's name.
+                b.named_under(2);
+                (word + p, first, zs, looked)
+            }
+        }
+        Change::ReleaseNamingNone => {
+            assert!(a.release().expect("the release"));
+            (word, first, zs, looked)
+        }
+        Change::ReleaseUnderHigherTerm => {
+            assert!(a.step_down(Some(7), word).expect("the leave"));
+            let (term, released) = take_of(&lease);
+            assert_eq!(
+                (term, released.stamp),
+                (7, first.1.stamp),
+                "the take's stamp"
+            );
+            (word, first, zs, looked)
+        }
+        Change::SilentExpiry => (looked, first, zs, looked),
+        Change::CameAndWent => {
+            // c takes, leads and leaves between two of b's looks.
+            assert!(a.release().expect("the release"));
+            let mut c = leader("c@host:3");
+            let took = c.tick(word + p).expect("the take");
+            assert_eq!(took, TickOutcome::Acquired { term: 3 });
+            let cs = take_of(&lease);
+            assert!(c.release().expect("the release"));
+            (word + 2 * p + p / 10, cs, first, word + p)
+        }
+        Change::ReconnectToReacquired => {
+            // a leaves and takes again; the standby's stream lands on the
+            // second take, whose frame comes before its release.
+            assert!(a.release().expect("the release"));
+            let took = a.tick(word + p).expect("the take again");
+            assert_eq!(took, TickOutcome::Acquired { term: 3 });
+            let second = take_of(&lease);
+            // b reads the second take held before its release.
+            let seen = b.tick(word + p + p / 2).expect("a look");
+            assert!(matches!(seen, TickOutcome::Following { term: 3, .. }));
+            assert!(a.release().expect("the release"));
+            (word + 2 * p + p / 10, second, first, word + p)
+        }
+        Change::RecordLost => {
+            lease.lose();
+            (word, first, zs, looked)
+        }
+        Change::ReusedTerm => {
+            // d never saw term 2: once the record is lost it takes term 2
+            // again under its own stamp, leads and leaves.
+            let mut d = leader("d@host:4");
+            assert!(!d.step_down(Some(1), t0).expect("no holder is known"));
+            lease.lose();
+            d.lead_at(word + 2 * p);
+            let ds = take_of(&lease);
+            assert_eq!(ds.0, first.0, "the term taken again");
+            // b reads d's take held before its release.
+            let seen = b.tick(word + 2 * p + p / 20).expect("a look");
+            assert!(matches!(seen, TickOutcome::Following { term: 2, .. }));
+            assert!(d.release().expect("the release"));
+            (word + 2 * p + p / 10, ds, first, word + 2 * p)
+        }
+    };
+    if !matches!(held, LagHolds::Off) {
+        writer.follow();
+    }
+    match held {
+        LagHolds::ThisHolder => writer.follow_take(this.1),
+        LagHolds::EarlierHolder => writer.follow_take(before.1),
+        LagHolds::Never | LagHolds::Off => {}
+    }
+    if matches!(held, LagHolds::ThisHolder | LagHolds::EarlierHolder) {
+        writer.applied(framed);
+    }
+    let start = u32::from(matches!(event, Change::SilentExpiry));
+    for k in start..10 {
+        let tick = b.tick(sight + p * k).expect("a step");
+        if matches!(tick, TickOutcome::Acquired { .. }) {
+            return (k, b.took_unsynced());
+        }
+    }
+    panic!("{held:?} x {event:?}: no take in ten periods");
+}
+
+#[test]
+fn when_a_standby_takes_by_what_its_lag_holds_and_how_the_record_changed() {
+    use Change::*;
+    use LagHolds::*;
+    // Synced with the take the record names, or replication off: the
+    // usual time. Otherwise two renew periods more, but a named successor.
+    let late = [(0, false), (2, true), (2, true), (0, false)];
+    let cells = [
+        (ReleaseNamingMe, [(0, false); 4]),
+        (ReleaseNamingAnother, late),
+        (ReleaseNamingNone, late),
+        (ReleaseUnderHigherTerm, late),
+        (SilentExpiry, [(3, false), (5, true), (5, true), (3, false)]),
+        // c's take was never read held: its release counts for no take.
+        (CameAndWent, [(2, true), (2, true), (2, true), (0, false)]),
+        (RecordLost, [(3, false), (5, true), (5, true), (3, false)]),
+        (ReconnectToReacquired, late),
+        (ReusedTerm, late),
+    ];
+    let mut wrong = Vec::new();
+    for (event, row) in cells {
+        for (held, want) in [ThisHolder, EarlierHolder, Never, Off].into_iter().zip(row) {
+            let got = takes(held, event);
+            if got != want {
+                wrong.push(format!("{held:?} x {event:?}: {got:?}, want {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

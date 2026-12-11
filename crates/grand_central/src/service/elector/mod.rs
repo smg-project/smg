@@ -43,7 +43,8 @@
 //!   take's own release says that its fence is closed for good. The word
 //!   ends at the standby's next take, and at its sight of another take
 //!   held. It lapses one renew deadline after the standby's last sight of
-//!   the bound take held, by its step's instant. Every other release is
+//!   the bound take held, by its read's end; a release that matched inside
+//!   the lapse keeps the waiver until the word ends. Every other release is
 //!   waited out, another take's under the same term number among them:
 //!   `Elector::named_under`, a call of the controller's build, has the
 //!   rule and its limits. A take writes the
@@ -252,6 +253,30 @@ pub struct LeaseRecord {
     pub duration_ms: u64,
 }
 
+/// A take as a standby knows it: the holder that made it and the acquire
+/// stamp it wrote. One holder's stamps rise, so its two takes differ; two
+/// holders' takes may share a stamp, which a release, naming no holder,
+/// does not tell apart (#11642).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Take {
+    pub(crate) holder: String,
+    pub(crate) stamp: u64,
+}
+
+/// Where a candidate tells the take the lease records ([`Elector::tells_take`]).
+type Teller = Box<dyn Fn(Option<&Take>) + Send>;
+
+impl Take {
+    /// Whether a frame of this take counts for `lease`, the take the lease
+    /// records now: one holder and one stamp. A frame that states no stamp
+    /// comes from a leader of a build before it and is matched by its
+    /// holder alone, as before the stamp.
+    #[cfg(feature = "controller")]
+    pub(crate) fn counts_for(&self, lease: &Self) -> bool {
+        self.holder == lease.holder && (self.stamp == lease.stamp || self.stamp == 0)
+    }
+}
+
 impl LeaseRecord {
     /// No holder is named: released, or never held.
     pub fn is_released(&self) -> bool {
@@ -392,6 +417,9 @@ pub struct Fence {
 #[derive(Debug, Default)]
 struct Lead {
     term: u64,
+    /// The acquire stamp of the take led under `term`, as the lease record
+    /// states it.
+    take: u64,
     /// The window this process leads in: from its opening to its end, one
     /// renew deadline past its last renewal. `None` while no lease is held,
     /// and while a take's opening is at or past that end.
@@ -459,9 +487,30 @@ impl Fence {
         (lead.term_at(now), lead.turns_at(now))
     }
 
-    fn set(&self, term: u64, window: Option<(Instant, Instant)>) {
-        self.lead.store(Arc::new(Lead { term, window }));
+    /// The acquire stamp of the take this process leads under `term` at
+    /// `now`, by one read of the fence; `None` where it does not lead it.
+    pub fn take_under(&self, term: u64, now: Instant) -> Option<u64> {
+        let lead = self.lead.load();
+        (lead.term_at(now) == Some(term)).then_some(lead.take)
     }
+
+    fn set(&self, term: u64, take: u64, window: Option<(Instant, Instant)>) {
+        self.lead.store(Arc::new(Lead { term, take, window }));
+    }
+}
+
+/// The renew periods an unsynced candidate waits beyond a synced one (#11570).
+const UNSYNCED_WAIT_PERIODS: u32 = 2;
+
+/// A leaving leader's word, bound to its take ([`Elector::named_under`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Named {
+    term: u64,
+    stamp: u64,
+    /// Whether the word named this replica: it waits nothing for its sync.
+    successor: bool,
+    /// Whether a release matched inside the word's lapse: it keeps its waiver.
+    matched: bool,
 }
 
 /// The record as this candidate last read it, and when it first saw it in
@@ -498,6 +547,9 @@ pub struct Elector {
     /// (a deleted object, a lost file) is taken at the term after it, so
     /// terms only grow while any candidate that saw them is alive.
     highest_term: u64,
+    /// The highest wall stamp this run saw stored or wrote: a take's acquire
+    /// stamp is above it, also past a lost record or a clock stepped back.
+    highest_stamp: u64,
     /// The term and the duration of the record this run saw held last, its
     /// own writes included: what a record without a holder is judged
     /// against. Released at this term or above and saying no duration, it is
@@ -546,18 +598,19 @@ pub struct Elector {
     /// The take whose leader told this run that it left for a named
     /// successor ([`Elector::named_under`]): its term and its acquire
     /// stamp. A release that carries both is that take's own leave, and
-    /// inside the word's lapse this run waits out no duration it states.
+    /// inside the word's lapse, or once matched there, this run waits out
+    /// no duration it states.
     /// A later word takes its place. The run's next take ends it, and so
     /// does a sight of another take held.
-    named: Option<(u64, u64)>,
+    named: Option<Named>,
     /// The take of the record this run saw held last, beside
-    /// [`Self::last_held`]. It keeps the take's acquire stamp, whether the
+    /// [`Self::last_held`]. It keeps the take's holder and acquire stamp, whether the
     /// run saw the take's term held under this take alone, and the run's
     /// last sight of it held. The term is the take's alone where the run
     /// had counted no term that high before the take's first sight. A term
     /// the run counted already, held under another take, was taken twice:
     /// a record was lost between the two, and no name binds to such a take.
-    held_take: Option<(u64, bool, Instant)>,
+    held_take: Option<(Take, bool, Instant)>,
     /// Whether the store's log started the term of the take this run holds
     /// ([`Elector::tick_taking`]). A take it did not start shows its term on
     /// the fence and no lead, at the take and at its renewals.
@@ -565,6 +618,17 @@ pub struct Elector {
     /// What this candidate's holder does at each take, behind the take's
     /// write and behind the fence's stamp ([`Elector::at_take`]).
     at_take: Option<Box<dyn Fn() + Send>>,
+    /// The sync read ([`Elector::unsynced_at`]).
+    unsynced: Option<Box<dyn Fn(Instant) -> bool + Send>>,
+    /// Where each read tells the take the lease records ([`Elector::tells_take`]).
+    tell: Option<Teller>,
+    /// Whether a read of the lease failed since this run last saw a take
+    /// held.
+    read_failed: bool,
+    /// Whether this run's last take waited for its sync, set at the attempt.
+    took_unsynced: bool,
+    /// Whether this run's last step waited out a release for its sync alone.
+    waits_out_of_sync: bool,
 }
 
 impl fmt::Debug for Elector {
@@ -602,6 +666,7 @@ impl Elector {
             attempted: None,
             strangers: 0,
             highest_term: 0,
+            highest_stamp: 0,
             last_held: None,
             gone_since: None,
             opens: None,
@@ -615,6 +680,11 @@ impl Elector {
             held_take: None,
             started: false,
             at_take: None,
+            unsynced: None,
+            tell: None,
+            read_failed: false,
+            took_unsynced: false,
+            waits_out_of_sync: false,
         })
     }
 
@@ -651,6 +721,62 @@ impl Elector {
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn at_take(&mut self, step: impl Fn() + Send + 'static) {
         self.at_take = Some(Box::new(step));
+    }
+
+    /// Hands the read of whether its kept frame counts at an instant, for
+    /// the take the last read told ([`Elector::tells_take`]). Out of sync at
+    /// its first sight of a record, it takes [`UNSYNCED_WAIT_PERIODS`] renew
+    /// periods later.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn unsynced_at(&mut self, unsynced: impl Fn(Instant) -> bool + Send + 'static) {
+        self.unsynced = Some(Box::new(unsynced));
+    }
+
+    /// Hands where each read of the lease tells the take it records: a
+    /// held record's, or for a release or a record gone the take this run
+    /// saw held last, where no read failed since; a release must also
+    /// agree with it on the stamp.
+    ///
+    /// The gap: another take between two reads, unseen, is not told apart
+    /// where its release has the same stamp, or where its record is lost
+    /// (#11642). It leads only a renew deadline after its write, past the
+    /// next read, while reads succeed.
+    #[cfg(feature = "controller")]
+    pub(crate) fn tells_take(&mut self, tell: impl Fn(Option<&Take>) + Send + 'static) {
+        self.tell = Some(Box::new(tell));
+    }
+
+    /// The take the lease records, as [`Elector::tells_take`] says it.
+    fn lease_take(&self, current: Option<&LeaseRecord>) -> Option<Take> {
+        let seen = self.held_take.as_ref().map(|(take, ..)| take.clone());
+        let seen = seen.filter(|_| !self.read_failed);
+        match current {
+            Some(record) if !record.is_released() => Some(Take {
+                holder: record.holder.clone(),
+                stamp: record.acquired_at_micros,
+            }),
+            Some(record) => seen.filter(|take| take.stamp == record.acquired_at_micros),
+            None => seen,
+        }
+    }
+
+    /// A read of the lease; after a failed one this run tells no take for a
+    /// record without a holder until it sees a take held again.
+    fn read_lease(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        let read = self.backend.read();
+        self.read_failed |= read.is_err();
+        read
+    }
+
+    /// Whether this run's last take waited as out of sync.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn took_unsynced(&self) -> bool {
+        self.took_unsynced
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn waits_out_of_sync(&self) -> bool {
+        self.waits_out_of_sync
     }
 
     /// Whether this run's leave names a successor, asked ahead of the
@@ -704,8 +830,9 @@ impl Elector {
     /// release's write, for good, and its take owed nothing at the word.
     /// So a step of this run waits out no duration that release states,
     /// no later than one renew deadline after the run's last sight of the
-    /// take held. The lapse is read by the step's instant. Past it the
-    /// release is any candidate's, and this run waits what it says.
+    /// take held. The lapse is read at the read's end. A release that
+    /// matched inside it keeps the waiver until the word ends; any other
+    /// release past it is any candidate's, and this run waits what it says.
     ///
     /// The word asks nothing of who is named, so a standby that was not
     /// named skips the wait as safely as the named one. Two runs that take
@@ -722,7 +849,7 @@ impl Elector {
     /// takes of one term carry one stamp only where the second run's clock
     /// reads, to the microsecond, what the first run's read at its take.
     ///
-    /// And no rule covers a record that a hand puts back. Inside the lapse
+    /// And no rule covers a record that a hand puts back. Until the word ends
     /// the bound take's own release put back is taken at once by each run
     /// that read the name and saw no other take held since. Another
     /// candidate's take may have stood in between.
@@ -730,7 +857,8 @@ impl Elector {
     /// Nothing else of this run's take moves. It takes the next term by a
     /// write conditional on the record it read. It waits for a record gone
     /// and through its own hold as ever. A later word takes this one's
-    /// place. The word ends at the run's next take, at the lapse, and at
+    /// place. The word ends at the run's next take, at the lapse unless a
+    /// release matched, and at
     /// its sight of another take held: in the record's order the bound
     /// take's release cannot follow that.
     ///
@@ -738,19 +866,39 @@ impl Elector {
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn named_under(&mut self, term: u64) {
         let held = self.last_held.is_some_and(|(held, _)| held == term);
-        let take = self.held_take.filter(|&(_, alone, _)| held && alone);
-        self.named = take.map(|(stamp, ..)| (term, stamp));
+        let take = self
+            .held_take
+            .as_ref()
+            .filter(|&(_, alone, _)| held && *alone);
+        self.named = take.map(|(take, ..)| Named {
+            term,
+            stamp: take.stamp,
+            successor: false,
+            matched: false,
+        });
+    }
+
+    /// [`Elector::named_under`] for the named successor: no wait for its sync.
+    #[cfg(feature = "controller")]
+    pub(crate) fn named_successor_under(&mut self, term: u64) {
+        self.named_under(term);
+        if let Some(named) = &mut self.named {
+            named.successor = true;
+        }
     }
 
     /// Whether `record`, a release, is the leave of the take this run's
     /// word is bound to, at a step inside the word's lapse
-    /// ([`Elector::named_under`]): `now` is the step's instant. While the
+    /// ([`Elector::named_under`]): `seen` is the end of the step's read. While the
     /// word stands, the take seen held last is the bound one.
-    fn named_leave(&self, record: &LeaseRecord, now: Instant) -> bool {
-        self.named == Some((record.term, record.acquired_at_micros))
-            && self.held_take.is_some_and(|(_, _, seen)| {
-                now.saturating_duration_since(seen) <= self.settings.renew_deadline
-            })
+    fn named_leave(&self, record: &LeaseRecord, seen: Instant) -> bool {
+        self.named.is_some_and(|named| {
+            (named.term, named.stamp) == (record.term, record.acquired_at_micros)
+                && (named.matched
+                    || self.held_take.as_ref().is_some_and(|&(_, _, held)| {
+                        seen.saturating_duration_since(held) <= self.settings.renew_deadline
+                    }))
+        })
     }
 
     /// This run's take still waits to lead: it took a record with no holder
@@ -837,7 +985,7 @@ impl Elector {
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.step_at(now);
-        let current = self.backend.read()?;
+        let current = self.read_lease()?;
         // A first sight is dated when the read returned, never before it: a
         // slow read may return a record the holder wrote during the read, and
         // the follower's wait starts from that record's shape at the
@@ -852,7 +1000,7 @@ impl Elector {
             // never a renewal.
             Some(mine) if self.hold.is_some() => self.leave(current, &mine),
             Some(mine) => self.renew(current, mine, now),
-            None => self.acquire(current, now, taken),
+            None => self.acquire(current, now, seen, taken),
         }
     }
 
@@ -882,7 +1030,7 @@ impl Elector {
         let Some(mine) = self.held.clone() else {
             return Ok(false);
         };
-        self.fence.set(mine.term, None);
+        self.fence.set(mine.term, mine.acquired_at_micros, None);
         // No duration: it tells a holder's release, taken at once, from a
         // holder that another hand cleared in place. A release while this
         // run's own take still waits to lead says the wait it still owed
@@ -933,7 +1081,7 @@ impl Elector {
             ConditionalWriteOutcome::Moved => {
                 // The record is kept until the re-read settles what moved:
                 // a read error leaves a second call its retry.
-                let stored = self.backend.read()?;
+                let stored = self.read_lease()?;
                 // A sight as any other: the run counts its term.
                 self.observe_again(stored.as_ref());
                 self.held = None;
@@ -1099,15 +1247,26 @@ impl Elector {
             // cannot follow another take held.
             let stamp = record.acquired_at_micros;
             let same = self.last_held.is_some_and(|(term, _)| term == record.term)
-                && self.held_take.is_some_and(|(held, ..)| held == stamp);
+                && self
+                    .held_take
+                    .as_ref()
+                    .is_some_and(|(held, ..)| held.stamp == stamp);
             let alone = if same {
-                self.held_take.is_some_and(|(_, alone, _)| alone)
+                self.held_take.as_ref().is_some_and(|&(_, alone, _)| alone)
             } else {
                 self.named = None;
                 record.term > self.highest_term
             };
-            self.held_take = Some((stamp, alone, now));
+            let take = Take {
+                holder: record.holder.clone(),
+                stamp,
+            };
+            self.held_take = Some((take, alone, now));
             self.last_held = Some((record.term, record.duration()));
+            self.read_failed = false;
+        }
+        if let Some(tell) = &self.tell {
+            tell(self.lease_take(current).as_ref());
         }
         // An absent record keeps the attempted write: an initial take whose
         // answer was lost may still land, and the record it leaves is this
@@ -1118,6 +1277,10 @@ impl Elector {
             return;
         };
         self.highest_term = self.highest_term.max(record.term);
+        self.highest_stamp = self
+            .highest_stamp
+            .max(record.acquired_at_micros)
+            .max(record.renewed_at_micros);
         if self.observed.as_ref().is_some_and(|o| o.record == *record) {
             return;
         }
@@ -1188,7 +1351,7 @@ impl Elector {
             ConditionalWriteOutcome::Done => {
                 self.attempted = None;
                 if self.started {
-                    self.stamp(renewed.term, now);
+                    self.stamp(renewed.term, renewed.acquired_at_micros, now);
                 }
                 self.observed = Some(Observation {
                     record: renewed.clone(),
@@ -1198,7 +1361,7 @@ impl Elector {
                 Ok(TickOutcome::Renewed { term: mine.term })
             }
             ConditionalWriteOutcome::Moved => {
-                let current = self.backend.read()?;
+                let current = self.read_lease()?;
                 // The record read again is a sight as any other: the run
                 // counts its term and the standing reads it.
                 self.observe_again(current.as_ref());
@@ -1225,7 +1388,7 @@ impl Elector {
     /// ahead of `now`: a take's wait is kept however late its first renewal
     /// lands. An opening at or past the new end is no window: a take whose
     /// renewals do not land never leads.
-    fn stamp(&mut self, term: u64, now: Instant) {
+    fn stamp(&mut self, term: u64, take: u64, now: Instant) {
         let opens = match self.opens {
             Some(opens) if opens > now || self.until.is_some_and(|until| now <= until) => opens,
             _ => now,
@@ -1234,7 +1397,7 @@ impl Elector {
         let until = later(now, self.settings.renew_deadline);
         self.until = Some(until);
         self.fence
-            .set(term, (opens < until).then_some((opens, until)));
+            .set(term, take, (opens < until).then_some((opens, until)));
     }
 
     /// The instant the lead of a take made at `now` opens: `now` itself, or
@@ -1260,31 +1423,58 @@ impl Elector {
     fn lose(&mut self, term: u64, current: Option<LeaseRecord>) -> TickOutcome {
         self.held = None;
         self.opens = None;
-        self.fence.set(term, None);
+        self.fence.set(term, 0, None);
         TickOutcome::Lost {
             term,
             holder: current.map(|record| record.holder).unwrap_or_default(),
         }
     }
 
+    /// The sync read at the first sight of `current` where a holder wrote it.
+    fn unsynced_since(&self, current: Option<&LeaseRecord>) -> bool {
+        let since = if self.gone(current).is_some() {
+            self.gone_since.filter(|_| self.held_take.is_some())
+        } else if current
+            .is_some_and(|record| record.term > 0 && self.attempted.as_ref() != Some(record))
+        {
+            self.observed.as_ref().map(|seen| seen.since)
+        } else {
+            None
+        };
+        let unsynced = self.unsynced.as_ref();
+        since.is_some_and(|since| unsynced.is_some_and(|unsynced| unsynced(since)))
+    }
+
+    /// Each wait runs from a first sight, dated at its read's end, to `seen`,
+    /// this read's end; `now`, before the read, dates the fence and hold.
     fn acquire(
         &mut self,
         current: Option<LeaseRecord>,
         now: Instant,
+        seen: Instant,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         // A new term is the one after the highest this run saw, whatever the
         // record in front of it says: a record that vanished and came back
         // lower (a deleted object recreated, a lost file) never lowers it.
         let next_term = self.highest_term.saturating_add(1);
+        self.waits_out_of_sync = false;
+        let mut unsynced = self.unsynced_since(current.as_ref());
+        let behind = if unsynced {
+            self.settings
+                .renew_period
+                .saturating_mul(UNSYNCED_WAIT_PERIODS)
+        } else {
+            Duration::ZERO
+        };
         // A record that is gone after one was seen held: no release made it
         // so, and the holder of the record seen last may lead to its renew
         // deadline. This run waits that record's duration from its first
         // sight of the change, the wait of a record that stands still, and
         // takes after it. The old holder waits as every candidate does.
         if let Some((term, duration)) = self.gone(current.as_ref()) {
-            let since = self.gone_since.unwrap_or(now);
-            if now.saturating_duration_since(since) < duration {
+            let since = self.gone_since.unwrap_or(seen);
+            if seen.saturating_duration_since(since) < duration.saturating_add(behind) {
                 return Ok(TickOutcome::Gone { term });
             }
         }
@@ -1309,6 +1499,7 @@ impl Elector {
             self.attempted = None;
             self.held = Some(mine.clone());
             self.took();
+            self.took_unsynced = false;
             self.hold = (!self.alone).then_some(now + mine.duration());
             // The take never led: where it had no holder to wait for, its
             // release hands that wait on.
@@ -1326,15 +1517,27 @@ impl Elector {
             // keeps its duration, and that holder may lead until its own
             // next step reads the lease. A leave that named a successor
             // says half a renew period, and a run that read the name waits
-            // none of it out inside its word's lapse: the release carries
+            // none of it out inside its word's lapse, or once matched: the release carries
             // the term and the acquire stamp of the take its word is bound
             // to, and that leader's own word says its fence for the term is
             // closed for good. Every other release is waited out by such a
             // run too, another take's under the same term number among them.
             Some(record) if record.is_released() => {
-                let since = self.observed.as_ref().map_or(now, |o| o.since);
-                let named = self.named_leave(record, now);
-                if !named && now.saturating_duration_since(since) < record.duration() {
+                let since = self.observed.as_ref().map_or(seen, |o| o.since);
+                let waited = seen.saturating_duration_since(since);
+                let named = self.named_leave(record, seen);
+                if let Some(word) = self.named.as_mut().filter(|_| named) {
+                    word.matched = true;
+                }
+                let successor = named && self.named.is_some_and(|word| word.successor);
+                unsynced &= !successor;
+                let wait = if named {
+                    Duration::ZERO
+                } else {
+                    record.duration()
+                };
+                let extra = if successor { Duration::ZERO } else { behind };
+                if waited < wait.saturating_add(extra) {
                     // Inside its hold this run waits its turn: the record
                     // is its own release inside a take's wait, or one a
                     // later holder wrote, and neither is a record gone.
@@ -1343,6 +1546,7 @@ impl Elector {
                             term: self.highest_term,
                         });
                     }
+                    self.waits_out_of_sync = waited >= wait;
                     return Ok(TickOutcome::Gone { term: record.term });
                 }
                 (next_term, 0)
@@ -1364,8 +1568,9 @@ impl Elector {
             // keeps moving, since a take would open a second fence beside
             // that writer's.
             Some(record) if record.holder == self.identity => {
-                let since = self.observed.as_ref().map_or(now, |o| o.since);
-                if now.saturating_duration_since(since) < record.duration() {
+                let since = self.observed.as_ref().map_or(seen, |o| o.since);
+                if seen.saturating_duration_since(since) < record.duration().saturating_add(behind)
+                {
                     if self.strangers > 1 {
                         return Err(ElectError::Identity(
                             "another candidate writes under this identity",
@@ -1380,8 +1585,9 @@ impl Elector {
                 (next_term, 0)
             }
             Some(record) => {
-                let since = self.observed.as_ref().map_or(now, |o| o.since);
-                if now.saturating_duration_since(since) < record.duration() {
+                let since = self.observed.as_ref().map_or(seen, |o| o.since);
+                if seen.saturating_duration_since(since) < record.duration().saturating_add(behind)
+                {
                     return Ok(TickOutcome::Following {
                         holder: record.holder.clone(),
                         term: record.term,
@@ -1400,7 +1606,8 @@ impl Elector {
         if term >= TERM_CEILING {
             return Err(ElectError::Term(term));
         }
-        let wall = next_wall_micros(current.as_ref().map_or(0, |r| r.renewed_at_micros));
+        let wall = next_wall_micros(self.highest_stamp);
+        self.highest_stamp = wall;
         let record = LeaseRecord {
             holder: self.identity.clone(),
             term,
@@ -1421,6 +1628,7 @@ impl Elector {
         // takes it by a write of its own, and that write dates the opening.
         if !landed {
             self.waits = absent && !self.alone;
+            self.took_unsynced = unsynced;
         }
         let written = match self.backend.write(current.as_ref(), &record) {
             Ok(written) => written,
@@ -1439,7 +1647,11 @@ impl Elector {
                 // This run's own record is one it saw held: if it vanishes
                 // before the next step reads it, it is waited out as well.
                 self.last_held = Some((term, record.duration()));
-                self.held_take = Some((record.acquired_at_micros, true, now));
+                let take = Take {
+                    holder: record.holder.clone(),
+                    stamp: record.acquired_at_micros,
+                };
+                self.held_take = Some((take, true, now));
                 self.gone_since = None;
                 self.observed = Some(Observation {
                     record: record.clone(),
@@ -1447,10 +1659,11 @@ impl Elector {
                 });
                 // Held ahead of `taken`: a step that unwinds leaves a
                 // lease that a release gives back.
+                let take = record.acquired_at_micros;
                 self.held = Some(record);
                 self.started = taken(term);
                 if self.started {
-                    self.stamp(term, now);
+                    self.stamp(term, take, now);
                     // The holder's step, behind the stamp: it reads the
                     // fence as any reader does, and a take whose window is
                     // past or still ahead shows it no term.
@@ -1460,7 +1673,7 @@ impl Elector {
                 } else {
                     // The lease's term with no lead: a word under the term
                     // held before is no word to this take.
-                    self.fence.set(term, None);
+                    self.fence.set(term, take, None);
                 }
                 Ok(TickOutcome::Acquired { term })
             }

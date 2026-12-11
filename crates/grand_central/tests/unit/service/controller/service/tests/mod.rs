@@ -522,7 +522,11 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
         .await
         .expect("the first take applies the start's document within 20 s");
     assert_eq!(shared.store.snapshot().spec().generation(), 1);
-    assert_eq!(shared.held_term(), 1, "under its first term");
+    assert_eq!(
+        shared.leader(Instant::now()).term,
+        1,
+        "under its first term"
+    );
 
     running.stop();
     tokio::time::timeout(Duration::from_secs(20), running.ended())
@@ -1169,6 +1173,7 @@ fn a_follower_under_a_bound_its_clock_cannot_add_reads_synced() {
     // a host states: no clock holds a frame's instant plus it.
     let (stood, stop, role, _) = bed::unserved(stood);
     let (writer, endless) = Lag::new(Duration::from_secs(u64::MAX));
+    writer.of_one_take();
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),

@@ -341,6 +341,53 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The leader can release a stalled restore after 60 seconds.
 
+- An unsynced standby takes the lease two renew periods later than a synced one would, 2 seconds at the default timings.
+  So a synced standby that looks at the lease each renew period takes it first, when the leader goes silent and when it releases the lease.
+
+- A standby's kept frame counts only for the take it came from, matched by holder and acquire stamp.
+  The one rule decides taking the lease first, serving reads and readiness.
+  Each frame of the replication stream states its sender's take.
+
+- While a holder holds the lease, the take the lease records is that holder's.
+  After a lost record, it is the take this standby last read held.
+  After a release, it is that take where the release keeps its stamp, and none otherwise.
+
+- That frame must also be within the sync bound of its first sight of the record.
+  The bound is the load poll interval, and never under 2 seconds.
+
+- A release keeps its take's stamp, so a release under a higher term it was told still counts.
+  A frame of another take proves nothing: an earlier holder's, or the same holder's before it took the lease again.
+
+- A take read held since the frame's take ends the frame's count, even one of the same stamp.
+  A release whose stamp differs from the take last read held counts no frame.
+
+- The gap: a take unseen between two reads is not told apart where its release keeps the stamp read last, or where its record is lost (#11642).
+  Such a take leads only a renew deadline after its write, past the next read, while reads succeed.
+
+- After a failed read of the lease, a release or a lost record counts no frame until a take is read held again.
+  So a synced standby waits the two renew periods, 2 seconds at the default timings.
+
+- A leader that takes again and releases inside one renew period leaves its new take unread.
+  A synced standby counts no frame for that release, and waits the two renew periods.
+
+- A frame that states no take, from a leader of an older build, counts for every take of its holder.
+  After such a leader takes again, its earlier take's frame counts until the sync bound lapses.
+
+- The frame is the one the standby holds at each read.
+  A frame of the recorded take counts whether it came before that read or after it.
+
+- The wait runs from the end of the read that first showed the record, and is checked at the end of each later read.
+
+- The successor a `StepDown` named takes at once, synced or not.
+  Another standby that read the name waits one renew period, then takes under the same rule as any other.
+
+- With replication on, a replica that restarts with no running leader holds no frame, so it takes the lease two renew periods later than before.
+  That covers a crash restart of one replica, a clean stop and start, and two replicas restarted together.
+
+- A first start with no lease record, and a rolling update with a synced standby running, take as fast as before.
+
+- A replica that copies nothing from its leader waits no extra time, so with replication off every standby takes the lease as fast as a synced one.
+
 ### Statuses
 
 - A call on the wrong scope returns `PERMISSION_DENIED`.

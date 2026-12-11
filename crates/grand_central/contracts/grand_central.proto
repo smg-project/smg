@@ -2293,6 +2293,12 @@ message ReplicationBatch {
   // come. 0 states no head (a leader of a build before the field): the
   // frame moves the instant, as every applied frame did.
   uint64 head_seq = 6;
+  // The acquire stamp of the take the sender leads under, as its lease
+  // record states it: the same on every frame of a stream. A standby is
+  // synced with a lease record only through a frame of the take the record
+  // names. 0 states no take (a leader of a build before the field): such a
+  // frame never counts as synced.
+  uint64 acquired_at_micros = 7;
 }
 
 // One part of a snapshot a standby is restored from: the leader's rows and

@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::{sync::watch, task::JoinSet};
+
 use super::{
     super::{one_switch, Generations, NOT_ABOVE, NUMBER},
     applied, election, followed, generations, generations_under, sent, stored, switched, yaml,
@@ -35,7 +37,7 @@ use crate::{
             wire,
             workers::{worker_objects::WorkerObjects, worker_wire},
         },
-        elector::{Elector, TickOutcome},
+        elector::{Elector, Take, TickOutcome},
         proto::{self, replication_event::Event as Sent},
         replication::{Entry, Log},
     },
@@ -530,6 +532,7 @@ fn a_comparison_reads_the_term_it_led_once() {
     let journal = Arc::new(TakesAfterARead::default());
     let store = Arc::new(MemoryStore::journaled(Arc::clone(&journal) as _));
     let (lag, read) = Lag::new(Duration::from_secs(3_600));
+    lag.of_one_take();
     let door = Generations {
         lag: read,
         ..Generations::validating(store, stock(), one_switch, Some(election().fence()))
@@ -597,6 +600,7 @@ fn cases() -> impl Iterator<Item = (u64, u64, u64, bool)> {
 #[test]
 fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     let (journal, door, lag) = synced_door();
+    lag.of_one_take();
     let (said, _kept) = warnings();
     let warned = |compare: &dyn Fn()| {
         let before = said();
@@ -606,7 +610,13 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     lag.applied(Instant::now());
     journal.led.store(4, Ordering::Relaxed);
     let behind = warned(&|| synced(&door, 3));
-    lag.forget();
+    // Term 5's leader: the lease is read at its take, and its frame lands.
+    let next = Take {
+        holder: "leader@case".to_owned(),
+        stamp: 2,
+    };
+    door.lag.tell(Some(&next));
+    lag.follow_take(next);
     lag.applied(Instant::now());
     let successor = warned(&|| synced(&door, 5));
     assert_eq!(
@@ -614,6 +624,35 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
         [0, 1],
         "silent behind the take, once at term 5's frame"
     );
+}
+
+/// A frame of a take lands before this replica's election reads that take
+/// held: the read that starts the sync compares the file, with no look at
+/// the file and no further frame.
+#[tokio::test]
+async fn a_sync_the_leases_take_starts_compares_the_file() {
+    let (_journal, door, lag) = synced_door();
+    let door = Arc::new(door);
+    let (said, _kept) = warnings();
+    let (_stop, stopped) = watch::channel(false);
+    let mut compares = JoinSet::new();
+    compares.spawn(Arc::clone(&door).compares_at_syncs(stopped));
+    let take = Take {
+        holder: "leader@case".to_owned(),
+        stamp: 1,
+    };
+    lag.follow_take(take.clone());
+    door.streams_under(9);
+    lag.applied(Instant::now());
+    assert_eq!(said(), 0);
+    door.lag.tell(Some(&take));
+    for _ in 0..100 {
+        if said() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(said(), 1, "the sync's start compared the file");
 }
 
 /// A door following `RANDOM` whose file holds `LEAST_LOAD`, over a journal the test moves.
@@ -808,6 +847,9 @@ struct Standby {
     door: Arc<Generations>,
     follower: Follower,
     lag: (LagWriter, Arc<Lag>),
+    /// The starts of the sync, read after each event as the serve's task
+    /// reads them ([`Generations::compares_at_syncs`]).
+    syncs: watch::Receiver<u64>,
 }
 
 impl Standby {
@@ -881,6 +923,7 @@ impl Standby {
         let mut elector = election();
         let (store, log, _) = journaled(&LeasePlace::File("shared".into()), 1);
         let lag = Lag::new(Duration::from_secs(3_600));
+        lag.0.of_one_take();
         let door = Generations::validating(
             Arc::clone(&store),
             stock(),
@@ -905,11 +948,20 @@ impl Standby {
             leader: (leader_store, leader_log, leader),
             door,
             follower,
+            syncs: lag.1.syncs(),
             lag,
         }
     }
 
     fn event(&mut self, event: Event) {
+        self.on(event);
+        if self.syncs.has_changed().unwrap_or(false) {
+            self.syncs.borrow_and_update();
+            self.door.compare_now();
+        }
+    }
+
+    fn on(&mut self, event: Event) {
         let file = |file: &[u8]| self.door.shown(Some(file), Format::Yaml);
         match event {
             Event::FileChanged => file(&with_line(LEAST_LOAD, 9)),
@@ -1030,6 +1082,7 @@ impl Standby {
                 resync_required: false,
                 snapshot: None,
                 head_seq: entry.at.seq,
+                acquired_at_micros: 0,
             };
             self.follower.apply(&batch, Instant::now())?;
         }

@@ -22,7 +22,7 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
 
     // A standby that joins at the start is sent the log, and has said
     // nothing of it yet.
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     assert_eq!(feed.place, head);
@@ -37,14 +37,14 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     assert!(replication.synced_standby(term, "", wait).await.is_err());
 
     // A hello at the head, a place the log holds, is that standby's word.
-    let feed = Feed::join(&replication, STANDBY, leader.term, head, 0, leader.at);
+    let feed = joined(&replication, STANDBY, leader.term, head, 0, leader.at);
     assert!(replication.synced_standby(term, "", at_once).await.is_ok());
     drop(feed);
 
     // A standby the log does not continue is restored. The snapshot sent
     // is not its word: its acknowledgement of the snapshot's place is.
     let lost = past_the_head(&leader);
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, lost, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, lost, 0, leader.at);
     assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
     let rows = batch(feed.look(leader.at));
     assert!(rows.snapshot.is_some_and(|part| part.last));
@@ -61,7 +61,7 @@ async fn a_wait_for_a_synced_standby_reads_the_head_once() {
     let leader = Leader::leading();
     leader.writes(3);
     let replication = leader.replication();
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let mut waiting = JoinSet::new();
@@ -101,7 +101,7 @@ async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
     let leader = Leader::leading();
     leader.writes(3);
     let replication = leader.replication();
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let old = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, old.seq);
     feed.ack(old.seq);
@@ -181,7 +181,7 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     let head = leader.log.head();
     // Another standby holds the head: a wait for any standby is met, and
     // the wait for the one named runs its whole length.
-    let other = Feed::join(&replication, "controller-2", term, head, 0, leader.at);
+    let other = joined(&replication, "controller-2", term, head, 0, leader.at);
     assert_eq!(replication.synced_standby(term, "", at_once).await, Ok(()));
     let begun = tokio::time::Instant::now();
     let unmet = replication.synced_standby(term, STANDBY, wait).await;
@@ -190,7 +190,7 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
 
     // The standby named joins at the start: its stream stands, and it has
     // said nothing of the head.
-    let mut feed = Feed::join(&replication, STANDBY, term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, term, START, 0, leader.at);
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let unmet = replication.synced_standby(term, STANDBY, wait).await;
     assert_eq!(unmet, Err(Unsynced::Behind));
@@ -214,8 +214,8 @@ fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_succ
     let leader = Leader::leading();
     leader.writes(1);
     let replication = leader.replication();
-    let mut named = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
-    let mut other = Feed::join(
+    let mut named = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut other = joined(
         &replication,
         "controller-2",
         leader.term,

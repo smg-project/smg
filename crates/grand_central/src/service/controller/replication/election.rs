@@ -395,12 +395,6 @@ impl Leadership {
         self.fence.leader_term(now)
     }
 
-    /// The term of the last lease this replica held, `0` before any
-    /// ([`Fence::term`]).
-    pub(crate) fn held_term(&self) -> u64 {
-        self.fence.term()
-    }
-
     /// The highest term this replica knows: the larger of the term the
     /// election's last sight states ([`ElectionObservation::term`]) and the
     /// term of the last lease this replica held ([`Fence::term`]). The
@@ -904,7 +898,7 @@ fn run_loop(
                 // waits out no duration that the release of the take its
                 // word is bound to states.
                 Ok(Word::Named(true, under)) => {
-                    elector.named_under(under);
+                    elector.named_successor_under(under);
                     info!(
                         identity = elector.identity(),
                         under,
@@ -981,6 +975,8 @@ enum Streak {
     Gone,
     /// The lease stands free and this replica waits its turn.
     Waiting,
+    /// A release this replica waits out longer for its sync.
+    Unsynced,
 }
 
 /// A take's term to the store, ahead of the fence's stamp
@@ -989,7 +985,7 @@ enum Streak {
 /// ([`MemoryStore::lead_taken`]): no row is written under the term ahead of
 /// its rise, so a row the read finds is an earlier leader's. Says whether
 /// the log started the term: one it followed already starts none.
-fn taken(store: &MemoryStore, term: u64) -> bool {
+pub(super) fn taken(store: &MemoryStore, term: u64) -> bool {
     store.lead_taken();
     store.set_term(term);
     store.followed().is_none()
@@ -1008,6 +1004,7 @@ fn report(
     leading: &mut bool,
 ) -> Option<u64> {
     let now = match tick {
+        TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
         TickOutcome::Gone { .. } => Streak::Gone,
         TickOutcome::Waiting { .. } => Streak::Waiting,
         _ => Streak::None,
@@ -1050,7 +1047,15 @@ fn report(
         TickOutcome::Gone { term } => {
             // One line a streak; a holder followed after it is named anew.
             following.clear();
-            if was != Streak::Gone {
+            if *streak == Streak::Unsynced {
+                if was != Streak::Unsynced {
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        "the lease is released and this replica is not synced with its leader; it takes the lease two renew periods later than a synced standby would, unless one takes it first"
+                    );
+                }
+            } else if was != Streak::Gone {
                 warn!(
                     identity = elector.identity(),
                     term,
@@ -1092,7 +1097,12 @@ fn report(
                     // no row is written ahead of the replica's first open
                     // lead ([`MemoryStore::lead_opened`]).
                     store.lead_opened(at);
-                    info!(identity = elector.identity(), term, "leading");
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        took_unsynced = elector.took_unsynced(),
+                        "leading"
+                    );
                 } else if matches!(tick, TickOutcome::Acquired { .. }) && elector.waits_to_lead() {
                     info!(
                         identity = elector.identity(),
