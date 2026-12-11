@@ -95,7 +95,9 @@ impl Asker {
     /// whose admission holds requests is refused for a host that does not
     /// say so, so the step asks no second time. It states no size here:
     /// the limits' step reads a host's own off its placing call
-    /// ([`body_tokens`](super::made::body_tokens)).
+    /// ([`body_tokens`](super::made::body_tokens)). Only a placing call
+    /// hands a ticket back: a request its host decides by a maker of its
+    /// own carries none, so that host gives up each ticket it is answered.
     pub(crate) fn own(carried: Option<Ticket>) -> Self {
         Self {
             ticket: carried.map(|ticket| ticket.id),
@@ -619,9 +621,9 @@ fn step_as<'m>(
                 booked.then_some((part, booked_on)),
             );
         }
-        // Under entries that may put a request out, an arrival that does not fit goes on to the file
-        // as any request does: its look for a request to put out runs behind its ticket's filing
-        // ([`tickets::Tickets::admit`]), and its offer where it passes at the file ([`filed`]).
+        // Under entries that may put a request out, an arrival that does not fit goes on to the file,
+        // which looks for one to put out behind its ticket's filing ([`tickets::Tickets::admit`]) and
+        // offers at its pass ([`filed`]). An offer here cost other admissions 18 instructions a caller.
     }
     // An [`unjudged`] request's host hears no load report under a controller, so a load limit that
     // reads one counts no worker there and would hold the request to its longest wait. The request
