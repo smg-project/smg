@@ -1341,7 +1341,10 @@ impl AppContextBuilder {
         stages: Option<StageRegistry>,
     ) -> Result<SpecChecked, String> {
         let stages = stages.map(|own| config.stage_table(Some(own)));
-        let caps = config.grand_central.then(|| config.scheduler_caps()).flatten();
+        let caps = config
+            .grand_central
+            .then(|| config.scheduler_caps())
+            .flatten();
         let policy = Self::policy_in_force(config, stages.as_ref(), caps.as_ref())?;
         Ok((policy, stages, caps))
     }

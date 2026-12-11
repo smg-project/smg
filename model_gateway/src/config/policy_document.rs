@@ -273,7 +273,8 @@ impl RouterConfig {
         // document in force holds it again.
         let mut plain = given.clone();
         let tenants = std::mem::take(&mut plain.tenants);
-        let printed = !tenants.is_empty() && self.capped_with(plain.clone(), caps).tenants == tenants;
+        let printed =
+            !tenants.is_empty() && self.capped_with(plain.clone(), caps).tenants == tenants;
         if printed {
             settings.policy_spec = Some(plain);
         }
