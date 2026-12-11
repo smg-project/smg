@@ -4,11 +4,11 @@
 #
 #   own-repository.sh <directory> [<git URL of this repository> | --snapshot]
 #
-# <directory> must not exist. The directory above it must, outside this
-# checkout. It gets the example's source, document and tests, a manifest that
-# names the crate by git and holds this workspace's release profile, the
-# allocator's page setting for Linux aarch64, and this checkout's toolchain
-# pin and lock file.
+# <directory> must not exist, nor with --snapshot <directory>-source. The
+# directory above it must, outside this checkout. It gets the example's
+# source, document and tests, a manifest that names the crate by git and
+# holds this workspace's release profile, the allocator's page setting for
+# Linux aarch64, and this checkout's toolchain pin and lock file.
 # The lock keeps every third-party crate at the release this repository
 # tests with; cargo rewrites it for the new package on the first build. The
 # URL defaults to the project's repository.
@@ -31,10 +31,6 @@ root="$(cd "${here}/../.." && pwd -P)"
 dest="${1:?usage: own-repository.sh <directory> [<git URL of this repository> | --snapshot]}"
 url="${2:-https://github.com/smg-project/smg}"
 
-if [ -e "${dest}" ]; then
-    echo "own-repository.sh: ${dest} exists" >&2
-    exit 2
-fi
 parent="$(cd "$(dirname "${dest}")" 2>/dev/null && pwd -P)" || {
     echo "own-repository.sh: the directory above ${dest} does not exist" >&2
     exit 2
@@ -46,6 +42,17 @@ case "${dest}/" in
         exit 2
         ;;
 esac
+written=("${dest}")
+if [ "${url}" = "--snapshot" ]; then
+    snapshot="${dest}-source"
+    written+=("${snapshot}")
+fi
+for folder in "${written[@]}"; do
+    if [ -e "${folder}" ]; then
+        echo "own-repository.sh: ${folder} exists; remove ${written[*]} to run again" >&2
+        exit 2
+    fi
+done
 
 # The allocator and the test-only dependencies, as this workspace names them.
 jemallocator="$(sed -n 's/^tikv-jemallocator = \(.*\)$/\1/p' "${root}/Cargo.toml")"
@@ -72,11 +79,6 @@ if [ -z "${page}" ]; then
 fi
 
 if [ "${url}" = "--snapshot" ]; then
-    snapshot="${dest}-source"
-    if [ -e "${snapshot}" ]; then
-        echo "own-repository.sh: ${snapshot} exists" >&2
-        exit 2
-    fi
     git -C "${root}" checkout-index --all --prefix="${snapshot}/"
     git -c init.defaultBranch=main -C "${snapshot}" init --quiet
     git -C "${snapshot}" add --all --force

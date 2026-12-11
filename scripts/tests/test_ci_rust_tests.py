@@ -491,6 +491,22 @@ class ShardTableTests(unittest.TestCase):
         self.assertIn("inside this checkout", refused.stderr)
         self.assertFalse(inside.exists())
 
+    def test_the_example_controllers_script_names_both_folders_a_snapshot_rerun_must_clear(self):
+        own = REPO / "examples" / "grand-central" / "own-repository.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp).resolve() / "own"
+            source = Path(tmp).resolve() / "own-source"
+            source.mkdir()
+            refused = subprocess.run(
+                ["bash", str(own), str(dest), "--snapshot"], capture_output=True, text=True
+            )
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertEqual(
+                refused.stderr.strip(),
+                f"own-repository.sh: {source} exists; remove {dest} {source} to run again",
+            )
+            self.assertFalse(dest.exists())
+
     def test_every_shard_has_a_filter_and_setup_flags_the_workflow_knows(self):
         filters = path_filters()
         workflow = WORKFLOW.read_text()
