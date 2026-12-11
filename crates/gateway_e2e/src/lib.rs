@@ -21,9 +21,9 @@
 //! through the routes they already serve.
 
 // The harness reads files by their device and file number, makes them
-// open to their owner alone, and its tests start Unix programs.
-#[cfg(not(unix))]
-compile_error!("gateway-e2e runs on Unix only");
+// open to their owner alone, and starts Unix programs: elsewhere the
+// library, its tests included, is empty.
+#![cfg(unix)]
 
 pub mod bed;
 pub mod cell;

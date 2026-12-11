@@ -412,7 +412,10 @@ pub struct LooseHeader {
     pub max: Option<f64>,
 }
 
-/// A cell read from its folder.
+/// A cell read from its folder. Every file of a cell is read whole at
+/// load, and a run takes loaded cells alone, so no run folder is touched
+/// before every cell's files are in memory: whatever path leads from a
+/// cell's file into a run folder, a run removes nothing the cell still reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
     /// The cell's name: its folder's path under the cells folder.
@@ -421,6 +424,8 @@ pub struct Loaded {
     pub dir: PathBuf,
     /// The cell file's words.
     pub cell: Cell,
+    /// The policy spec's text, which the gateway runs.
+    pub spec_text: Vec<u8>,
 }
 
 impl Loaded {
@@ -438,17 +443,14 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let text = String::from_utf8(files::read_document(&file)?)
         .with_context(|| format!("reading {}", file.display()))?;
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
-    let loaded = Loaded {
+    let spec_text = files::read_document(&dir.join(SPEC_FILE))
+        .with_context(|| format!("the {SPEC_FILE} of the cell {name}"))?;
+    Ok(Loaded {
         name,
         dir: dir.to_path_buf(),
         cell,
-    };
-    ensure!(
-        loaded.spec().is_file(),
-        "the cell {} has no {SPEC_FILE}",
-        loaded.name
-    );
-    Ok(loaded)
+        spec_text,
+    })
 }
 
 /// A cell's name: its folder's path under the cells folder, or the folder's

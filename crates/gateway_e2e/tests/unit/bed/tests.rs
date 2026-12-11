@@ -774,29 +774,25 @@ async fn a_healthy_answer_that_comes_after_the_deadline_does_not_bring_the_bed_u
     );
 }
 
-/// A spec over the size the gateway reads is refused before the run folder
-/// is touched: the spec an earlier run left there stays.
-#[tokio::test]
-async fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_replaced() {
+/// A spec over the size the gateway reads is refused at load, before any
+/// run folder is touched: what an earlier run left there, its spec's copy
+/// and its logs, stays as it was, since no start of this run begins.
+#[test]
+fn a_spec_over_the_size_the_gateway_reads_is_refused_before_any_file_is_touched() {
     let root = tempfile::tempdir().unwrap();
     let spec = format!("apiVersion: smg.policy/v1\n#{}\n", "x".repeat(128 * 1024));
-    let only = cell_in(&root.path().join("cells/only"), &spec);
+    let cells = root.path().join("cells/only");
+    cell_in(&cells, "apiVersion: smg.policy/v1\n");
+    fs::write(cells.join(SPEC_FILE), spec).unwrap();
     let dir = root.path().join("run");
     own_run_folder(&dir).unwrap();
     fs::write(dir.join(SPEC_FILE), "earlier\n").unwrap();
     fs::write(dir.join("gateway.log"), "an earlier run\n").unwrap();
-    let client = http::client().unwrap();
-    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
-        panic!("a stand-in worker came up");
-    };
-    let refused = format!("{refused:#}");
+    let refused = format!("{:#}", cell::load(&cells, &cells).unwrap_err());
     assert!(refused.contains("over 131072 bytes"), "{refused}");
-    assert_eq!(
-        fs::read_to_string(dir.join(SPEC_FILE)).unwrap(),
-        "earlier\n"
-    );
-    assert!(!dir.join("worker-only.log").exists());
-    assert!(!dir.join("gateway.log").exists());
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    assert_eq!(read(SPEC_FILE), "earlier\n");
+    assert_eq!(read("gateway.log"), "an earlier run\n");
 }
 
 /// What a run writes under a folder a user named is its owner's alone,
@@ -900,4 +896,27 @@ fn a_publish_touches_no_file_but_its_own_and_its_target() {
     fs::write(dir.join("taken/inside"), "").unwrap();
     files::publish(&dir.join("taken"), b"new\n").unwrap_err();
     assert_eq!(names().len(), 3, "{:?}", names());
+}
+
+/// A start reads the spec whole before it touches the run folder: a spec
+/// that is a link to a log the start removes is still copied as it was.
+#[tokio::test]
+async fn a_spec_read_through_a_log_of_the_run_folder_is_copied_whole() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let spec = "apiVersion: smg.policy/v1\n";
+    fs::write(dir.join("gateway.log"), spec).unwrap();
+    let cells = root.path().join("cells/only");
+    fs::create_dir_all(&cells).unwrap();
+    symlink(dir.join("gateway.log"), cells.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&cells, spec);
+    let client = http::client().unwrap();
+    let Err(failed) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!format!("{failed:#}").contains("the spec of"), "{failed:#}");
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
 }

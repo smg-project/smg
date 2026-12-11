@@ -215,16 +215,14 @@ impl Bed {
             dir.display(),
             cell.name
         );
+        // The cell's files were read at load (see `Loaded`). A start that
+        // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        // A start that fails early shows no log of an earlier run as its own.
         for worker in &cell.cell.workers {
             make_way(&dir.join(format!("worker-{}.log", worker.name)))?;
         }
         make_way(&dir.join("gateway.log"))?;
-        // Read before the copy replaces it: the run folder may be another path to the spec's own.
-        let text = files::read_document(&cell.spec())
-            .with_context(|| format!("the spec of {}", cell.name))?;
-        files::publish(&dir.join(SPEC_FILE), &text)?;
+        files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {

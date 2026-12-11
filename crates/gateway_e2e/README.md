@@ -54,7 +54,7 @@ Its run folder holds each program's log, the spec the gateway ran, and `seen.jso
 A run writes `seen.json` once its script has ended and the write succeeds.
 A cell that failed before then leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
-The harness builds on Unix only.
+The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
 Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
 The first line names the run folder as the run writes to it, with every link on its path followed.

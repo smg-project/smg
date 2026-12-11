@@ -530,3 +530,28 @@ async fn a_run_of_more_jobs_than_a_semaphore_holds_runs() {
     let outcomes = run(vec![only], &[], settings).await.unwrap();
     assert_eq!(outcomes.len(), 1);
 }
+
+/// A cell's run reads no file of the cell: a spec that is a link to the
+/// `seen.json` an earlier run left, which the run removes, is copied whole.
+#[tokio::test]
+async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let out = root.path().join("out");
+    let dir = out.join("plans/only");
+    bed::own_run_folder(&dir).unwrap();
+    let spec = "apiVersion: smg.policy/v1\n";
+    fs::write(dir.join(SEEN_FILE), spec).unwrap();
+    let source = cells.join("plans/only").join(SPEC_FILE);
+    fs::remove_file(&source).unwrap();
+    symlink(dir.join(SEEN_FILE), &source).unwrap();
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let client = http::client().unwrap();
+    let failed = findings(&only, &stand_ins(out), &dir, &client).await;
+    let failed = format!("{:#}", failed.unwrap_err());
+    assert!(!failed.contains("the spec"), "{failed}");
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
+    assert!(!dir.join(SEEN_FILE).exists());
+}

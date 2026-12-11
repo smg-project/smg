@@ -1,0 +1,204 @@
+//! The command line of `gateway-e2e` on Unix.
+
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool reports on its standard streams"
+)]
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use gateway_e2e::{
+    bed::{self, Programs},
+    cell::{self, Loaded},
+    suite::{self, Outcome, Settings},
+};
+use tokio::runtime::Builder;
+
+/// The cells that stand in the crate's own folder.
+const CELLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/cells");
+/// The exit code of a run that could not be made: no measurement of the
+/// cells. A run that was made ends with the code its outcomes give.
+const NO_RUN: u8 = 2;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gateway-e2e",
+    version,
+    about = "End-to-end cells of the policy spec: the real gateway in front of mock workers"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Run cells, each on a gateway and mock workers of its own
+    Run(RunCmd),
+    /// List the cells, each with what it shows
+    List(CellsArgs),
+}
+
+#[derive(Args, Debug)]
+struct CellsArgs {
+    /// The folder of the cells
+    #[arg(long, default_value = CELLS)]
+    cells: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct RunCmd {
+    #[command(flatten)]
+    cells: CellsArgs,
+
+    /// The gateway binary (default: `smg` beside this program)
+    #[arg(long)]
+    gateway_bin: Option<PathBuf>,
+
+    /// The mock worker binary (default: `mock-worker` beside this program)
+    #[arg(long)]
+    mock_worker_bin: Option<PathBuf>,
+
+    /// The run folder, for each cell's logs and what it saw (default: a new
+    /// private folder under the system's temporary folder)
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// How many cells run at once (default: half the cores, 8 at the most)
+    #[arg(long)]
+    jobs: Option<usize>,
+
+    /// The cells to run, by name (default: every cell)
+    names: Vec<String>,
+}
+
+pub(crate) fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("gateway-e2e: {error:#}");
+            ExitCode::from(NO_RUN)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Cmd::List(args) => {
+            for cell in load(&args.cells, &[])? {
+                println!("{}: {}", cell.name, cell.cell.shows.trim());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Run(args) => run_cells(args),
+    }
+}
+
+/// The cells of `root`, read and checked: every cell, whichever `names`
+/// name. A name that no cell carries is refused.
+fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
+    let dirs = cell::find(root)?;
+    let mut cells = Vec::with_capacity(dirs.len());
+    for dir in &dirs {
+        cells.push(cell::load(root, dir)?);
+    }
+    if cells.is_empty() {
+        bail!("no cell under {}", root.display());
+    }
+    let under = || format!("the cells folder {}", root.display());
+    suite::known(&cells, names).with_context(under)?;
+    Ok(cells)
+}
+
+fn run_cells(args: RunCmd) -> Result<ExitCode> {
+    let cells = load(&args.cells.cells, &args.names)?;
+    let programs = Programs {
+        gateway: program(args.gateway_bin, "smg")?,
+        mock_worker: program(args.mock_worker_bin, "mock-worker")?,
+    };
+    let out = match args.out {
+        Some(out) => out,
+        None => suite::new_run_folder()?,
+    };
+    // The run folder as the run writes to it. The path given may go through
+    // a folder that does not stand: no reader of the first line could follow
+    // that path to the cells' logs.
+    let out = suite::whole(&out)?;
+    suite::apart(&out, &args.cells.cells)?;
+    let jobs = args.jobs.unwrap_or_else(|| {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        (cores / 2).clamp(1, 8)
+    });
+    let named = |cell: &&Loaded| suite::named(cell, &args.names);
+    println!(
+        "{}, {jobs} at once; the run folder: {}",
+        counted(cells.iter().filter(named).count()),
+        out.display()
+    );
+    let settings = Settings {
+        programs,
+        out,
+        jobs,
+    };
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the async runtime")?;
+    let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
+    Ok(report(&outcomes))
+}
+
+/// A program's path: the one named, or the default beside this program.
+/// Either must be a file, and is handed on by its whole path.
+fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
+    let path = match named {
+        Some(path) => path,
+        None => env::current_exe()
+            .context("finding this program's own folder")?
+            .with_file_name(default),
+    };
+    bed::program(&path)
+}
+
+/// Prints one line a cell and each finding, then the count, and gives the
+/// run's exit code.
+fn report(outcomes: &[Outcome]) -> ExitCode {
+    for outcome in outcomes {
+        let word = if outcome.passed() { "ok  " } else { "FAIL" };
+        println!(
+            "{word} {} ({:.1} s)",
+            outcome.name,
+            outcome.took.as_secs_f64()
+        );
+        for finding in &outcome.findings {
+            println!("     - {finding}");
+        }
+        if !outcome.passed() {
+            println!("     its logs and what it saw: {}", outcome.dir.display());
+        }
+    }
+    let failed = outcomes.iter().filter(|outcome| !outcome.passed()).count();
+    println!(
+        "{}: {} passed, {failed} failed",
+        counted(outcomes.len()),
+        outcomes.len() - failed
+    );
+    ExitCode::from(suite::exit_code(outcomes))
+}
+
+/// A count of cells, in words.
+fn counted(cells: usize) -> String {
+    if cells == 1 {
+        "1 cell".to_string()
+    } else {
+        format!("{cells} cells")
+    }
+}

@@ -387,7 +387,7 @@ impl Events {
 
     /// Whether an event has begun and not ended.
     fn begun(&self) -> bool {
-        self.begun || !self.field.is_empty()
+        self.begun || !self.field.is_empty() || (!self.past_bom && self.bom > 0)
     }
 }
 

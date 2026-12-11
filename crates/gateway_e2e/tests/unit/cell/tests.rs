@@ -553,7 +553,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let single = root.path().join("plans/single");
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(
-        refusal.contains("the cell plans/single has no spec.yaml"),
+        refusal.contains("the spec.yaml of the cell plans/single: reading"),
         "{refusal}"
     );
     fs::write(single.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
@@ -761,6 +761,12 @@ fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     fs::write(root.path().join(CELL_FILE), padded).unwrap();
     fs::write(root.path().join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
     let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+    fs::write(root.path().join(CELL_FILE), CELL).unwrap();
+    let spec = format!("apiVersion: smg.policy/v1\n#{}\n", "x".repeat(128 * 1024));
+    fs::write(root.path().join(SPEC_FILE), spec).unwrap();
+    let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
+    assert!(refused.contains("the spec.yaml of the cell"), "{refused}");
     assert!(refused.contains("over 131072 bytes"), "{refused}");
 }
 

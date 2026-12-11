@@ -680,7 +680,7 @@ fn events_of(bytes: &[u8]) -> (Vec<String>, bool) {
 /// Bytes are fed one at a time, so a case holds for any split into chunks.
 #[test]
 fn the_reader_follows_each_rule_of_the_event_stream_format() {
-    let rules: [(&str, &[u8], &[&str], bool); 15] = [
+    let rules: [(&str, &[u8], &[&str], bool); 18] = [
         (
             "one leading BOM is dropped",
             b"\xEF\xBB\xBFdata: a\n\n",
@@ -748,6 +748,24 @@ fn the_reader_follows_each_rule_of_the_event_stream_format() {
         (
             "the last event with no blank line is not handed on",
             b"data: a\n",
+            &[],
+            true,
+        ),
+        (
+            "a BOM alone is an empty stream",
+            b"\xEF\xBB\xBF",
+            &[],
+            false,
+        ),
+        (
+            "a stream cut in a BOM's first byte is cut",
+            b"\xEF",
+            &[],
+            true,
+        ),
+        (
+            "a stream cut in a BOM's second byte is cut",
+            b"\xEF\xBB",
             &[],
             true,
         ),
