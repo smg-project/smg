@@ -144,6 +144,12 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [40000, 80000]
 
 [[cell]]
+name = "sessions-no-key"
+part = "The document of `sessions` with a request that carries no session header: the rule places no such request, and the view finds no header to show."
+program = "in_process"
+args = "--cell round_robin_sessions_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
 name = "sessions-first"
 part = "A session's first request: each request states a key of its own, and is pinned. At the table's sizes the first 3,840 timed requests state keys of the untimed ones: both runs hold them, so the time does and the differences do not."
 program = "in_process"
