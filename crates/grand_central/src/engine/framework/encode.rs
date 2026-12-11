@@ -19,6 +19,7 @@
 //! A request held to places of a list ([`Constraints::places`]) takes a worker at one of them, on
 //! each of the three lists. An encoder outside the encoders' places is not open to the request but
 //! is a member all the same: a gap is named by what the model takes.
+//!
 //! A class that takes a prepared input spreads several items over its light encoders ([`light`]),
 //! and under a profile that places a key by its text places one under a load bound
 //! ([`under_the_bound`]); no field of a policy spec turns either.

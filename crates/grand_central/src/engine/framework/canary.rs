@@ -250,11 +250,12 @@ impl Engine {
     /// # Errors
     ///
     /// What this build does not support, as the validator prints it after the canary's
-    /// path and before "is not in this build". The engine is left unchanged.
+    /// path and before "is not in this build". The engine is left unchanged. Whether the canary
+    /// reads a record kept for a shadow alone is [`Self::record_kept_for_a_shadow`].
     /// - `ROWS_ANOTHER_WAY`: rows read any other way, such as the record by another source
     ///   ([`ShadowRows::Apart`]), or named rows where the profiles differ in test or key mark.
-    /// - `ROWS_BESIDE_A_MATCH`: rows of its own, named or not, when the spec matches by a
-    ///   fact of the request: the own profile then names a request's holders.
+    /// - `ROWS_BESIDE_A_MATCH`: rows of its own, named or not, when the spec matches by a fact
+    ///   of the request: the own profile then names a request's holders ([`Self::names_holders`]).
     /// - `ROWS_BESIDE_A_SHADOW`: named rows of its own, beside its binding's shadow or reading
     ///   the record of sent prefixes another binding of its model keeps for its shadow alone.
     /// - `RING_OF_ITS_OWN`: a ring read by a place of its own ([`Self::rings_apart`]), unless
@@ -529,7 +530,7 @@ impl Engine {
         }
         // `rows_stand` covers every pair side's profile; a canary's encode side joins it here.
         // Where it fails and this canary's profiles cleared the binding's flag, the pair flags
-        // are read again: where every pair held, a pair reads theirs, not its binding's.
+        // are read again: where every pair held, a pair rests with no lookup, this binding's too.
         #[cfg(feature = "in-process")]
         {
             self.rows_stand &= encode_rests;
