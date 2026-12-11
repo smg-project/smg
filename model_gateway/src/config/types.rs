@@ -27,61 +27,16 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigResult};
+use super::{validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
 };
 
 /// The parser name that reads a model with the table its tokenizer's `response_template`
-/// compiles into, under `--parser symphony` (see `routers::grpc::regular::symphony`): the same
+/// compiles into (see `routers::grpc::regular::symphony`): the same
 /// name for `--tool-call-parser` and `--reasoning-parser`, as vLLM names it.
 pub const TEMPLATE_PARSER: &str = "hf";
-
-/// The parser that reads a chat completion's output: Symphony unless `--parser legacy` (the
-/// config key `parser: legacy`), or a request's `X-SMG-Parser: legacy` header, asks for the
-/// older parsers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParserChoice {
-    /// The tool-call and reasoning parser crates, one parser per model family: the way back
-    /// from the default, for the whole gateway or for one request. A model whose cards mark a
-    /// table is read by that table under either choice.
-    Legacy,
-    /// Symphony's tables, the default, by one precedence per model
-    /// (`routers::grpc::regular::symphony::names::reads`):
-    /// the table its worker labels select, when they select anything; else the one the
-    /// `--tool-call-parser` and `--reasoning-parser` flags select, when they select anything; else
-    /// the registry's table for a model it knows. A reasoning name alone in the flags that a table
-    /// answers to comes after the registry: its table reads only the models the registry does not
-    /// know. Names select a table when it answers to
-    /// them: its own name, a legacy parser's that reads its format (`qwen` for `qwen3`, `qwen_xml`
-    /// for `qwen3_tagged`), or a launcher's for a family whose table has no older parser (`muse`
-    /// for `muse_spark`); `hf` selects the model's response template's table; a reasoning name
-    /// alone that no table answers to selects nothing, `passthrough` excepted; any other legacy
-    /// tool-call parser's name, `passthrough`, and a model no table reads, keep the legacy parsers.
-    #[default]
-    Symphony,
-}
-
-impl ParserChoice {
-    /// The choice `name` spells, `legacy` or `symphony` in any case; `None` for any other text.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "legacy" => Some(Self::Legacy),
-            "symphony" => Some(Self::Symphony),
-            _ => None,
-        }
-    }
-
-    /// The name the flag and the header spell this choice as.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Symphony => "symphony",
-        }
-    }
-}
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +182,9 @@ pub struct RouterConfig {
     /// bound.
     #[serde(default)]
     pub max_connections: usize,
+    /// Enable authenticated, ephemeral Responses WebSocket sessions.
+    #[serde(default)]
+    pub enable_responses_websocket: bool,
     /// Seconds a request may take: the read of its body overall (`408` past
     /// it), and each attempt at an HTTP worker from its dispatch to its last
     /// message (`504` `call_upstream_timeout` past it; on a stream, the error
@@ -535,12 +493,8 @@ pub struct RouterConfig {
     /// have always been, so nothing that reads the log changes.
     #[serde(default)]
     pub access_log_fields: Vec<AccessLogField>,
-    /// Send the response headers that describe how the gateway served a
-    /// request: the worker it went to (`x-smg-routed-worker-id`, the worker's
-    /// address) and the parser that read the answer (`x-smg-parser`). Off
-    /// (the default), the edge removes them before the response leaves. The
-    /// access log records the worker either way under its `worker` field
-    /// (`access_log_fields`).
+    /// Include the worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with `access_log_fields`.
     #[serde(default)]
     pub debug_headers: bool,
     /// Directory for the heap profiles `POST /heap_profile` writes, on a
@@ -586,7 +540,10 @@ pub struct RouterConfig {
     pub max_background_responses: usize,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
-    /// change for existing deployments.
+    /// change for existing deployments. Refused where Grand Central places
+    /// this gateway's requests by the document of its own flags (no spec is
+    /// supplied and no controller is followed) and those flags make a pair
+    /// wait (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     #[serde(default)]
     pub priority_scheduler_enabled: bool,
     /// Max priority class applied to tenants not listed in the scheduler
@@ -662,11 +619,6 @@ pub struct RouterConfig {
     /// Disable automatic tokenizer loading at startup and worker registration
     #[serde(default)]
     pub disable_tokenizer_autoload: bool,
-    /// Which parser reads a chat completion's reasoning and tool calls: Symphony
-    /// (`symphony`, the default) for the models its registry knows, or the per-model
-    /// parsers (`legacy`). A request's `X-SMG-Parser` header overrides it for that request.
-    #[serde(default)]
-    pub parser: ParserChoice,
     #[serde(default = "default_history_backend")]
     pub history_backend: HistoryBackend,
     /// Required when history_backend = "oracle"
@@ -695,20 +647,32 @@ pub struct RouterConfig {
     /// Server TLS certificate (PEM)
     #[serde(skip)]
     pub server_cert: Option<Vec<u8>>,
+    /// Path the server TLS certificate was read from, used by
+    /// `--secrets-auto-reload` to watch and reload the certificate in place
+    #[serde(skip)]
+    pub server_cert_path: Option<Box<str>>,
     /// Server TLS private key (PEM)
     #[serde(skip)]
     pub server_key: Option<Vec<u8>>,
     /// Path the server TLS private key was read from: the start-up check of
-    /// who else can read that file names it (the key itself is `server_key`)
+    /// who else can read that file names it (the key itself is `server_key`),
+    /// and `--secrets-auto-reload` watches it for rotation
     #[serde(skip)]
     pub server_key_path: Option<String>,
-    /// Path the mTLS client private key was read from, for the same check
-    /// (the key itself is in `client_identity`)
-    #[serde(skip)]
-    pub client_key_path: Option<String>,
+    /// Inbound client certificate authentication (mTLS) configuration for the
+    /// server HTTPS listener, boxed to keep `RouterConfig` compact inside
+    /// startup futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
     #[serde(skip)]
     pub client_identity: Option<Vec<u8>>,
+    /// Source paths for outbound worker TLS files (`--client-cert-path`,
+    /// `--client-key-path`, `--ca-cert-paths`) used for file-permission checks
+    /// and hot reload under `--secrets-auto-reload`. Boxed to keep
+    /// `RouterConfig` compact when worker TLS files are unset.
+    #[serde(skip)]
+    pub worker_tls_source_paths: Option<Box<WorkerTlsSourcePaths>>,
     /// PEM format, loaded from ca_cert_paths during config creation
     #[serde(default)]
     pub ca_certificates: Vec<Vec<u8>>,
@@ -760,6 +724,46 @@ pub struct RouterConfig {
     #[cfg(feature = "gateway-api")]
     #[serde(default)]
     pub gateway_api: crate::gateway_api::GatewayApiConfig,
+}
+
+/// A file-backed CA bundle tracked for hot reload together with the BLAKE3
+/// digest of the PEM bytes loaded from it at config construction time.
+///
+/// Requiring the load-time digest on every file-backed CA source preserves
+/// provenance across path renames, symlink aliases, `ca_certificates`
+/// reordering, post-build registrations, and startup-time file rotations
+/// without parallel-vector drift or filesystem re-reads during reloader setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTlsCaSource {
+    /// Filesystem path watched and re-read on `--secrets-auto-reload`.
+    pub path: String,
+    /// BLAKE3 digest of the PEM bytes loaded from `path` into
+    /// `RouterConfig::ca_certificates`.
+    pub loaded_digest: [u8; 32],
+}
+
+impl WorkerTlsCaSource {
+    /// Record a file-backed CA source together with the PEM bytes loaded from
+    /// it.
+    pub fn new(path: impl Into<String>, loaded_pem: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            loaded_digest: *blake3::hash(loaded_pem).as_bytes(),
+        }
+    }
+}
+
+/// Source paths for outbound worker TLS files (`--client-cert-path`,
+/// `--client-key-path`, `--ca-cert-paths`) loaded by
+/// [`crate::config::RouterConfigBuilder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsSourcePaths {
+    /// Path the mTLS client certificate was read from.
+    pub client_cert_path: Option<String>,
+    /// Path the mTLS client private key was read from.
+    pub client_key_path: Option<String>,
+    /// File-backed CA certificate sources (`path` + required load-time digest).
+    pub ca_certs: Vec<WorkerTlsCaSource>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2078,6 +2082,7 @@ impl Default for RouterConfig {
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
             max_connections: 0,
+            enable_responses_websocket: false,
             admin_max_connections: 0,
             request_timeout_secs: 1800, // 30 minutes
             grpc_request_timeout_secs: 0,
@@ -2180,7 +2185,6 @@ impl Default for RouterConfig {
             chat_template: None,
             trust_remote_code: false,
             disable_tokenizer_autoload: false,
-            parser: ParserChoice::default(),
             model_aliases: HashMap::new(),
             history_backend: default_history_backend(),
             oracle: None,
@@ -2204,14 +2208,85 @@ impl Default for RouterConfig {
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
+            server_cert_path: None,
             server_key: None,
             server_key_path: None,
-            client_key_path: None,
+            server_client_tls: None,
+            worker_tls_source_paths: None,
+        }
+    }
+}
+
+/// Inbound client certificate authentication (mTLS) configuration for the
+/// server HTTPS listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerClientTlsConfig {
+    /// Paths to CA certificate bundles (PEM) for verifying inbound client TLS
+    /// certificates, watched under `--secrets-auto-reload`.
+    #[serde(skip)]
+    pub ca_paths: Vec<String>,
+    /// Inbound client CA certificates (PEM), loaded from `--tls-client-ca-paths`.
+    #[serde(default)]
+    pub ca_certs: Vec<Vec<u8>>,
+    /// Inbound client certificate verification mode when `ca_certs` is
+    /// non-empty (`required` by default when client CAs are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<TlsClientAuthMode>,
+}
+
+/// Client certificate verification mode for inbound HTTPS listeners (mTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsClientAuthMode {
+    /// Require every client to present a certificate chain verified against
+    /// the configured client CA bundle (`--tls-client-ca-paths`).
+    Required,
+    /// Verify a client certificate if presented, and allow connections
+    /// without a client certificate. A certificate that fails verification
+    /// is still rejected.
+    Optional,
+}
+
+impl TlsClientAuthMode {
+    /// Canonical lowercase CLI/config spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsClientAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TlsClientAuthMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "required" => Ok(Self::Required),
+            "optional" => Ok(Self::Optional),
+            other => Err(ConfigError::invalid_value(
+                "tls_client_auth",
+                other,
+                "expected 'required' or 'optional'",
+            )),
         }
     }
 }
 
 impl RouterConfig {
+    /// Path the outbound mTLS client private key was read from, if configured.
+    pub fn client_key_path(&self) -> Option<&str> {
+        self.worker_tls_source_paths
+            .as_deref()
+            .and_then(|s| s.client_key_path.as_deref())
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })
@@ -2230,6 +2305,33 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Effective inbound client certificate verification mode: `None` when no
+    /// client CAs are configured, otherwise the explicit mode or
+    /// [`TlsClientAuthMode::Required`] by default.
+    pub fn effective_server_client_auth(&self) -> Option<TlsClientAuthMode> {
+        let client_tls = self.server_client_tls.as_deref()?;
+        if client_tls.ca_certs.is_empty() {
+            None
+        } else {
+            Some(client_tls.auth_mode.unwrap_or(TlsClientAuthMode::Required))
+        }
+    }
+
+    /// Configured inbound client CA PEM bundles (empty when mTLS is off).
+    pub fn server_client_ca_certs(&self) -> &[Vec<u8>] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_certs.as_slice())
+    }
+
+    /// Configured inbound client CA file paths (empty when mTLS is off or
+    /// configured in-memory).
+    pub fn server_client_ca_paths(&self) -> &[String] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_paths.as_slice())
     }
 
     /// The load monitor's interval: `load_monitor_interval_ms` where it is
@@ -4210,28 +4312,5 @@ discovery:
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn symphony_is_the_default_parser_and_legacy_spells_the_way_back() {
-        assert_eq!(ParserChoice::default(), ParserChoice::Symphony);
-        assert_eq!(RouterConfig::default().parser, ParserChoice::Symphony);
-        assert_eq!(ParserChoice::parse("legacy"), Some(ParserChoice::Legacy));
-        assert_eq!(
-            ParserChoice::parse(" Symphony "),
-            Some(ParserChoice::Symphony)
-        );
-        assert_eq!(ParserChoice::parse("fast"), None);
-
-        // A config document that names no parser reads with Symphony; `parser: legacy` is
-        // the way back; the choice survives a round trip under its own name.
-        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
-        assert_eq!(value["parser"], serde_json::json!("symphony"));
-        value.as_object_mut().unwrap().remove("parser");
-        let defaulted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(defaulted.parser, ParserChoice::Symphony);
-        value["parser"] = serde_json::json!("legacy");
-        let legacy: RouterConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(legacy.parser, ParserChoice::Legacy);
     }
 }

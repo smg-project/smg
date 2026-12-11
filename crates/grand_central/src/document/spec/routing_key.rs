@@ -1,10 +1,12 @@
-//! A request's routing key from the sources its binding names (design 3.1).
+//! A request's routing key from the sources its spec names (design 3.1).
 //!
-//! A binding lists where the key comes from, in order: request headers and
-//! the request's own id. The host reads them and the engine reads one key
-//! and no raw header ([`RequestFacts::session_key`]). The derivation is
-//! one function, [`KeySources::derive`], for a host in process and for a
-//! gateway that asks a controller under an address.
+//! A spec lists once, under `view.routing_key`, where the key comes from,
+//! in order: request headers and the request's own id. A spec that writes
+//! no such block leaves the sources to each binding's sessions rule: the
+//! headers the rule names. The host reads them and the engine reads one
+//! key and no raw header ([`RequestFacts::session_key`]). The derivation
+//! is one function, [`KeySources::derive`], for a host in process and for
+//! a gateway that asks a controller under an address.
 //!
 //! A source can also tell one client from another: a header a proxy or a
 //! browser sets. Its key is a second fact, read by
@@ -23,8 +25,8 @@
 //! request in process.
 //!
 //! A sessions rule can have a request that brings no key issued one
-//! (`issue_session_id`). The id is one more source, read behind the
-//! binding's own under a name no request header bears
+//! (`issue_session_id`). The id is one more source of that rule's
+//! binding, read behind the others under a name no request header bears
 //! ([`ISSUED_SESSION`]). A host that issues ids answers that name, and a
 //! request that brings a key is never asked it.
 //!
@@ -32,8 +34,10 @@
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use crate::{
-    document::spec::{BindingSpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
     names::intern,
     policies::consistent_hashing::LentRing,
@@ -78,11 +82,14 @@ pub(crate) const ISSUED_BYTES: usize = 32;
 /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
-    sources: Box<[Source]>,
+    /// The sources in the order they are read. The bindings that read one
+    /// sessions rule's own headers share one list.
+    sources: Arc<[Source]>,
     strip_lineage: bool,
     /// The header of the block's target source, where it names one
-    /// ([`Self::target`]): no source of a key.
-    target: Option<Box<str>>,
+    /// ([`Self::target`]): no source of a key. The bindings that read one
+    /// form of the block share the one text, as they share its list.
+    target: Option<Arc<str>>,
     /// That header's name as a map of headers finds it.
     target_kept: KeptName,
 }
@@ -158,7 +165,7 @@ pub struct DerivedKey<'a> {
     pub source: KeySource<'a>,
 }
 
-/// A request's keys by the sources its binding names
+/// A request's keys by the sources its binding reads
 /// ([`KeySources::derive_keys`]). The default holds none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -288,17 +295,83 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
     }
 }
 
+/// The sources of a document's bindings, each built when it is asked
+/// ([`KeySources::of_binding`]). Under the view's block a binding's sources
+/// follow one word of the binding alone, whether its sessions rule issues
+/// a session id: the block is built twice at most, and every binding
+/// shares one of the two lists. Under no block the bindings that read one
+/// sessions rule's own headers share the rule's one list: it is built
+/// once, however many bindings name the rule. A binding that is never asked
+/// builds nothing, so a check that refuses a document keeps no name of a
+/// binding that it did not reach.
+pub(crate) struct BindingSources<'a> {
+    document: &'a PolicySpec,
+    /// The view's block as a binding reads it: with no issued id's source
+    /// behind it, and with one.
+    by_view: [Option<Option<KeySources>>; 2],
+    by_rule: BTreeMap<&'a str, Option<KeySources>>,
+}
+
+impl<'a> BindingSources<'a> {
+    pub(crate) fn of(document: &'a PolicySpec) -> Self {
+        let (by_view, by_rule) = ([None, None], BTreeMap::new());
+        Self {
+            document,
+            by_view,
+            by_rule,
+        }
+    }
+
+    /// The sources of `binding`, a binding of the document.
+    pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
+        let document = self.document;
+        let built = || KeySources::of_binding(binding, document);
+        if document.view.routing_key.is_some() {
+            let rule = document.sessions_of(binding);
+            let issues = rule.is_some_and(|rule| rule.issue_session_id);
+            return self.by_view[usize::from(issues)]
+                .get_or_insert_with(built)
+                .clone();
+        }
+        let rule = binding.sessions.as_ref()?;
+        self.by_rule
+            .entry(rule.as_str())
+            .or_insert_with(built)
+            .clone()
+    }
+}
+
 impl KeySources {
-    /// The sources of `binding`: its `routing_key` block, or the headers of
-    /// its sessions rule where the rule names them. `None` where the
-    /// binding names neither: its requests carry no key.
-    pub(crate) fn of_binding(binding: &BindingSpec, view: &ViewSpec) -> Option<Self> {
-        let sources = match (&binding.routing_key, &binding.sessions) {
+    /// The sources of each binding of `document`, place for place
+    /// ([`BindingSources`]): what an applied spec holds, and what a check
+    /// that reads every binding asks. A document that writes no binding is
+    /// decided under one binding of its one profile: that binding's
+    /// requests read the spec's block as a written binding's do, so the
+    /// answer holds its one place.
+    pub(crate) fn of_bindings(document: &PolicySpec) -> Box<[Option<Self>]> {
+        if document.bindings.is_empty() {
+            return Box::new([Self::of_binding(&BindingSpec::default(), document)]);
+        }
+        let mut sources = BindingSources::of(document);
+        let bindings = document.bindings.iter();
+        bindings
+            .map(|binding| sources.of_binding(binding))
+            .collect()
+    }
+
+    /// The sources of `binding`'s requests, a binding of `document`: the
+    /// spec's one block (`view.routing_key`), or the headers of the sessions
+    /// rule the binding names where the spec writes no block and the rule
+    /// names them. `None` where neither stands: the binding's requests carry
+    /// no key. A rule's name that the document does not list reads as no
+    /// rule: the validator refuses that binding.
+    pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
+        let (rule, view) = (document.sessions_of(binding), &document.view);
+        let sources = match (&view.routing_key, rule) {
             (Some(block), _) => Self::of_block(block, view),
             (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
             _ => return None,
         };
-        let rule = binding.sessions.as_ref();
         let issues = rule.is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }
@@ -321,7 +394,7 @@ impl KeySources {
             kept: KeptName::default(),
             ..under.clone()
         };
-        let mut sources = std::mem::take(&mut self.sources).into_vec();
+        let mut sources = self.sources.to_vec();
         sources.push(issued);
         self.sources = sources.into();
         self
@@ -377,7 +450,7 @@ impl KeySources {
         Self {
             sources,
             strip_lineage: block.strip_lineage,
-            target: target.map(Box::from),
+            target: target.map(Arc::from),
             target_kept: target.map(KeptName::of).unwrap_or_default(),
         }
     }
@@ -462,7 +535,7 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if source.client {
                 continue;
             }
@@ -534,7 +607,7 @@ impl KeySources {
     /// [`Self::session`] is.
     #[inline(always)]
     pub(crate) fn client<'a>(&self, header: &impl SourceRead<'a>) -> Option<&'a str> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if !source.client {
                 continue;
             }
@@ -558,14 +631,16 @@ impl KeySources {
         self.target.is_some()
     }
 
-    /// The number a request names its worker by, under the block's target
-    /// source: `Some(None)` where the request names a worker and its text
-    /// is no number, so it reaches no worker of any list. `None` where the
-    /// request names no worker: the block has no target source, or the
+    /// The number a request carries under the block's target source:
+    /// `Some(None)` where its text is no number, so it reaches no worker of
+    /// any list. `None` where the block has no target source, or the
     /// request carries no text under its header, a value that is empty or
     /// not visible ASCII among them. A number is decimal digits, with one
     /// `+` ahead of them or none. Which workers it counts, and so which
-    /// worker it reaches, is its reader's to say.
+    /// worker it reaches, is its reader's to say. So is whether it holds
+    /// the request: the engine's own call names a worker by it only where
+    /// the profile that decides the request is the hash ring keyed by no
+    /// prefix.
     pub fn target<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Option<u32>> {
         self.target_by(&header)
     }

@@ -54,7 +54,7 @@ fn answer(verdict: PlacementFailure) -> Response {
 }
 
 /// The hint an answer sends as its `Retry-After`.
-fn hint(answer: &Response) -> Option<&str> {
+pub(super) fn hint(answer: &Response) -> Option<&str> {
     let sent = answer.headers().get(RETRY_AFTER)?;
     Some(sent.to_str().expect("a number"))
 }
@@ -170,7 +170,7 @@ fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
 }
 
 /// [`counted_as`] for a limit that does not enforce.
-fn counted(policies: &PolicyRegistry) -> [u64; 2] {
+pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
     counted_as(policies, "would-refuse")
 }
 
@@ -303,7 +303,7 @@ fn enforced(unit: &str, amount: u32) -> serde_json::Value {
 
 /// A gateway of one regular worker whose engine runs the stock single
 /// document under `limits`, the limits of its one admission.
-fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
+pub(super) fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
@@ -315,7 +315,7 @@ fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
 /// `stated`. Its placement asks the engine, and a request the engine
 /// places nowhere is judged as every single route judges it
 /// ([`single_failure`]).
-fn single_asked(
+pub(super) fn single_asked(
     gateway: &(WorkerRegistry, PolicyRegistry),
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, Box<PlacementFailure>> {
@@ -328,7 +328,7 @@ fn single_asked(
 
 /// The 429 of a limit's refusal that `verdict` carries, read for its
 /// status, its code and its end of the gateway's own retries.
-fn refusal(verdict: PlacementFailure) -> Response {
+pub(super) fn refusal(verdict: PlacementFailure) -> Response {
     let answer = answer(verdict);
     assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
     let code = error::extract_error_code_from_response(&answer);
@@ -511,9 +511,9 @@ const OWN_ID: &str = "conversation-1";
 /// A gateway of two regular workers whose engine runs the stock single
 /// document beside another model's place: under `limits`, the limits of
 /// its one admission, or under no admission. The stock profile takes
-/// turns, and its binding reads a request's own id as its routing key.
+/// turns, and the view reads a request's own id as its routing key.
 /// Ahead of it stands another model's binding under the stock profile
-/// `beside`, which names no admission and reads no routing key.
+/// `beside`, which names no admission.
 fn turns_beside(
     beside: &str,
     limits: Option<serde_json::Value>,
@@ -526,7 +526,7 @@ fn turns_beside(
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     if let Some(limits) = limits {
         document = limited_spec(document, limits);
     }
@@ -536,7 +536,6 @@ fn turns_beside(
     ahead.matcher.model = "another-model".into();
     ahead.profile = Some(beside.into());
     ahead.admission = None;
-    ahead.routing_key = None;
     document.bindings.insert(0, ahead);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&policies, spec);
@@ -579,8 +578,7 @@ fn asked_beside(
 ///
 /// One pick reads no fact of a request, so its placement names no routing
 /// value: the route's guard counts each request under the route's own key,
-/// not under the id the binding's routing key reads. A whole decision
-/// names that id.
+/// not under the id the view reads. A whole decision names that id.
 ///
 /// The two requests behind the four are over the budget, and each is
 /// refused with a hint. The limit counts each request it passed once, and
@@ -641,10 +639,9 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 ///
 /// The four bodies of one token that the limit passes take the rotation's
 /// turns, and each placement keeps the engine's side of its request. A
-/// whole decision names the id the binding's routing key reads, so the
-/// route's guard counts each request under that id and not under the
-/// route's own key. Under no admission the same bodies go by one pick,
-/// which names no routing value.
+/// whole decision names the id the view reads, so the route's guard counts
+/// each request under that id and not under the route's own key. Under no
+/// admission the same bodies go by one pick, which names no routing value.
 ///
 /// A fifth body is over what is left, and is refused with a hint. The
 /// limit counts each request it passed once, and the refusal once.

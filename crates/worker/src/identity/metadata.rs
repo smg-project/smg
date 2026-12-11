@@ -147,16 +147,6 @@ impl WorkerMetadata {
         )
     }
 
-    /// Compose an endpoint URL for a specific route: one allocation sized to
-    /// the base and the route, as every dispatch to the worker builds one.
-    pub fn endpoint_url(&self, route: &str) -> String {
-        let base = self.base_url();
-        let mut url = String::with_capacity(base.len() + route.len());
-        url.push_str(base);
-        url.push_str(route);
-        url
-    }
-
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
     pub fn http2(&self) -> bool {
         self.http2

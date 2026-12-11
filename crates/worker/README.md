@@ -421,7 +421,7 @@ is always there.
 | `inference_pool` | | The key of the Gateway API `InferencePool` a worker belongs to (`{namespace}/{name}`) and the `smg.ai/inference-pool` label that carries it. With `runtime`: the reads of a worker's pool and the narrowing of a registry read to one pool. |
 | `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
-| `pd` | | The prepared-input capability a worker reports and its pair rule. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
+| `pd` | | The prepared-input capability a worker reports and its pair rule, and what a worker's runtime and labels state of its end of the encode handoff. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |

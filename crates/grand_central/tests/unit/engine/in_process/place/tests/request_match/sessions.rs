@@ -25,11 +25,12 @@ pub(super) fn keyed_by_binding(
 /// every other request under the second, each written as its text says.
 /// The one profile takes the next worker in rotation, so a request no pin
 /// holds moves on at each turn.
-pub(super) fn by_size(long: &str, short: &str) -> &'static InProcess {
+pub(super) fn by_size(long: &str, short: &str, rules: &str) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
         "view":{{"headers":["x-talk","x-chat"]}},
         "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+        "sessions":{rules},
         "bindings":[
           {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"profile":"turns"{long}}},
           {{"match":{{"model":"*"}},"profile":"turns"{short}}}]}}"#
@@ -38,11 +39,12 @@ pub(super) fn by_size(long: &str, short: &str) -> &'static InProcess {
     keyed_by_binding(&document, StageRegistry::builtin())
 }
 
-/// A sessions rule that reads a session's key in `x-talk`.
-const BY_TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+const TWO_RULES: &str = r#"{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}}"#;
+const BY_TALK: &str = r#","sessions":"talk""#;
+const BY_CHAT: &str = r#","sessions":"chat""#;
 
-/// A sessions rule that reads a session's key in `x-chat`.
-const BY_CHAT: &str = r#","sessions":{"sticky_header":"x-chat"}"#;
+const ONE_RULE: &str = r#"{"sticky":{"sticky_header":"x-talk"}}"#;
+const STICKY: &str = r#","sessions":"sticky""#;
 
 /// What a case reads of one request: the place of its worker in the list,
 /// the routing value its placement names, and the binding the kept record
@@ -126,7 +128,7 @@ pub(super) fn moved(sent: &[Sent]) -> bool {
 /// request carries none, and takes the list's turns.
 #[test]
 fn a_keyed_request_is_pinned_under_the_rule_of_the_binding_that_takes_it() {
-    let host = Host::of(by_size(BY_TALK, BY_CHAT));
+    let host = Host::of(by_size(BY_TALK, BY_CHAT, TWO_RULES));
     let (talk, chat) = ([("x-talk", "t-1")], [("x-chat", "c-1")]);
     for (tokens, own, other, binding) in [
         (8, &talk as &dyn HeaderRead, &chat as &dyn HeaderRead, 0),
@@ -157,7 +159,7 @@ fn a_keyed_request_is_pinned_under_the_rule_of_the_binding_that_takes_it() {
 /// the two values are equal.
 #[test]
 fn the_bindings_of_a_model_share_a_keys_pin() {
-    let one = Host::of(by_size(BY_TALK, BY_TALK));
+    let one = Host::of(by_size(STICKY, STICKY, ONE_RULE));
     let session = [("x-talk", "s-1")];
     let (pinned, key, binding) = one.sent(7, &session);
     assert_eq!((key.as_deref(), binding), (Some("s-1"), Some(1)));
@@ -165,7 +167,7 @@ fn the_bindings_of_a_model_share_a_keys_pin() {
         assert_eq!(grown, (pinned, Some("s-1".to_owned()), Some(0)));
     }
 
-    let two = Host::of(by_size(BY_TALK, BY_CHAT));
+    let two = Host::of(by_size(BY_TALK, BY_CHAT, TWO_RULES));
     let (talk, chat) = ([("x-talk", "v-1")], [("x-chat", "v-1")]);
     let (pinned, _, binding) = two.sent(7, &chat);
     assert_eq!(binding, Some(1));
@@ -174,14 +176,14 @@ fn the_bindings_of_a_model_share_a_keys_pin() {
     }
 }
 
-/// A request whose binding states no rule carries no key and moves no
+/// A request whose binding names no rule carries no key and moves no
 /// pin, whichever of the model's bindings states one. Its requests take
 /// the list's turns, and the pinned session keeps its worker behind them.
 #[test]
 fn a_request_whose_binding_states_no_rule_carries_no_key() {
     let session = [("x-talk", "s-1")];
-    for (long, short, ruled, plain) in [(BY_TALK, "", 8, 7), ("", BY_TALK, 7, 8)] {
-        let host = Host::of(by_size(long, short));
+    for (long, short, ruled, plain) in [(STICKY, "", 8, 7), ("", STICKY, 7, 8)] {
+        let host = Host::of(by_size(long, short, ONE_RULE));
         let pinned = host.sent(ruled, &session);
         assert_eq!(pinned.1.as_deref(), Some("s-1"), "a rule on {ruled} tokens");
         let unkeyed = host.four(plain, &session);
@@ -201,7 +203,7 @@ fn a_request_whose_binding_states_no_rule_carries_no_key() {
 /// A host that holds a tenant's fingerprint alone states that, as an SMG
 /// gateway does, and the call reads the request's key off the tenant's own
 /// binding all the same: the lookup reads the tenant as the decision does.
-/// Here the tenant's binding states the rule and the last binding none, in
+/// Here the tenant's binding names the rule and the last binding none, in
 /// a host that states a tenant. The tenant's keyed request goes back to
 /// its worker, under its own binding. Another tenant's carries no key,
 /// whatever its header, and takes the list's turns.
@@ -210,9 +212,11 @@ fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-talk"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "tenants":{"acme":{}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"}},
+           "sessions":"sticky"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().stating_tenants();
@@ -244,9 +248,10 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "next":{"filter":["healthy"],"pick":"random"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"},
+           "sessions":"sticky",
            "canary":{"profile":"next","percent":50}},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
@@ -281,7 +286,7 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
 
 /// A request that names its profile is keyed as any request its binding
 /// takes: the call reads its key off that binding, and the binding's rule
-/// pins it. Here a long prompt's binding states the rule and lets a request
+/// pins it. Here a long prompt's binding names the rule and lets a request
 /// name its profile, in a host that hands the engine a request's name. A
 /// session's requests that name `turns` stay on the worker `turns` first
 /// gave them, where requests of no key that name it take the list's turns.
@@ -295,9 +300,10 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
         "profiles":{
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"first",
-           "override":"allowed","sessions":{"sticky_header":"x-talk"}},
+           "override":"allowed","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = keyed_by_binding(&document, StageRegistry::builtin().naming_profiles());
@@ -368,10 +374,11 @@ fn a_labelled_bindings_session_is_pinned_among_the_workers_that_carry_its_labels
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-talk"],"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
-           "profile":"turns","sessions":{"sticky_header":"x-talk"}},
-          {"match":{"model":"*"},"profile":"turns","sessions":{"sticky_header":"x-talk"}}]}"#;
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
+           "profile":"turns","sessions":"sticky"},
+          {"match":{"model":"*"},"profile":"turns","sessions":"sticky"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = keyed_by_binding(&document, StageRegistry::builtin().holding_labels());
     // `tier=gold` stands at 0, 1 and 4 of the six.

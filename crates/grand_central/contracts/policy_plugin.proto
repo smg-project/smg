@@ -101,9 +101,12 @@ enum ShedReason {
 }
 
 // What a budget of a rate limit counts. A limit tests its amounts in this
-// order, and its shed names the first that had no room (`Shed.amount`).
+// order, and its shed names the first that had no room (`Shed.amount`). A
+// limit under `count-only` sheds nothing: its request's answer names that
+// amount (`Decision.would_refuse`).
 enum LimitAmount {
-  // No limit refused the request, or the sender predates the field.
+  // No limit refused the request or lacked room for it, or the sender
+  // predates the field.
   LIMIT_AMOUNT_UNSPECIFIED = 0;
   LIMIT_AMOUNT_REQUESTS = 1;         // requests_per_minute
   LIMIT_AMOUNT_TOKENS = 2;           // tokens_per_minute
@@ -342,15 +345,15 @@ message RequestFacts {
   // size of a block declares the hashes.
   uint32 block_size = 19;
   // The fingerprint of the request's client, as the host derives it from the
-  // client sources of its binding's routing key; 0 where the request names
+  // client sources of the spec's routing key; 0 where the request names
   // none. A plain ring places a request that has no session key by it, and
   // nothing else reads it: it lifts no overload veto, pins no session and is
   // counted under no key. Host to controller alone: a plugin's frame carries
   // 0 under every exposure.
   fixed64 client_key = 20;
   // The request's own id handed `session_key`: the host sets it where it
-  // derives the key, true where the key came from a `rid` source of its
-  // binding's routing key and from no header. The prefix form of a ring alone
+  // derives the key, true where the key came from a `rid` source of the
+  // spec's routing key and from no header. The prefix form of a ring alone
   // reads it: it places such a request by its prompt and by no key. A
   // sessions rule pins the key either way, and the plain ring places by it as
   // by any session key. An absent field is false: the frame of a host older
@@ -648,6 +651,16 @@ message Decision {
     Queue queue = 4;
   }
   Trace trace = 5;
+  // The amount that a rate limit under `count-only` had no room for: the
+  // limit refused nothing, and the request was decided as this answer says.
+  // Where more than one such limit lacked, the first amount in the order of
+  // `LimitAmount`. A controller states it on its answer to a gateway's ask:
+  // a pick, a queue, or a shed that no rate limit made. Unspecified where no
+  // such limit lacked, on a shed that a rate limit in `enforce` made (its
+  // `Shed.amount` names that amount), from a sender that predates the field,
+  // and in the lifecycle's decisions. A reader takes a value it does not
+  // know as none.
+  LimitAmount would_refuse = 6;
 }
 
 // --- The lifecycle, for Observe and the decision log ------------------------
@@ -716,6 +729,10 @@ message Released {
     REASON_EXPIRED = 5;
     // An immediate deregistration released the worker's leases.
     REASON_WORKER_REMOVED = 6;
+    // The placed request was put out: an arrival whose queue may preempt
+    // took its room ahead of the first byte of its answer. Named here ahead
+    // of its use: no release states it yet.
+    REASON_PREEMPTED = 7;
   }
   Reason reason = 3;
   // Unspecified releases every side; a pair's leases share an id, so name it.

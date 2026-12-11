@@ -653,8 +653,13 @@ class SglangLauncher(RustLauncher):
                 raise ValueError("SMG_SGLANG_MM_MAX_INFLIGHT must be positive integer") from error
             if concurrency <= 0:
                 raise ValueError("SMG_SGLANG_MM_MAX_INFLIGHT must be positive integer")
-            from smg_grpc_servicer.sglang.mm_defaults import configure_threads, encoder_dtype
+            from smg_grpc_servicer.sglang.mm_defaults import (
+                configure_threads,
+                encoder_dtype,
+                fetch_options,
+            )
 
+            media_fetch = fetch_options()
             dtype = encoder_dtype(
                 os.environ.get("SMG_SGLANG_MM_DTYPE"),
                 lambda: _model_config(args).dtype,
@@ -673,6 +678,7 @@ class SglangLauncher(RustLauncher):
                         if entry
                         for modality, count in [entry.split("=", 1)]
                     },
+                    **media_fetch,
                 }
             }
         if not dispatches_from_the_frontend(args):

@@ -436,3 +436,475 @@ fn a_target_can_be_built_from_a_compiled_matcher() {
         Err(InferencePoolTargetError::EmptySelector)
     );
 }
+
+#[test]
+fn desired_inference_pool_state_stamps_pool_label_and_discovery_id() {
+    let pools = [target("ml/llama-a", &[("app", "llama")], &[8000], None)];
+    let pods = [pod("p1", "ml", "10.0.0.1", &[("app", "llama")])];
+
+    let state = desired_inference_pool_state(&pools, &pods);
+    assert_eq!(state.workers.len(), 1);
+    let worker = &state.workers[&Endpoint::parse("http://10.0.0.1:8000").unwrap().key()];
+    assert_eq!(worker.discovery_id, "ml/llama-a:uid-p1:8000");
+    assert_eq!(worker.compat_labels[INFERENCE_POOL_LABEL], "ml/llama-a");
+    assert_eq!(worker.compat_labels[POD_NAME_LABEL], "p1");
+    assert_eq!(worker.compat_labels[POD_UID_LABEL], "uid-p1");
+}
+
+#[test]
+fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers() {
+    use smg_worker::{
+        inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER,
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::{assert_metric, render_with_recorder, BasicWorkerBuilder},
+    };
+
+    use crate::{reconciler::DISCOVERY_ID_LABEL, testing::TestHost};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (host, _jobs) = TestHost::applying();
+
+    // 1. Pre-register a classic Kubernetes worker at another address and a manual
+    //    worker colliding with one pool Pod's address.
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.99:8000")
+            .label(DISCOVERY_PROVIDER_LABEL, "kubernetes")
+            .label(DISCOVERY_ID_LABEL, "k8s-uid:8000")
+            .build(),
+    ));
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.2:8000")
+            .label("custom", "manual")
+            .build(),
+    ));
+
+    let pools = [target("ml/llama-a", &[("app", "llama")], &[8000], None)];
+    let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
+    let pod_conflict = pod("p2", "ml", "10.0.0.2", &[("app", "llama")]);
+
+    let rendered = render_with_recorder(|| {
+        rt.block_on(reconcile_inference_pools(
+            &pools,
+            &[Arc::clone(&pod_a), Arc::clone(&pod_conflict)],
+            host.as_ref(),
+        ));
+    });
+
+    // Owned pool worker registered with pool label + provider="inference-pool".
+    let w1 = host
+        .registry
+        .get_by_url("http://10.0.0.1:8000")
+        .expect("pool worker registered");
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(INFERENCE_POOL_LABEL)
+            .map(String::as_str),
+        Some("ml/llama-a")
+    );
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(DISCOVERY_PROVIDER_LABEL)
+            .map(String::as_str),
+        Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
+    );
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("ml/llama-a:uid-p1:8000")
+    );
+
+    // Foreign manual worker at 10.0.0.2 was NOT overwritten, and conflict skip recorded.
+    let w2 = host
+        .registry
+        .get_by_url("http://10.0.0.2:8000")
+        .expect("manual worker preserved");
+    assert_eq!(
+        w2.metadata().spec.labels.get("custom").map(String::as_str),
+        Some("manual")
+    );
+    assert!(!w2
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DISCOVERY_PROVIDER_LABEL));
+    assert_metric(
+        &rendered,
+        "smg_discovery_skipped_total",
+        &[r#"source="inference_pool""#, r#"reason="conflict""#],
+        "1",
+    );
+
+    // Classic Kubernetes worker at 10.0.0.99 untouched.
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+
+    // 2. Pod becomes unready -> pool worker removed; classic K8s + manual stay.
+    let mut unready = (*pod_a).clone();
+    if let Some(status) = unready.status.as_mut() {
+        status.conditions = None;
+    }
+    rt.block_on(reconcile_inference_pools(
+        &pools,
+        &[Arc::new(unready)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_none());
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+    assert!(host.registry.get_by_url("http://10.0.0.2:8000").is_some());
+
+    // 3. Re-add ready pod, then clear targets -> owned worker removed, foreign untouched.
+    rt.block_on(reconcile_inference_pools(
+        &pools,
+        &[Arc::clone(&pod_a)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_some());
+    rt.block_on(reconcile_inference_pools(
+        &[],
+        &[Arc::clone(&pod_a)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_none());
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+    assert!(host.registry.get_by_url("http://10.0.0.2:8000").is_some());
+}
+
+#[test]
+fn tls_transport_projects_https_endpoints_and_tags_fingerprint_without_digest_label() {
+    let digest = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+        0x11, 0x00,
+    ];
+    let tls_pool = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest });
+    assert_eq!(tls_pool.transport(), &PoolTransport::Tls { digest });
+
+    let pods = [
+        pod("v4", "ml", "10.0.0.1", &[("app", "llama")]),
+        pod("v6", "ml", "2001:db8::1", &[("app", "llama")]),
+    ];
+    let endpoints = project_inference_pool_endpoints(slice::from_ref(&tls_pool), &pods);
+    assert_eq!(
+        urls(&endpoints),
+        ["https://10.0.0.1:8000", "https://[2001:db8::1]:8000"]
+    );
+
+    let workers = inference_pool_workers(endpoints);
+    assert_eq!(workers.len(), 2);
+    let expected_tag = "0123456789abcdeffedcba9876543210";
+    for worker in &workers {
+        assert_eq!(worker.transport_tag.as_deref(), Some(expected_tag));
+        // No compatibility label carries any TLS policy digest.
+        assert!(!worker
+            .compat_labels
+            .values()
+            .any(|v| v.contains(expected_tag)));
+        assert_eq!(worker.compat_labels.len(), 3);
+    }
+
+    // Rotating the policy digest moves the worker's fingerprint while keeping
+    // the same endpoint and discovery_id, triggering an in-place Upsert.
+    let mut rotated_digest = digest;
+    rotated_digest[0] ^= 0x80;
+    let rotated_pool =
+        target("ml/llama", &[("app", "llama")], &[8000], None).with_transport(PoolTransport::Tls {
+            digest: rotated_digest,
+        });
+    let rotated_workers = inference_pool_workers(project_inference_pool_endpoints(
+        slice::from_ref(&rotated_pool),
+        &pods,
+    ));
+    assert_eq!(workers[0].discovery_id, rotated_workers[0].discovery_id);
+    assert_eq!(workers[0].endpoint, rotated_workers[0].endpoint);
+    assert_ne!(workers[0].fingerprint(), rotated_workers[0].fingerprint());
+}
+
+#[test]
+fn invalid_and_grpc_tls_transports_fail_closed_with_zero_endpoints() {
+    let pods = [pod("p1", "ml", "10.0.0.1", &[("app", "llama")])];
+
+    let invalid_http = target("ml/invalid", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Invalid);
+    assert!(project_inference_pool_endpoints(&[invalid_http], &pods).is_empty());
+
+    let tls_grpc = target(
+        "ml/grpc-tls",
+        &[("app", "llama")],
+        &[8000],
+        Some(H2C_APP_PROTOCOL),
+    )
+    .with_transport(PoolTransport::Tls { digest: [0xaa; 32] });
+    assert!(project_inference_pool_endpoints(&[tls_grpc], &pods).is_empty());
+
+    // Defense in depth: manually constructed invalid or gRPC+TLS endpoints are
+    // also rejected by inference_pool_workers.
+    let bogus = vec![
+        InferencePoolEndpoint {
+            pool: key("ml/invalid"),
+            pod_name: "p1".to_string(),
+            pod_uid: "uid-p1".to_string(),
+            ip: "10.0.0.1".parse().unwrap(),
+            port: 8000,
+            connection_mode: ConnectionMode::Http,
+            transport: PoolTransport::Invalid,
+        },
+        InferencePoolEndpoint {
+            pool: key("ml/grpc-tls"),
+            pod_name: "p1".to_string(),
+            pod_uid: "uid-p1".to_string(),
+            ip: "10.0.0.1".parse().unwrap(),
+            port: 8000,
+            connection_mode: ConnectionMode::Grpc,
+            transport: PoolTransport::Tls { digest: [0xbb; 32] },
+        },
+    ];
+    assert!(inference_pool_workers(bogus).is_empty());
+}
+
+#[test]
+fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_grpc_tls() {
+    use smg_worker::jobs::WorkerRegistrationMode;
+
+    use crate::{
+        reconciler::{DISCOVERY_ID_LABEL, DISCOVERY_SPEC_HASH_LABEL},
+        testing::{Queued, TestHost},
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (host, jobs) = TestHost::applying();
+    let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
+
+    let digest_v1 = [0x11; 32];
+    let digest_v2 = [0x22; 32];
+    let pool_v1 = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v1 });
+    let pool_v2 = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v2 });
+
+    // 1. Initial TLS registration registers https:// worker without any digest label.
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_v1),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let w1 = host
+        .registry
+        .get_by_url("https://10.0.0.1:8000")
+        .expect("https worker registered");
+    let hash_v1 = w1
+        .metadata()
+        .spec
+        .labels
+        .get(DISCOVERY_SPEC_HASH_LABEL)
+        .cloned()
+        .expect("spec hash label stamped");
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("ml/llama:uid-p1:8000")
+    );
+    assert!(!w1
+        .metadata()
+        .spec
+        .labels
+        .values()
+        .any(|v| v.contains("1111111111111111")));
+
+    // 2. Rotating TLS digest emits an in-place Upsert (no remove job) carrying
+    //    the expected policy digest and updates spec hash.
+    let initial_jobs = jobs.queued();
+    let before_count = initial_jobs.len();
+    assert_eq!(before_count, 1);
+    assert!(matches!(
+        &initial_jobs[0],
+        Queued::Add {
+            mode: WorkerRegistrationMode::CreateOnly,
+            expected_pool_tls_digest: Some(d),
+            ..
+        } if *d == digest_v1
+    ));
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_v2),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let rotated_jobs = &queued[before_count..];
+    assert_eq!(rotated_jobs.len(), 1, "rotation must submit one Upsert job");
+    assert!(matches!(
+        &rotated_jobs[0],
+        Queued::Add {
+            mode: WorkerRegistrationMode::Upsert,
+            expected_pool_tls_digest: Some(d),
+            ..
+        } if *d == digest_v2
+    ));
+    let w2 = host
+        .registry
+        .get_by_url("https://10.0.0.1:8000")
+        .expect("https worker updated in place");
+    let hash_v2 = w2
+        .metadata()
+        .spec
+        .labels
+        .get(DISCOVERY_SPEC_HASH_LABEL)
+        .cloned()
+        .expect("updated spec hash");
+    assert_ne!(hash_v1, hash_v2);
+
+    // 3. Policy becomes Invalid -> owned https worker removed (fail closed).
+    let pool_invalid = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Invalid);
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_invalid),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_none());
+
+    // 4. Plaintext gRPC pool transitions to TLS -> fails closed and removes grpc:// worker.
+    let grpc_plain = target(
+        "ml/llama",
+        &[("app", "llama")],
+        &[8000],
+        Some(H2C_APP_PROTOCOL),
+    );
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&grpc_plain),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("grpc://10.0.0.1:8000").is_some());
+
+    let grpc_tls = target(
+        "ml/llama",
+        &[("app", "llama")],
+        &[8000],
+        Some(H2C_APP_PROTOCOL),
+    )
+    .with_transport(PoolTransport::Tls { digest: digest_v1 });
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&grpc_tls),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("grpc://10.0.0.1:8000").is_none());
+}
+
+#[test]
+fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
+    use smg_worker::jobs::WorkerRegistrationMode;
+
+    use crate::testing::{Queued, TestHost};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (host, jobs) = TestHost::applying();
+    let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
+    let digest_v1 = [0x33u8; 32];
+
+    // 1. Register discovery-owned plaintext http:// worker first.
+    let pool_plain = target("ml/llama", &[("app", "llama")], &[8000], None);
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_plain),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_some());
+
+    // 2. Pass 1 of http:// -> https:// transition at the same EndpointKey
+    //    (10.0.0.1:8000): submits https://10.0.0.1:8000 with CreateOnly (NOT
+    //    Upsert), because the exact URL https://10.0.0.1:8000 is not yet owned
+    //    by discovery (so a concurrent manual registration at https:// cannot
+    //    be overwritten at commit time).
+    let before = jobs.queued().len();
+    let pool_tls = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v1 });
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let transition_jobs = &queued[before..];
+    assert_eq!(transition_jobs.len(), 1);
+    assert!(
+        matches!(
+            &transition_jobs[0],
+            Queued::Add {
+                spec,
+                mode: WorkerRegistrationMode::CreateOnly,
+                expected_pool_tls_digest: Some(d),
+                ..
+            } if spec.url == "https://10.0.0.1:8000" && *d == digest_v1
+        ),
+        "http:// -> https:// transition must use CreateOnly with expected digest, got {transition_jobs:?}"
+    );
+    assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
+
+    // 3. Pass 2 once https://10.0.0.1:8000 is current removes the stale
+    //    http://10.0.0.1:8000 sibling left behind by the scheme change.
+    let before_cleanup = jobs.queued().len();
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let cleanup_jobs = &queued[before_cleanup..];
+    assert!(
+        cleanup_jobs
+            .iter()
+            .any(|j| matches!(j, Queued::Remove { url, .. } if url == "10.0.0.1:8000")),
+        "expected Remove job for stale http:// sibling, got {cleanup_jobs:?}"
+    );
+    assert!(
+        host.registry.get_by_url("http://10.0.0.1:8000").is_none(),
+        "stale http:// sibling must be removed once https:// is current"
+    );
+    assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
+
+    // 4. Subsequent TLS digest rotation at the SAME exact https:// URL uses Upsert.
+    let before_rotate = jobs.queued().len();
+    let digest_v2 = [0x44u8; 32];
+    let pool_tls_v2 = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v2 });
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls_v2),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let rotate_jobs = &queued[before_rotate..];
+    assert_eq!(rotate_jobs.len(), 1);
+    assert!(
+        matches!(
+            &rotate_jobs[0],
+            Queued::Add {
+                spec,
+                mode: WorkerRegistrationMode::Upsert,
+                expected_pool_tls_digest: Some(d),
+                ..
+            } if spec.url == "https://10.0.0.1:8000" && *d == digest_v2
+        ),
+        "in-place TLS rotation at the same https:// URL must use Upsert, got {rotate_jobs:?}"
+    );
+}

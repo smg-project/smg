@@ -22,6 +22,7 @@ use tokio::{
 
 use super::{
     framed, keeping, operator, quiet, settings, until, Leading, LinkKeeper, Serving, WAIT,
+    WELCOMED_AMONG,
 };
 use crate::{
     document::{
@@ -524,4 +525,94 @@ async fn a_function_that_panics_under_a_stop_is_said_in_one_warning() {
         "and no line of a reader that ended by itself"
     );
     controller.stop().await;
+}
+
+/// The count of hosts that `engine`'s page shows as stated to it, and 0
+/// where it shows none.
+fn hosts(engine: &InProcess) -> u64 {
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let shown = page
+        .lines()
+        .find_map(|line| line.strip_prefix("smg_policy_hosts "));
+    shown.map_or(0, |count| count.parse().expect("a count"))
+}
+
+/// A keeper's reader states its controller's count of gateways to the
+/// host's engine as its count of hosts, over the link that the keeper
+/// dials: the count that the session's welcome states, then the one that a
+/// frame with no member tells. A frame that states none, as a push of this
+/// leader does, leaves the count standing.
+#[tokio::test]
+async fn a_keepers_reader_states_its_controllers_count_of_gateways_to_the_hosts_engine() {
+    let mut leader = Leading::start(|_| quiet()).await;
+    let engine = engine_under(LEAST_LOAD);
+    let held = Arc::new(());
+    let store = Arc::new(MemoryStore::new());
+    let (mut keeper, _) = keeping(settings(leader.address), &store);
+    assert_eq!(hosts(engine), 0, "no count was stated");
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        applying(engine, &held),
+    );
+    let session = leader.session().await;
+    let welcomed = u64::from(WELCOMED_AMONG);
+    until("the welcome's count", || hosts(engine) == welcomed).await;
+
+    let tell = |frame: proto::ControllerFrame| {
+        let frame = http_body::Frame::data(framed([frame]));
+        session.send(Ok(frame)).expect("the session stands");
+    };
+    let moved = proto::ControllerFrame {
+        term: 1,
+        gateways: Some(WELCOMED_AMONG + 2),
+        ..Default::default()
+    };
+    tell(moved);
+    until("the count that moved", || hosts(engine) == welcomed + 2).await;
+
+    tell(pushing(1, RANDOM));
+    let pushed = (2, validated(RANDOM).digest());
+    until("the pushed document in force", || runs(engine) == pushed).await;
+    assert_eq!(hosts(engine), welcomed + 2, "the count before stands");
+    time::timeout(WAIT, keeper.stop())
+        .await
+        .expect("the stop returns");
+}
+
+/// A document whose admission writes `share: auto` and takes requests.
+const AUTO: &str = "apiVersion: smg.policy/v1\n\
+    profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+    admissions:\n  shared:\n    share: auto\n    rate_limits:\n    \
+    - by: admission\n      requests_per_minute: 600\n\
+    bindings:\n- profile: default\n  admission: shared\n";
+
+/// A keeper's reader says the word of a host that states a count of hosts
+/// on the catalog its host hands over. So a pushed document whose
+/// admission writes `share: auto` is put in force under a host that said
+/// no such word, and the count that the leader's welcome states stands on
+/// the engine's page beside it.
+#[tokio::test]
+async fn a_keepers_reader_takes_a_pushed_share_of_auto_under_a_catalog_that_said_no_count() {
+    let mut leader = Leading::start(|_| quiet()).await;
+    let engine = engine_under(LEAST_LOAD);
+    let held = Arc::new(());
+    let store = Arc::new(MemoryStore::new());
+    let (mut keeper, _) = keeping(settings(leader.address), &store);
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        applying(engine, &held),
+    );
+    let session = leader.session().await;
+    let frame = http_body::Frame::data(framed([pushing(1, AUTO)]));
+    session.send(Ok(frame)).expect("the session stands");
+    until("the pushed document in force", || runs(engine).0 == 2).await;
+    assert_eq!(hosts(engine), u64::from(WELCOMED_AMONG));
+    time::timeout(WAIT, keeper.stop())
+        .await
+        .expect("the stop returns");
 }

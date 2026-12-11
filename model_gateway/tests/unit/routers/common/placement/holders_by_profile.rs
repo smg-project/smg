@@ -4,7 +4,9 @@
 //! profile: the gateway's check takes such a spec, and each request is
 //! placed by the rows of the profile that decides it. A request that a
 //! ring's walk places beside such a profile is named no holder, and
-//! nothing takes its prompt.
+//! nothing takes its prompt. Under such a profile a rate limit charges a
+//! request's prompt by the part that a worker holds of it: the cases of
+//! that charge stand in a file of their own ([`charged_by_estimate`]).
 
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
@@ -16,9 +18,16 @@ use super::{
 };
 use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuilder};
 
+mod charged_by_estimate;
+
+/// The tokens from which a prompt stands under the first binding of
+/// [`supplied`]: a shorter prompt stands under the second.
+const LONG_FROM: u32 = 200;
+
 /// The `cache_aware` preset's spec under a hash index, as a gateway is
-/// supplied one, with two bindings for every model: prompts of 200 tokens
-/// or more under `long` and every other request under `short`. The
+/// supplied one, with two bindings for every model: prompts of
+/// [`LONG_FROM`] tokens or more under `long` and every other request under
+/// `short`. The
 /// preset's profile stands without its warm-up stage, as a gateway's own
 /// settings write it under a hash index. `indexed` is that profile reading
 /// the workers' cache events alone.
@@ -38,7 +47,7 @@ fn supplied(long: &str, short: &str) -> RouterConfig {
     }
     spec["profiles"]["indexed"] = indexed;
     spec["bindings"] = json!([
-        {"match": {"model": "*", "prompt_tokens": {"min": 200}}, "profile": long},
+        {"match": {"model": "*", "prompt_tokens": {"min": LONG_FROM}}, "profile": long},
         {"match": {"model": "*"}, "profile": short},
     ]);
     RouterConfig {
@@ -124,9 +133,7 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
 /// 200 tokens or more goes by the key that its header states, on the ring
 /// of the stock `consistent_hashing` profile, which reads no holder. Every
 /// other request goes by the preset's own profile, which reads who holds a
-/// prompt. Beside a match on the request the binding reads its key off
-/// headers: the preset's source that names a worker is not in this build
-/// there.
+/// prompt. The view lists the preset's key sources except its target source.
 fn keyed_beside_a_reader() -> RouterConfig {
     let reader = supplied("cache_aware", "cache_aware").policy_spec;
     let spec = serde_json::to_value(reader.expect("the supplied spec"));
@@ -138,17 +145,47 @@ fn keyed_beside_a_reader() -> RouterConfig {
     profiles.remove("indexed");
     let walked = ring["profiles"]["consistent_hashing"].clone();
     profiles.insert("consistent_hashing".to_owned(), walked);
-    let mut key = ring["bindings"][0]["routing_key"].clone();
+    let mut key = ring["view"]["routing_key"].clone();
     let sources = key["sources"].as_array_mut();
     let sources = sources.expect("the preset's sources");
     sources.retain(|source| source.get("target").is_none());
     spec["bindings"][0]["profile"] = json!("consistent_hashing");
-    spec["bindings"][0]["routing_key"] = key;
+    spec["view"]["routing_key"] = key;
     RouterConfig {
         grand_central: true,
         policy_spec: Some(serde_json::from_value(spec).expect("a well-formed spec")),
         ..Default::default()
     }
+}
+
+/// A gateway of four gRPC workers whose engine runs the spec that `config`
+/// supplies, checked as the gateway's start checks one. `taken` says what
+/// that check takes.
+fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegistry) {
+    let in_force = config.policy_document_in_force();
+    let in_force = in_force.expect("a document in force");
+    let spec = config.hosted_policy(&in_force, &config.stage_table(None));
+    let policies = PolicyRegistry::of_config(config);
+    assert!(policies.runs_supplied_document());
+    engine_on(&policies, spec.expect(taken));
+
+    let registry = WorkerRegistry::new();
+    for url in ["grpc://h:1", "grpc://h:2", "grpc://h:3", "grpc://h:4"] {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        registry
+            .register(Arc::new(worker))
+            .expect("worker registers");
+    }
+    (registry, policies)
 }
 
 /// A request that its ring's walk places is named no holder, and nothing
@@ -167,31 +204,8 @@ fn keyed_beside_a_reader() -> RouterConfig {
 #[test]
 fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
     let config = keyed_beside_a_reader();
-    let in_force = config.policy_document_in_force();
-    let in_force = in_force.expect("a document in force");
-    let spec = config
-        .hosted_policy(&in_force, &config.stage_table(None))
-        .expect("the gateway's check takes a ring beside a reader");
-    let policies = PolicyRegistry::of_config(&config);
-    assert!(policies.runs_supplied_document());
-    engine_on(&policies, spec);
-
-    let registry = WorkerRegistry::new();
-    for url in ["grpc://h:1", "grpc://h:2", "grpc://h:3", "grpc://h:4"] {
-        let worker = BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(MODEL))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::Sglang)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        registry
-            .register(Arc::new(worker))
-            .expect("worker registers");
-    }
+    let taken = "the gateway's check takes a ring beside a reader";
+    let (registry, policies) = gateway_of(&config, taken);
     let mut keyed = HeaderMap::new();
     let key = "conversation-1".parse().expect("a header value");
     keyed.insert("x-smg-routing-key", key);

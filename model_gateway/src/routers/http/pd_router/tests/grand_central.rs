@@ -6,7 +6,7 @@
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{CanarySpec, DecodePick, PolicySpec, ProfileNames},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -78,8 +78,11 @@ fn pair_document(
     let ranked = canary.as_ref().map_or("decode", |(name, _)| *name);
     document.profiles.insert(ranked.into(), side);
     if let Some((name, mut canary)) = canary {
-        canary["profiles"] = json!({"decode": name});
-        let canary = serde_json::from_value(canary).expect("a canary");
+        canary["profile"] = json!({"decode": name});
+        let canary: CanarySpec = serde_json::from_value(canary).expect("a canary");
+        for tenant in &canary.tenants {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
         document.bindings[0].canary = Some(canary);
     }
     if beside_a_match {
@@ -759,7 +762,9 @@ async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisi
         let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
         let twin = document.profiles["decode"].clone();
         document.profiles.insert("long-d".into(), twin);
-        let long = &mut document.bindings[0].profiles;
+        let Some(ProfileNames::Sides(long)) = &mut document.bindings[0].profile else {
+            panic!("a pair binding names its profiles by side");
+        };
         long.insert("decode".to_owned(), "long-d".to_owned());
         pair_router_started(&pair_config(document, false), &stages)
     };
@@ -784,7 +789,9 @@ async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
         let twin = document.profiles["decode"].clone();
         document.profiles.insert("long-next".into(), twin);
         let long = document.bindings[0].canary.as_mut();
-        let long = &mut long.expect("the long prompts' canary").profiles;
+        let ProfileNames::Sides(long) = &mut long.expect("the long prompts' canary").profile else {
+            panic!("a pair's canary names its profiles by side");
+        };
         long.insert("decode".to_owned(), "long-next".to_owned());
         pair_router_started(&pair_config(document, false), &stages)
     };
@@ -1170,6 +1177,7 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
+    document.tenants.entry(OWN_TENANT.to_owned()).or_default();
     let prefill = document.profiles.remove("prefill");
     let prefill = prefill.expect("the prefill side's profile");
     let plain = serde_json::to_value(&document.bindings[0]).expect("a binding");
@@ -1189,7 +1197,7 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
         profile.pick = "best".into();
         document.profiles.insert(word.into(), profile);
         let mut binding = plain.clone();
-        binding["profiles"]["prefill"] = json!(word);
+        binding["profile"]["prefill"] = json!(word);
         for (field, value) in matcher.as_object().expect("a matcher's fields") {
             binding["match"][field] = value.clone();
         }

@@ -29,6 +29,8 @@ use super::series;
 pub(super) enum DiscoveryKind {
     #[cfg(any(test, feature = "kubernetes"))]
     Kubernetes,
+    #[cfg(any(test, feature = "kubernetes"))]
+    InferencePool,
     #[cfg(any(test, feature = "file"))]
     File,
     #[cfg(any(test, feature = "slurm"))]
@@ -48,6 +50,10 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => "kubernetes",
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => {
+                smg_worker::inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER
+            }
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => "file",
             #[cfg(any(test, feature = "slurm"))]
@@ -62,6 +68,8 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => series::DISCOVERY_KUBERNETES,
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => series::DISCOVERY_INFERENCE_POOL,
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => series::DISCOVERY_FILE,
             #[cfg(any(test, feature = "slurm"))]
@@ -169,6 +177,18 @@ pub(super) struct DiscoveredWorker {
     /// The reconciler puts it on the worker spec, where it outranks the
     /// protocol an engine reports about itself.
     pub(super) pairing_protocol: Option<String>,
+    /// Short digest tag identifying out-of-band transport configuration (such
+    /// as a Gateway API `BackendTLSPolicy` for an `InferencePool`). Hashed into
+    /// [`Self::fingerprint`] when present so CA or client-certificate rotation
+    /// triggers an in-place worker upsert, without placing any policy digest
+    /// onto worker labels.
+    pub(super) transport_tag: Option<String>,
+    /// Full 32-byte `BackendTlsPolicyConfig` BLAKE3 digest carried out-of-band
+    /// on the registration job (outside `WorkerSpec` and labels) so the
+    /// registration workflow verifies the live `PoolBackendTlsRegistry` matches
+    /// the policy stamped into [`Self::fingerprint`] before probing and before
+    /// committing.
+    pub(super) expected_pool_tls_digest: Option<[u8; 32]>,
     /// Labels a provider writes verbatim on the worker: Kubernetes' Pod name
     /// and UID, kept for compatibility with what it wrote before discovery
     /// became provider-neutral, and an `InferencePool` projection's
@@ -214,6 +234,8 @@ impl DiscoveredWorker {
             kv_role,
             kv_engine_id,
             pairing_protocol,
+            transport_tag,
+            expected_pool_tls_digest: _, // already hashed via `transport_tag`
         } = self;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-discovered-worker-spec/v1");
@@ -233,6 +255,12 @@ impl DiscoveredWorker {
         if let Some(protocol) = pairing_protocol {
             hasher.update(b"pairing_protocol");
             hash_field(&mut hasher, Some(protocol));
+        }
+        // Written only where stated, under a tag of its own: a worker with no
+        // out-of-band transport configuration keeps its earlier fingerprint.
+        if let Some(tag) = transport_tag {
+            hasher.update(b"transport_tag");
+            hash_field(&mut hasher, Some(tag));
         }
         hasher.finalize().to_hex().to_string()
     }

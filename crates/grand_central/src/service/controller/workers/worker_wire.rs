@@ -1,6 +1,6 @@
-//! The one conversion between the store's worker rows and the contract's
-//! (design 5.2): a registration call's answer, a watch's page and the
-//! replication stream carry one row. One half takes the store's row to the
+//! The one conversion between the store's worker rows and the contract's:
+//! a registration call's answer, a watch's page and the replication stream
+//! carry one row. One half takes the store's row to the
 //! wire's, and a registration or a patch off the wire into the store's
 //! words; the standby's half takes the leader's rows, events and snapshot
 //! back into the store's.
@@ -38,7 +38,7 @@ use crate::{
         Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
-    worker_host::{runtime, wire_number},
+    worker_host::{runtime, takes_images, unstated_end, wire_number},
 };
 
 /// What a new row names itself: its wire, and its role.
@@ -777,8 +777,12 @@ pub(crate) fn rank_registration(
 /// unsaid) or over the store's defaults, where a new row names its wire and
 /// its role itself. Two facts are the registration's,
 /// whole, whatever stood: the labels, and the health policy, so nobody's
-/// "do not check" outlives the registration that said it. The incarnation
-/// is the caller's to number.
+/// "do not check" outlives the registration that said it. Two facts of a
+/// new row are read off the registration's own words where it states
+/// neither, as a found worker's row is read: whether the worker takes
+/// images, off those labels ([`takes_images`]), and its end of the encode
+/// handoff, off its runtime, its role and those labels ([`unstated_end`]).
+/// The incarnation is the caller's to number.
 ///
 /// A name is taken as written, so one that holds a blank or a control
 /// character is refused, never mended: the URL, the runtime and each model
@@ -920,16 +924,30 @@ fn over(
         facts.demand_facts = demand_facts(block, "spec.demand_facts.decoding")?;
     }
     // Whether the worker takes images is the registration's where it states
-    // it: one that states none keeps the row's.
-    if let Some(vision) = spec.vision {
-        facts.vision = vision;
+    // it. One that states none keeps the row's, and a new row then takes
+    // them as a found worker's row does: by the registration's own
+    // `supports_vision` label, none where that label says `false`.
+    match spec.vision {
+        Some(vision) => facts.vision = vision,
+        None if standing.is_none() => {
+            facts.vision = takes_images(|name| spec.labels.get(name));
+        }
+        None => {}
     }
     // The worker's end of the encode handoff is the block's, whole: an
-    // empty one states nothing, and one left out keeps the row's. Its
-    // connector is read as the store holds it, past the blanks around it,
-    // so a registration that states the row's offer again finds it unmoved.
-    if let Some(block) = &spec.encode {
-        facts.encode = offer(block, "spec.encode.handoff")?.normalized();
+    // empty one states nothing. Its connector is read as the store holds
+    // it, past the blanks around it, so a registration that states the
+    // row's offer again finds it unmoved. A block left out keeps the row's,
+    // and a new row then takes its end as a found worker's row does: by the
+    // registration's own runtime, its role and its labels. A new row that
+    // names no role is refused below, and takes no end here.
+    match (&spec.encode, role) {
+        (Some(block), _) => facts.encode = offer(block, "spec.encode.handoff")?.normalized(),
+        (None, Some(role)) if standing.is_none() => {
+            let references = facts.demand_facts.references;
+            facts.encode = unstated_end(&facts.engine_kind, role, &spec.labels, references);
+        }
+        (None, _) => {}
     }
     // A priority and a drain window are the registration's where it states
     // them: one that states none keeps the row's.

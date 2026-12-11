@@ -6,7 +6,12 @@ With no controller, the stock gateway decides in its own process.
 Under `--grand-central-address` the gateway follows the service's worker list, and runs the policy spec that the service pushes.
 It asks the service for a single request's worker, for a pair's two workers, and for an encode request's pair with its encoders.
 
-This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+A gateway that asks the service runs in *remote mode*.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
+This page covers its flags, its worker discovery, a controller of your own, the calls it serves and the client a host calls it with.
 
 [Run Grand Central as a service](run-as-a-service.md) has the operator's steps.
 [Embed the engine](embedding.md) covers a host that decides in its own process.
@@ -147,9 +152,14 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--load-monitor-interval` | 10 | Seconds between load polls, positive. A worker's stream report younger than this many seconds replaces a poll. |
+| `--load-monitor-interval` | 10 | Whole seconds between load polls, 1 at the least. A worker's stream report younger than the interval in force replaces a poll. |
+| `--load-monitor-interval-ms` | none | Milliseconds between load polls, 100 at the least. When set it is the interval, and `--load-monitor-interval` is not read for it. |
 | `--worker-overload-waiting-requests` | 8 | A default overload threshold: a count of queued requests, from 1. |
 | `--worker-overload-token-usage` | 0.8 | A default overload threshold: a KV usage above 0 and at most 1. |
+
+- The two interval flags are the gateway's flags of the same names.
+  With both typed the milliseconds are the interval, and a zero of either is refused.
+  Under an interval shorter than a worker's stream reports, the worker is polled between its reports.
 
 - The two overload flags are the gateway's flags of the same names.
 
@@ -385,6 +395,13 @@ The stock image holds neither command, so the provider cannot start there: run i
   The probes judge the row from there.
   [Probes](worker-rows.md#probes) says which rows the write readies.
 
+- A registration whose read of the engine came back with nothing writes no row where a call of that read failed.
+  The next periodic pass asks it again, `--discovery-check-interval-secs` apart.
+  An engine that has no such call is registered as it was read.
+
+- Where that call fails for good, the worker is never registered and serves nothing.
+  Each pass's registration job fails, and the log says so at WARN with the worker's address and `no row is written`.
+
 - A removal marks the row draining, waits the worker's drain window and takes the row out.
 
 - A replica that does not lead runs no pass.
@@ -463,6 +480,14 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A registration whose label moves either word writes the row in place too.
 
+- A found encoder's row and a found prefill's row state the worker's end of the encode handoff.
+  The controller reads it of the worker's runtime and its labels, as a gateway's own selection reads them.
+
+- The runtime states the form, and the `supports_ec_transfer`, `ec_role` and `ec_connector` labels state a role on a connector.
+  So an encode request over found workers is handed to the encoders that serve its prefill.
+
+- A registration whose labels move the end writes the row in place too.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
@@ -490,6 +515,61 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 [What is not built yet](../REFERENCE.md#what-is-not-built-yet) lists what discovery does not do yet.
 [Discovery flags](../src/service/controller/workers/discovery/flags.rs)
+
+## A controller of your own
+
+A program built on this crate can be the controller.
+Its `main` calls `service::controller::run` with the program's stage catalog, and gets the stock command line.
+[Register a Rust stage](extending.md#register-a-rust-stage) covers the catalog.
+
+### Dial workers with a client of your own
+
+The stock controller dials a gRPC worker with the engine clients, by each runtime's own protocol.
+A program whose workers speak another protocol hands the controller a connector for its own client.
+The connector is the worker crate's `EngineConnector`, the one a host's worker objects take ([Cargo features](embedding.md#cargo-features)).
+
+| Entry | It takes | For a program that |
+|---|---|---|
+| `service::controller::run_dialing` | The stage catalog and the connector. | Takes the stock command line. |
+| `Controller::bind_dialing` | A `Config`, the stage catalog and the connector. | Builds its own `Config` and serves the controller itself. |
+
+`run` and `Controller::bind_with` keep their behavior: a controller started through them dials as before.
+
+The controller asks the connector for each read of a worker whose row states the gRPC wire.
+
+| Read | What the controller calls |
+|---|---|
+| A registration by the discovery | `dial_grpc` once, then `connect_grpc` for a runtime. On the connection: `health_answer`, `model_labels` and `server_labels`. |
+| A health probe | `health_answer`, on the connection that `connect_grpc` gave the worker's object. |
+| A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
+| The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
+
+- A registration that is told no runtime asks for each runtime the worker crate knows.
+  The row states the first one the connector answers for as its engine kind.
+
+- A connection must answer `health_answer`.
+  A call that fails is a failed probe, and a registration reaches a worker and tells its runtime by that answer.
+
+- A connection may answer `Unimplemented` to `server_labels`, `get_loads` and the two stream calls where its protocol has none.
+  The controller then goes without the labels, the load report or the stream.
+
+- A found worker whose `model_labels` answers `Unimplemented` stands under no model of its own, or under the model its source states by a label.
+
+- A worker that speaks HTTP is dialed with the controller's own HTTP clients.
+  The connector is asked for such a worker's load source alone (`http_load_source`).
+
+- The stock command line alone selects a discovery.
+  A program that builds its own `Config` runs none, and its workers arrive by registration calls.
+
+- The controller keeps the rest: the discovery's passes, a registration's steps and bounds, the probe schedule, the load monitor's interval, the rows and the leases.
+
+The `own_client` example hands a controller a client of a made-up protocol:
+
+```sh
+cargo run -p smg-grand-central --features controller --example own_client
+```
+
+[The example](../examples/own_client/main.rs) · [Its client](../examples/own_client/client.rs)
 
 ## A gateway that calls the service
 
@@ -522,6 +602,18 @@ The `client` feature turns on `follower` and `controller` together.
   Set that field to the size of your workers' cache blocks.
   With another size no block of a prompt matches the service's index of cache events, for any stage.
 
+- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
+  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+
+- A model's size of record is the widest that its workers' stored blocks stated.
+  It is dropped when the model's last cache-event stream at the service ends.
+  Until a first block is stored, it is the widest size that a worker registered with.
+
+- So the warning names a size that some worker of the model stated, not one that every worker stores by.
+
+- The check reads the spec whole.
+  Where any profile reads blocks, a model whose own binding reads none is warned too.
+
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load.
   A parent gateway that registered it as a worker counts each load poll of it as failed.
 
@@ -547,6 +639,8 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
   It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
+
+- A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait.
   It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there.
@@ -621,6 +715,14 @@ The `client` feature turns on `follower` and `controller` together.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)).
   With no session it tells nothing.
 
+- A pair may go unanswered for a cause that the link states, as no session or no answer in time.
+  Where the gateway sheds such a pair for want of a worker and one came free on each side, it may ask its own engine once more.
+
+- The pair that this second ask places tells the service nothing of its end.
+  A pick that the gateway gave up is asked once: the service charged that request.
+
+- A pair that the placing call does not ask of the service by its own rule is asked once.
+
 - It says the veto of its own circuit breaker.
   Where an answer names a worker that breaker refuses, the gateway passes the target over.
   It tells the service where another worker stands.
@@ -656,6 +758,9 @@ The `client` feature turns on `follower` and `controller` together.
   It is a single request over the prefill workers.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
+
+- A load limit of that engine that reads a load report holds the count on no ticket.
+  No load report reaches that gateway.
 
 - On the gRPC routes a request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).
@@ -714,9 +819,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 
+- One spec the gateway runs already is applied once more: the one it started under, where a `share` of `auto` stood as one host alone.
+  Its first push puts it in force under the controller's count of gateways.
+
 - A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
-  It refuses an audit whose shadow it would load and never run, as it refuses such a spec below.
 
 - One reader takes the pushes.
   If it ends, the gateway logs one error and runs the spec in force until it starts again.
@@ -731,13 +838,10 @@ The `client` feature turns on `follower` and `controller` together.
   A push of another size lets go of every such tree, token and string, and each model starts from an empty tree.
   A spec of the size in force moves nothing.
 
-- A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, would be loaded and never run.
-  The gateway refuses that push in the words its start refuses such a spec by.
-
 - Behind a refused push the gateway's own engine keeps the spec it ran, and the service decides under the new one, until it pushes a spec the gateway takes.
   The service logs the refusal, and its spec read call lists it.
 
-- A pushed spec with a binding that lists labels (`match.labels`) is taken: the gateway holds labels.
+- The gateway accepts `labels` on a binding in a pushed spec.
 
 - Under such a spec the service holds a request the gateway asks it for to the labels.
   The gateway's own engine holds one it decides itself.
@@ -794,6 +898,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
+- It reads the session's frames at each report: a pushed spec leaves the stream's window then.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  A client that reports nothing reads none.
+  A gateway that stays holds a `Link`, which reads every frame.
+
 - A session opened on a standby is answered `NotLeader`, with the leader's address where the standby knows it.
 
 - It reports `dispatched`, `completed` and `released` when its caller asks.
@@ -845,7 +954,7 @@ There is no bundled operator CLI.
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC` and `SLICE_KV_INDEX`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
@@ -874,6 +983,32 @@ The call takes no principal.
 
 - A `SpecAck` ends nothing.
   The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
+
+- Each frame states how many gateways are present at the leader, the reader's own among them (`ControllerFrame.gateways`).
+  A gateway counts from its `Welcome` until its grace period ends with no new `Hello`.
+  A gateway's own engine reads the count where its spec states `share: auto`.
+
+- A count that moved is told within a tenth of the grace period.
+  Where no other frame is due, a frame with no member tells it.
+  Such a frame is never a session's first, and a reader of any build takes it: it reads the frame's term and no member.
+
+- That frame goes only to a session whose `Hello` says `reads_counts`: its gateway reads its counts.
+  A `Link` says so always, and is told each moved count with or without a pushed spec.
+  A client that reads no frame says no such word: no count frame fills its window.
+
+- A count of 0 states none, and the count stated before stands.
+  A standby's `NotLeader` states 0, and so does a leader for one grace period behind its take.
+  Its list fills one `Hello` at a time, and an early count would hand each early gateway the whole.
+
+- The field has presence: a controller that states its count writes it on every frame, a 0 too.
+  A gateway that holds no count awaits one while such a session stands.
+
+- A `Welcome` without the field is of a build before it, whose controller states none ever.
+  Its gateway is one host alone from that `Welcome`, whatever count it held: it takes the whole, and its log says so in one line.
+  A later frame's count takes its place.
+
+- A gateway that holds no count and had no session for one grace period is one host alone too, by its last `Welcome.grace_period_ms`.
+  So a controller that left ahead of its first count keeps no request out for good.
 
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`.
   The controller restores the single leases and the pairs' sides they list, and `Welcome.leases_restored` counts them.
@@ -908,7 +1043,7 @@ The call takes no principal.
 - A `pd-pair` or an `epd` binding's canary decides a pair there too, at the pair's first frame: under `epd`, the encode request's.
   The lease keeps whether the canary took the pair, and the decode call that names the lease follows it, whatever that call's frame states.
 
-- An `epd` canary's profile for the encode side (`canary.profiles.encode`) places each item of a request the canary takes there too.
+- An `epd` canary's profile for the encode side (`canary.profile.encode`) places each item of a request the canary takes there too.
   One frame's answer names the pair and each item's encoder, and the canary takes both or neither.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
@@ -960,18 +1095,18 @@ The call takes no principal.
   The controller derives none.
   Under a spec that matches on a fact of the request, a [sessions rule](policy-spec.md#sessions) pins a request by that key, under the binding that takes the request.
 
-- So a client owes one thing: the key it states is read by the sources of the binding that takes the request.
+- So a client owes one thing: the key it states is read by `view.routing_key`, or by the sessions rule of the binding that takes the request.
   `InProcess::place_asked` does that.
 
-- A client that reads the sources by the model states the key a model's bindings name alike.
-  Where they name two keys it states none for a model whose first binding matches on such a fact.
+- A client that reads the sources by the model states the key a model's bindings read alike.
+  Where they read two keys it states none for a model whose first binding matches on such a fact.
   The controller pins no request of that model, and says no word of it.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `keying_by_binding` takes a push of one key named by `sessions` rules alone.
-  It refuses a push of two keys by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
+  Every host takes its `view.routing_key`, whatever its catalog says.
 
-- That host refuses a push with a `routing_key` beside a match on such a fact too, by the key's path, with one key or two.
+- A host whose catalog does not say `keying_by_binding` takes a push of one key.
+  It refuses a push of two keys, which `sessions` rules alone name, by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host still asks the controller.
   Its frames state the key its kept spec reads, or none where that spec names no key source.
@@ -1002,7 +1137,7 @@ The call takes no principal.
 - A client that states no id has its keyless requests placed by the profile, and no response of its bears the header.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `issuing_session_ids` refuses the push by `bindings[N].sessions.issue_session_id`, and its own engine keeps the spec it ran before.
+  A host whose catalog does not say `issuing_session_ids` refuses the push by `sessions.<name>.issue_session_id`, and its own engine keeps the spec it ran before.
 
 - The controller's one session table takes the ids of all its clients.
   A client that never sends its id back leaves one pin a request, and a full table records no new key.
@@ -1109,7 +1244,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A list that was proven before a gateway returns holds no watch: that gateway's watch gets `SnapshotRequired` at once.
 
 - From the first watch it holds so, the leader answers each `Decide` request `Busy` with an unspecified reason, until the list is proven.
-  A request that arrives ahead of that watch is decided as ever: a leader that holds no row for its model sheds it `NoEndpoints`.
+  A request that arrives ahead of that watch is decided as ever, or answered `Busy` too where the list holds no worker for it.
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
@@ -1166,8 +1301,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A decision made behind an acknowledged registration, drain or removal reads the fleet that call left.
 
 **`GetSnapshot`.**
-Name the slices explicitly.
-Empty requests ask for all nine and are refused.
+Name the slices, or name none for all nine.
+A request that names none is told the session keys it states, and no session row where it states none.
+A controller with no spec source refuses such a request for its spec slice, and a standby for its leader's own slices.
 The spec slice includes retained generations with a store.
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
@@ -1235,14 +1371,16 @@ The spec slice includes retained generations with a store.
 
 - The health, the loads, the sessions' pins, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
 
-- A standby answers three slices while its `Leader` answer says `synced`: the worker rows, the spec's status and the cache index's summary.
+- A standby answers four slices while its `Leader` answer says `synced`: the worker rows, the spec's status, the plugins and the cache index's summary.
   The header names the standby, and its term is the one the standby's log follows.
 
 - A standby's rows and spec status are its leader's, as the log told them: they trail the leader's by the events the standby has not applied yet.
-  Its summary is of its own index.
+  Its plugins are the ones it was handed itself, and its summary is of its own index.
 
-- A standby refuses a request that names the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
+- A standby refuses a request that asks the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
   It answers no slice beside a refused one: ask the leader for the slices it refuses.
+
+- A request that names no slice asks those slices too, so a standby refuses it: name the four it answers.
 
 - A standby that is not synced refuses every snapshot as it refuses a watch: `UNAVAILABLE`, with the leader it knows.
 
@@ -1252,8 +1390,9 @@ The spec slice includes retained generations with a store.
 - A session's value is made of the key, the model's name and the phase.
   The plugin contract states the formula above its `Identity` message.
 
-- The slice asked with no key is refused by `session_keys`, and so are keys stated with the slice not asked.
+- The slice named with no key is refused by `session_keys`, and so are keys stated beside other slices' names.
   A key of 0 and a 129th key are refused too.
+  With no slice named, the keys stated ask the slice.
 
 - A key tells one row for each pin a decision at the call finds: its preferred worker first, its failover behind it.
   A key the controller does not hold tells none, and neither does one past its end.
@@ -1272,6 +1411,24 @@ The spec slice includes retained generations with a store.
   The read renews no key's idle time and makes no key.
 
 - The pins are the ones this replica's own decisions made, and the ones it restored from a gateway's pages: no entry of the log carries a pin.
+
+- The plugins slice tells a row for each plugin the replica's catalog was handed.
+  The rows come in the order the host handed the plugins over, and a cut keeps the first: `limit` rows, and 128 KiB whatever is asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A WebAssembly plugin's `instances` are the ones that stand now, and a gRPC plugin's are the streams its threads hold, open or not.
+  A gRPC plugin's `digest` is empty and its `traps` are 0: the replica holds no bytes of it, and no call of it traps.
+
+- `budget_hits` are the ones the plugin's breaker counts: a decision whose budget was gone on arrival, and a call or a frame that ran out under the plugin's own bound.
+  A gRPC plugin's Busy counts among `declines`, by the stages it declines.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- The plugins are each replica's own, a standby's too, and the counts are of the decisions that replica made.
+  Reading them takes no lock and holds no decision.
+  Models name no plugin: the slice tells every plugin whatever models are asked.
 
 - The cache index's summary is five counts and no row.
   It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
@@ -1367,7 +1524,7 @@ The spec slice includes retained generations with a store.
   `in_flight` is the controller's own count.
   `headroom` is 0 where no report states an admission window.
 
-- `interval_ms` of 0 is the load monitor's interval.
+- `interval_ms` of 0 is the load monitor's interval, one second at the least.
   A shorter interval is raised to it, and one above 60,000 is refused.
 
 - A named model that holds no worker gets one frame with no zone and the word `SATURATED`.
@@ -1375,10 +1532,17 @@ The spec slice includes retained generations with a store.
 - A principal holds four streams.
   The stream ends `ABORTED` when the replica stops leading.
 
+- A new leader's first frames hold no load report: its load monitor starts when it takes the lead.
+  Each reads 0 in `median_report_age_ms`, `queued` and `headroom`, as a full pool's fresh report may.
+  Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
+
 **`Replicate`.**
 Automatic following uses the advertised leader host and the same fixed replication port on each replica.
 A replica that follows refuses port 0 on its replication listener.
 It runs in cleartext with `--identity-as-told replication`.
+
+A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
+It starts a takeover with no worker list and no spec generations from its old leader.
 
 A standby leaves its stream at once when its lease names another leader or another term.
 While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
@@ -1408,6 +1572,9 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 - A spec the engine runs already is answered as taken and is not applied again.
   The test is the spec's digest, never a number.
 
+- One such spec is applied once more: one whose `share: auto` stands as one host alone, pushed over a catalog that says `stating_hosts()`.
+  Its `auto` follows the count from there.
+
 - Any other spec is handed to the host's function with the generation it validated into.
   A host with nothing to do around the apply passes `|_, spec| engine.apply(spec)`.
 
@@ -1417,6 +1584,25 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 - Use one reader a link.
   It reads one push at a time.
   A reader that starts behind a push reads the last one first, and a push another replaced unread is answered by nothing.
+
+- The reader states the controller's count of gateways to the engine, by `InProcess::set_hosts`.
+  It states the count the link read last, then each one that differs.
+  Under `share: auto` the engine decides what its controller leaves to it at one part in that many.
+
+- At a push the reader states the count of the push's own frame first, so the spec goes in force under it.
+
+- A controller of an earlier build states no count, and its `Welcome` shows it.
+  The reader states one host to the engine from that `Welcome`: the gateway takes the whole.
+
+- An engine that holds no count reads `share: auto` as a part of nothing: [Admissions](policy-spec.md#admissions) says what it answers.
+  It holds none while a controller that states its count has stated none yet: one grace period behind its take, and one pass of its sweep.
+
+- Where a session ends ahead of its count and no controller welcomes the next, the reader states one host a grace period later.
+
+- A pushed `share: auto` follows that count over a catalog that says `stating_hosts()`.
+  Over one that does not it reads as one host alone, whatever the reader stated.
+  A host that calls `apply_pushes` itself says the word on its catalog.
+  A keeper's `read_pushes()` says it for its host.
 
 ### Health and admin
 
@@ -1471,6 +1657,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
 
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
+  The stock controller holds a decode to that word on one runtime alone, the one whose encoders push their output.
 
 - A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
   The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.
@@ -1843,11 +2030,24 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
   Its registry replaces the object and removes nothing, so every model keeps its workers through the snapshot of a controller started anew.
 
 - The object laid so takes the standing one's running state: a request in flight at the address still counts on its worker.
-  Its status is of that state: where the snapshot tells another, the registry tells the change behind the replacement.
+  Its status is of that state: where the snapshot tells another that is not `Pending`, the registry tells the change behind the replacement.
 
 - A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
 
-- One change that tells a worker's next life still ends the old object first: a model of one worker stands with none between that worker's two writes of the registry.
+- One change that tells a worker's next life lays its object so too: the registry replaces the standing object and removes nothing.
+
+- A next life's circuit breaker passes on with the running state, where its settings are the same.
+  A breaker that is open goes on trial when the next life turns ready.
+
+- A next life that starts pending reads pending in the replacement that the registry tells, with its probes counted anew, and no status is told ahead of it.
+  Another worker's next life starts so, and one behind a drain.
+
+- A watcher's snapshot starts every row that it lays and tells `Pending` so too, under another id or under its own.
+
+- A drain's mark stands where the standing object is the row's own, or one that another writer of the registry left.
+  The replacement then reads `Draining`, and the `Pending` status follows it.
+
+- A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 
@@ -1960,9 +2160,11 @@ Its lease stays on file.
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 
-- A watch that fails while the session stands opens again on that session, behind the same wait.
-  For the watch that wait doubles up to five seconds, inside the 30 seconds too.
+- A watch that fails while the session stands opens again on that session, behind the wait a dial takes then: cut at one second inside the 30 seconds.
   The asks the session carries go on.
+
+- Those 30 seconds start once more at each word of the controller that it no longer leads, however short the watch stood.
+  A leader whose lease renewal lands late ends each watch so and leads again with its next: the keeper asks once a second, then less often.
 
 - A watch that the controller tells to start again opens again at once, one time, and asks for a snapshot.
   A second such word in a row waits, as does every other watch that ends before it tells an event at a place.
@@ -2002,6 +2204,16 @@ A worker object built from a membership row carries no credential, and no row, l
 
 - Where the host built those clients with a client certificate, every such worker is presented it.
   The SMG gateway builds them with none: it did not write the list it follows.
+
+- The stock controller hands its own too, built with no client certificate and no private CA.
+  A worker its discovery did not find takes its client there, and so does a found worker where the start gave no client identity and no CA.
+
+- So the controller's HTTP workers hold one client and one connection pool where the start gave no client identity and no CA.
+  Where it gave either, they hold two: the found one and its own.
+
+- The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
+  A worker object builds its own client only where the controller's clients build none.
+  A warning says so, once a process, or at each build of a found worker's object.
 
 - A host built with `worker-host` has no door that gives its worker objects a key.
   Its registration line, `worker_host::registration_into_store`, keeps none.

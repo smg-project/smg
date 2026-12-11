@@ -1,8 +1,12 @@
 name: PR Test (SMG)
 
 on:
+  schedule:
+    # Run full coverage on main every 6h instead of per-push, staggered off
+    # :00/:30 peaks and nightly-pd (09:45, 22:35).
+    - cron: '11 5,11,17,23 * * *'
   push:
-    branches: [ main, release/** ]
+    branches: [ release/** ]
     paths-ignore:
       - "*.md"
   pull_request:
@@ -19,18 +23,19 @@ on:
 permissions:
   contents: read
 
-# One group per pull request, one per branch (main, release/*) and one per
-# manual run. A newer push cancels the superseded run of its pull request (keep
-# the pull request form in sync with cancel-pr-workflows.yml) or of its branch:
-# a branch tests its HEAD rather than every intermediate commit. A branch run
-# that ran to its end instead would hold the branch's one slot for as long as
-# one of its jobs waits for a runner, while every later push is dropped
-# untested from the single pending slot behind it. A manual run
-# (workflow_dispatch) has a group of its own: no push cancels it and it cancels
-# no push, so an intermediate commit or the model benchmarks run to their end.
+# One group per pull request, one per release branch (release/*), one for the
+# scheduled main sweep, and one per manual run. A newer push cancels the
+# superseded run of its pull request (keep the pull request form in sync with
+# cancel-pr-workflows.yml) or of its release branch: a release branch tests its
+# HEAD rather than holding a single slot behind a waiting job. Scheduled main
+# runs use their own group with cancel-in-progress: false so the 6-hour full
+# sweep (every shard, GPU lane, and main cache save) runs to completion. A
+# manual run (workflow_dispatch) has a group of its own: no push cancels it
+# and it cancels no push, so an intermediate commit or the model benchmarks run
+# to their end.
 concurrency:
-  group: gateway-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref_name }}
-  cancel-in-progress: true
+  group: gateway-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule-main' || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   GENAI_BENCH_IMAGE: ghcr.io/moirai-internal/genai-bench:0.0.4
@@ -343,12 +348,17 @@ jobs:
   # --- Rust lint and tests (CPU) ---
 
   # The Rust checks of a pull request run side by side: this job lints, and
-  # rust-tests below runs the test shards of scripts/ci_rust_tests.sh. Both
-  # restore the Rust cache entry the Rust Cache Warmer saves on main under the
-  # key `unit-tests` (every shard's test profile and every lint leg's
-  # dependency artifacts; see rust-cache-warmer.yml), so each of their jobs
-  # compiles only the workspace crates it checks. A failed or cancelled job
-  # of either fails finish.
+  # rust-tests below runs the test shards of scripts/ci_rust_tests.sh. Neither
+  # uses the Rust cache. The entry they shared was 5 GB, and restoring it
+  # took four to five minutes of every job, about what it saved a heavy shard
+  # in compile time and more than it saved a light one. It was also never
+  # whole: on main the first shard to finish saved the entry it had restored
+  # plus its own crates, and every later job, the scheduled warmer included,
+  # found the exact key and saved nothing, so each job still recompiled about
+  # 75 dependency crates. Measured on 2026-12-10, with the entry evicted: the
+  # median job of each of nine kinds finished 2 to 10 minutes sooner than the
+  # day before (42 jobs against 374). A failed or cancelled job of either
+  # fails finish.
   rust-lint:
     name: rust-lint (${{ matrix.leg }})
     needs: [detect-changes]
@@ -393,7 +403,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: unit-tests
+          cache: 'false'
 
       - name: Install OpenCV build dependencies
         if: matrix.opencv
@@ -425,7 +435,7 @@ jobs:
 
   # One job per shard of scripts/ci_rust_tests.sh that a pull request can
   # affect: detect-changes maps its rust-* path filters to the shard table and
-  # emits the matrix (every shard on a push to main or a dispatch). The build
+  # emits the matrix (every shard on schedule, release push, or dispatch). The build
   # and the test run are separate steps so the test timeout bounds the tests:
   # with nothing restored from the Rust cache, a gateway shard compiles the
   # workspace's test profile up to the gateway first.
@@ -456,7 +466,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-key: unit-tests
+          cache: 'false'
 
       - name: Build WASM test fixtures
         if: contains(matrix.needs, 'wasm-fixtures')
@@ -896,7 +906,7 @@ jobs:
       card-tier-from: ${{ steps.version-only.outputs.card-tier-from }}
       rust-ci: ${{ steps.filter.outputs.rust-ci }}
       # The rust-tests matrix: the shards of scripts/ci_rust_tests.sh a pull
-      # request can affect (every shard on a push or a dispatch); '[]' skips the job.
+      # request can affect (every shard on schedule, release push, or dispatch); '[]' skips the job.
       rust-shards: ${{ steps.rust-shards.outputs.rust-shards }}
       dependencies: ${{ steps.filter.outputs.dependencies }}
       # The GPU e2e lanes' decisions, one per area, from the tier table (the same step).
@@ -940,6 +950,11 @@ jobs:
           fi
       - uses: dorny/paths-filter@v4
         id: filter
+        # Path filtering only selects subsets for pull requests: every non-PR
+        # run (schedule, release push, dispatch) keeps every shard and lane.
+        # Skipping it there also avoids enumerating the entire shallow checkout
+        # via `git log -n 1` when `before` is absent (schedule, dispatch).
+        if: github.event_name == 'pull_request'
         with:
           # Lets a filter exclude paths with `!` patterns. Filters without them
           # behave exactly as before: any changed file matching any pattern.
@@ -995,7 +1010,7 @@ jobs:
             # A shard of rust-tests runs on a pull request that touches a crate
             # of its dependency closure (the directories below: every
             # dependency kind, transitively) or the build infrastructure; a
-            # push to main runs every shard. scripts/tests/test_ci_rust_tests.py
+            # non-PR run tests every shard. scripts/tests/test_ci_rust_tests.py
             # checks these lists against the manifests' path dependencies.
             rust-infra: &rust-infra
               - 'Cargo.toml'
@@ -1045,8 +1060,6 @@ jobs:
             rust-symphony:
               - *rust-infra
               - 'crates/symphony/**'
-              - 'crates/tool_parser/**'
-              - 'crates/reasoning_parser/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1084,6 +1097,10 @@ jobs:
               - 'crates/engine_servicer/**'
               - 'crates/mock_worker/**'
               - 'crates/gateway_perf/**'
+              # Grand Central's perf harness holds its cell table to the switches of
+              # that crate's benches, which its test reads from their folder.
+              - 'crates/grand_central_perf/**'
+              - 'crates/grand_central/benches/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -1133,10 +1150,10 @@ jobs:
       # or dispatch run of this workflow passed, the lanes on GPU runners (the card tier)
       # are inherited from it, on a push as on a pull request, and the host rows run as
       # the tier table says. A pull request's run stands for nothing: it can pass with the
-      # card lanes skipped (the docs-only shortcut); a push or dispatch run keeps every
+      # card lanes skipped (the docs-only shortcut); a push, schedule, or dispatch run keeps every
       # lane, or inherits it by this very rule one commit earlier. The commit is the pull
-      # request's base, or the tip a push replaced; a manual run, a new branch and a
-      # commit with no such run keep every lane. release.sh check reads the same
+      # request's base, or the tip a push replaced; a schedule, manual run, new branch, or
+      # commit with no such run keeps every lane. release.sh check reads the same
       # classifier when it takes the parent's run for such a head.
       - name: Classify a version-only change
         id: version-only
@@ -1157,14 +1174,14 @@ jobs:
             echo "cannot fetch $BASE: every lane"
           elif python3 scripts/ci_version_only.py "$BASE" HEAD; then
             # the newest passed run of the base outside a pull request: a pull request's run can
-            # pass with the card lanes skipped, a push or dispatch run never does
+            # pass with the card lanes skipped, a push, schedule, or dispatch run never does
             run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
                     --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty' 2>/dev/null || true)
             if [ -n "$run" ]; then
               from=$BASE
               echo "card tier inherited from $BASE ($run)" | tee -a "$GITHUB_STEP_SUMMARY"
             else
-              echo "version-only on $BASE, which has no passed push or dispatch run of this workflow: every lane"
+              echo "version-only on $BASE, which has no passed non-PR run of this workflow: every lane"
             fi
           fi
           echo "card-tier-from=$from" >> "$GITHUB_OUTPUT"
@@ -1246,7 +1263,7 @@ jobs:
           # the other engines' rows or the PD, EPD, DP and worker-side media lanes
           # exercise (the policies the PD and EPD routers resolve, the KV index the
           # cache-aware policy of the EPD suite reads, the media pipeline with its
-          # worker-side and 4-GPU classes, the tool parser whose forced-call grammars
+          # worker-side and 4-GPU classes, Symphony, whose forced-call grammars
           # each engine's own backend compiles).
           CORE_EVERY_ENGINE = "chat-completions agentic vendor"
           CORE_EVERY_ENGINE_GO = CORE_EVERY_ENGINE + " go-bindings"
@@ -1259,8 +1276,8 @@ jobs:
           # The tier table: the lanes a changed path can reach. The first row a path
           # matches decides; a path no row matches reaches every lane, so a new path
           # runs the whole matrix until a row places it. `**` spans directories, `*`
-          # one segment of a path. A pull request runs the union over its files; a
-          # push and a manual run keep every lane.
+          # one segment of a path. A pull request runs the union over its files; non-PR
+          # runs keep every lane.
           TIERS = [
               # documentation, licences, assets, lint and format configuration
               ("**/*.md",                                        NONE),
@@ -1410,6 +1427,7 @@ jobs:
               ("crates/grpc_client/go/**",                       NONE),
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
+              ("crates/grand_central_perf/**",                   NONE),
               # the Gateway API crate: the gateway does not link it yet
               ("crates/gateway_api/**",                          NONE),
               # the Grand Central crate: the gateway links it, and its engine decides
@@ -1419,7 +1437,7 @@ jobs:
               ("crates/tokenizer/**",                            "go-bindings"),
               # Symphony and the response templates it compiles: the default
               # parser, read on every lane's chat, messages and responses path
-              ("crates/symphony/**",                             CORE_EVERY_ENGINE),
+              ("crates/symphony/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/response_template/**",                    CORE_EVERY_ENGINE),
               # the Rust servicer and the ZMQ wire: lanes of the chat family
               ("crates/engine_servicer/**",                      "chat-completions"),
@@ -1433,17 +1451,7 @@ jobs:
               ("crates/external_router/src/anthropic/**",        "agentic vendor"),
               ("crates/external_router/src/gemini/**",           "agentic vendor"),
               ("crates/external_router/**",                      FULL),
-              # crates the gateway links on every suite's path: the core; the Go
-              # library links the tool parser directly too (and the tokenizer, the
-              # protocols and the gRPC client: the tokenizer's row names the Go lane,
-              # the other two reach every lane); the tool parser, the media pipeline
-              # and the KV index the core on every engine (the forced-call grammars
-              # the parser builds, structural tags and JSON schemas, are compiled by
-              # each engine's own grammar backend and the tool-choice cases run them
-              # on every engine; the worker-side media lanes and the 4-GPU Llama-4
-              # class; the EPD suite's cache-aware policy)
-              ("crates/tool_parser/**",                          CORE_EVERY_ENGINE_GO),
-              ("crates/reasoning_parser/**",                     CORE),
+              # The media pipeline runs on every engine; the Go bindings also exercise KV routing.
               ("crates/multimodal/**",                           CORE_EVERY_ENGINE),
               ("crates/kv_index/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/data_connector/**",                       CORE),
@@ -1616,7 +1624,7 @@ jobs:
   # The vLLM row of e2e-1gpu-chat on an AMD Instinct self-hosted runner, in
   # vLLM's ROCm image of the CI's vLLM pin (scripts/ci_install_vllm.sh). Off
   # until AMD's runner is registered and SMG_RUN_AMD_LEGS is "true"; then it
-  # runs on pushes to main and dispatches, and SMG_RUN_AMD_ON_PRS = "true" adds
+  # runs on scheduled main runs, release pushes, and dispatches, and SMG_RUN_AMD_ON_PRS = "true" adds
   # the pull requests the vLLM row runs on.
   e2e-1gpu-chat-amd:
     name: e2e-1gpu-chat-amd (vllm)
@@ -2218,9 +2226,8 @@ jobs:
   # reader-panic classes answer only the mock. The job builds the mock worker
   # cold, with no Rust cache, installs the wheel, and fetches the
   # tokenizer files of the classes' models from ungated repositories at
-  # pinned revisions, no hub token. A few CPU minutes on every push and on
-  # every pull request that is not documentation-only, before any GPU lane
-  # takes a runner.
+  # pinned revisions, no hub token. A few CPU minutes on every scheduled run,
+  # release push, and non-docs pull request, before any GPU lane takes a runner.
   e2e-cpu-mock:
     name: e2e-cpu-mock
     needs: [build-wheel, detect-changes]
@@ -2270,9 +2277,7 @@ jobs:
       # No Rust cache: the job builds one crate in the dev profile, about two
       # minutes cold on the CPU pool and four and a half on the hosted runner.
       # On the CPU pool an entry of its own took 0.6 GB of the repository's
-      # 10 GB cache to save under a minute of that, and an entry under the
-      # unit-test shards' key would be a fragment the shards and the cache
-      # warmer then restore as up to date.
+      # 10 GB cache to save under a minute of that.
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:

@@ -1,4 +1,5 @@
-//! The `Decide` call (design 5.2): one stream a gateway runtime thread, a
+//! The `Decide` call (`docs/design-controller.md`, "On main, call by
+//! call"): one stream a gateway runtime thread, a
 //! `DecideRequest` in, a decision, a `Busy` or a `Credit` out, the term on
 //! every answer.
 //!
@@ -40,12 +41,12 @@
 //! asks the table as an open does, and so does the first one after the
 //! term under a stream changed. No decision asks otherwise.
 //!
-//! A decision leaves under the fence and inside its lease's dispatch span
-//! (design 5.3): it waits in its stream's queue for as long as the gateway
-//! reads nothing, so the stream reads both where it sends one, at one read
-//! of the clock. Past the term a decision was made under, `Busy` for the
-//! leader that is elsewhere leaves in its place, and with under a
-//! millisecond of the span left, the `Busy` a late decision is told. The
+//! A decision leaves under the fence and inside its lease's dispatch span:
+//! it waits in its stream's queue for as long as the gateway reads nothing,
+//! so the stream reads both where it sends one, at one read of the clock.
+//! Past the term a decision was made under, `Busy` for the leader that is
+//! elsewhere leaves in its place, and with under a millisecond of the span
+//! left, the `Busy` a late decision is told. The
 //! lease of a decision stopped there does not wait for its dispatch
 //! deadline: the stream gives it up, by a release handed to the leases'
 //! file as a `Released` frame's is ([`LeaseHand::given_up`]). A decision
@@ -425,7 +426,7 @@ impl<S> Answers<S> {
     }
 
     /// A decider's answer as it is sent: a decision leaves under the fence
-    /// and inside its lease's dispatch span (design 5.3). It waited in the
+    /// and inside its lease's dispatch span. It waited in the
     /// stream's queue for as long as its gateway read nothing, so both are
     /// read here, behind the decider's reads and at one read of the clock,
     /// and its frame is built here, on the thread that encodes it. Past
@@ -434,7 +435,7 @@ impl<S> Answers<S> {
     /// each under the reasons a decider gives where its own last read
     /// finds the same.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode, minted) = match decided {
+        let (id, term, decision, lease, encode, minted, would_refuse) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
@@ -442,7 +443,8 @@ impl<S> Answers<S> {
                 lease,
                 encode,
                 minted,
-            } => (id, term, decision, lease, encode, minted),
+                would_refuse,
+            } => (id, term, decision, lease, encode, minted, would_refuse),
             wire::Decided::Frame(frame) => return frame,
         };
         let deciders = &self.shared.deciders;
@@ -456,7 +458,7 @@ impl<S> Answers<S> {
             None
         };
         let Some((reason, release)) = stopped else {
-            return wire::decided(id, term, &decision, lease.as_ref(), encode);
+            return wire::decided(id, term, &decision, lease.as_ref(), encode, would_refuse);
         };
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);

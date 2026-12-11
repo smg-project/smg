@@ -16,7 +16,7 @@
 
 use super::{
     super::lent_ring_shadows::Walked,
-    sessions::{keyed_by_binding, moved, Host},
+    sessions::{keyed_by_binding, Host},
     *,
 };
 
@@ -137,11 +137,13 @@ fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
         .profiles
         .insert("ring".to_owned(), ring.expect("the preset's profile"));
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("ring".to_owned());
+    document.bindings[1].profile = Some("ring".into());
     let engine = hosted(engine_of(&document));
 
     let list = pool(4);
@@ -178,8 +180,8 @@ fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
 /// routing key's own text, `turns`, which takes the next worker in
 /// rotation, and `idle`, which takes the worker with the fewest requests.
 /// Prompts of eight token ids or more are the first binding's, decided by
-/// `ring` and keyed by the header `x-talk`. Every other request is the
-/// second binding's, decided by `rest` and keyed by the header `x-chat`.
+/// `ring`. Its sessions rule reads `x-talk`. Every other request is
+/// decided by `rest` under a rule that reads `x-chat`.
 fn by_key_ring(rest: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
@@ -188,11 +190,13 @@ fn by_key_ring(rest: &str) -> PolicySpec {
               "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
               "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{
+              "talk":{{"sticky_header":"x-talk"}},
+              "chat":{{"sticky_header":"x-chat"}}}},
             "bindings":[
               {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"profile":"ring",
-                "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
-              {{"match":{{"model":"*"}},"profile":"{rest}",
-                "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+                "sessions":"talk"}},
+              {{"match":{{"model":"*"}},"profile":"{rest}","sessions":"chat"}}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
 }
@@ -203,8 +207,7 @@ fn by_key_ring(rest: &str) -> PolicySpec {
 /// and every turn of one key goes to one worker: the worker the same
 /// profile takes for that key under a document of one binding. The keys
 /// spread over the list. The other binding's header is no key of a long
-/// prompt. A short prompt is the other binding's: it names its own key and
-/// takes the list's turns.
+/// prompt. A short prompt names the key its own rule reads.
 #[test]
 fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_request() {
     let stock = StageRegistry::builtin;
@@ -234,9 +237,8 @@ fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_req
     for (_, key, at) in host.four(8, &[("x-chat", "c-1")]) {
         assert_eq!((key, at), (None, Some(0)));
     }
-    // A short prompt names its own binding's key and takes turns.
+    // A short prompt names its own rule's key.
     let short = host.four(7, &[("x-talk", "t-1"), ("x-chat", "c-1")]);
-    assert!(moved(&short), "{short:?}");
     for (_, key, at) in short {
         assert_eq!((key.as_deref(), at), (Some("c-1"), Some(1)));
     }
@@ -366,7 +368,7 @@ fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() 
 #[test]
 fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_match() {
     let mut document = by_key_ring("idle");
-    document.bindings[0].profile = Some("idle".to_owned());
+    document.bindings[0].profile = Some("idle".into());
     document.bindings[0].shadow = serde_json::from_str(r#""ring""#).ok();
     assert!(document.bindings[0].shadow.is_some());
     let engine = keyed_by_binding(&document, StageRegistry::builtin());
@@ -418,10 +420,10 @@ fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
     let ruled = |bindings: usize| {
         let mut document = by_key_ring("turns");
         document.bindings.truncate(bindings);
+        let rule = serde_json::from_str(BY_TALK).expect("a sessions rule");
+        document.sessions.insert("sticky".to_owned(), rule);
         for binding in &mut document.bindings {
-            binding.routing_key = None;
-            binding.sessions = serde_json::from_str(BY_TALK).ok();
-            assert!(binding.sessions.is_some());
+            binding.sessions = Some("sticky".to_owned());
         }
         if bindings == 1 {
             document.bindings[0].matcher.prompt_tokens = None;

@@ -6,8 +6,7 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
-        SignalSpec, SpecError,
+        AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
     },
     engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
@@ -17,16 +16,25 @@ use crate::{
 /// admission `batch`: on, under `count-only`, with `load_limits`.
 fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     let written = json!({
-        "enabled": true,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
+    document
+}
+
+/// `document` with the scheduler of each of its admissions under `enforce`.
+fn enforcing(mut document: PolicySpec) -> PolicySpec {
+    for admission in document.admissions.values_mut() {
+        let scheduler = admission.scheduler.as_mut().expect("a scheduler");
+        scheduler.mode = AdmissionMode::Enforce;
+    }
     document
 }
 
@@ -36,7 +44,7 @@ fn single() -> PolicySpec {
 
 /// A load limit that counts sends, each worker holding four.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }])
+    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }])
 }
 
 /// What a host that states each request's priority band and holds a
@@ -74,25 +82,21 @@ fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read(
     assert!(counted.engine().admitted().is_some());
     assert!(counted.needs().loads && !counted.needs().prompt_size);
 
-    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 4000 }]);
+    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 4000 }]);
     let sized = validated(&admitting(single(), by_tokens)).expect("in this build");
     assert!(sized.needs().loads && sized.needs().prompt_size);
 }
 
-/// An admission that is off, and one that no binding names, builds nothing:
-/// the engine keeps no load limit and the document asks nothing more of its
-/// host. One that is off validates under any host.
+/// An admission that no binding names is off, and builds nothing: the
+/// engine keeps no load limit and the document asks nothing more of its
+/// host. Under `enforce` too it validates under any host.
 #[test]
-fn an_admission_that_is_off_or_unnamed_builds_nothing() {
-    let mut off = admitting(single(), sends());
-    for admission in off.admissions.values_mut() {
-        admission.enabled = false;
-        admission.mode = AdmissionMode::Enforce;
-    }
-    let stating_no_band = AppliedSpec::validate(&off);
-    assert!(stating_no_band.is_ok(), "under a host that states no band");
+fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     let mut unnamed = admitting(single(), sends());
     unnamed.bindings[0].admission = None;
+    let off = enforcing(unnamed.clone());
+    let stating_no_band = AppliedSpec::validate(&off);
+    assert!(stating_no_band.is_ok(), "under a host that states no band");
     for document in [off, unnamed] {
         let applied = validated(&document).expect("nothing is on");
         assert!(applied.engine().admitted().is_none());
@@ -110,9 +114,8 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     let logged = validated(&on).expect("under count-only");
     let admitted = logged.engine().admitted();
     assert!(admitted.is_some_and(|admitted| !admitted.holds()));
-    let mut enforce = on;
+    let mut enforce = enforcing(on);
     for admission in enforce.admissions.values_mut() {
-        admission.mode = AdmissionMode::Enforce;
         admission.share = 0.5;
     }
     let holds = StageRegistry::builtin()
@@ -128,13 +131,13 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
 /// as a pair's do, and the engine keeps them. One that holds requests is
 /// taken under a host that holds requests, and the engine keeps the words
 /// of its hold. A host that holds none is refused `enforce` by the
-/// admission's `mode`, as under any plan.
+/// scheduler's `mode`, as under any plan.
 #[test]
 fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let logged = admitting(presets.expect("presets"), sides);
     let taken = validated(&logged).expect("in this build");
@@ -142,10 +145,7 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     assert!(admitted.has_load_limits() && !admitted.holds());
     assert_eq!(admitted.of_binding(0), Some(0));
 
-    let mut enforce = logged;
-    for admission in enforce.admissions.values_mut() {
-        admission.mode = AdmissionMode::Enforce;
-    }
+    let enforce = enforcing(logged);
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
@@ -155,14 +155,14 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     assert!(admitted.has_load_limits() && admitted.holds());
 
     // A host that holds no request is refused `enforce` by the
-    // admission's `mode`, as under any plan.
+    // scheduler's `mode`, as under any plan.
     let Err(refused) = validated(&enforce) else {
         panic!("a host that holds no request takes `enforce`");
     };
     let SpecError::NotInBuild { path, .. } = refused else {
         panic!("another refusal: {refused}");
     };
-    assert_eq!(path, "admissions.batch.mode");
+    assert_eq!(path, "admissions.batch.scheduler.mode");
 }
 
 /// A load limit of the `encode` side is taken on a binding of the plan `epd`
@@ -174,8 +174,8 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
 fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]);
     let mut gated = admitting(presets.expect("presets"), sides);
     gated.view.max_report_age_ms = Some(15_000);
@@ -203,11 +203,12 @@ fn a_load_limit_that_names_a_signal_is_built() {
         document.signals.insert("held".into(), held);
         document
     };
-    let summed = json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity": 4 }]);
-    let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity": "signal.held" }]);
+    let summed =
+        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity_per_worker": 4 }]);
+    let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": "signal.held" }]);
     let alone = json!([
-        { "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "used": { "signal.held": 1 }, "capacity": "signal.held" },
+        { "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "used": { "signal.held": 1 }, "capacity_per_worker": "signal.held" },
     ]);
     for load_limits in [summed, bounded, alone] {
         let document = declare(admitting(single(), load_limits));
@@ -230,8 +231,8 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "encode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "encode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     // A load limit of the `encode` side only gates: no count takes an encoder's
     // send, so a `sent.` term in its sum is refused by the sum's path.
@@ -265,7 +266,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     // count the workers that the labels keep.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
-    labelled.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    labelled.bindings[0].labels = vec!["tier=gold".to_owned()];
     let built = validated(&labelled).expect("in this build");
     assert!(built.engine().admitted().is_some());
 
@@ -279,7 +280,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     two.profiles.insert("slow".to_owned(), slow);
     let mut second = two.bindings[0].clone();
     second.matcher.model = "slow-*".to_owned();
-    second.profile = Some("slow".to_owned());
+    second.profile = Some("slow".into());
     two.bindings.insert(0, second);
     let at = "bindings[1].admission".to_owned();
     assert_eq!(lacks(&two), (at, SECOND_TALLY));
@@ -294,11 +295,11 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
 /// admission `batch`: on, with no load limit, under `limits` and the share
 /// `share`.
 fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
-    let written = json!({ "enabled": true, "rate_limits": limits, "share": share });
+    let written = json!({ "rate_limits": limits, "share": share });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -335,7 +336,7 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     assert!(!counted.needs().loads && !counted.needs().prompt_size);
     assert_eq!(engine.asks_of_callers(), (false, false));
     let limit = &admitted.limits_of(0)[0];
-    let passed = |_: &u32| limit.charge(0, 0, 0) == Answer::Passed;
+    let passed = |_: &u32| limit.charge(0, 0, 0, |_| ()) == Answer::Passed;
     assert_eq!(
         (0..8).filter(passed).count(),
         4,
@@ -365,7 +366,10 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
-    kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
+    kept.set_rule(
+        0,
+        Some(serde_json::from_value(rule).expect("a well-formed rule")),
+    );
     let kept = validated(&kept).expect("in this build");
     let admitted = kept.engine().admitted().expect("an admission is on");
     assert_eq!(
@@ -373,6 +377,38 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
         0,
         "no load limit: no count of sends"
     );
+}
+
+/// A limit that states its seconds of burst is built with buckets of that
+/// part of each budget, under the admission's `share` too. One that states
+/// sixty, or none, is built with buckets of the whole budget. A budget for
+/// one kind of token takes the same seconds: the word is laid behind the
+/// kinds, whose budgets start with whole buckets.
+#[test]
+fn a_limit_is_built_with_its_documents_seconds_of_burst() {
+    // Six hundred a minute at a share of a half: three hundred, five of
+    // them a second. A request of the kind's rows is one token.
+    let rows = [
+        (json!({ "requests_per_minute": 600, "burst_s": 2 }), 0, 10),
+        (json!({ "requests_per_minute": 600, "burst_s": 60 }), 0, 300),
+        (json!({ "requests_per_minute": 600 }), 0, 300),
+        (
+            json!({ "uncached_tokens_per_minute": 600, "burst_s": 2 }),
+            1,
+            10,
+        ),
+        (json!({ "uncached_tokens_per_minute": 600 }), 1, 300),
+    ];
+    for (mut limit, tokens, held) in rows {
+        limit["by"] = json!("admission");
+        let limits = json!([limit]);
+        let counted = validated(&limiting(single(), limits.clone(), 0.5)).expect("in this build");
+        let engine = counted.engine();
+        let admitted = engine.admitted().expect("an admission is on");
+        let built = &admitted.limits_of(0)[0];
+        let passed = |_: &u32| built.charge(0, tokens, 0, |_| ()) == Answer::Passed;
+        assert_eq!((0..1_000).filter(passed).count(), held, "{limits}");
+    }
 }
 
 /// An admission of load limits and rate limits is turned on with both: the
@@ -417,7 +453,7 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
         let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
-        document.bindings[binding].sessions = Some(rule);
+        document.set_rule(binding, Some(rule));
         document
     };
     let own_counts = |document: &PolicySpec| {
@@ -444,8 +480,8 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     // A pair's two pools keep a count each.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let pair = admitting(presets.expect("the pair presets"), sides);
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
@@ -462,7 +498,7 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
-    let left = || json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 }]);
+    let left = || json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 }]);
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
         let admitted = admitted.expect("an admission is on");
@@ -498,7 +534,7 @@ fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
         "its own"
     );
 
-    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 4000 }]);
+    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 4000 }]);
     let whole = validated(&admitting(single(), by_tokens)).expect("in this build");
     assert!(!load_limits_of(&whole).sized());
     assert!(!whole.engine().credits_a_remainder());
@@ -521,11 +557,11 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
                 "p": { "score": [{ "least-load": { "mean_prefill_tokens": 2048 } }], "pick": "best" },
                 "d": { "score": [{ "least-load": { "mean_prefill_tokens": 512 } }], "pick": "best" }
             },
-            "bindings": [{ "plan": "pd-pair", "profiles": { "prefill": "p", "decode": "d" } }]
+            "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
         });
         serde_json::from_value::<PolicySpec>(written).expect("a well-formed document")
     };
-    let left_on = |side: &str| json!({ "pool": side, "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 });
+    let left_on = |side: &str| json!({ "pool": side, "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 });
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
         let admitted = admitted.expect("an admission is on");

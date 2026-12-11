@@ -279,6 +279,10 @@ pub enum ReleaseReason {
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
+    /// The placed request was put out: an arrival whose queue may preempt
+    /// took its room ahead of the first byte of its answer. The contracts
+    /// name the reason, and no release states it yet.
+    Preempted,
 }
 
 /// The time a gateway has to name a lease's dispatch: the design's default.

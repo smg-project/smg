@@ -131,6 +131,10 @@ fn kept(path: &str) -> Kept {
         Wire::TokenSpeed
     } else if path.starts_with("/sglang.grpc.scheduler.") {
         Wire::Sglang
+    } else if path == "/trtllm.TrtllmService/GetTokenizer" {
+        // Of the TensorRT-LLM wire the tokenizer fetch alone is kept: its
+        // chunks are the shared proto's, and a replay of this wire reads it.
+        return Kept::Tokenizer;
     } else {
         return Kept::Nothing;
     };
@@ -1179,6 +1183,105 @@ mod tests {
         assert_eq!(lines[0]["status"]["code"], json!(3));
     }
 
+    /// A stream the engine resets with `NO_ERROR` behind its headers ends as
+    /// an answer with no gRPC status: the client makes that status with no
+    /// source, so the call keeps its line, read with the client's code.
+    #[tokio::test]
+    async fn a_no_error_reset_behind_the_headers_keeps_its_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("its address");
+        // An engine that writes the frames of HTTP/2 by hand: its settings,
+        // the headers of an answer on the first stream, then the reset.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the engine task is aborted once the answer has ended"
+        )]
+        let engine = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("the client");
+            let mut preface = [0u8; 24];
+            socket.read_exact(&mut preface).await.expect("the preface");
+            socket
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .expect("the settings");
+            loop {
+                let mut head = [0u8; 9];
+                socket.read_exact(&mut head).await.expect("a frame");
+                let len = (usize::from(head[0]) << 16)
+                    | (usize::from(head[1]) << 8)
+                    | usize::from(head[2]);
+                let mut payload = vec![0u8; len];
+                socket.read_exact(&mut payload).await.expect("its payload");
+                match (head[3], head[4]) {
+                    (4, 0) => socket
+                        .write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])
+                        .await
+                        .expect("the settings ack"),
+                    (1, _) => break,
+                    _ => {}
+                }
+            }
+            // `:status: 200` by its static index, then `content-type` by its
+            // static name with the value written out.
+            let mut block = vec![0x88, 0x0f, 0x10, 16];
+            block.extend_from_slice(b"application/grpc");
+            let len = u8::try_from(block.len()).expect("a short block");
+            let mut frames = vec![0, 0, len, 1, 4, 0, 0, 0, 1];
+            frames.extend_from_slice(&block);
+            frames.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+            socket
+                .write_all(&frames)
+                .await
+                .expect("the headers, the reset");
+            let mut rest = Vec::new();
+            let _ = socket.read_to_end(&mut rest).await;
+        });
+
+        let path = "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate";
+        let request = ts::GenerateRequest {
+            tokenized: Some(ts::TokenizedInput {
+                input_ids: vec![1, 2, 3],
+                original_text: String::new(),
+            }),
+            ..Default::default()
+        };
+        let request = Bytes::from(request.encode_to_vec());
+        let channel = Endpoint::from_shared(format!("http://{address}"))
+            .expect("an endpoint")
+            .connect()
+            .await
+            .expect("a channel");
+        let mut client = tonic::client::Grpc::new(channel);
+        client.ready().await.expect("the client is ready");
+        let mut answered = client
+            .server_streaming(
+                Request::new(request.clone()),
+                PathAndQuery::from_static(path),
+                Raw,
+            )
+            .await
+            .expect("the headers of the answer")
+            .into_inner();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), answered.message())
+            .await
+            .expect("the reset ends the answer")
+            .expect_err("an answer with no gRPC status");
+        engine.abort();
+        assert!(std::error::Error::source(&status).is_none(), "{status:?}");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let call = exchange(dir.path(), path);
+        call.asked(&request);
+        call.refused(&unreached(status));
+        drop(call);
+        let record = std::fs::read_to_string(dir.path().join("session.jsonl")).unwrap_or_default();
+        assert_eq!(record.lines().count(), 1, "the call keeps its line");
+        let line: Value = serde_json::from_str(record.trim_end()).expect("a line of the record");
+        assert_eq!(line["status"]["code"], json!(2));
+    }
+
     /// A frame that numbers a choice its request did not ask leaves no line
     /// (the calls of one key hold the same count of lines, on which the turn
     /// of a replay stands), and one numbered past the most a request asks
@@ -1582,6 +1685,7 @@ mod tests {
             "/vllm.grpc.engine.VllmEngine/GetTokenizer",
             "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetTokenizer",
             "/sglang.grpc.scheduler.SglangScheduler/GetTokenizer",
+            "/trtllm.TrtllmService/GetTokenizer",
         ] {
             let dir = tempfile::tempdir().expect("temp dir");
             let call = exchange(dir.path(), path);

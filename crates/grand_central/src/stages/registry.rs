@@ -39,6 +39,8 @@ use std::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+#[cfg(feature = "controller")]
+use crate::plugins::shared::Shown;
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
@@ -427,12 +429,20 @@ pub struct StageRegistry {
     /// The plugins the host loaded and handed over, by the name each was
     /// loaded under ([`Self::plugin`]).
     plugins: Vec<(&'static str, PluginHolder)>,
+    /// The same plugins behind [`Any`](std::any::Any), in the order the
+    /// host handed them over: what each shows an operator is read off them
+    /// ([`Self::plugins_shown`]).
+    #[cfg(feature = "controller")]
+    loaded: Vec<(&'static str, Arc<dyn std::any::Any + Send + Sync>)>,
     /// Whether the host states each request's tenant
     /// ([`Self::stating_tenants`]).
     states_tenants: bool,
     /// Whether the host states each request's priority band
     /// ([`Self::stating_priorities`]).
     states_priorities: bool,
+    /// Whether the host states the count of hosts that decide alone under
+    /// one spec ([`Self::stating_hosts`]).
+    states_hosts: bool,
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
@@ -453,6 +463,9 @@ pub struct StageRegistry {
     /// (`Self::holding_requests`, in a build with the `in-process`
     /// feature).
     holds_requests: bool,
+    /// Whether the host answers a refused request by the `refusal` block
+    /// of the place that refused it ([`Self::answering_refusal_blocks`]).
+    answers_refusal_blocks: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -484,9 +497,6 @@ pub struct StageRegistry {
     /// What the host says of the callers its requests have, where it said
     /// so ([`Self::resolving_callers`]).
     callers: Option<Box<dyn Callers>>,
-    /// Whether the host asks a lone request at the `single` phase alone
-    /// ([`Self::asking_singles_at_the_single_phase`]).
-    asks_singles_at_the_single_phase: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -568,14 +578,18 @@ impl StageRegistry {
                 ("best-with-temperature", Build::Typed),
             ],
             plugins: Vec::new(),
+            #[cfg(feature = "controller")]
+            loaded: Vec::new(),
             states_tenants: false,
             states_priorities: false,
+            states_hosts: false,
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
             issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
+            answers_refusal_blocks: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_deciding_places: false,
@@ -584,7 +598,6 @@ impl StageRegistry {
             reads_share: true,
             judge: None,
             callers: None,
-            asks_singles_at_the_single_phase: false,
             own: 0,
         }
     }
@@ -602,6 +615,9 @@ impl StageRegistry {
     /// no tenant such a binding, or such a canary, would take no request.
     /// Over any other it also refuses a limit by tenant of an admission
     /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// So it refuses a queue's order by tenant of such an admission
+    /// (`order: tenant-fair`), at the queue's `order`: every ticket would
+    /// stand in one line.
     /// A document's `tenants`, which states a tenant's highest priority
     /// band, is taken over a catalog that says this word and the band's
     /// ([`Self::stating_priorities`]). Over any other the section is
@@ -654,6 +670,37 @@ impl StageRegistry {
     /// Whether the host states each request's priority band.
     pub(crate) fn states_priorities(&self) -> bool {
         self.states_priorities
+    }
+
+    /// The catalog of a host that states the count of hosts that decide
+    /// alone under one spec, itself among them. The host owes one thing
+    /// for the word: it tells its engine that count ahead of its first
+    /// request, and again at each change of it (`InProcess::set_hosts`,
+    /// in a build with the `in-process` feature).
+    ///
+    /// The word tells a host that waits for its first count from one
+    /// that is alone. Over this catalog an admission that is on and has
+    /// a `share` of `auto`, written or left out, follows the count: its
+    /// part of a load limit's room and of a rate limit's budget is 1
+    /// over the count that the host states, and nothing until it states
+    /// one. Over any other catalog that reads a share the host is one
+    /// host alone: such an admission takes the whole, and the engine
+    /// says so in one line at the document's start. A `share` that is a
+    /// number asks nothing of the word.
+    ///
+    /// The standalone controller reads no admission's `share`: it takes
+    /// `auto` as it takes a number, over whatever catalog it is handed,
+    /// and judges at the whole.
+    #[must_use]
+    pub fn stating_hosts(mut self) -> Self {
+        self.states_hosts = true;
+        self
+    }
+
+    /// Whether the host states the count of hosts that decide alone.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn states_hosts(&self) -> bool {
+        self.states_hosts
     }
 
     /// The catalog of a host that lends its hash ring to every request a
@@ -808,29 +855,6 @@ impl StageRegistry {
         self.callers.as_deref()
     }
 
-    /// The catalog of a host that asks a lone request at the `single`
-    /// phase alone. Under such a host a binding's shadow by one profile,
-    /// whose phase list is not empty and leaves out `single`, would load
-    /// and never run. Over this catalog the validator refuses that shadow
-    /// as not in this build, by its path ([`PolicySpec::shadows_run`]).
-    ///
-    /// The check is made behind the host's judge and its callers'
-    /// questions ([`Self::resolving_callers`]), ahead of every check of
-    /// the document's content. Over a catalog that does not say the word
-    /// the validator takes such a document: the engine asks that shadow at
-    /// whichever phase a lone request is asked in. A host says the word by
-    /// this call alone: no sum of words says it.
-    #[must_use]
-    pub fn asking_singles_at_the_single_phase(mut self) -> Self {
-        self.asks_singles_at_the_single_phase = true;
-        self
-    }
-
-    /// Whether the host asks a lone request at the `single` phase alone.
-    pub(crate) fn asks_singles_at_the_single_phase(&self) -> bool {
-        self.asks_singles_at_the_single_phase
-    }
-
     /// The table with one more stage of a host's own: under a number of
     /// its own from here on.
     fn added(&mut self) -> &mut Self {
@@ -859,9 +883,9 @@ impl StageRegistry {
     /// the model is then answered the key those bindings name alike
     /// ([`AppliedSpec::key_sources_for`]).
     ///
-    /// The validator takes a routing key in such a document over this
-    /// catalog too, on a binding of any plan. Over any other it refuses
-    /// the key as not in this build, by its own path.
+    /// The spec's routing key (`view.routing_key`) is every binding's: the
+    /// validator takes it in such a document over every catalog. Two
+    /// bindings name different keys by their sessions rules alone.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
@@ -915,7 +939,7 @@ impl StageRegistry {
     /// `engine::IssuedSession` (`PlaceRequest::issued_session`), with the
     /// name of the header that holds its own id of the request: the id is
     /// derived of that id. And it hands the id to its client, which sends
-    /// it back under the header the binding names for it
+    /// it back under the return header of the sources its binding reads
     /// (`KeySources::issues`).
     ///
     /// The validator takes a sessions rule that says `issue_session_id`
@@ -947,7 +971,7 @@ impl StageRegistry {
     /// itself. A host that hands the engine rows of its own has no door
     /// to a binding's labels in this build, and does not say the word.
     ///
-    /// The validator takes a binding that states `match.labels` over this
+    /// The validator takes a binding that states `labels` over this
     /// catalog. Over any other it refuses the field as not in this build:
     /// under a host that does not hold it, such a binding's requests would
     /// be placed on workers the binding leaves out. A build without the
@@ -977,7 +1001,7 @@ impl StageRegistry {
     /// An admission in `enforce` is for such a host: under one that cannot
     /// hold, a held request would be refused where the document says that
     /// it waits. So the validator refuses an admission that is on in
-    /// `enforce` by its `mode` under a catalog that does not say this.
+    /// `enforce` by its scheduler's `mode` under a catalog that does not say this.
     /// Under this catalog the engine over worker lists holds such an
     /// admission's requests: it answers a held request a ticket
     /// (`Unplaced::Held`).
@@ -991,6 +1015,46 @@ impl StageRegistry {
     /// Whether the host holds a request on a ticket until its turn.
     pub(crate) fn holds_requests(&self) -> bool {
         self.holds_requests
+    }
+
+    /// The catalog of a host that answers a refused request by the
+    /// `refusal` block of the place that refused it. The host lends each
+    /// placing call a cell that holds none
+    /// (`PlaceRequest::refusal_block_kept`), reads the block beside the
+    /// refusal (`PlaceRequest::refusal_block`), and answers with the
+    /// block's status and its headers. It keeps the cell of the call that
+    /// held a request, for the wait that runs out (`Turn::Waited`).
+    ///
+    /// A written block is for such a host: under any other, the answer
+    /// would keep the host's own status and drop the block's headers. So
+    /// the validator refuses a block that an admission which is on writes,
+    /// at the block's path, under a catalog that does not say this. A
+    /// place that writes no block asks no word.
+    ///
+    /// The word is of the requests that the host's own engine decides. A
+    /// call that asks a controller hands no block of its controller's
+    /// answer. The standalone controller answers no request and says no
+    /// such word, whatever catalog it is handed: it refuses a written
+    /// block, as any such catalog does.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn answering_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::answering_refusal_blocks`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = false;
+        self
+    }
+
+    /// Whether the host answers a refused request by the `refusal` block
+    /// of the place that refused it.
+    pub(crate) fn answers_refusal_blocks(&self) -> bool {
+        self.answers_refusal_blocks
     }
 
     /// The catalog of a host that asks the engine by its placing calls
@@ -1422,6 +1486,8 @@ impl StageRegistry {
     pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
         let name = plugin.name();
         self.free(name)?;
+        #[cfg(feature = "controller")]
+        self.loaded.push((name, Arc::<P>::clone(plugin)));
         let plugin = Arc::clone(plugin);
         let hold = move || -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
@@ -1455,6 +1521,17 @@ impl StageRegistry {
     /// The plugins' names, in the order the host handed them over.
     pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.plugins.iter().map(|(name, _)| *name)
+    }
+
+    /// The plugins in the order the host handed them over, each by its
+    /// name with what it shows an operator
+    /// ([`plugins::shown`](crate::plugins::shown)): nothing of a plugin
+    /// whose kind that read does not try.
+    #[cfg(feature = "controller")]
+    pub(crate) fn plugins_shown(&self) -> impl Iterator<Item = (&'static str, Option<Shown>)> + '_ {
+        self.loaded
+            .iter()
+            .map(|(name, plugin)| (*name, crate::plugins::shown(&**plugin)))
     }
 
     /// One build's hold on the plugin held under `name`, if one is.
@@ -1573,12 +1650,14 @@ impl fmt::Debug for StageRegistry {
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
+            .field("states_hosts", &self.states_hosts)
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
+            .field("answers_refusal_blocks", &self.answers_refusal_blocks)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_deciding_places", &self.states_deciding_places)
@@ -1587,10 +1666,6 @@ impl fmt::Debug for StageRegistry {
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())
-            .field(
-                "asks_singles_at_the_single_phase",
-                &self.asks_singles_at_the_single_phase,
-            )
             .field("own", &self.own)
             .finish()
     }

@@ -26,7 +26,7 @@ use super::{
     list_order, naming, Refuses, MISSED,
 };
 use crate::{
-    document::spec::{OverloadSpec, PolicySpec},
+    document::spec::{AppliedSpec, OverloadSpec, PolicySpec},
     engine::{
         decision::{Decision, PairSide, ShedReason},
         framework::Filter,
@@ -51,7 +51,7 @@ const TURNS: &str = "round_robin";
 /// A store under the stock pair of the presets `prefill` and `decode` as
 /// generation 1, with the stages of `catalog` and what `edit` changes of
 /// the document. It mints leases under term 1 and holds no member yet. A
-/// side that is the hash ring brings the binding its target source.
+/// side that is the hash ring sets the view's target source.
 fn pair_store_in(
     catalog: &StageRegistry,
     (prefill, decode): (&str, &str),
@@ -79,25 +79,25 @@ fn rings() -> Arc<MemoryStore> {
     pair_store(RING, RING)
 }
 
-/// Takes the target source out of the block of `document`'s one binding:
-/// a frame's host then read its number under another document.
+/// Takes the target source out of the view's block in `document`.
+/// A frame's host then read its number under another document.
 fn without_target(document: &mut PolicySpec) {
-    let block = document.bindings[0].routing_key.as_mut();
+    let block = document.view.routing_key.as_mut();
     let block = block.expect("the ring's block of sources");
     block.sources.retain(|source| !source.target);
 }
 
-/// Gives `document`'s one binding the stock ring pair's target source,
+/// Gives `document`'s view the stock ring pair's target source,
 /// behind that pair's routing key's header: a pair none of whose sides is
-/// the ring then stands under a binding that names a target.
+/// the ring then stands under a view that names a target.
 fn with_target(document: &mut PolicySpec) {
     let rings = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
-    let block = rings.bindings[0].routing_key.clone();
+    let block = rings.view.routing_key.clone();
     let mut block = block.expect("the ring's block of sources");
     // The routing key's header and, last, the target source.
     block.sources.drain(1..block.sources.len() - 1);
     assert!(block.sources.last().is_some_and(|source| source.target));
-    document.bindings[0].routing_key = Some(block);
+    document.view.routing_key = Some(block);
 }
 
 /// The ready members `names` on `role`'s side, written through `objects`,
@@ -506,10 +506,10 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
 /// a ring prefill beside a round robin decode the prefill is the one named
 /// and the decode takes its turns: the frame's decision is held to the
 /// prefill's place alone. A pair none of whose sides is the ring is read
-/// for no number, though its binding names a target source, and neither is
-/// one under a document whose binding names none: sixteen frames that name
+/// for no number, though its view names a target source, and neither is
+/// one under a document whose view names none: sixteen frames that name
 /// one place take their turns on both sides, and the widest number sheds
-/// none. Two rings under a binding that names no target source read no
+/// none. Two rings under a view that names no target source read no
 /// number either: a frame goes to its key's owners, whatever number it
 /// states.
 ///
@@ -636,8 +636,8 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
 /// A pair that reads the number on neither side leaves it unread where its
 /// frame states a demand, as where it states none: the frame is decided as
 /// one that names no worker. Three such pairs: two presets that take
-/// turns, the same two under a binding that names a target source, and two
-/// rings whose binding names none. One prefill and one decode meet every
+/// turns, the same two under a view that names a target source, and two
+/// rings whose view names none. One prefill and one decode meet every
 /// demand asked. A frame that states the number 1, past the one worker of
 /// each side, is answered that pair with no demand, and with each of five:
 /// a runtime, media by reference, an input of 32 tokens, a completion of
@@ -701,9 +701,9 @@ fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
 }
 
 /// The sides of a pair that read a frame's number are those whose profile
-/// is the plain hash ring, under a binding that names a target source.
+/// is the plain hash ring, under a view that names a target source.
 /// Neither side reads it under a pair of two other presets, or under two
-/// rings whose binding names no target source.
+/// rings whose view names no target source.
 ///
 /// Two presets that take turns name no target source as their presets
 /// make the document. Under [`with_target`] the spec as applied names
@@ -713,6 +713,17 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     use super::super::PAIRED;
 
     let builtin = StageRegistry::builtin();
+    // The sides a frame of the paired model reads its number on under a
+    // spec. One binding takes the model whole, so no binding is found by
+    // the frame's own facts: the find is not asked, and no list of the
+    // frame is read for it.
+    let sides_of = |spec: &AppliedSpec| {
+        let frame = Checked::new(pair_frame(1, Some(1))).expect("a frame the record holds");
+        assert_eq!(frame.model(), PAIRED);
+        let (sides, taken) = sides_named(spec, &frame, || panic!("the model's own lookup answers"));
+        assert_eq!(taken, None, "the model's own lookup answers");
+        sides
+    };
     // The sides read under the stock pair of two presets: as the presets
     // make its document, or with the target source taken out of its block.
     let read = |(prefill, decode): (&str, &str), stock: bool| {
@@ -722,7 +733,7 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
         if !stock {
             without_target(&mut document);
         }
-        sides_named(&staged(&document, &builtin), PAIRED)
+        sides_of(&staged(&document, &builtin))
     };
     assert_eq!(read((RING, RING), true), [true, true]);
     assert_eq!(read((RING, TURNS), true), [true, false]);
@@ -741,7 +752,7 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     assert!(!turning(|_| {}).names_target(), "the presets name none");
     let sourced = turning(with_target);
     assert!(sourced.names_target(), "the edit's target source");
-    assert_eq!(sides_named(&sourced, PAIRED), [false, false]);
+    assert_eq!(sides_of(&sourced), [false, false]);
 }
 
 /// Where the decode's side alone is the plain hash ring, the prefill is

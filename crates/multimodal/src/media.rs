@@ -2431,10 +2431,12 @@ impl ActiveVideoDecode {
 
     async fn enter_async() -> Self {
         ACTIVE_VIDEO_DECODES.fetch_add(1, Ordering::AcqRel);
+        // The guard owns the count from here on, so a task stopped during the
+        // wait gives its count back.
+        let mut decode = Self { count: 0 };
         time::sleep(DECODE_BURST_COALESCE).await;
-        Self {
-            count: ACTIVE_VIDEO_DECODES.load(Ordering::Acquire),
-        }
+        decode.count = ACTIVE_VIDEO_DECODES.load(Ordering::Acquire);
+        decode
     }
 
     fn count(&self) -> usize {

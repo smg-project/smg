@@ -1,5 +1,5 @@
 //! The cases of a pair that names its worker: a side at a time, by the
-//! number its request carries under the binding's target source.
+//! number its request carries under the view's target source.
 //!
 //! Every case names the lines of the classic router's pair selection it
 //! answers as (`model_gateway/src/routers/common/placement.rs`, `P` below)
@@ -12,10 +12,11 @@ use super::{
 };
 use crate::engine::DecodeRefused;
 
+mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is
-/// the hash ring brings the binding its target source.
+/// the hash ring sets the view's target source.
 fn stock(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
@@ -34,7 +35,7 @@ pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
@@ -149,9 +150,10 @@ fn a_pair_that_names_its_worker_goes_to_that_worker_on_each_side() {
 /// the one named and the decode takes its turns. Under a round robin
 /// prefill beside a ring decode the prefill takes its turns and the decode
 /// is the one named, whatever the request's routing value
-/// ([`decode_alone`]). A pair none of whose sides is the ring is read for
-/// no target, though its binding names a target source. Under a document
-/// that names no target source the header is never read.
+/// ([`decode_alone`]). A pair none of whose sides is the ring never reads
+/// the header, though the view names a target source: its sides are
+/// asked ahead of the read. Under a document that names no target source
+/// the header is never read either.
 ///
 /// The classic router holds the side whose own policy reads the header and
 /// no other: the prefill alone (`P:3695`, its second half), the decode
@@ -194,7 +196,7 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert_eq!(prefills.len(), 3, "the prefill takes its turns");
     assert_eq!(
         (decodes, reads),
-        (named, once.clone()),
+        (named, once),
         "the decode is the one named"
     );
 
@@ -205,12 +207,12 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert!(no_ring.spec().names_target());
     let ([prefills, decodes], reads) = six(no_ring);
     assert_eq!((prefills.len(), decodes.len()), (3, 3), "no side is held");
-    assert_eq!(reads, once);
+    let never = BTreeSet::from([0_u32]);
+    assert_eq!(reads, never, "no read where no side reads the number");
 
     let unnamed = stock("round_robin", "round_robin");
     assert!(!unnamed.spec().names_target());
     let (_, reads) = six(unnamed);
-    let never = BTreeSet::from([0_u32]);
     assert_eq!(reads, never, "no read under a document that names none");
 }
 
@@ -1339,13 +1341,13 @@ fn a_pair_that_names_its_worker_under_a_capped_sessions_rule_goes_there_or_nowhe
         PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("presets");
     document.generation = 1;
     // The stock rule with a cap of one request a session on a worker. Its
-    // own header names are left out: the binding's sources name the key.
+    // own header names are left out: the view's sources name the key.
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = stock.rule(0).cloned().expect("the stock rule");
     rule.sticky_header.clear();
     rule.headers.clear();
     rule.inflight_cap = 1;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(3, 3);
     let classes = lists.every();

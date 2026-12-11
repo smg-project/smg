@@ -269,11 +269,7 @@ async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
         .map(|stop| StringOrArray::String(stop.to_string()));
     let mut decoder =
         utils::create_stop_decoder(&tokenizer, stop.as_ref(), None, false, false, true);
-    let processor = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    );
+    let processor = ResponseProcessor::new();
     let (choice, _) = processor
         .process_single_choice(
             "test-request",
@@ -283,11 +279,6 @@ async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
             "test-model",
             &tokenizer,
             &mut decoder,
-            0,
-            false,
-            false,
-            None,
-            None,
         )
         .await
         .expect("a choice");
@@ -301,7 +292,7 @@ async fn streamed_chat(call: &StoppedCall, end: End) -> Vec<Value> {
     let stop = end
         .decoder_stop(call)
         .map(|stop| StringOrArray::String(stop.to_string()));
-    let result = processor(true)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -521,22 +512,17 @@ async fn a_whole_message_call_a_stop_sequence_ended_keeps_its_complete_members_a
                 .map(|stop| StringOrArray::String(stop.to_string()));
             let mut decoder =
                 utils::create_stop_decoder(&tokenizer, stop.as_ref(), None, false, false, true);
-            let result = ResponseProcessor::new(
-                ToolParserFactory::new(),
-                ReasoningParserFactory::new(),
-                utils::ParserResolver::disabled(),
-            )
-            .process_non_streaming_messages_response(
-                context::ExecutionResult::Single {
-                    stream,
-                    dispatch_start: Instant::now(),
-                },
-                call.message_spec(),
-                dispatch(),
-                tokenizer,
-                &mut decoder,
-            )
-            .await;
+            let result = ResponseProcessor::new()
+                .process_non_streaming_messages_response(
+                    context::ExecutionResult::Single {
+                        stream,
+                        dispatch_start: Instant::now(),
+                    },
+                    call.message_spec(),
+                    dispatch(),
+                    &mut decoder,
+                )
+                .await;
             server.abort();
             let Ok((message, _)) = result else {
                 panic!("{name} {end:?}: the message is answered, not refused");

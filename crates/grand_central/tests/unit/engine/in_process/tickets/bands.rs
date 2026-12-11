@@ -16,6 +16,7 @@ fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
         queue_timeout_ms: wait_ms,
         starvation_threshold_ms: 0,
         queue_size: cap,
+        queue_order: QueueOrder::Fifo,
         reserved_share: 0.0,
     }
 }

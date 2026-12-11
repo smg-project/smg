@@ -337,12 +337,12 @@ fn a_retry_is_given_nothing_back_and_its_end_takes_beyond_its_size() {
 /// states the rate limit of [`sixty`].
 fn holding(generation: u64) -> PolicySpec {
     let admission = json!({
-        "enabled": true,
-        "mode": "enforce",
-        "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 1.0 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
         "rate_limits": sixty()
     });
     admitting(false, generation, &admission)

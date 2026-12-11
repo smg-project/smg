@@ -1,18 +1,22 @@
-//! A hard demand, or a hold to a list's places: the rule's name kept and the
-//! decisions asked.
+//! A hard demand, and a hold to a list's places: the workers a rule is
+//! asked among, the rule's name kept and the decisions asked.
 
 use super::*;
 
 /// `list` published with what each worker states for a demand: the
-/// runtime 2 and a window of two tokens, but for the worker at `other`,
-/// which states the runtime 1 and a window of one token.
+/// runtime 2, a window of two tokens and that it takes images, but for
+/// the worker at `other`, which states the runtime 1 and a window of one
+/// token, and takes no image.
 fn stating(list: &Arc<[Arc<dyn Worker>]>, other: Option<usize>) -> PublishedList {
     let other = other.map(|at| Arc::clone(&list[at]));
     PublishedList::with_facts(Arc::clone(list), |worker| {
         let apart = other
             .as_ref()
             .is_some_and(|other| Arc::ptr_eq(worker, other));
-        let mut facts = FixedFacts::default();
+        let mut facts = FixedFacts {
+            vision: !apart,
+            ..FixedFacts::default()
+        };
         facts.demands.runtime = if apart { 1 } else { 2 };
         facts.demands.window = if apart { 1 } else { 2 };
         facts
@@ -20,24 +24,54 @@ fn stating(list: &Arc<[Arc<dyn Worker>]>, other: Option<usize>) -> PublishedList
 }
 
 /// What `engine` answers a pair's request that states `demands` over a
-/// row's two lists, every worker of which states the runtime 2 and a
-/// window of two tokens ([`stating`]), and the times the request's rule
-/// was asked: the places of the pair it is placed on, or the call's whole
-/// answer.
-fn demanding(
+/// row's two lists, and the times the request's rule was asked: the
+/// places of the pair it is placed on, or the call's whole answer. Every
+/// worker meets the demands a case here states, but for the one of each
+/// list at its place of `other` ([`stating`]). A standing veto
+/// of the lists' host and its hold stand beside each list, as a row
+/// states them. The request lends `cell` beside its rule, where it has
+/// one.
+fn demanding_by(
     engine: &'static InProcess,
-    prefills: &str,
-    decodes: &str,
+    lists: (&str, &str),
     ruled: bool,
     demands: Demands,
+    other: [Option<usize>; 2],
+    cell: Option<&RuleCell>,
+) -> (Result<(usize, usize), Unplaced>, usize) {
+    demanding_nth(engine, lists, ruled, demands, other, cell, 1)
+}
+
+/// [`demanding_by`], for the answer of the request's `nth` call over the
+/// same two lists, and the times that call asked the rule. Each call
+/// ahead of it is answered, and its placement dropped. A first call's
+/// decision makes the lists' records, so a later call finds them
+/// standing.
+fn demanding_nth(
+    engine: &'static InProcess,
+    (prefills, decodes): (&str, &str),
+    ruled: bool,
+    demands: Demands,
+    other: [Option<usize>; 2],
+    cell: Option<&RuleCell>,
+    nth: usize,
 ) -> (Result<(usize, usize), Unplaced>, usize) {
     let (prefills, decodes) = (stated(prefills), stated(decodes));
     let mut lists = Lists::of(prefills.len(), decodes.len());
     lists.published = [
-        stating(&lists.prefills, None),
-        stating(&lists.decodes, None),
+        stating(&lists.prefills, other[0]),
+        stating(&lists.decodes, other[1]),
     ];
     let classes = partners(&prefills, &decodes);
+    let (prefill_stalled, decode_stalled) = (masked(&prefills), masked(&decodes));
+    let (prefill_held, decode_held) = (holds(&prefills), holds(&decodes));
+    let pair = PairLists {
+        prefill_stalled: &prefill_stalled,
+        prefill_held: &prefill_held,
+        decode_stalled: &decode_stalled,
+        decode_held: &decode_held,
+        ..lists.under(&classes, &Open)
+    };
     let mut taken = Vec::new();
     for (at, worker) in prefills.iter().enumerate() {
         worker.set(lists.prefills[at].as_ref());
@@ -58,218 +92,435 @@ fn demanding(
     };
     let request = PlaceRequest {
         admits: if ruled { Some(&admits) } else { None },
+        admits_kept: cell,
         demands,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
-    let placed = engine.place(&request);
+    let mut placed = engine.place(&request);
+    for _ in 1..nth {
+        drop(placed);
+        asked.set(0);
+        placed = engine.place(&request);
+    }
     (
         placed.map(|placement| lists.places(&placement)),
         asked.get(),
     )
 }
 
-/// A request that states a hard demand keeps the rule's name where its
-/// rule takes no worker of a list: a demand hands the decision a part of
-/// each list, the workers that meet it, and the call acts on no word of
-/// the prefills or the decodes for such a request. Two states, each
-/// answered as before a shed stood behind a rule.
+/// [`demanding_by`] over lists every worker of which meets the demands,
+/// for a request that lends no cell.
+fn demanding(
+    engine: &'static InProcess,
+    prefills: &str,
+    decodes: &str,
+    ruled: bool,
+    demands: Demands,
+) -> (Result<(usize, usize), Unplaced>, usize) {
+    demanding_by(engine, (prefills, decodes), ruled, demands, [None; 2], None)
+}
+
+/// A call's shed with its side.
+fn sided(placed: Result<(usize, usize), Unplaced>) -> (Answer, Option<PairSide>) {
+    match placed {
+        Err(Unplaced::Shed {
+            reason,
+            emptied_by,
+            side,
+            ..
+        }) => ((reason, emptied_by), side),
+        other => panic!("a shed, and not {other:?}"),
+    }
+}
+
+/// A pair's own request that states a hard demand every worker meets is
+/// answered as one that states none. Its decision is handed both lists
+/// whole, says no part and asks its one question, and the call acts on
+/// that decision's word of a list. Every row holds its whole answer, the
+/// shed's side too, under a document neither of whose pickers takes turns
+/// and under one whose pickers do, and under either word of the binding.
+/// Under a binding that sheds the rule is called as often. Under pickers
+/// that take turns a ruled row keeps that answer with a cell lent beside
+/// its rule, at the request that fills the cell and at the one that reads
+/// it.
 ///
-/// A pinned runtime. The first prefill and the decode state it, and the
-/// second prefill states another. The decode is over its thresholds, and
-/// the rule takes the second prefill alone. The decision counted the
-/// decode list and said it, and the rule's one prefill is no worker of
-/// the request's. The gateway's own selection finds no prefill that its
-/// wire and its filter both take, judges the prefills on the wire, and
-/// answers that it has no worker
-/// (`model_gateway/src/routers/common/placement.rs:2866-2884`,
-/// `admitted_pool` at `:1831-1852`, on main `56773d28d`).
+/// The gateway's own pair selection judges the workers on a request's
+/// wire, narrowed by its filter (`admitted_pool` in
+/// `model_gateway/src/routers/common/placement.rs`). Where every worker is
+/// on the wire those are the workers it judges for a request with no wire.
+#[test]
+fn every_row_is_answered_alike_behind_a_hard_demand_every_worker_meets() {
+    let none = Demands::default();
+    let wire = Demands { runtime: 2, ..none };
+    for sheds in [true, false] {
+        for (turns, engine) in [(false, in_no_order(sheds)), (true, round_robin(sheds))] {
+            for row in &ROWS {
+                let ruled = row.kind != Kind::Unruled;
+                let lists = (row.prefills, row.decodes);
+                let asked = |demands: Demands, cell: Option<&RuleCell>| {
+                    demanding_by(engine, lists, ruled, demands, [None; 2], cell)
+                };
+                let (said, calls) = asked(none, None);
+                let (answered, called) = asked(wire, None);
+                let name = format!("{}; sheds: {sheds}; turns: {turns}", row.name);
+                assert_eq!(answered.err(), said.err(), "{name}");
+                if sheds {
+                    assert_eq!(called, calls, "{name}: the rule's calls");
+                }
+                if !(turns && ruled) {
+                    continue;
+                }
+                let cell = RuleCell::new();
+                for request in ["fills", "reads"] {
+                    let (answered, _) = asked(wire, Some(&cell));
+                    assert_eq!(
+                        answered.err(),
+                        said.err(),
+                        "{name}; the request that {request}"
+                    );
+                }
+            }
+            assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+        }
+    }
+}
+
+/// A pair's own request that states a hard demand every worker meets is
+/// answered as one that states none once its lists' records stand, too.
+/// Its hold then reads the two lists' entries, walks no list, and holds
+/// the request by the lines of one that states no demand (`both_meet`).
+/// Both pickers take turns. Every ruled row holds its whole answer at a
+/// second call over the same lists, under either word of the binding, and
+/// under a binding that sheds its rule is called as often there. With a
+/// cell lent beside the rule the first call fills the cell, and the
+/// second reads it as a request that states no demand reads it.
+#[test]
+fn every_row_is_answered_alike_behind_such_a_demand_once_its_lists_were_read() {
+    let none = Demands::default();
+    let wire = Demands { runtime: 2, ..none };
+    for sheds in [true, false] {
+        let engine = round_robin(sheds);
+        for row in ROWS.iter().filter(|row| row.kind != Kind::Unruled) {
+            let lists = (row.prefills, row.decodes);
+            let second = |demands: Demands, cell: Option<&RuleCell>| {
+                demanding_nth(engine, lists, true, demands, [None; 2], cell, 2)
+            };
+            let (said, calls) = second(none, None);
+            let (answered, called) = second(wire, None);
+            let name = format!("{}; sheds: {sheds}", row.name);
+            assert_eq!(answered.err(), said.err(), "{name}");
+            if sheds {
+                assert_eq!(called, calls, "{name}: the rule's calls");
+            }
+            let cell = RuleCell::new();
+            let (answered, _) = second(wire, Some(&cell));
+            assert_eq!(answered.err(), said.err(), "{name}; behind a cell");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// A pair's own request that states a hard demand has its rule asked, and
+/// its shed judged, among the workers that meet the demand. Its decision
+/// is handed those workers and asks its one question among them, and the
+/// call acts on that decision's word of a list. Three states, each under
+/// a document neither of whose pickers takes turns and under one whose
+/// pickers do.
+///
+/// A rule that takes a decode the demand leaves out, under each of three
+/// demands: a pinned runtime, an input window of two tokens, an image
+/// need. The prefill and the second decode meet the demand, and the first
+/// decode does not. The second decode is over its thresholds. The rule
+/// takes the prefill and the first decode, and refuses the second. The
+/// decision counted the one decode that meets the demand, and shed the
+/// request over the decodes. Among the workers that meet the demand the
+/// rule takes the prefill and no decode, and that prefill can take the
+/// request: the shed stands, for the decode side. The rule is asked of
+/// the prefill and of the second decode: once behind the decision, and
+/// once more ahead of it under pickers that take turns, where it holds
+/// nothing ([`Ahead::of`]). With a cell lent the hold cuts the cell's
+/// word of each list by those workers, and both requests are answered
+/// alike. With no demand the rule's pair is placed. A pair's own request
+/// carries no item, so each of the three holds its sides, the media's
+/// part too: the call asks its rule of the workers the decision is
+/// handed.
+///
+/// Under the pinned runtime the gateway's own pair selection finds no
+/// decode that its wire and its filter both take, judges the decodes on
+/// the wire, and sheds for overload, for the decode's role
+/// (`admitted_pool` and `pair_pass` in
+/// `model_gateway/src/routers/common/placement.rs`): run over this state
+/// on main `60525153f`. Before a rule was asked among the workers that
+/// meet a demand, it took the decode off the wire here, and the decision
+/// held to that decode gave the demand's refusal: no endpoint.
+///
+/// A pinned runtime, and a rule that takes a prefill off it alone. The
+/// first prefill and the decode state the runtime, and the second prefill
+/// states another. The decode is over its thresholds. The decision shed
+/// the request over the decodes. Among the workers that meet the demand
+/// the rule takes no prefill, so that shed does not stand: the request is
+/// shed with no endpoint under the rule's name, for no side. That
+/// selection judges the prefills on the wire, and answers that it has no
+/// worker: run over this state on that main too. With no demand the shed
+/// stands, for the decode side: the rule's prefill can take the request.
 ///
 /// An input window of two tokens. The first prefill holds it and is over
 /// its thresholds, the second holds one token and is open, and the rule
-/// takes no prefill. The decision counted the first prefill alone and
-/// said the prefills. The gateway's own selection holds a window in its
-/// filter
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2492-2526`,
-/// on main `9bfcf9bd2`): where the filter takes nobody it judges both
-/// prefills, and answers that it has no worker.
-///
-/// What that selection answers in the two states was read from those
-/// lines and not run. With no demand the first state's shed stands, and
-/// the second's lists are answered by a first decision that picks.
+/// takes the decode alone. The decision counted the first prefill alone
+/// and shed over the prefills, and the rule takes no prefill: that shed
+/// stands, for the prefill side. A host of its own whose hard demand is
+/// no wire is answered by this rule: the workers that meet the demand are
+/// its list. The gateway states no window to the engine. Its own
+/// selection holds a window in its filter (`pd_pair_selection` in
+/// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`):
+/// where the filter takes nobody it judges both prefills, and answers
+/// that it has no worker. That is read from its lines and not run. With
+/// no demand a first decision picks the second prefill, and the request
+/// is shed under the rule's name.
 #[test]
-fn a_request_that_states_a_hard_demand_keeps_the_rules_name() {
-    let engine = in_no_order(true);
+fn a_pairs_rule_is_asked_among_the_workers_that_meet_its_hard_demand() {
     let none = Demands::default();
-    // A pinned runtime: the second prefill is off it, and the rule takes
-    // that prefill alone.
-    let wire = |demands: Demands| {
-        let mut lists = Lists::of(2, 1);
-        lists.published = [
-            stating(&lists.prefills, Some(1)),
-            stating(&lists.decodes, None),
-        ];
-        let classes = lists.every();
-        lists.decodes[0].set_overloaded(true);
-        let admits = |worker: &dyn Worker| worker_id(worker) == lists.prefill_id(1);
-        let request = PlaceRequest {
-            admits: Some(&admits),
-            demands,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
-        };
-        shed_of(engine.place(&request))
-    };
-    assert_eq!(wire(Demands { runtime: 2, ..none }), ADMITS);
-    assert_eq!(wire(none), SATURATED, "no demand: the shed stands");
-    // An input window: the second prefill does not hold it, and the rule
-    // takes no prefill.
-    let window = |demands: Demands| {
-        let mut lists = Lists::of(2, 1);
-        lists.published = [
-            stating(&lists.prefills, Some(1)),
-            stating(&lists.decodes, None),
-        ];
-        let classes = lists.every();
-        lists.prefills[0].set_overloaded(true);
-        let admits = |worker: &dyn Worker| worker_id(worker) == lists.decode_id(0);
-        let request = PlaceRequest {
-            admits: Some(&admits),
-            demands,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
-        };
-        shed_of(engine.place(&request))
-    };
+    let wire = Demands { runtime: 2, ..none };
     let two_tokens = Demands {
         input_window: 2,
         ..none
     };
-    assert_eq!(window(two_tokens), ADMITS);
-    assert_eq!(
-        window(none),
-        ADMITS,
-        "no demand: a first decision that picks"
-    );
-    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    let seeing = Demands {
+        vision: true,
+        ..none
+    };
+    let (prefill, decode) = (Some(PairSide::Prefill), Some(PairSide::Decode));
+    for (engine, ahead) in [(in_no_order(true), 0), (round_robin(true), 2)] {
+        // The rule takes a decode that the demand leaves out.
+        let off = |demands: Demands, cell: Option<&RuleCell>| {
+            demanding_by(
+                engine,
+                ("o+", "o+ v-"),
+                true,
+                demands,
+                [None, Some(0)],
+                cell,
+            )
+        };
+        let kinds = [
+            ("a runtime", wire),
+            ("a window", two_tokens),
+            ("images", seeing),
+        ];
+        for (kind, demands) in kinds {
+            let (answered, asked) = off(demands, None);
+            assert_eq!(
+                (sided(answered), asked),
+                ((SATURATED, decode), ahead + 2),
+                "{kind}"
+            );
+            let cell = RuleCell::new();
+            for request in ["fills", "reads"] {
+                let (answered, _) = off(demands, Some(&cell));
+                let name = format!("{kind}; the request that {request}");
+                assert_eq!(sided(answered), (SATURATED, decode), "{name}");
+            }
+        }
+        assert_eq!(
+            off(none, None).0.ok(),
+            Some((0, 0)),
+            "no demand: the rule's pair"
+        );
+        // The rule takes a prefill off the wire alone.
+        let alone = |demands: Demands| {
+            let other = [Some(1), None];
+            sided(demanding_by(engine, ("o- o+", "v-"), true, demands, other, None).0)
+        };
+        assert_eq!(alone(wire), (ADMITS, None));
+        assert_eq!(
+            alone(none),
+            (SATURATED, decode),
+            "no demand: the shed stands"
+        );
+        // An input window that the second prefill does not hold.
+        let window = |demands: Demands| {
+            let other = [Some(1), None];
+            sided(demanding_by(engine, ("v- o-", "o+"), true, demands, other, None).0)
+        };
+        assert_eq!(window(two_tokens), (SATURATED, prefill));
+        assert_eq!(
+            window(none),
+            (ADMITS, None),
+            "no demand: a decision that picks"
+        );
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
 }
 
-/// A request that states a hard demand is answered as it was before a
-/// pair's decision asked its one question. The demand hands the decision
-/// a part of each list, the workers that meet it, and the gateway's own
-/// selection judges a wider list there (`admitted_pool` in
-/// `model_gateway/src/routers/common/placement.rs`). Every worker of the
-/// three states meets the demand, so the same lists answer by the
-/// question where the request states none.
+/// A limit of a pair's own request that states a hard demand: where no
+/// pair stands among the workers that meet the demand and one stands
+/// among those it left out, the request has no endpoint. The first
+/// prefill and the second decode state the runtime, and each pairs with
+/// nobody. The second prefill and the first decode state another, and
+/// pair with each other. Both prefills are over their thresholds. The
+/// decision is handed the first prefill and the second decode: no
+/// prefill of them pairs with a decode, and its shed under `partnered`
+/// answers the call, for the prefill side, with a rule that takes every
+/// worker and with none.
 ///
-/// The decision asks no question. The prefill's one partner is not ready
-/// beside a decode over its thresholds that pairs with nobody. With no
-/// demand every ready decode is over its thresholds, and the shed is
-/// saturated. Behind the demand the health stage names it, which left
-/// the pass nobody.
-///
-/// A pass the overload veto ended keeps its word. The partner is over
-/// its thresholds beside a decode with room that pairs with nobody and
-/// stands under a liveness doubt. With no demand the request has no
-/// endpoint, under the health stage. Behind the demand the shed stays
-/// saturated.
-///
-/// The rule is asked behind a shed with no endpoint for a request that
-/// states no demand alone. The first decision sheds the request for the
-/// decode side: the prefill's one partner stands under a liveness doubt.
-/// The rule takes the prefill and that decode. With no demand the next
-/// decision pairs the two across the doubt. Behind the demand the shed
-/// answers the call with its side, and the rule is not asked.
-///
-/// A shed with no endpoint that stands behind the rule names no side. Of
-/// two prefills one is over its thresholds and one under a liveness doubt,
-/// the decode is not ready, and the rule takes no prefill.
-///
-/// The call acts on no word of a list for a request that states a
-/// demand: the decision's own, or one the call before left on its
-/// thread. That call shed over its prefills, and its shed stood. The
-/// request that states the demand is shed as saturated by its first
-/// decision, and its rule takes no prefill: it is shed under the rule's
-/// name. The framework's own case of a part holds the word such a
-/// decision says.
+/// The gateway's own pair selection asks the pairing of its pools whole
+/// and finds the pair off the wire. It holds no prefill that pairs with
+/// no decode, so it has none on the wire: it judges the prefills that
+/// pair, all of them, and sheds for overload, for the prefill's role
+/// (`pair_pass` and `admitted_pool` in
+/// `model_gateway/src/routers/common/placement.rs`): run over this state
+/// on main `60525153f`. Before a pair's decision asked its question
+/// behind a demand the engine shed this request as saturated: the
+/// overload veto left its pass nobody, and the two agreed by that
+/// stage's name alone. The limit ends where the pairing of the lists
+/// whole is asked ahead of the demand's cut.
 #[test]
-fn a_request_that_states_a_hard_demand_is_answered_as_before_the_question() {
-    let engine = in_no_order(true);
+fn a_demand_that_leaves_no_pair_has_no_endpoint_beside_a_pair_it_left_out() {
     let wire = Demands {
         runtime: 2,
         ..Demands::default()
     };
-    let answered = |prefills: &str, decodes: &str, ruled: bool, demands: Demands| {
-        demanding(engine, prefills, decodes, ruled, demands)
-    };
-    let shed = |prefills: &str, decodes: &str, ruled: bool, demands: Demands| -> Answer {
-        match answered(prefills, decodes, ruled, demands).0 {
-            Err(Unplaced::Shed {
-                reason, emptied_by, ..
-            }) => (reason, emptied_by),
-            other => panic!("a shed, and not {other:?}"),
+    for engine in [in_no_order(true), round_robin(true)] {
+        for ruled in [true, false] {
+            let other = [Some(1), Some(0)];
+            let lists = ("v+x w+", "s+ s+x");
+            let (answered, _) = demanding_by(engine, lists, ruled, wire, other, None);
+            let name = format!("ruled: {ruled}");
+            assert_eq!(
+                sided(answered),
+                (PARTNERED, Some(PairSide::Prefill)),
+                "{name}"
+            );
         }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// A fault of the walk that finds the workers that meet a demand, at the
+/// hold of a picker that takes turns, answers the call as the decision
+/// behind the hold would, and is counted once. Over one prefill and one
+/// decode, the prefills are lent on an empty cell with facts of another
+/// count than their workers: a read that fills a list's cell holds the
+/// facts lent with it to one a worker, and refuses the list. A request
+/// that states a rule and no demand runs no walk at its hold: its rule is
+/// asked of both workers, its first decision is refused the list, and the
+/// fault is counted. One that states a pinned runtime too is answered
+/// the same fault by the hold's walk, ahead of its rule: one fault more
+/// is counted, and no decision is refused the list a second time.
+///
+/// The refusal is the engine's word to a host that lends it a list
+/// ([`LentList::facts`]): the classic router's pair selection takes no
+/// lent list, so the case answers as no line of it.
+#[test]
+fn a_fault_of_the_walk_at_the_hold_answers_the_call_and_is_counted_once() {
+    use crate::engine::in_process::lists::ListCell;
+
+    let engine = round_robin(true);
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let cell = ListCell::default();
+    let short: [FixedFacts; 0] = [];
+    let asked = Cell::new(0);
+    let admits = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    // What a ruled request is answered over the prefills lent wrong, the
+    // faults the engine has counted by then, and the rule's calls.
+    let answered = |demands: Demands| {
+        let prefill = LentList {
+            workers: &lists.prefills,
+            cell: &cell,
+            facts: Some(&short),
+        };
+        let pair = PairLists {
+            prefill,
+            ..lists.under(&classes, &Open)
+        };
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            demands,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        asked.set(0);
+        (engine.place(&request).err(), engine.faults(), asked.get())
     };
     let none = Demands::default();
-    // No question: the count makes no shed saturated behind the demand.
-    assert_eq!(shed("o+", "u+ v+x", false, none), SATURATED);
-    assert_eq!(shed("o+", "u+ v+x", false, wire), HEALTHY);
-    // The pass's word: the overload veto ended it, and it stays saturated.
-    assert_eq!(shed("o+", "v+ s+x", false, none), HEALTHY);
-    assert_eq!(shed("o+", "v+ s+x", false, wire), SATURATED);
-    // The call's arm: the rule is asked behind a shed with no endpoint
-    // for a request that states no demand alone.
-    let (placed, asked) = answered("o+", "o-x s+", true, none);
-    assert_eq!(placed.ok(), Some((0, 1)), "the rule's pair across a doubt");
-    assert!(asked > 0, "the rule is asked");
-    let (placed, asked) = answered("o+", "o-x s+", true, wire);
-    assert!(
-        matches!(
-            placed,
-            Err(Unplaced::Shed {
-                reason: ShedReason::NoEndpoints,
-                emptied_by: "healthy",
-                side: Some(PairSide::Decode),
-                ..
-            })
-        ),
-        "{placed:?}"
-    );
-    assert_eq!(asked, 0, "the rule is not asked behind the demand");
-    // Behind the rule that shed names no side. The rule takes no prefill
-    // here, and it narrowed the lists the first decision judged.
-    let (placed, asked) = answered("v- s-", "u+", true, none);
-    assert!(
-        matches!(
-            placed,
-            Err(Unplaced::Shed {
-                reason: ShedReason::NoEndpoints,
-                emptied_by: "healthy",
-                side: None,
-                ..
-            })
-        ),
-        "{placed:?}"
-    );
-    assert!(asked > 0, "the rule is asked");
-    // The call acts on no word behind a demand. A first call sheds over
-    // its prefills, and that shed stands behind a rule that takes no
-    // prefill. The next call on this thread states the demand: its
-    // decision sheds as saturated, and its rule takes no prefill. It is
-    // shed under the rule's name, whichever word stands.
-    assert_eq!(shed("v- v-", "o+", true, none), SATURATED);
-    assert_eq!(shed("v-", "o+", true, wire), ADMITS);
-    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    let faulted = || Some(Unplaced::Refused(DecisionRefused::Faulted));
+    assert_eq!(answered(none), (faulted(), 1, 2), "no demand: the decision");
+    let wire = Demands { runtime: 2, ..none };
+    assert_eq!(answered(wire), (faulted(), 2, 0), "the hold's walk, once");
+}
+
+/// A pair on the labels' road that states a hard demand is answered as on
+/// the plain road: the door says no part on either, and the call cannot
+/// tell the two apart. Under pickers that take turns and a binding that
+/// sheds, every worker carries the binding's labels, and the lists are
+/// those of the first state above under a pinned runtime: the rule takes
+/// the prefill and a decode off the runtime, and the one decode on it is
+/// over its thresholds. Under a binding that holds its workers to the
+/// labels, and under one that lists none, the request is shed as
+/// saturated for the decode side, and its rule is called as often.
+#[test]
+fn a_labelled_pair_that_states_a_hard_demand_is_answered_as_on_the_plain_road() {
+    use super::super::named::carrying;
+
+    let wire = Demands {
+        runtime: 2,
+        ..Demands::default()
+    };
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].overload = Some(OverloadSpec {
+        shed_when_all_vetoed: true,
+        ..OverloadSpec::default()
+    });
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let labelled = hosted(InProcess::new(applied.expect("the document validates")));
+    let answered = |engine: &'static InProcess| {
+        let mut lists = carrying([&[true], &[true, true]]);
+        lists.published = [
+            stating(&lists.prefills, None),
+            stating(&lists.decodes, Some(0)),
+        ];
+        let classes = lists.every();
+        lists.decodes[1].set_overloaded(true);
+        let taken = [lists.prefill_id(0), lists.decode_id(0)];
+        let asked = Cell::new(0);
+        let admits = |worker: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            taken.contains(&worker_id(worker))
+        };
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            demands: wire,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let placed = engine.place(&request);
+        let placed = placed.map(|placement| lists.places(&placement));
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+        (sided(placed), asked.get())
+    };
+    let plain = answered(round_robin(true));
+    assert_eq!(plain, ((SATURATED, Some(PairSide::Decode)), 4));
+    assert_eq!(answered(labelled), plain, "the labels' road");
 }
 
 /// Under a picker that takes turns a request that states a hard demand
-/// is held ahead as any other: its first decision is handed the rule's
-/// places and judges the demand among them. The lists are those of the
-/// call's arm above, and every worker meets the demand. The rule takes
-/// the prefill and its partner under the doubt, and refuses the idle
-/// decode that pairs with nobody. Among the rule's workers the pair's
-/// default crosses the doubt, and the request is placed on the two: the
-/// rule was asked of the three workers, then of the pick's two. Under a
-/// document that keeps no order the first decision's shed answers such a
-/// request, and its rule is not asked
-/// ([`a_request_that_states_a_hard_demand_is_answered_as_before_the_question`]).
+/// is held ahead as any other: its rule is asked among the workers that
+/// meet the demand, and its first decision is handed the rule's places.
+/// The prefill's one partner stands under a liveness doubt beside an idle
+/// decode that pairs with nobody, and every worker meets the demand. The
+/// rule takes the prefill and its partner under the doubt, and refuses
+/// the idle decode. Among the rule's workers the pair's default crosses
+/// the doubt, and the request is placed on the two: the rule was asked of
+/// the three workers, then of the pick's two. Under a document that keeps
+/// no order the first decision sheds the request for the decode side, the
+/// rule is asked behind that shed, and the next decision places the same
+/// pair.
 ///
 /// The gateway's own pair selection holds a request to its wire and to its
 /// route's filter together, ahead of every judgment of a worker (the
@@ -285,14 +536,21 @@ fn a_hard_demand_is_judged_among_the_rules_workers_where_the_rule_is_asked_ahead
     };
     let (placed, asked) = demanding(round_robin(true), "o+", "o-x s+", true, wire);
     assert_eq!((placed.ok(), asked), (Some((0, 1)), 5));
+    let (placed, asked) = demanding(in_no_order(true), "o+", "o-x s+", true, wire);
+    assert_eq!(
+        placed.ok(),
+        Some((0, 1)),
+        "no order: the rule's pair across a doubt"
+    );
+    assert!(asked > 0, "the rule is asked");
 }
 
 /// A request whose host holds it to places of the prefills or of the
 /// decodes keeps the rule's name where its rule takes no worker of a
-/// list, as one that states a hard demand does: the places hand the
-/// decision a part of that list, the workers at them, and the call acts
-/// on no word of the prefills or the decodes for such a request. Two
-/// states, each answered as before a shed stood behind a rule.
+/// list: the places hand the decision a part of that list, the workers
+/// at them, and the call acts on no word of the prefills or the decodes
+/// for such a request. Two states, each answered as before a shed stood
+/// behind a rule.
 ///
 /// The prefills' places. The first prefill is over its thresholds and is
 /// the one place stated, and the rule takes no prefill. The decision

@@ -116,7 +116,7 @@ fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     // A request that states no rule keeps no places.
     let unruled = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     hold_to_rule(&unruled, Some(members.lent()), None, &mut call.admitted).expect("no rule");
-    assert_eq!(call.admitted, None);
+    assert_eq!(call.admitted.as_deref(), None);
     hold_to_rule(&request, Some(members.lent()), None, &mut call.admitted)
         .expect("the rule takes workers");
     let places: Vec<u32> = thirds().map(|at| at as u32).collect();
@@ -192,7 +192,7 @@ fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
 fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::MinLoad;
     let engine = hosted(engine_of(&document));
     // Four idle workers and a busier one: the first decision names the four.

@@ -51,10 +51,7 @@ use super::{side_reads_another_column, side_shadows, PairTable, Picker, Scorer, 
 #[cfg(doc)]
 use crate::{document::spec::Needs, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
-use crate::{
-    engine::{decision::Survivors, view::Phase},
-    Draw,
-};
+use crate::{engine::view::Phase, Draw};
 use crate::{
     engine::{
         decision::{
@@ -207,8 +204,8 @@ impl Engine {
     /// branches, where no prefill is eligible and where none is open).
     ///
     /// The question is asked over whole lists alone. Behind a part of a
-    /// list (`PairPools::part`: a hard demand its door judged) it is not
-    /// asked. The shed
+    /// list (`PairPools::part`: a hard demand the encode door judged) it is
+    /// not asked. The shed
     /// keeps the name of the stage that left a pass nobody: it is
     /// saturated where that stage is the overload veto. It says its list
     /// there as it did before the question stood: the prefills that pair
@@ -1146,7 +1143,6 @@ impl Engine {
         // One copy of the side's function a kind of side: the prefills'
         // hand out one target where their draw is their pass's.
         let (fixed, rows, write) = prefills;
-        let prefill_rows = fixed.len();
         let mut prefill_room = undecided();
         let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
@@ -1200,11 +1196,6 @@ impl Engine {
         targets.pair_under(prefill_target, *session_verdict, placed, false);
         let lifted = trace.lifted;
         *trace = prefill_pick.trace;
-        // The whole pass counts the prefills it keeps. A pair that draws
-        // asked its host of the prefills it drew alone, and counts every
-        // row of the list: one its host would refuse is counted too where
-        // no draw named it.
-        trace.survivors = Survivors::counted(prefill_rows as u32);
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
         true

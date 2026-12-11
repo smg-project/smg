@@ -175,7 +175,7 @@ fn a_request_states_its_id_with_no_making() {
 fn an_explain_id_is_no_id_of_the_request_made() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -618,6 +618,12 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
         None,
         "a missed target"
     );
+    // Nor is a request that its call holds to places of its list.
+    let held = Made {
+        places: Some(&[1]),
+        ..Made::new(&engine, &plain, &[])
+    };
+    assert_eq!(held.plain(), None, "held to a place");
     // A decode asked again is a pair's word: over one list it asks nothing.
     let again = PlaceRequest {
         decode_again: true,
@@ -709,7 +715,7 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
         "filter":["healthy",{"has-room":{
             "used":{"candidate.in_flight":100,"request.max_output_tokens":1},
-            "capacity":1000}}],
+            "capacity_per_worker":1000}}],
         "pick":"passthrough"}}}"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     let engine = hosted(engine_of(&document));
@@ -747,9 +753,8 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
         recovery: Recovery::Latest,
         ..PolicySpec::preset("manual")
             .expect("a built-in preset")
-            .bindings
-            .remove(0)
-            .sessions
+            .rule(0)
+            .cloned()
             .expect("the manual preset's rule")
     };
     let engine = hosted(prefixed_by_id(&[], Some(rule)));
@@ -1060,7 +1065,7 @@ fn the_picker_is_told_the_budget_a_request_states() {
 /// What a request's maker says of its routing value ahead of its making
 /// ([`RequestMaker::states_session_key`]) is the making's own word: a value
 /// where the request made states one, and none where it states none. So
-/// for each source a document can name: a header of its `routing_key`
+/// for each source a document can name: a header of its `view.routing_key`
 /// block, the request's own id and a sessions rule's own header; for a
 /// value a source cannot hand, which is empty, past its cap or no text;
 /// and for a client's source, which hands no routing value. A request
@@ -1180,7 +1185,7 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     // A document of another generation, whose one source is another header.
     let mut other = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     other.generation = spec.generation() + 1;
-    other.bindings[0].routing_key = Some(RoutingKeySpec {
+    other.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-other".to_owned()),
             ..KeySourceSpec::default()
@@ -1198,7 +1203,7 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     );
 }
 
-/// A document whose binding reads a routing value from a header and a
+/// A document that reads a routing value from a header and a
 /// client's value from two more, in order.
 fn two_clients() -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
@@ -1207,7 +1212,7 @@ fn two_clients() -> PolicySpec {
         client,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![
             header("x-conversation", false),
             header("x-client", true),
@@ -1357,7 +1362,7 @@ fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
         client,
         ..KeySourceSpec::default()
     };
-    other.bindings[0].routing_key = Some(RoutingKeySpec {
+    other.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header("x-conversation", false), header("x-proxy", true)],
         strip_lineage: false,
     });

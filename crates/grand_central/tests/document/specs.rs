@@ -1,30 +1,18 @@
 //! The folder `tests/specs`: whole specs, one a file, through the parser
 //! and the validator. A spec the validator takes stands in [`DIGESTS`]
 //! beside its digest, and one that is refused stands in [`REFUSALS`] beside
-//! the refusal's words. A digest moves only with what a spec says, so a
-//! change that moves one here changes how a written spec is read. A file
-//! with no row and a row with no file both fail the case.
+//! the refusal's words. Each digest pins the canonical JSON of its spec.
+//! A file with no row and a row with no file both fail the case.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
 use smg_grand_central::document::PolicySpec;
 
-/// The specs the validator takes, each beside its digest. The first six
-/// digests were taken on the build before a spec listed `admissions`: a
-/// spec that names no admission keeps its digest, and so does one that
-/// writes the block v1 reserved on a binding.
+/// The specs the validator takes, each beside its digest.
 const DIGESTS: &[(&str, &str)] = &[
     (
         "admission-bare-key.yaml",
-        "sha256:b9b2a7f0233207bc85d26d38b30835001d9f4e65a7ef18f1fe46414a28eb4c54",
-    ),
-    (
-        "admission-empty-block.yaml",
-        "sha256:542e4f484e5ca0fba9ab79a798e38cbbc688181f9b0989cd26b25955836b6729",
-    ),
-    (
-        "admission-off-block.yaml",
-        "sha256:542e4f484e5ca0fba9ab79a798e38cbbc688181f9b0989cd26b25955836b6729",
+        "sha256:c723b62ee0441f9338b60302452fdac8bbcde8e584cbbac4c28e3cba50a30f33",
     ),
     (
         "one-profile.yaml",
@@ -32,32 +20,26 @@ const DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "pair-and-single.yaml",
-        "sha256:a812d06756f667c678a0f5431c054d9a61eb42cf4abc20a65bfb6a95230e02c4",
+        "sha256:7b7eaab4869e65ae517fc7121c4fe24cd56a2022a305ff639cbc60bb76d3eb40",
     ),
     (
         "single-and-overload.yaml",
-        "sha256:1f1e532687a3e429a295a48c620043d1acc7fe7555e887530a673a94cb6fcfb3",
+        "sha256:88d55c45bbc072a2103dbb0c56b6aa5971caa125015fbe1b582afd5b1442d5e7",
     ),
-    // One model's pair binding and its single binding, each with an
-    // admission of its own that is off.
+    // One model's pair binding and its single binding, beside two
+    // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:2b8abe8acd2ded4f076861976bcc7d69c8603e7cbac0b7858a7f1da2d6d55dcb",
+        "sha256:4da71c0cdfd827004e9a451ffac332d72b318f8999a24f0cd6bae0810f1006a8",
     ),
 ];
 
 /// The specs that are refused, each beside the refusal's words: the
 /// parser's, or the validator's.
-const REFUSALS: &[(&str, &str)] = &[
-    (
-        "admission-on-block.yaml",
-        "bindings[0].admission.enabled: the block is reserved and stays off: name an admission of `admissions` instead",
-    ),
-    (
-        "no-api-version.yaml",
-        "missing field `apiVersion` at line 2 column 1",
-    ),
-];
+const REFUSALS: &[(&str, &str)] = &[(
+    "no-api-version.yaml",
+    "missing field `apiVersion` at line 2 column 1",
+)];
 
 /// A spec's digest, or the words it is refused in.
 fn verdict(text: &str) -> Result<String, String> {

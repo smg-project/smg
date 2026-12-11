@@ -23,7 +23,13 @@ use super::{
         staged_stream, CharacterTokenizer,
     },
 };
-use crate::routers::common::sse::SseReceiver;
+use crate::routers::{
+    common::sse::SseReceiver,
+    grpc::regular::{
+        stages::reading::forced_call_schema,
+        symphony::{assign_for, Asks, Reading},
+    },
+};
 
 struct Scenario {
     name: &'static str,
@@ -199,13 +205,38 @@ async fn stream_bytes(scenario: &Scenario) -> Vec<u8> {
     let stop = scenario
         .stop
         .map(|sequence| StringOrArray::String(sequence.to_string()));
-    let result = processor(scenario.with_tools)
+    // These fixture models use explicit tables. A named function's wire
+    // output contains its arguments alone under the generated JSON schema.
+    let table = if scenario.with_tools {
+        ::symphony::formats::Table::Json
+    } else {
+        ::symphony::formats::Table::Qwen3
+    };
+    let schema = request.tool_choice.as_ref().and_then(|choice| {
+        forced_call_schema(request.tools.as_deref().unwrap_or_default(), choice)
+            .expect("fixture tool schema")
+            .map(|constraint| constraint.to_tuple())
+    });
+    let mut spec = ChatResponseSpec::from(&request);
+    spec.symphony = assign_for(
+        Reading(table.shared(), false),
+        Asks::Chat(&request),
+        schema.as_ref(),
+        "<|im_start|>assistant\n",
+        openai_protocol::profile::ProviderProfile::for_model(&request.model),
+        || ::symphony::grammar::GrammarStart::Unknown,
+    );
+    if scenario.with_tools {
+        spec.symphony.forced_ids =
+            utils::CallIdFamily::of(&request.model).map(|family| (family, 0));
+    }
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch,
             Arc::new(CharacterTokenizer::default()),
             (stop, None, false, false, false),
-            ChatResponseSpec::from(&request),
+            spec,
             &tx,
             None,
         )
@@ -318,7 +349,7 @@ async fn completion_stream_bytes(scenario: &CompletionScenario) -> Vec<u8> {
     let stop = scenario
         .stop
         .map(|sequence| StringOrArray::String(sequence.to_string()));
-    let result = processor(false)
+    let result = processor()
         .process_completion_streaming_chunks(
             stream,
             dispatch,
@@ -403,7 +434,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token() {
         created: 1_700_000_000,
         weight_version: None,
     };
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_streaming_chunks(
@@ -479,7 +510,7 @@ async fn ready_engine_chunks_share_a_frame_after_the_first_token_on_the_completi
         created: 1,
         weight_version: None,
     };
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_completion_streaming_chunks(
@@ -595,7 +626,7 @@ async fn a_burst_past_the_flush_bound_leaves_in_bounded_frames_on_the_chat_strea
         created: 1_700_000_000,
         weight_version: None,
     };
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_streaming_chunks(

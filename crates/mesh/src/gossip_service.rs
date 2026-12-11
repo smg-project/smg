@@ -252,7 +252,10 @@ impl GossipService {
     }
 
     /// Takes a peer's table into this node's: a member it does not hold
-    /// joins, a member it holds is replaced by a later version. The entry
+    /// joins, a member it holds is replaced by a later version. A `Leaving`
+    /// entry also replaces a held `Suspected` one of the same version: a
+    /// member that missed the leave and then probed the stopped node writes
+    /// that version too, and the leave is the node's own word. The entry
     /// under this node's own name keeps the status and address this node
     /// wrote: where a peer holds a later version of it, this node raises its
     /// own version one past that one, so its entry and its next write (the
@@ -279,7 +282,12 @@ impl GossipService {
                     state.insert(node.name.clone(), node);
                     updated = true;
                 }
-                Some(entry) if node.version > entry.version => {
+                Some(entry)
+                    if node.version > entry.version
+                        || (node.version == entry.version
+                            && node.status == NodeStatus::Leaving as i32
+                            && entry.status == NodeStatus::Suspected as i32) =>
+                {
                     if node.status != entry.status {
                         log::info!(
                             "{}",

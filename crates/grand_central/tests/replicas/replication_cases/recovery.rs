@@ -102,8 +102,10 @@ async fn the_snapshot_call_restores_no_standby() {
         assert_eq!(rows, [id.0]);
         assert!(restored.loads.is_empty());
         // The call is the operators' read: the replication listener and the
-        // gateways' mount no scope of it. The control scope serves two of
-        // its slices, and a request that names none asks for every slice.
+        // gateways' mount no scope of it. A request that names no slice
+        // asks for every slice, the spec's status among them: the control
+        // scope of this controller, which was given no spec source, refuses
+        // it by that slice's name.
         for (addr, code) in [
             (leader.replication, Code::PermissionDenied),
             (leader.gateway, Code::PermissionDenied),

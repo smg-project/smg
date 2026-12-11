@@ -1,4 +1,4 @@
-//! The decide wire (design 5.2, appendix A): a `DecideRequest` as the
+//! The decide wire: a `DecideRequest` as the
 //! engine reads a request, and the engine's decision as the wire's answer.
 //!
 //! A frame is checked once, where it is read ([`Checked::new`]): what the
@@ -275,9 +275,10 @@ impl Checked {
             rare,
             no_ticket: !holds,
             // Kept as the frame states it, whatever the frame's phase: a
-            // frame's decision reads it under a spec whose binding names a
-            // target source, over one list, a pair's two or an encode
-            // request's three.
+            // bound frame's decision reads it where the spec names a
+            // target source, over one list only if its profile is the
+            // plain hash ring, and on each side of a pair that reads it,
+            // an encode request's pair too.
             named: request.named_worker,
             demands,
             // Kept as the frame states it, whatever the frame's phase: the
@@ -377,7 +378,7 @@ impl Checked {
 
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as its host read it under the
-    /// target source of its binding's routing key
+    /// target source of its spec's routing key
     /// ([`KeySources::target`](crate::document::KeySources::target));
     /// `None` for a frame that names no worker. The widest number is a
     /// text that was no number: it reaches no worker of any list.
@@ -954,6 +955,11 @@ pub(crate) enum Decided {
         /// The ticket the decision minted ([`minted`]). Where the answer
         /// does not leave, that ticket is given up.
         minted: Option<u64>,
+        /// The amount that a rate limit under `count-only` had no room
+        /// for at the request's charge, as its decider took it behind the
+        /// decision: the request went on. None where no such limit
+        /// lacked.
+        would_refuse: Option<LimitAmount>,
     },
     /// An answer that carries no list: a `Busy`.
     Frame(proto::DecideAnswer),
@@ -978,15 +984,25 @@ pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
 /// carries two leases of one id, the prefill side's first, or the prefill
 /// side's alone where its decode side was not issued. An encode request's
 /// pick carries where its items go beside the decision (`encode`), and no
-/// lease for an encoder.
+/// lease for an encoder. It states the amount that a rate limit under
+/// `count-only` had no room for at the request's charge (`would_refuse`,
+/// `Decision.would_refuse`) beside a pick, a queue and a shed that no rate
+/// limit made, and none where no such limit lacked. A shed that a rate
+/// limit in `enforce` made states none: the engine tells no such amount
+/// there, and the shed names its own.
 pub(crate) fn decided(
     id: Vec<u8>,
     term: u64,
     decision: &Decision,
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
+    would_refuse: Option<LimitAmount>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
+    // An answer beside which no such limit lacked pays this one test.
+    if would_refuse.is_some() {
+        decision.would_refuse = limit_amount(would_refuse).into();
+    }
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -1073,8 +1089,9 @@ pub(crate) fn credit(term: u64, window: u32) -> proto::DecideAnswer {
     }
 }
 
-/// A decision as the wire carries it; its lease is its answer's to add
-/// ([`decided`]).
+/// A decision as the wire carries it. Its lease is its answer's to add,
+/// and so is the amount that a rate limit under `count-only` had no room
+/// for ([`decided`]): a decision's record keeps neither.
 pub(super) fn decision(decision: &Decision) -> proto::Decision {
     let outcome = match decision {
         Decision::Pick(pick) => Outcome::Pick(proto::Pick {
@@ -1096,6 +1113,7 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         leases: Vec::new(),
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
+        would_refuse: proto::LimitAmount::Unspecified.into(),
     }
 }
 
@@ -1120,8 +1138,10 @@ const fn shed_reason(reason: ShedReason) -> proto::ShedReason {
     }
 }
 
-/// The amount a shed names as the wire says it: a limit's shed names the
-/// first amount that had no room, and every other shed names none.
+/// An amount as the wire says it. A limit's shed names the first amount
+/// that had no room, and every other shed names none. An answer names the
+/// first that a rate limit under `count-only` had no room for, and none
+/// where no such limit lacked.
 const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
     match amount {
         None => proto::LimitAmount::Unspecified,

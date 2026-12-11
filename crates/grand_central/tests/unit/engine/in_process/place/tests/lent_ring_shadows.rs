@@ -5,6 +5,7 @@
 //! lender is asked for a pair's two sides' shadows.
 
 use super::*;
+use crate::document::spec::ProfileNames;
 
 /// A shadow profile is lent the request's ring only where it reads a ring
 /// by the live profile's kind of place. Beside a live `consistent_hashing`
@@ -130,8 +131,8 @@ fn a_shadow_is_lent_the_ring_where_it_places_as_its_live_profile_does() {
 /// nothing, and a lender that panics costs its request nothing.
 #[test]
 fn a_shadow_alone_walks_the_lent_ring() {
-    // The ring preset's binding keeps its routing key: the preset's
-    // profile is its shadow, and the profile of `least_load` decides.
+    // The view keeps the ring preset's key. The ring is the shadow and
+    // the profile of `least_load` decides.
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     let twin = document.profiles.keys().next().cloned();
     let live = PolicySpec::preset("least_load").expect("a built-in preset");
@@ -208,7 +209,7 @@ fn a_shadow_alone_walks_the_lent_ring() {
 }
 
 /// The `least_load` pair with the ring pair of `prefill` and `decode` as
-/// its sides' shadows: the ring pair's binding keeps its routing key, its
+/// its sides' shadows. The view keeps the ring pair's routing key. Its
 /// two profiles are the sides' shadows, and the profiles of the
 /// `least_load` pair decide. `after` picks the decode once the prefill is
 /// sent.
@@ -351,7 +352,10 @@ fn an_encode_requests_sides_shadows_walk_the_ring_its_call_lends() {
         document.profiles.insert("encode".into(), encode);
         let binding = &mut document.bindings[0];
         binding.plan = Some(PlanName::Epd);
-        binding.profiles.insert("encode".into(), "encode".into());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("encode".into(), "encode".into());
         let engine = hosted(engine_of(&document));
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));

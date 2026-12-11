@@ -33,18 +33,84 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AloneProfile(pub(crate) u16);
 
+/// The bindings that a model's single requests can take under a document
+/// that states a request field, as a host's list of that model's workers
+/// keeps them ([`Engine::takers_of`]), in the document's order. A plain
+/// request of that model is found its profile among them by its prompt's
+/// size and its priority band ([`Self::found`]): no binding of another
+/// model is read, no name is compared, and the engine is asked nothing.
+#[cfg(feature = "in-process")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ModelTakers {
+    /// The bindings, in the document's order.
+    takers: Box<[ModelTaker]>,
+    /// The place a lent word states where none of them takes a request:
+    /// the one past the document's last binding.
+    past: usize,
+}
+
+/// One binding of [`ModelTakers`].
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelTaker {
+    /// The closed range of the prompt sizes the binding takes: every size
+    /// where it asks none.
+    sizes: (u32, u32),
+    /// The closed range of the priority bands the binding takes: every
+    /// band where it asks none.
+    bands: (i32, i32),
+    /// The binding's place in the document's order.
+    at: u32,
+    /// The profile an ask ahead of a making runs under the binding, where
+    /// it names one for the phase.
+    profile: Option<AloneProfile>,
+}
+
+#[cfg(feature = "in-process")]
+impl ModelTakers {
+    /// What [`Engine::drawn_profile_of`] answers for `facts`, a request of
+    /// the model these bindings were found for: the profile of the first
+    /// of them that takes the request's size and band, and the place to
+    /// lend the decision behind the ask. No binding of another model
+    /// takes the request, so the first of these that holds is the first
+    /// of the document's that does: the lookup's own answer. Where none
+    /// holds, the place past the last binding is lent, as the lookup's
+    /// miss lends it.
+    ///
+    /// Read inside its caller: a walk of a few ranges that calls nothing.
+    #[inline(always)]
+    pub(crate) fn found(
+        &self,
+        facts: &super::super::view::RequestFacts<'_>,
+    ) -> (Option<AloneProfile>, Option<usize>) {
+        let (size, band) = (facts.prompt_size(), facts.priority);
+        for taker in &*self.takers {
+            let ((least, most), (lowest, highest)) = (taker.sizes, taker.bands);
+            if least <= size && size <= most && lowest <= band && band <= highest {
+                return (taker.profile, Some(taker.at as usize));
+            }
+        }
+        (None, Some(self.past))
+    }
+
+    /// The places of the bindings, in the document's order.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<u32> {
+        self.takers.iter().map(|taker| taker.at).collect()
+    }
+}
+
 /// What a document holds for one place a caller builds a policy for: a
 /// model and a phase ([`Engine::place_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Place<'a> {
-    /// No binding names the model for the phase.
-    Unbound,
-    /// A binding names the model for the phase, and its plan has no side
-    /// for it: a single request under a pair's plan, an encode request
-    /// under a plan that names no encode side. A caller that places
+    /// No binding takes a request of the model at the phase: none names
+    /// the model, or the plan of each that names it has no side for the
+    /// phase (a single request under a pair's plan, an encode request
+    /// under a plan that names no encode side). A caller that places
     /// requests of that phase for the model has no profile for them.
-    NoSide,
+    Unbound,
     /// The place's profile is decided by one pick of its picker over the
     /// workers the caller hands: the caller asks that pick and nothing else.
     Alone(AloneProfile),
@@ -104,17 +170,17 @@ pub enum InTheWay {
     /// The binding's shadow: its profile runs beside a whole decision, over
     /// that decision's records, and one pick would make none.
     Shadow,
-    /// The binding's `match` states a fact of the request beside the model
-    /// and the phase, as `prompt_tokens` and `tenant` do: which binding
-    /// takes a request is read off the request, and one pick reads none.
+    /// The binding's `match` states a fact of the request beside the model,
+    /// as `prompt_tokens` and `tenant` do. Which binding takes a request
+    /// is read off the request, and one pick reads none.
     RequestMatch,
     /// The binding's canary: a share of its requests is decided by a
     /// second profile, drawn by a fact of the request, and one pick reads
     /// no fact of one.
     Canary,
-    /// The binding's `match` lists labels (`match.labels`): its requests
-    /// are placed among the workers that carry them, and one pick is made
-    /// over every worker its caller hands.
+    /// The binding lists `labels`. Its requests are placed among the
+    /// workers that carry them, and one pick is made over every worker
+    /// its caller hands.
     Labels,
     /// The binding's admission, where it is on: a request of a band it
     /// holds is judged against its load limits ahead of its decision,
@@ -289,7 +355,7 @@ impl Engine {
     /// requests a fact of each draws: one pick would do none of the three,
     /// so a place under one is not picked so, and the answer names which
     /// ([`InTheWay::Sessions`], [`InTheWay::Shadow`], [`InTheWay::Canary`]).
-    /// A binding that lists labels in its `match` holds its requests to
+    /// A binding that lists labels holds its requests to
     /// the workers that carry them, and one pick is made over every worker
     /// its caller hands: its place is not picked so either
     /// ([`InTheWay::Labels`]).
@@ -318,20 +384,20 @@ impl Engine {
     }
 
     /// The place of `model` and `phase` as the document names it: the
-    /// first matching binding and the profile it resolves the phase to.
-    /// Else what [`Self::place_for`] answers of a place no one binding
-    /// answers for ([`Self::place_no_one_binding_names`]) or the binding's
-    /// plan has no side for.
+    /// first matching binding and the profile it resolves the phase to. A
+    /// binding the lookup finds has a profile for the phase: a request
+    /// passes over one whose plan has no side for it. Else what
+    /// [`Self::place_for`] answers of a place no one binding answers for
+    /// ([`Self::place_no_one_binding_names`]).
     fn named(&self, model: &str, phase: Phase) -> Result<Named<'_>, Place<'_>> {
         let found = self.binding_position(model, phase);
         let Some((at, binding)) = found.and_then(|at| Some((at, self.binding_at(at)?))) else {
             return Err(self.place_no_one_binding_names(model, phase));
         };
-        let Some(index) = profile_index(binding, phase) else {
-            return Err(Place::NoSide);
-        };
-        let Some(profile) = self.profiles.get(usize::from(index)) else {
-            return Err(Place::NoSide);
+        let index = profile_index(binding, phase);
+        let held = index.and_then(|index| Some((index, self.profiles.get(usize::from(index))?)));
+        let Some((index, profile)) = held else {
+            return Err(Place::Unbound);
         };
         Ok(Named {
             at,
@@ -578,14 +644,14 @@ impl Engine {
                 profile: &profile.name,
                 in_the_way: InTheWay::RequestMatch,
             },
-            None => Place::NoSide,
+            None => Place::Unbound,
         }
     }
 
     /// The first place a binding of the document names that is not decided
     /// by one pick of its profile's picker ([`Self::place_for`]): each
-    /// binding in the document's order, at each phase it covers and its
-    /// plan has a side for. `None` where every such place is picked so. A
+    /// binding in the document's order, at each phase its plan has a
+    /// profile for. `None` where every such place is picked so. A
     /// caller that asks the engine for picks alone refuses a document that
     /// holds such a place, by what this names.
     #[must_use]
@@ -602,8 +668,7 @@ impl Engine {
     }
 
     /// Whether one pick of its profile's picker decides every single place
-    /// a binding of the document names ([`Self::place_for`]): each binding
-    /// that covers the single phase and whose plan has a side for it. A
+    /// a binding of the single plan names ([`Self::place_for`]). A
     /// document that names no single place answers yes. The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under such a document it asks a plain single request's place
@@ -914,11 +979,48 @@ impl Engine {
         facts: &super::super::view::RequestFacts<'_>,
     ) -> (Option<AloneProfile>, Option<usize>) {
         let (entry, lent) = self.lend_of(facts, facts.phase);
-        let index = entry.and_then(|entry| profile_index(&entry.binding, facts.phase));
+        (self.drawn_under(entry, facts.phase), lent)
+    }
+
+    /// The profile an ask ahead of a making runs under `entry`, the
+    /// binding its request's facts found, at `phase`: the one statement of
+    /// it, for the lookup of every binding ([`Self::drawn_profile_of`])
+    /// and for the bindings a list keeps ([`Self::takers_of`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn drawn_under(&self, entry: Option<&super::Entry>, phase: Phase) -> Option<AloneProfile> {
+        let index = entry.and_then(|entry| profile_index(&entry.binding, phase));
         // The handle names a profile of this document, as a decision's
         // lookup answers one.
         let held = |index: &u16| self.profiles.get(usize::from(*index)).is_some();
-        (index.filter(held).map(AloneProfile), lent)
+        index.filter(held).map(AloneProfile)
+    }
+
+    /// The bindings a request of `model` can take at `phase` under a
+    /// document that states a request field, as a host's list of that
+    /// model's workers keeps them ([`ModelTakers`]): each with its place, the
+    /// sizes and the bands it takes, and the profile an ask ahead of a
+    /// making runs under it ([`Self::drawn_under`]). `None` under every
+    /// other document, and where one of those bindings asks more of a
+    /// request than its size and its band (`Engine::takers_at`): the
+    /// lookup of every binding then answers each request
+    /// ([`Self::drawn_profile_of`]).
+    ///
+    /// A list asks it once, at its first single request, and keeps the
+    /// answer beside its word of that model.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn takers_of(&self, model: &str, phase: Phase) -> Option<ModelTakers> {
+        let kept = |at, entry: &super::Entry, sizes, bands| ModelTaker {
+            sizes,
+            bands,
+            at,
+            profile: self.drawn_under(Some(entry), phase),
+        };
+        let (takers, past) = self.takers_at(model, phase, kept)?;
+        Some(ModelTakers {
+            takers: takers.into(),
+            past,
+        })
     }
 
     /// Whether one pick decides every single place a binding of the
@@ -971,8 +1073,7 @@ impl Engine {
     }
 
     /// Every place a binding of the document names: each binding in the
-    /// document's order, at each phase it covers and its plan has a side
-    /// for.
+    /// document's order, at each phase its plan has a profile for.
     fn places(&self) -> impl Iterator<Item = Named<'_>> {
         const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
         let bindings = (0_u32..).zip(&self.bindings);
@@ -997,7 +1098,7 @@ impl Engine {
 
     /// Whether every request of the document is a single request that a
     /// host which feeds `fed` has decided whole in its own process. Each
-    /// binding plans single requests alone and states no sessions rule,
+    /// binding plans single requests alone and names no sessions rule,
     /// and each place of it is one of two:
     ///
     /// - one pick of its picker decides it ([`Self::not_alone`]), which
@@ -1041,7 +1142,7 @@ impl Engine {
     /// the first stage of the profile that asks more
     /// ([`Self::stage_in_the_way`]), else the binding's sessions rule, else
     /// its shadow, else its canary, else its admission where it is on,
-    /// else the labels or a fact of the request in its `match`. `None`
+    /// else its labels, else a fact of the request in its `match`. `None`
     /// where nothing does. [`Self::place_for`] and
     /// [`Self::not_alone`] answer by it. A place one pick decides for a
     /// request with no key alone ([`OnePick::NoKey`],
@@ -1072,7 +1173,7 @@ impl Engine {
     ///
     /// Nothing stands in the way of a place whose profile's stages ask no
     /// more than one pick of its picker ([`Self::stage_in_the_way`]) under
-    /// a binding that states no sessions rule, no shadow, no canary, and
+    /// a binding that names no sessions rule, no shadow, no canary, and
     /// no label and no fact of the request in its `match`
     /// ([`Self::labels_at`], [`Self::asks_at`]). A profile
     /// whose picker leaves the placement to its binding's sessions rule

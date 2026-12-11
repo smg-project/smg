@@ -291,14 +291,14 @@ fn no_other_place_of_a_ring_asks_the_maker() {
         let profile = document.profiles.get_mut("consistent_hashing");
         profile.expect("the preset's profile").clone()
     };
-    // A rule beside a `routing_key` block takes its key from the block's
+    // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.sticky_header = String::new();
     rule.headers = Vec::new();
     let mut ruled = ring();
-    ruled.bindings[0].sessions = Some(rule);
+    ruled.set_rule(0, Some(rule));
     let mut shadowed = ring();
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");

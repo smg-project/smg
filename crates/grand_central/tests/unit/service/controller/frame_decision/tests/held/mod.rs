@@ -21,12 +21,13 @@ use crate::{
 
 mod left;
 mod pair;
+mod put_out;
 mod sends;
 
 /// The term the cases' requests are judged under.
 const TERM: u64 = 3;
 
-/// [`held_under`] the `round_robin` preset, whose binding names no target
+/// [`held_under`] the `round_robin` preset, whose view names no target
 /// source.
 fn holding() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     held_under("round_robin")
@@ -172,7 +173,7 @@ fn a_frame_that_states_no_hold_is_shed_where_it_would_be_held() {
 }
 
 /// A frame that names its worker is held at its gateway's word on each
-/// road such a frame is decided by. Under a binding that names no target
+/// road such a frame is decided by. Under a view that names no target
 /// source its number is not read. Under the hash ring document it is held
 /// to the place its number reaches, and it leaves that hold where every
 /// worker is over its thresholds.
@@ -360,7 +361,8 @@ fn the_words_of_a_filed_lease_end_the_booking_of_its_request() {
 fn an_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
     let bed = bed_of(holding_with(
         document,
         load_limits,
@@ -524,7 +526,8 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
     document.generation = 1;
     let profile = document.profiles.get_mut("random");
     profile.expect("the preset's profile").pick = "unwinds".into();
-    let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limit =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let bed = bed_of(holding_with(document, load_limit, catalog));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -543,30 +546,34 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
 /// A controller reads no `share`: it keeps one room for every gateway,
 /// and says so of itself over whatever catalog it is handed. Each hold is
 /// built at the whole share under that word. So under a spec that states
-/// a half both requests fit under the load limit of two, and the third takes a
-/// ticket. That ticket's turn comes where one request's part ends, as
-/// the whole room has it. A host that reads the share passes one request
-/// under the same spec: the half of two.
+/// a quarter both requests fit under the load limit of two, and the third
+/// takes a ticket. That ticket's turn comes where one request's part ends,
+/// as the whole room has it. A host that reads the share passes one request
+/// under the same spec. It keeps to its share but for one part, and one
+/// part beside the request judged is over a quarter of two: the second
+/// waits. (At a half that host would place both, its half and one part
+/// more, as the controller does.)
 #[test]
 fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     assert!(!served.reads_share(), "a controller's own word");
-    let halved = |catalog: StageRegistry| {
+    let quartered = |catalog: StageRegistry| {
         let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
         document.generation = 1;
-        let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-        bed_of(holding_at(0.5, document, load_limit, catalog))
+        let load_limit =
+            serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        bed_of(holding_at(0.25, document, load_limit, catalog))
     };
-    let alone = halved(StageRegistry::builtin());
+    let alone = quartered(StageRegistry::builtin());
     let fits = asked(&alone, (1, GATEWAY), None, false);
-    assert!(fits.pick().is_some(), "half of two: {fits:?}");
+    assert!(fits.pick().is_some(), "nothing stands beside it: {fits:?}");
     let held = asked(&alone, (2, GATEWAY), None, false);
     assert!(
         matches!(held, Decision::Queue(_)),
-        "over the half: {held:?}"
+        "one part beside it is over the quarter: {held:?}"
     );
 
-    let bed = halved(StageRegistry::builtin().reading_no_share());
+    let bed = quartered(StageRegistry::builtin().reading_no_share());
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let first = filed(&bed, 1, 1).expect("the store files the lease");

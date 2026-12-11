@@ -198,12 +198,19 @@ media:
   `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
   `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
   `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
+- **SGLang Rust media worker** (`SMG_SGLANG_MM_PROCESSOR=smg`) and **managed
+  EPD encoder**: configured via `SMG_SGLANG_MM_FETCH_TIMEOUT_MS`,
+  `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_SGLANG_MM_FETCH_MAX_RETRIES`,
+  `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS`, falling back to the corresponding
+  `SMG_MM_FETCH_*` variables when unset or blank.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
 performed by vLLM's own `inprocess` or `redis` processors; configure those
-through the engine's media loader settings. SGLang and TokenSpeed currently
-use the Router's media pipeline, so set the budgets on the Router for them.
+through the engine's media loader settings. Default SGLang workers (without
+`SMG_SGLANG_MM_PROCESSOR=smg` or managed EPD) and TokenSpeed use the Router's
+media pipeline, so set the budgets on the Router for them.
 
 Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
@@ -840,7 +847,14 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; every kind of constraint on an engine with
+a forced tool call's structural tag; bounds that leave no value (a `minimum`
+above its `maximum`, or at it where one of the two is exclusive, an integer
+range with no whole number in it, `minItems` above `maxItems`; read where
+the converter compiles a schema, not inside a `const`, `enum`, `default` or
+`examples` value, a place it never reads or a definition)
+wherever xgrammar is the backend, in either place, as its converter throws on
+them at compile; every kind
+of constraint on an engine with
 no grammar backend; a kind the backend does not compile; a structural tag
 without top-level `structures` and `triggers` where guidance is the backend
 (`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
@@ -860,7 +874,8 @@ servicers off their engine's `--grammar-backend` (see their sections); a
 backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
-JSON-schema feature xgrammar drops, the keyword and where it stands). Behind
+JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
+that leave no value, the pair with its values and where it stands). Behind
 the servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
@@ -1236,7 +1251,8 @@ the key is absent until it has). The Rust servicer refuses a constraint that
 backend cannot enforce before the scheduler, as the vLLM servicer does: every
 kind under `none` (the scheduler itself would admit the request and abort it
 with a 400 that its slim wire reports as a bare `abort`, an empty answer to the
-caller), and a JSON-schema feature xgrammar drops under `xgrammar`; with no key
+caller), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
@@ -1372,7 +1388,8 @@ answer's schema goes to it as that schema), a structural tag without
 top-level `structures` and `triggers` under `llguidance`, which reads a tag by
 those two keys alone (so it serves no tool call the gateway constrains by a
 tag, nor the JSON answers and the caller's own tags the vLLM section above
-names), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+names), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
@@ -1598,9 +1615,12 @@ frontend dispatches to the encoders the plan ends its shapes with one image
 through them (the prompt the model's chat template renders around the
 engine's own minimal warm-up image; a template without an image placeholder
 leaves the media step out, a media step the encoders cannot serve yet is a logged step), so
-the scheduler's first media forward is paid before SERVING too; under
-data parallelism the servicer routes a request by load, not by rank, so each
-prefill shape warms one rank and the log says so),
+the scheduler's first media forward is paid before SERVING too — except on managed EPD
+Prefill/Decode workers, which have no frontend encoder dispatch and whose managed fence
+refuses raw `mm_inputs`, so they plan text-only stand-in warm-up; under
+data parallelism the Rust path (including managed EPD) pins each shape to every rank
+(dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each

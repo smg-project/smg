@@ -186,14 +186,17 @@ fn process_messages_prompt(
     needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let content_format = tokenizer.chat_template_content_format_for_request(chat_tools.is_some());
+    let capabilities = tokenizer.renderer_capabilities();
 
-    // Step 1: Convert InputMessages to chat template JSON values
+    // Step 1: Convert InputMessages to chat template JSON values, the input
+    // of a tool use as the object a renderer that reads objects takes
     let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
         content_format,
         placeholder_tokens,
         media_order,
         call_turns,
+        !capabilities.raw_tool_call_arguments,
     )?;
 
     // Step 2: Prepend system message if present
@@ -217,13 +220,13 @@ fn process_messages_prompt(
     // after it as user turns at their positions; the leading run (the
     // top-level system prompt and any system messages that open the array)
     // is the system prompt and stays.
-    let capabilities = tokenizer.renderer_capabilities();
     if capabilities.leading_system_only {
         system_messages_after_the_first_as_user_turns(&mut transformed_messages);
     }
 
     // Step 3: Process tool call arguments in assistant messages (reuse from
-    // chat_utils), unless the renderer parses them itself as written.
+    // chat_utils), unless the renderer parses them itself as written; the
+    // inputs of tool uses already arrive as their objects and stay.
     if !capabilities.raw_tool_call_arguments {
         chat_utils::process_tool_call_arguments(&mut transformed_messages);
     }
@@ -430,12 +433,15 @@ pub(crate) async fn count_input_tokens(
 /// with calls and no content under the key the table names, and a turn of
 /// several calls as one message a call, each followed by its results. Asked
 /// once a walk at most, by the first turn that needs it.
+/// `arguments_as_objects` hands the input of a tool use as its object, for a
+/// renderer that reads the arguments as objects; else as its JSON text.
 fn process_message_content_format_keyed(
     messages: &[InputMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     call_turns: &dyn Fn() -> CallTurns,
+    arguments_as_objects: bool,
 ) -> Result<Vec<Value>, PromptError> {
     let table = std::cell::OnceCell::new();
     let mut several_calls = false;
@@ -456,8 +462,12 @@ fn process_message_content_format_keyed(
                         )?;
                     }
                     messages::Role::Assistant => {
-                        let mut turn =
-                            convert_assistant_message(index, &message.content, content_format)?;
+                        let mut turn = convert_assistant_message(
+                            index,
+                            &message.content,
+                            content_format,
+                            arguments_as_objects,
+                        )?;
                         if let Some(obj) = turn.as_object_mut() {
                             let calls = obj
                                 .get("tool_calls")
@@ -512,6 +522,7 @@ fn process_message_content_format(
         placeholder_tokens,
         media_order,
         &CallTurns::default,
+        false,
     )
 }
 
@@ -820,6 +831,28 @@ fn mcp_block_refusal(block: &InputContentBlock, index: usize, position: usize) -
     ))
 }
 
+/// The tool call of a tool use, its input handed as the template reads it: the
+/// object itself where the renderer reads objects (the value
+/// `process_tool_call_arguments` would parse back from its JSON text, so the
+/// text is neither written nor read), else its JSON text. An input that is not
+/// an object goes as its text in both cases, so the step that reads arguments
+/// still turns it into the empty object with its warning.
+fn tool_use_call(tool_use: &messages::ToolUseBlock, arguments_as_objects: bool) -> Value {
+    let arguments = if arguments_as_objects && tool_use.input.is_object() {
+        tool_use.input.clone()
+    } else {
+        Value::String(serde_json::to_string(&tool_use.input).unwrap_or_else(|_| "{}".to_string()))
+    };
+    let mut function = serde_json::Map::new();
+    function.insert("name".into(), Value::String(tool_use.name.clone()));
+    function.insert("arguments".into(), arguments);
+    let mut call = serde_json::Map::new();
+    call.insert("id".into(), Value::String(tool_use.id.clone()));
+    call.insert("type".into(), Value::String("function".into()));
+    call.insert("function".into(), Value::Object(function));
+    Value::Object(call)
+}
+
 /// The public API accepts image and document blocks only in user turns.
 fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptError {
     PromptError::Refused(format!(
@@ -865,6 +898,7 @@ fn convert_assistant_message(
     index: usize,
     content: &InputContent,
     content_format: ChatTemplateContentFormat,
+    arguments_as_objects: bool,
 ) -> Result<Value, PromptError> {
     let blocks = match content {
         InputContent::String(text) => return Ok(json!({"role": "assistant", "content": text})),
@@ -876,15 +910,9 @@ fn convert_assistant_message(
     for (position, block) in blocks.iter().enumerate() {
         match block {
             InputContentBlock::Text(t) => text_parts.push(t.text.clone()),
-            InputContentBlock::ToolUse(tu) => tool_calls.push(json!({
-                "id": tu.id,
-                "type": "function",
-                "function": {
-                    "name": tu.name,
-                    "arguments": serde_json::to_string(&tu.input)
-                        .unwrap_or_else(|_| "{}".to_string())
-                }
-            })),
+            InputContentBlock::ToolUse(tu) => {
+                tool_calls.push(tool_use_call(tu, arguments_as_objects));
+            }
             InputContentBlock::Thinking(t) => thinking_parts.push(t.thinking.clone()),
             InputContentBlock::Image(_) => {
                 return Err(user_turn_only_refusal("image", index, position));
@@ -1010,25 +1038,6 @@ fn order_media_parts(parts: Vec<Value>, media_order: MediaPartOrder) -> Vec<Valu
 // ============================================================================
 // Type adapters: Messages API → Chat API types
 // ============================================================================
-
-/// Anthropic-native id for a `tool_use` content block.
-///
-/// The Messages surface should expose `toolu_`-prefixed ids — strict Anthropic
-/// SDKs and ecosystem tooling pattern-match the prefix. Parsed tool calls carry
-/// the standard OpenAI `call_{uuid}` id, so swap the prefix and keep the
-/// suffix: deterministic, so the non-streaming builder and every streaming
-/// `content_block_start` site emit the same id for the same call, and clients
-/// echo it back opaquely just as before.
-///
-/// Any other id shape passes through unchanged — model families whose id
-/// format is load-bearing in the prompt (rendered into history or correlated
-/// verbatim by the reference server) must keep their native shape.
-pub(crate) fn anthropic_tool_use_id(id: &str) -> String {
-    match id.strip_prefix("call_") {
-        Some(suffix) => format!("toolu_{suffix}"),
-        None => id.to_string(),
-    }
-}
 
 /// Empties the text of the thinking blocks in `content`, as a
 /// `thinking.display` of `omitted` returns them: the blocks and their

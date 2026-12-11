@@ -1,5 +1,5 @@
 //! `WatchRegime`: the overload word of each model and zone, told to an
-//! autoscaler at an interval (design 5.2).
+//! autoscaler at an interval.
 //!
 //! A frame is one pair, a model and a zone, as this leader holds it: the
 //! word, and the numbers beside it. The word counts the overload verdicts
@@ -72,10 +72,12 @@ const INTERVAL_MAX: Duration = Duration::from_secs(60);
 const LOST: &str = "this replica no longer leads under the WatchRegime stream's term";
 
 /// The interval a stream that asks for none is told at, and the shortest
-/// any stream is given: the load monitor's, cut as the monitor cuts it, to
-/// whole seconds and to one at the least. The reports move no faster.
+/// any stream is given: the load monitor's, one second at the least. Under
+/// a monitor that polls by the second or slower the reports move no
+/// faster. One that polls faster than the second brings reports faster
+/// than a stream is told: a stream's pace stays a second at the least.
 fn least(poll: Duration) -> Duration {
-    Duration::from_secs(poll.as_secs().max(1))
+    poll.max(Duration::from_secs(1))
 }
 
 /// What `request` asks for, or the refusal of a field by its name: its
@@ -434,11 +436,8 @@ impl Stream for Regimes {
                 this.ended = true;
                 return Poll::Ready(Some(Err(Status::aborted(LOST))));
             }
-            // The load monitor's snapshot is taken off its channel as a
-            // deciding thread takes it, and held for the one pass.
-            let loads = Arc::clone(&this.shared.loads.borrow());
             let generation = this.shared.generations.generation();
-            let frames = read(&this.shared.objects, &loads, &this.models, generation, now);
+            let frames = this.shared.regimes(&this.models, generation, now);
             this.frames = frames.into_iter();
         }
     }

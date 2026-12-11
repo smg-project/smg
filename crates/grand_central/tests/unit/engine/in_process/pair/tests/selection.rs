@@ -977,8 +977,8 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
 /// and a free one does not keep the pool from the rule. Under a binding
 /// that sheds both are refused as saturated. Where the one place holds
 /// a decode that is not ready, a decode outside it that is over its
-/// thresholds or doubted takes nothing: the rule looks at every row of
-/// the side and the pair is refused at the place's own stage, under
+/// thresholds or doubted takes nothing: the rule reads the side's
+/// places and the pair is refused at the place's own stage, under
 /// either word. The gateway's classic router counts only the decodes
 /// its request's rule admits when it lifts a decode pool, and pairs
 /// among those
@@ -1307,9 +1307,14 @@ const MARK: u32 = u32::MAX;
 /// the ones a judged side gives: a side that is not judged keeps every
 /// place its host states, and none where its host states no place.
 ///
-/// A side that is judged writes the places it keeps into its decision's
+/// A side that is judged is walked where a worker of its list may fail
+/// its part, and then writes the places it keeps into its decision's
 /// list for it: the thread's list here, where no decision is asked
-/// inside another. Where the lists are read, each starts empty, or as
+/// inside another. A side whose every worker meets its part by the
+/// list's own entry is not walked and writes nothing
+/// (`PoolRecords::all_meet`): the second worker of each side here states
+/// a window under the bounds asked, so a side those bounds judge is
+/// walked. Where the lists are read, each starts empty, or as
 /// one or two marks no place can be, and a judged side keeps a place: a
 /// list that stands as it started tells a side this decision's demand
 /// did not judge. Under a completion's bound the prefills' list stands
@@ -1336,11 +1341,13 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     // made past the prefills' mask: `None` for a row that is shed, which
     // makes no pair.
     type Row<'a> = (Option<&'a [u32]>, [&'a [u32]; 2], &'a [u32], Option<bool>);
-    // Every worker states a window of 4,096. The first decode alone
-    // states a way to decide a constraint.
+    // The first worker of each side states a window of 4,096 and the
+    // second one of 512: a bound of 1,024 is past the second, so a side
+    // that bound judges is walked. The first decode alone states a way to
+    // decide a constraint.
     let host = stating(2, 2, |side, at| FixedFacts {
         demands: DemandFacts {
-            window: 4_096,
+            window: if at == 0 { 4_096 } else { 512 },
             decoding: if (side, at) == (1, 0) { 3 } else { 0 },
             ..DemandFacts::default()
         },
@@ -1371,24 +1378,31 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     let both = BTreeSet::from([0, 1]);
     let all = (both.clone(), both.clone());
     let none = Demands::default();
-    assert_eq!(judged(none), ([false, false], all.clone()), "no demand");
+    assert_eq!(judged(none), ([false, false], all), "no demand");
     let way = Demands {
         decoding: 3,
         ..none
     };
     let one = (both, BTreeSet::from([0]));
-    assert_eq!(judged(way), ([false, true], one), "a way: the decodes");
+    let decodes = ([false, true], one);
+    assert_eq!(judged(way), decodes, "a way: the decodes");
+    // The second decode's window is under the budget.
     let budget = Demands {
         output_window: 1_024,
         ..none
     };
-    let decodes = ([false, true], all.clone());
     assert_eq!(judged(budget), decodes, "a budget: the decodes");
+    // The second worker's window is under the input, on each side.
     let prompt = Demands {
         input_window: 1_024,
         ..none
     };
-    assert_eq!(judged(prompt), ([true, true], all), "the input: each side");
+    let first = (BTreeSet::from([0]), BTreeSet::from([0]));
+    assert_eq!(
+        judged(prompt),
+        ([true, true], first),
+        "the input: each side"
+    );
     // Under a budget the prefills' list stands as it started, and the
     // decodes' is written: whatever the lists held, whichever places the
     // prefills' host states and whether a veto masks their second place.
@@ -1593,7 +1607,9 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                     places,
                     ..Constraints::default()
                 };
-                let mut ruled = Vec::new();
+                // The rule's own call starts over the side's list: a list
+                // whose entry answers for every worker is not written.
+                let mut ruled = start.to_vec();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
                     Err(unmet) => (places, Some(Unmet::Demand(unmet))),
@@ -1677,8 +1693,9 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // list of the other two. Vision is named over every place. Of a list
     // of the third worker and the first, the two bounds as one number keep
     // the first worker. Over the second worker alone they are named. A
-    // completion's bound of one token leaves every place whole and writes
-    // each into the list. The two bounds as two numbers, an input of one
+    // completion's bound of one token leaves every place whole, and the
+    // list as it was: every worker meets it by the list's own entry, and
+    // no row is judged. The two bounds as two numbers, an input of one
     // token and a completion of two, keep the first worker of every
     // place: the completion is past the others' window. Over the three
     // that state nothing, a runtime is named, and so is media by
@@ -1697,7 +1714,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         (&full, pixels, None, None, blind, &[]),
         (&full, bounds, Some(&[2, 0]), Some(&[0]), None, &[0]),
         (&full, bounds, Some(&[1]), Some(&[1]), narrow, &[]),
-        (&full, budget, None, None, None, &[0, 1, 2]),
+        (&full, budget, None, None, None, &[MARK]),
         (&full, unequal, None, Some(&[0]), None, &[0]),
         (&bare, runtime, None, None, wire, &[]),
         (&bare, pinned, None, None, unread, &[]),
@@ -1829,9 +1846,7 @@ fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    document.bindings[0]
-        .sessions
-        .clone_from(&stock.bindings[0].sessions);
+    document.set_rule(0, stock.rule(0).cloned());
     let host = host_of(document, 4, 4);
     let drawn = |seeds: std::ops::Range<u64>| {
         let prefill = |seed| host.picked(&host.decide(&OPEN, seed, None)).0;

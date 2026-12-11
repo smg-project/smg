@@ -24,6 +24,13 @@
 //! ([`Engine::decide_keeping_by_request`]): the binding's shadow reads the
 //! same find.
 //!
+//! **Rows of its own.** A canary profile may read who holds a prompt
+//! behind a binding's own profile that reads none
+//! ([`Canary::holds_alone`]). A host keeps one table of holders a list,
+//! and reads it by the canary profile's words there
+//! ([`Engine::holders`]). A request the canary takes is named its
+//! holders, and a request it leaves is named none.
+//!
 //! A pair's canary decides for its own binding alone too, at the pair's
 //! first decision. A decode decided again follows its pair for the
 //! canary's word, and reads the canary of the binding its own request
@@ -35,8 +42,9 @@
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
-//! profile is handed ([`Engine::decides_a_share`]). And a canary of a
-//! binding of a plan of several sides, a side at a time by the same test.
+//! profile is handed, or reads rows of its own behind an own profile that
+//! reads none ([`Engine::decides_a_share`]). And a canary of a binding of
+//! a plan of several sides, a side at a time by the first of those tests.
 //! It decides the binding's pairs, an encode request's pair among them
 //! ([`Engine::decides_a_pairs_share`]). Under `epd` it may name a profile
 //! for the encode side too, which then decides each item's encoder of an
@@ -64,9 +72,19 @@ use crate::{
 };
 
 /// What a canary profile may not read, as the validator prints each ahead
-/// of "is not in this build". It may not read rows of its own, nor a ring
-/// by a place of its own where no request states that place.
-const ROWS_OF_ITS_OWN: &str = "a canary profile that reads affinity rows of its own";
+/// of "is not in this build". It reads affinity rows of its own behind a
+/// binding's own profile that reads none ([`Canary::holds_alone`]), and in
+/// no other shape. Not where both profiles read rows and are named them
+/// apart, nor under a document that matches by a fact of the request, nor
+/// beside a shadow, nor on a side of a pair's binding. Nor does it read a
+/// ring by a place of its own where no request states that place.
+const ROWS_ANOTHER_WAY: &str =
+    "a canary profile that reads affinity rows another way than its binding's profile (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
+const ROWS_BESIDE_A_MATCH: &str = "a canary profile that reads affinity rows of its own in a document that matches by a fact of the request";
+const ROWS_BESIDE_A_SHADOW: &str =
+    "a canary profile that reads affinity rows of its own beside a shadow";
+const ROWS_ON_A_SIDE: &str =
+    "a canary profile that reads affinity rows of its own on a pair's side";
 const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a place of its own";
 
 /// What a decision's entry reads of its binding's canary, as the form of
@@ -125,12 +143,43 @@ pub(crate) struct Canary {
     /// ring its caller lends ([`Self::ring_of_its_own`]). Never under a
     /// pair's canary.
     ring_apart: bool,
+    /// Whether the canary profile alone reads who holds a prompt at the
+    /// binding's place ([`Self::holds_alone`]). Never under a pair's
+    /// canary.
+    holds: bool,
+}
+
+/// Which requests that a binding decides alone the spec's target source
+/// holds to the worker each names ([`Engine::names_worker_alone_at`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NumberHolds<'e> {
+    /// No request: each carries the header for nothing.
+    No,
+    /// Every request of the binding.
+    Every,
+    /// The requests that this canary of the binding takes
+    /// ([`Canary::takes`]), and no other.
+    Taken(&'e Canary),
 }
 
 impl Canary {
     /// The canary profile's place among the engine's profiles.
     pub(super) fn at(&self) -> usize {
         usize::from(self.profile)
+    }
+
+    /// Whether the canary profile alone reads who holds a prompt at the
+    /// binding's place: it is named rows, and the binding's own profile reads
+    /// no affinity column. The place's holders are then the canary profile's
+    /// ([`Engine::holders`]): a host reads its one table of them by that
+    /// profile's cap, ruling and record. A request the canary takes is named
+    /// its holders from it. One it leaves is the binding's own profile's,
+    /// which reads none: it is named no holder and nothing is kept of it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn holds_alone(&self) -> bool {
+        self.holds
     }
 
     /// The canary profile's position, where that profile reads a hash ring
@@ -160,6 +209,16 @@ impl Canary {
     /// each request's tenant, as a binding's `match.tenant` is.
     pub(super) const fn by_tenants(&self) -> bool {
         matches!(self.by, CanaryBy::Tenants(_))
+    }
+
+    /// Whether each request itself says that the canary takes it: by its
+    /// tenant or by a header, which stand ahead of the request's decision
+    /// as they stand in it ([`Self::takes`]). A share is drawn inside the
+    /// decision, by the request's routing key or by the seed of its
+    /// making.
+    #[cfg(feature = "in-process")]
+    pub(super) const fn told_by_request(&self) -> bool {
+        !matches!(self.by, CanaryBy::Share(_))
     }
 
     /// Whether the canary decides the request of `facts`.
@@ -235,22 +294,37 @@ impl Engine {
     /// be handed live. It reads the affinity rows named for the binding's
     /// own profile, or no affinity column, as the binding's shadow would
     /// ([`ShadowRows`]). A pool keeps one ruling of its warming rows and
-    /// one record of sent prefixes, the binding's own profile's, and the
-    /// canary reads those. A canary profile that shows its rows to a
-    /// plugin is named no row. Where a stage of it reads the column, it
-    /// is handed the column whole: beside a profile that is named rows it
-    /// would read rows of its own. Over the column it rules its warming
-    /// rows by its own numbers, as it does as a binding's own profile.
-    /// The record of sent prefixes it reads there as the pool keeps it. One
-    /// that reads the record by another source than the binding's own
-    /// profile would read another column ([`ShadowRows::Apart`]).
+    /// one record of sent prefixes: the binding's own profile's, where
+    /// that profile reads who holds a prompt, and the canary reads those.
+    /// A canary profile that shows its rows to a plugin is named no row.
+    /// Where a stage of it reads the column, it is handed the column
+    /// whole: beside a profile that is named rows it would read rows of
+    /// its own. Over the column it rules its warming rows by its own
+    /// numbers, as it does as a binding's own profile. The record of sent
+    /// prefixes it reads there as the pool keeps it. One that reads the
+    /// record by another source than the binding's own profile would read
+    /// another column ([`ShadowRows::Apart`]).
+    ///
+    /// A canary profile that is named rows behind a binding's own profile
+    /// that reads no affinity column reads rows of its own, and is taken
+    /// too. The place's holders are then the canary profile's
+    /// ([`Canary::holds_alone`], [`Self::holders`]), and so are the pool's
+    /// ruling and its record. No second table is kept: the binding's own
+    /// profile reads none, so the list's one table is read by the canary
+    /// profile's words, and a request the canary leaves is named no
+    /// holder. Such a canary is refused beside a shadow.
+    /// On its own binding the shadow is asked beside a request the canary
+    /// leaves, by a form that names every request its holders. And a model
+    /// keeps one record of sent prefixes under one bound: where another
+    /// binding of the model keeps it for its shadow alone, that shadow's
+    /// entries would stand beside the canary's live ones
+    /// ([`Self::record_kept_for_a_shadow`]).
     ///
     /// Under a document that matches by a fact of the request, a request
     /// is named its holders by the word of its binding's own profile
     /// ([`Self::names_holders`]). A canary profile that reads who holds
     /// a prompt would decide over no column behind an own profile that
-    /// reads none. So it is refused there as one that reads rows of its
-    /// own.
+    /// reads none. So it is refused there, in words of its own.
     ///
     /// Where rows are named, both profiles hold a naming to one test, and
     /// both stand under the key's mark or neither does. A shadow inside a
@@ -306,17 +380,30 @@ impl Engine {
             .zip(by(second))
             .is_some_and(|(own, by)| own.held.same_test(by.held));
         let alike = held && marks(live).keyed() == marks(second).keyed();
-        // A request of a document that matches by a fact of the request is
-        // named its holders by its binding's own profile's word.
+        // The canary profile reads who holds a prompt and the binding's own
+        // reads none: the one shape in which a canary reads rows of its
+        // own.
         let holders = |at: usize| {
             let needs = self.profile_needs.get(at);
             needs.is_some_and(|needs| needs.affinity)
         };
-        let unheld = self.matches_requests() && holders(second) && !holders(live);
-        let unnamed = match rows {
-            ShadowRows::Unnamed => true,
-            ShadowRows::Same if !unheld && (!named || alike) => false,
-            _ => return Err(ROWS_OF_ITS_OWN),
+        let alone = holders(second) && !holders(live);
+        let (unnamed, holds) = match rows {
+            ShadowRows::Unnamed => (true, false),
+            // A request of a document that matches by a fact of the request
+            // is named its holders by its binding's own profile's word.
+            _ if alone && self.matches_requests() => return Err(ROWS_BESIDE_A_MATCH),
+            ShadowRows::Same if !named || alike => (false, false),
+            // Named rows behind a profile that reads none: the place's
+            // holders are the canary profile's, where no shadow stands
+            // beside it.
+            _ if alone && by(second).is_some_and(|by| by.cap != 0) => {
+                if binding.shadow.is_some() || self.record_kept_for_a_shadow(binding, second) {
+                    return Err(ROWS_BESIDE_A_SHADOW);
+                }
+                (false, true)
+            }
+            _ => return Err(ROWS_ANOTHER_WAY),
         };
         let ring_apart = self.rings_apart(live, second);
         if ring_apart && (!places_apart || self.matches_requests()) {
@@ -338,6 +425,10 @@ impl Engine {
             *fed = fed.or(needs);
         }
         if let Some(entry) = self.bindings.get_mut(at) {
+            if holds {
+                // The place's holders are the canary profile's from here.
+                entry.holders_by = profile;
+            }
             entry.canary = Some(Canary {
                 profile,
                 decode: None,
@@ -346,10 +437,42 @@ impl Engine {
                 placing,
                 unnamed,
                 ring_apart,
+                holds,
             });
             self.seat_flags |= CANARIES;
         }
         Ok(())
+    }
+
+    /// Whether the canary profile at `second` reads the record of sent
+    /// prefixes while another binding that shares a model with `own`
+    /// keeps that record for its shadow alone ([`Self::pool_record_for`]).
+    /// A model keeps one record under one bound. Each shadow's word was
+    /// read at the build, beside the bindings' own profiles
+    /// ([`super::live_reader_beside`]). A canary that holds alone is one more
+    /// live reader of the record, which no shadow's word was read beside:
+    /// its sends would stand under the bound the shadow's entries stand
+    /// under.
+    ///
+    /// The answer is of the document, by the bindings' patterns alone: it
+    /// says yes for every phase the two bindings cover. Asked once, where
+    /// such a canary is taken.
+    fn record_kept_for_a_shadow(&self, own: &super::Binding, second: usize) -> bool {
+        let sent = |at: usize| self.named_by.get(at).is_some_and(|by| by.sent);
+        if !sent(second) {
+            return false;
+        }
+        let mut shadows = self.bindings.iter().zip(&self.shadow_rows[..]);
+        shadows.any(|(entry, rows)| {
+            let other = &entry.binding;
+            let kept = other
+                .single_shadow()
+                .is_some_and(|shadow| sent(usize::from(shadow)));
+            *rows == ShadowRows::Own
+                && kept
+                && !sent(usize::from(other.profile))
+                && own.shares_a_model(other)
+        })
     }
 
     /// Whether a canary of the generation reads a hash ring by a place of
@@ -470,7 +593,7 @@ impl Engine {
             let (needs, named) = (&self.profile_needs, &self.named_by);
             let live = usize::from(lives[side.index()]);
             if side_reads_another_column(binding, side, second, named, needs) {
-                return Err((side.index(), ROWS_OF_ITS_OWN));
+                return Err((side.index(), ROWS_ON_A_SIDE));
             }
             if self.rings_apart(live, usize::from(second)) {
                 return Err((side.index(), RING_OF_ITS_OWN));
@@ -491,7 +614,7 @@ impl Engine {
         if let (Some(second), Some(live)) = (encode, own_encode) {
             let (needs, named) = (&self.profile_needs, &self.named_by);
             if super::reads_another_column(live, second, named, needs) {
-                return Err((2, ROWS_OF_ITS_OWN));
+                return Err((2, ROWS_ON_A_SIDE));
             }
             if self.rings_apart(usize::from(live), usize::from(second)) {
                 return Err((2, RING_OF_ITS_OWN));
@@ -552,6 +675,7 @@ impl Engine {
                 placing: Assignment::Delegate,
                 unnamed: false,
                 ring_apart: false,
+                holds: false,
             });
             self.seat_flags |= PAIR_CANARIES;
         }
@@ -628,6 +752,43 @@ impl Engine {
     pub(crate) fn canary_at(&self, at: u32) -> Option<&Canary> {
         let canary = self.bindings.get(at as usize)?.canary.as_ref();
         canary.filter(|canary| canary.decode.is_none())
+    }
+
+    /// The word of the requests that `canary`, the canary of the binding at
+    /// `at`, leaves, as a list keeps it in the place of a shadow's word:
+    /// the binding's shadow word ([`Self::shadow_at`]), where it names a
+    /// shadow beside the canary. Under a canary whose profile alone reads
+    /// who holds a prompt ([`Canary::holds_alone`]) it is the word of a
+    /// request that is named its holders by the request
+    /// ([`Self::BY_REQUEST`]). The binding's own profile decides such a
+    /// request and reads no holder, so the request is named none and
+    /// nothing is kept of where its prompt went
+    /// ([`Self::reads_holders_itself`]). Such a binding names no shadow.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn left_by(&self, canary: &Canary, at: u32) -> Option<(u32, ShadowRows)> {
+        if canary.holds_alone() {
+            return Some(Self::BY_REQUEST);
+        }
+        self.shadow_at(at)
+    }
+
+    /// Whether the canary of the binding that takes `model` at `phase`
+    /// alone reads who holds a prompt there ([`Canary::holds_alone`]). The
+    /// lookup that names holders asks it at its own entry
+    /// ([`overlap::decide`](crate::engine::overlap::decide)), whose caller
+    /// brings its whole decision. Such a decision asks no canary
+    /// ([`Self::decide`]): the binding's own profile decides every request
+    /// of the place, so none is named its holders there. A document none
+    /// of whose bindings of one profile names a canary pays one test of
+    /// its flags, and no lookup.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_holds_alone_for(&self, model: &str, phase: Phase) -> bool {
+        if self.seat_flags & CANARIES == 0 {
+            return false;
+        }
+        let found = self.resolve(model, phase);
+        let canary = found.and_then(|(entry, ..)| entry.canary.as_ref());
+        canary.is_some_and(Canary::holds_alone)
     }
 
     /// The profile, by position, that runs the decode side of a pair a

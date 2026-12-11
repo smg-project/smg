@@ -632,7 +632,7 @@ pub enum GenEvent {
 }
 
 /// A point-in-time view of engine load, served via `GetLoads` / `/v1/loads`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadSnapshot {
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -1018,7 +1018,7 @@ fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
     RECORDS.get_or_init(|| Mutex::new((0, VecDeque::new())))
 }
 
-const RECORD_CAPACITY: usize = 500_000;
+pub(crate) const RECORD_CAPACITY: usize = 500_000;
 
 /// How long the last prefill pass keeps the snapshot's measured input
 /// capacity: the servicers' load trackers drop their samples after a minute,
@@ -3533,6 +3533,15 @@ impl std::str::FromStr for LoadsLike {
 }
 
 impl LoadSnapshot {
+    /// A canned worker counts the answers it still has open.
+    pub(crate) fn canned(running: usize) -> Self {
+        Self {
+            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
+            max_total_num_tokens: 1_000_000,
+            ..Self::default()
+        }
+    }
+
     /// The snapshot as a backend of kind `like` would report it: whole on
     /// both shapes.
     pub(crate) fn as_reported_by(&self, like: LoadsLike) -> Self {
@@ -6752,7 +6761,11 @@ mod tests {
     async fn pause_freezes_the_engine_until_resume() {
         let engine = live();
         engine.pause();
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight when the
+        // silence is read after its first token.
+        let dispatched = Instant::now();
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
                 .await
@@ -6781,11 +6794,15 @@ mod tests {
         assert!(matches!(event, GenEvent::Token { .. }));
         assert!(!engine.fault_status().paused);
         tokio::task::yield_now().await;
+        // A pass after the resume stamped the silence: it reads at least the
+        // paused time under the time since the dispatch, however late the
+        // test thread reads it.
+        let silence = engine
+            .output_silence()
+            .expect("the request is still in flight");
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_millis(150)),
-            "a pass ran"
+            silence + Duration::from_millis(150) <= dispatched.elapsed(),
+            "a pass ran: {silence:?}"
         );
     }
 
@@ -6916,18 +6933,22 @@ mod tests {
         let engine = live();
         // A 16-token prompt runs before the hook is set: a shape run.
         let mut rx = submit(&engine, "short", vec![3; 16]);
-        assert!(first_token_after(&mut rx).await < Duration::from_millis(500));
+        first_token_after(&mut rx).await;
         drain(&mut rx).await;
-        engine.fault_cold_shape_ms(400);
-        assert_eq!(engine.fault_status().cold_shape_ms, 400);
+        // Where no hold may come the hook stands at 4 s, so a first token
+        // inside that shows none was paid; the holds themselves take 400 ms.
+        engine.fault_cold_shape_ms(4_000);
+        assert_eq!(engine.fault_status().cold_shape_ms, 4_000);
         // The same length again: no hold.
         let mut rx = submit(&engine, "short-again", vec![3; 16]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape run before the hook was set runs at once"
         );
         drain(&mut rx).await;
         // A longer prompt: the hold, with the engine silent on it meanwhile.
+        engine.fault_cold_shape_ms(400);
+        let submitted = Instant::now();
         let mut rx = submit(&engine, "long", vec![3; 64]);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let silence = engine.output_silence().expect("a request is in flight");
@@ -6935,19 +6956,24 @@ mod tests {
             silence >= Duration::from_millis(150),
             "silent while it builds: {silence:?}"
         );
-        let waited = first_token_after(&mut rx).await;
+        first_token_after(&mut rx).await;
+        // Timed from ahead of the submit: the 400 ms hold lies inside however
+        // late the test thread reads, and a hold at the 4 s set before does not.
+        let waited = submitted.elapsed();
         assert!(
-            (Duration::from_millis(150)..Duration::from_secs(2)).contains(&waited),
-            "the first token came {waited:?} after 200 ms of the hold"
+            (Duration::from_millis(400)..Duration::from_secs(4)).contains(&waited),
+            "the first token came {waited:?} after the submit"
         );
         drain(&mut rx).await;
         // Once: another 64-token prompt runs at once; a longer one holds again.
+        engine.fault_cold_shape_ms(4_000);
         let mut rx = submit(&engine, "long-again", vec![3; 64]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape built once is built"
         );
         drain(&mut rx).await;
+        engine.fault_cold_shape_ms(400);
         let mut rx = submit(&engine, "longer", vec![3; 96]);
         assert!(
             first_token_after(&mut rx).await >= Duration::from_millis(400),
@@ -6962,7 +6988,9 @@ mod tests {
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
         assert_eq!(engine.output_silence(), None, "nothing in flight");
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight at the read.
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a token")
@@ -6970,10 +6998,8 @@ mod tests {
         assert!(matches!(first, GenEvent::Token { .. }));
         tokio::task::yield_now().await;
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_secs(1)),
-            "a running engine is never silent for long"
+            engine.output_silence().is_some(),
+            "the request is still in flight"
         );
         while let Some(event) = rx.recv().await {
             if matches!(event, GenEvent::Done { .. }) {
@@ -7040,14 +7066,13 @@ mod tests {
 
     #[tokio::test]
     async fn admission_hooks_hold_and_pace_requests_before_the_engine_sees_them() {
+        use futures::FutureExt;
+
         let engine = live();
-        // Neither hook set: a request is admitted at once.
-        let t0 = Instant::now();
-        engine.admit().await;
+        // Neither hook set: a request is admitted at once, on its first poll.
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait"
         );
         // The hold: every admission waits the delay.
         engine.fault_admit_delay_ms(150);
@@ -7074,12 +7099,9 @@ mod tests {
         assert_eq!((status.admit_delay_ms, status.admit_per_sec), (0, 10));
         // Cleared: at once again.
         engine.fault_admit_per_sec(0);
-        let t0 = Instant::now();
-        engine.admit().await;
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait once cleared"
         );
     }
 

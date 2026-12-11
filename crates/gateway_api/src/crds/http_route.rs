@@ -52,6 +52,9 @@ pub struct HTTPRouteRule {
     /// The timeouts of requests that take the rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<HTTPRouteTimeouts>,
+    /// The retry policy of requests that take the rule (GEP-1731).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<HTTPRouteRetry>,
 }
 
 /// The conditions a request meets to take a rule; all must hold.
@@ -187,9 +190,9 @@ pub struct HTTPRouteFilter {
         skip_serializing_if = "Option::is_none"
     )]
     pub url_rewrite: Option<HTTPURLRewriteFilter>,
-    /// The settings of a `RequestMirror` filter, kept as written.
+    /// The settings of a `RequestMirror` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_mirror: Option<serde_json::Value>,
+    pub request_mirror: Option<HTTPRequestMirrorFilter>,
     /// The settings of an `ExtensionRef` filter, kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_ref: Option<serde_json::Value>,
@@ -313,6 +316,53 @@ pub struct HTTPBackendRef {
     pub filters: Option<Vec<HTTPRouteFilter>>,
 }
 
+/// A reference to a backend object without weight or filters (Gateway API
+/// `BackendObjectReference`, used by `RequestMirror`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendObjectReference {
+    /// Group of the referent; the core group when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Kind of the referent; `Service` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Name of the referent.
+    pub name: String,
+    /// Namespace of the referent; the Route's own namespace when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The destination port; required for a Service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+}
+
+/// A rational fraction (`numerator / denominator`, GEP-3171).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Fraction {
+    /// Numerator (`0..=denominator`).
+    pub numerator: i32,
+    /// Denominator (`>= 1`; defaults to 100 when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<i32>,
+}
+
+/// The settings of a `RequestMirror` filter.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HTTPRequestMirrorFilter {
+    /// The backend that receives mirrored copies of matched requests.
+    pub backend_ref: BackendObjectReference,
+    /// Percentage of requests to mirror (`0..=100`). Mutually exclusive with `fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<i32>,
+    /// Fraction of requests to mirror (`numerator / denominator`). Mutually
+    /// exclusive with `percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<Fraction>,
+}
+
 /// The timeouts of a rule, as Gateway API durations such as `10s`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -323,6 +373,23 @@ pub struct HTTPRouteTimeouts {
     /// The time the gateway gives one request to a backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_request: Option<String>,
+}
+
+/// The retry policy of an `HTTPRouteRule` (GEP-1731).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HTTPRouteRetry {
+    /// HTTP status codes (`400..=599`) eligible for retry; out-of-range
+    /// values are rejected by the compiler, not by decoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codes: Option<Vec<i32>>,
+    /// Minimum backoff duration between retries (Gateway API duration string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<String>,
+    /// Maximum number of retry attempts (upstream `*int` with no minimum;
+    /// negative values are rejected by the compiler, not by decoding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<i64>,
 }
 
 /// The observed state of an `HTTPRoute`.

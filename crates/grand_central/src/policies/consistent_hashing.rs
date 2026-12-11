@@ -106,8 +106,8 @@ pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<K
 
 /// The policy's target source: the header a request names its one worker
 /// under, by a number that counts the workers of the request's list
-/// ([`KeySourceSpec::target`]). The gateway's policy of this name alone
-/// reads that header, so no other policy's document names it.
+/// ([`KeySourceSpec::target`]). This policy supplies that header for the
+/// whole spec when the gateway's settings ask it to read a request's key.
 pub(crate) fn target_source() -> KeySourceSpec {
     KeySourceSpec {
         header: Some("x-smg-target-worker".to_string()),
@@ -1120,6 +1120,13 @@ impl Scorer for ConsistentHash {
     /// more keys than one: both read the pool whole.
     fn owns(&self) -> bool {
         self.bounded.is_none()
+    }
+
+    /// Yes under a bounded-load rule: an owner is held against the mean of
+    /// the requests in flight of the rows handed. The plain ring reads each
+    /// row by its place alone.
+    fn orders_by_its_rows(&self) -> bool {
+        self.bounded.is_some()
     }
 
     /// The walk a whole pass ranks, with no pool read: from the request's

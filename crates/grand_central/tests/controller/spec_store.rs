@@ -488,6 +488,7 @@ profiles:
     pick: random
   next:
     pick: random
+tenants: { acme: {} }
 bindings:
   - profile: live
     canary:
@@ -515,12 +516,9 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_
     assert!(would.accepted, "{would:?}");
     let paired = CANARY.replace(
         "  - profile: live\n",
-        "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
+        "  - plan: pd-pair\n    profile: { prefill: live, decode: live }\n",
     );
-    let paired = paired.replace(
-        "      profile: next\n",
-        "      profiles: { decode: next }\n",
-    );
+    let paired = paired.replace("      profile: next\n", "      profile: { decode: next }\n");
     let would = apply(&replica, ApplyMode::DryRun, &paired).await;
     let would = would.expect("a verdict");
     assert!(would.accepted, "{would:?}");

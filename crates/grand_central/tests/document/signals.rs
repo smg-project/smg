@@ -335,8 +335,7 @@ fn each_side_of_a_pair_reads_its_own_pools_cells() {
     let paired = r#"{"apiVersion":"smg.policy/v1",
         "signals":{"free":{"unit":"blocks"},"pending":{"unit":"tokens"}},
         "profiles":{"side":{"score":[{"reads-two":{"first":"pending","second":"free"}}],"pick":"best"}},
-        "bindings":[{"match":{"phase":["prefill","decode"]},"plan":"pd-pair",
-                     "profiles":{"prefill":"side","decode":"side"}}]}"#;
+        "bindings":[{"plan":"pd-pair","profile":{"prefill":"side","decode":"side"}}]}"#;
     let engine = serde_json::from_str::<PolicySpec>(paired)
         .expect("a well-formed document")
         .validate_in(&catalog(&seen), &[])

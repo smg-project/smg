@@ -1,19 +1,21 @@
-//! The policy document the gateway gives to its controller.
+//! The policy document a gateway runs: made from its configuration, or
+//! supplied and checked here.
 //!
-//! The Grand Central crate converts routing settings into the controller's
+//! The Grand Central crate converts routing settings into a policy
 //! document: [`RoutingSettings`] says where a setting lands, what is refused
 //! and what is left out. This module maps the gateway's configuration onto
 //! that type, hands the gateway's own defaults to the comparison with a
 //! supplied document, and validates a document against a table of stages
-//! with the gateway's tenant header denied to it. No request path calls
-//! this module.
+//! with the gateway's tenant header denied to it. One request path calls
+//! it: under a controller, `PolicyRegistry::pd_pairing_mode` reads the
+//! pairing word of the spec in force through `RouterConfig::pd_pairing_of`.
 //!
 //! The table of stages is made here too (`RouterConfig::stage_table`),
 //! with the gateway's words: it lends its ring to the engine, it asks the
 //! engine by its placing calls alone, it holds a binding's requests to its
-//! labels, it states a request's caller and says what a caller can be, and
-//! it asks a single request at the `single` phase alone. The settings are
-//! asked over that table, and the document is validated over it.
+//! labels, and it states a request's caller and says what a caller can be.
+//! The settings are asked over that table, and the document is validated
+//! over it.
 //!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
@@ -384,10 +386,9 @@ impl RouterConfig {
     /// one, with the gateway's words. It lends its ring, asks the engine by
     /// its placing calls alone, holds a binding's requests to its labels and
     /// issues session ids ([`Self::hosted_stages`]). It states a request's
-    /// caller and says what a caller can be, it hands the engine the profile
-    /// a request names, and it asks a single request at the `single` phase
-    /// alone. It holds a request on an admission's ticket where its priority
-    /// scheduler is off, and it judges a hold's fit.
+    /// caller and says what a caller can be, and it hands the engine the
+    /// profile a request names. It holds a request on an admission's ticket
+    /// where its priority scheduler is off, and it judges a hold's fit.
     ///
     /// The gateway hands the engine the profile a request names
     /// ([`StageRegistry::naming_profiles`]): the value of the request
@@ -419,23 +420,20 @@ impl RouterConfig {
     /// its `match.priority`, a canary's `tenants` and an admission's bands
     /// are checked over the two.
     ///
-    /// Two more words make the crate's validator refuse two things ahead
-    /// of the document's own check. One is a binding that names a caller
-    /// no request of this gateway has, by this gateway's own answers
-    /// ([`StageRegistry::resolving_callers`], `GatewayCallers`). The other
-    /// is a shadow by one profile that this gateway would load and never
-    /// run ([`StageRegistry::asking_singles_at_the_single_phase`],
-    /// [`PolicySpec::shadows_run`]). The words ride the table, so they are
-    /// asked at every check over it: a spec a controller pushes is refused
-    /// as a start's is.
+    /// One more word makes the crate's validator refuse, ahead of the
+    /// document's own check, a binding that names a caller no request of
+    /// this gateway has, by this gateway's own answers
+    /// ([`StageRegistry::resolving_callers`], `GatewayCallers`). The word
+    /// rides the table, so it is asked at every check over it: a spec a
+    /// controller pushes is refused as a start's is.
     ///
     /// The table's judge refuses two things more, and the validator asks it
-    /// ahead of both words: an admission under `enforce` that this gateway
+    /// ahead of that word: an admission under `enforce` that this gateway
     /// cannot keep the hold of (`holds_fit`), and a sessions rule whose
     /// issued id would come back under `x-request-id`
     /// (`issued_ids_return`). Under a controller's address the first holds
     /// no cap against this gateway's bound on requests in flight: a pushed
-    /// spec's `queue_size` caps the whole fleet's held requests. A judge
+    /// spec's cap (`scheduler.size`) is the whole fleet's. A judge
     /// that `own` brought stays and is asked first, and the gateway's
     /// behind it ([`StageRegistry::judged_also_by`]). Answers of a caller
     /// that `own` brought do not stay: the gateway's replace them, and a
@@ -450,8 +448,8 @@ impl RouterConfig {
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
-        // A controller's `queue_size` caps its whole fleet's held requests:
-        // this gateway's own bound judges no cap under an address.
+        // A controller's cap (`scheduler.size`) is its whole fleet's: this
+        // gateway's own bound judges no cap under an address.
         let in_flight = if self.grand_central_address.is_some() {
             None
         } else {
@@ -464,9 +462,7 @@ impl RouterConfig {
         } else {
             stages
         };
-        let stages = stages
-            .resolving_callers(GatewayCallers { trusted })
-            .asking_singles_at_the_single_phase();
+        let stages = stages.resolving_callers(GatewayCallers { trusted });
         stages.judged_also_by(move |document| {
             // The scheduler's reason stands with or without a controller,
             // and whatever word a host's table says.
@@ -483,20 +479,11 @@ impl RouterConfig {
     /// hands in, which holds the stages that build added. A document that
     /// names a stage the table does not hold is refused by the stage's name.
     ///
-    /// A pair binding's shadows by side load: the engine asks them beside
-    /// the pair's first decision and beside its decode decided again. The
-    /// shadow of a single request's binding whose phase list is not empty
-    /// and leaves out `single` would load and never run, and it is refused
-    /// as not in this build ([`PolicySpec::shadows_run`]). That check is
-    /// made here over any table, behind the document's own.
-    ///
     /// Over a table of [`Self::stage_table`] the crate's validator asks the
-    /// table's words ahead of the document's own check. It refuses a
+    /// table's word ahead of the document's own check. It refuses a
     /// binding that matches by a caller no request of this gateway has, or
     /// whose canary lists such a tenant, by the field's path, its value and
-    /// the reason. It refuses such a shadow too. So a document that holds
-    /// that shadow and a fault of the document's own check is refused there
-    /// by its shadow.
+    /// the reason.
     ///
     /// A profile under the prefix an audit keeps is refused first, by its
     /// name ([`PolicySpec::writes_no_audit_profile`]): a start's document
@@ -509,9 +496,7 @@ impl RouterConfig {
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
         document.writes_no_audit_profile()?;
-        let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
-        document.shadows_run()?;
-        Ok(applied)
+        AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
     }
 
     /// Refuses a sessions rule whose issued id would come back under
@@ -532,8 +517,8 @@ impl RouterConfig {
     fn issued_ids_return(document: &PolicySpec) -> Result<(), SpecError> {
         let mut issued = document.issued_session_headers();
         match issued.find(|(_, header)| header == "x-request-id") {
-            Some((index, _)) => Err(SpecError::NotInBuild {
-                path: format!("bindings[{index}].sessions.issue_session_id"),
+            Some((rule, _)) => Err(SpecError::NotInBuild {
+                path: format!("sessions.{rule}.issue_session_id"),
                 what: ISSUED_UNDER_REQUEST_ID,
             }),
             None => Ok(()),
@@ -548,38 +533,47 @@ impl RouterConfig {
     /// is on (`max_concurrent_requests`) and the gateway follows no
     /// controller.
     ///
-    /// - Any such admission where the gateway keeps no hold, at its `mode`.
-    ///   Beside the priority scheduler a request is held for its class
-    ///   already, and it waits for its class in one hold alone.
+    /// - Any such admission where the gateway keeps no hold, at its
+    ///   scheduler's `mode`. Beside the priority scheduler a request is
+    ///   held for its class already, and it waits for its class in one
+    ///   hold alone.
     /// - The admission at which the caps of such admissions reach the
-    ///   bound on requests in flight, at its `queue_size`. A held request
-    ///   keeps its place in flight, so full holds would leave no place to
-    ///   the requests that end a wait. A cap the document leaves out
-    ///   counts as none: its own check refuses that admission, behind the
-    ///   judge.
+    ///   bound on requests in flight, at its scheduler's `size`. A held
+    ///   request keeps its place in flight, so full holds would leave no
+    ///   place to the requests that end a wait. A cap the document leaves
+    ///   out is the sum of its queues' sizes: the refusal then says
+    ///   `unset`, and that sum.
+    ///
+    /// An admission that no binding names is off, and is never counted.
     fn holds_fit(
         document: &PolicySpec,
         no_hold: Option<&'static str>,
         in_flight: Option<usize>,
     ) -> Result<(), SpecError> {
         let refused = |name: &str, field: &str, value: String, reason| SpecError::BadField {
-            path: format!("admissions.{name}.{field}"),
+            path: format!("admissions.{name}.scheduler.{field}"),
             value,
             reason,
         };
         let mut held = 0_usize;
         for (name, admission) in &document.admissions {
-            if !admission.holds() {
+            let on = admission.holds() && document.names_admission(name);
+            let Some(scheduler) = admission.scheduler.as_ref().filter(|_| on) else {
                 continue;
-            }
+            };
             if let Some(reason) = no_hold {
                 return Err(refused(name, "mode", "enforce".to_owned(), reason));
             }
-            let cap = admission.queue_size.unwrap_or_default();
-            held += usize::from(cap);
+            let cap = scheduler.cap();
+            held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));
             if in_flight.is_some_and(|bound| held >= bound) {
-                let cap = cap.to_string();
-                return Err(refused(name, "queue_size", cap, HOLDS_REACH_IN_FLIGHT));
+                // A cap the document leaves out is no word of its file: the
+                // value says so, and where the number comes from.
+                let cap = match scheduler.size {
+                    Some(size) => size.to_string(),
+                    None => format!("unset (its queues' sizes sum to {cap})"),
+                };
+                return Err(refused(name, "size", cap, HOLDS_REACH_IN_FLIGHT));
             }
         }
         Ok(())
@@ -587,8 +581,8 @@ impl RouterConfig {
 
     /// The most requests this gateway holds on a ticket at one time under
     /// a controller's address: what its routes count a held request
-    /// against at its first wait. There `queue_size` is the fleet's and the
-    /// judge holds no cap against this gateway's bound
+    /// against at its first wait. There the spec's cap is the fleet's and
+    /// the judge holds no cap against this gateway's bound
     /// ([`Self::stage_table`]), so the gateway keeps the bound by its own
     /// count: one fewer than the bound on requests in flight, and none
     /// beside the priority scheduler, which holds a request for its class
@@ -856,10 +850,6 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/callers.rs"]
 mod callers;
-
-#[cfg(test)]
-#[path = "../../tests/unit/config/policy_document/shadows.rs"]
-mod shadows;
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/holds.rs"]
@@ -1978,6 +1968,7 @@ mod tests {
                     let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
                     assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
                     let rule = document.bindings[0].sessions.as_ref();
+                    let rule = rule.and_then(|name| document.sessions.get(name));
                     let sides = rule.and_then(|rule| rule.sides.clone());
                     assert_eq!(sides, Some(vec![side.to_owned()]), "{row}");
                 }
@@ -2252,7 +2243,7 @@ mod tests {
         document.view.labels.push("tier=gold".to_owned());
         let binding = document.bindings.first_mut();
         let binding = binding.expect("the preset's binding");
-        binding.matcher.labels.push("tier=gold".to_owned());
+        binding.labels.push("tier=gold".to_owned());
 
         let config = RouterConfig::default();
         let stock = &config.stage_table(None);
@@ -2261,7 +2252,8 @@ mod tests {
         assert!(config.hosted_policy(&document, &own).is_ok());
         assert!(matches!(
             config.hosted_policy(&document, &StageRegistry::builtin()).err(),
-            Some(SpecError::NotInBuild { what, .. }) if what == "the label matcher"
+            Some(SpecError::NotInBuild { what, .. })
+                if what == "holding a binding's workers to labels"
         ));
 
         // Labels beside a sessions rule beside a match on a fact of the
@@ -2270,10 +2262,10 @@ mod tests {
         let beside = r#"{"apiVersion":"smg.policy/v1","generation":1,
             "view":{"headers":["x-talk"],"labels":["tier=gold"]},
             "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-            "bindings":[{"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
-                         "profile":"turns","sessions":{"sticky_header":"x-talk"}},
-                        {"match":{"model":"*"},"profile":"turns",
-                         "sessions":{"sticky_header":"x-talk"}}]}"#;
+            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "bindings":[{"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
+                         "profile":"turns","sessions":"sticky"},
+                        {"match":{"model":"*"},"profile":"turns","sessions":"sticky"}]}"#;
         let beside: PolicySpec = serde_json::from_str(beside).expect("a policy document");
         let taken = config.hosted_policy(&beside, stock);
         assert!(taken.is_ok(), "{:?}", taken.err());
@@ -2297,8 +2289,9 @@ mod tests {
                 r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "view":{{"headers":["x-request-id","x-talk"]}},
                 "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "sessions":{{"sticky":{{{rule}}}}},
                 "bindings":[{{"match":{{"model":"llama"}},"profile":"turns"}},
-                            {{"match":{{"model":"*"}},"profile":"turns","sessions":{{{rule}}}}}]}}"#
+                            {{"match":{{"model":"*"}},"profile":"turns","sessions":"sticky"}}]}}"#
             );
             serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
         };
@@ -2309,7 +2302,7 @@ mod tests {
         let under = r#""sticky_header":"x-request-id""#;
         assert_eq!(hosted(under), None, "the rule without the word");
         let word = format!(r#"{under},"issue_session_id":true"#);
-        let at = || "bindings[1].sessions.issue_session_id".to_owned();
+        let at = || "sessions.sticky.issue_session_id".to_owned();
         let what = ISSUED_UNDER_REQUEST_ID;
         let refused = Some(SpecError::NotInBuild { path: at(), what });
         assert_eq!(hosted(&word), refused, "the start's check");
@@ -2335,11 +2328,7 @@ mod tests {
 
     /// One model's single binding with a shadow stands ahead of a pair's
     /// binding. The single binding's shadow loads, and so do the shadows
-    /// by side of the pair's binding, with that binding's phase list empty
-    /// or naming its two phases. Scoped to the decode phase, the single
-    /// binding's shadow is refused, beside the pair's shadows and alone,
-    /// and behind a pair's binding with shadows too: the loader's walk
-    /// does not end there.
+    /// by side of the pair's binding.
     ///
     /// The classic router reads no policy document and runs no second
     /// policy beside a request: the load is the engine's own.
@@ -2364,38 +2353,9 @@ mod tests {
         assert_eq!(refused(&document), None);
 
         let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
-        for phases in [vec![], vec![Phase::Prefill, Phase::Decode]] {
-            let pair = document.bindings.last_mut().expect("the pair's binding");
-            pair.shadow = Some(ShadowSpec::Sides(by_side.clone().into()));
-            pair.matcher.phase = phases;
-            assert_eq!(refused(&document), None);
-        }
-
-        // No single request reaches a binding scoped to the decode phase:
-        // its shadow is refused beside the pair's shadows, and alone too.
-        let outside = Some(SpecError::NotInBuild {
-            path: "bindings[0].shadow".to_owned(),
-            what: "a shadow outside the single phase",
-        });
-        let ahead = document.bindings.first_mut().expect("the single binding");
-        ahead.matcher.phase = vec![Phase::Decode];
-        assert_eq!(refused(&document), outside);
-        let pair = document.bindings.last_mut().expect("the pair's binding");
-        pair.shadow = None;
-        assert_eq!(refused(&document), outside);
-
-        // The walk goes on past a pair's binding with shadows: behind one
-        // scoped to a model of its own, the single binding's shadow is
-        // refused at its own place.
         let pair = document.bindings.last_mut().expect("the pair's binding");
         pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
-        pair.matcher.model = "another-model".to_owned();
-        document.bindings.swap(0, 1);
-        let behind = Some(SpecError::NotInBuild {
-            path: "bindings[1].shadow".to_owned(),
-            what: "a shadow outside the single phase",
-        });
-        assert_eq!(refused(&document), behind);
+        assert_eq!(refused(&document), None);
     }
 
     #[test]

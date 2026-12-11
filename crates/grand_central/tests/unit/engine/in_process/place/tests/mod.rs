@@ -12,10 +12,12 @@ mod followed_pin;
 mod issued;
 mod kept_names;
 mod key_first;
+mod key_read;
 mod lent_ring;
 mod lent_ring_canary;
 mod lent_ring_shadows;
 mod no_hash_cell;
+mod noted_read;
 mod overriding;
 mod pair;
 mod prompt_entry;
@@ -23,6 +25,8 @@ mod refusal;
 mod request;
 mod request_match;
 mod ring_owner;
+mod ruled_figures;
+mod ruled_ring;
 mod target;
 mod unleased;
 
@@ -386,7 +390,7 @@ fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
     ((kept != [NO_PLACE]).then_some(kept), answer)
 }
 
-/// A document whose binding reads a routing value from a header, then from
+/// A document whose view reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
@@ -399,7 +403,7 @@ fn keyed() -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![
             header("x-conversation", false),
             rid,
@@ -556,7 +560,10 @@ fn a_placement_names_the_profile_that_picked_by_its_label() {
 /// placement says the same. A pick states its first target's worker alone:
 /// a single request its route's rule sends to the target behind goes to
 /// another worker and is stated nothing, though one decision placed it.
-/// Neither is a place one pick decides. A pair's statement stands with a
+/// A rule that refuses a worker from the first leaves it out of the
+/// decision, under stages that order by their rows: the request goes to
+/// that decision's first target, and the pick states what that worker
+/// holds. Neither is a place one pick decides. A pair's statement stands with a
 /// pair's cases (`a_pairs_placement_states_what_its_prefill_holds`).
 ///
 /// The classic policy observes the share of the worker it chose
@@ -596,23 +603,38 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     assert_eq!((again.id(), again.overlap), (first.id(), held));
     assert_eq!(again.kept().overlap, held, "a kept placement states it too");
 
-    // The rule refuses the prompt's worker: the request goes to the target
-    // behind it, of which the pick states nothing.
+    // The rule refuses the prompt's worker at its pick alone. The profile's
+    // stages order by their rows, so the rule is asked of the list's four
+    // workers ahead of the decision, and it takes each of them there. The
+    // request goes to the target behind the first, of which the pick
+    // states nothing.
     let holder = first.id();
     let asked = Cell::new(0);
+    let turns = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        asked.get() <= 4 || worker_id(worker) != holder
+    };
+    request.admits = Some(&turns);
+    let moved = engine.place(&request).expect("a placement");
+    assert_ne!(moved.id(), holder);
+    assert_eq!(asked.get(), 6, "the list, the first target, the next");
+    assert_eq!(moved.overlap, Overlap::NONE);
+    let behind = moved.id();
+    drop(moved);
+
+    // A rule that refuses the prompt's worker from the first: the decision
+    // is made among the workers it takes. Its first target is the worker
+    // the call above sent to, which the record holds the prompt whole for,
+    // and the pick states so.
+    asked.set(0);
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
         worker_id(worker) != holder
     };
     request.admits = Some(&admits);
-    let moved = engine.place(&request).expect("a placement");
-    assert_ne!(moved.id(), holder);
-    assert_eq!(
-        asked.get(),
-        2,
-        "one decision: its first target, then the next"
-    );
-    assert_eq!(moved.overlap, Overlap::NONE);
+    let among = engine.place(&request).expect("a placement");
+    assert_eq!(asked.get(), 5, "the list, then the pick");
+    assert_eq!((among.id(), among.overlap), (behind, held));
 
     // A place one pick decides reads no row.
     request.admits = None;
@@ -972,7 +994,7 @@ impl LentRing for Headless {
     }
 }
 
-/// The `prefix_hash` preset over a view of `boundaries`, whose binding
+/// The `prefix_hash` preset over a view of `boundaries`, whose view
 /// reads a routing value from the header `x-smg-routing-key` and then from
 /// the request's own id, the turn and retry suffixes off: the sources a
 /// gateway's sticky override names. The view lists the header, so its
@@ -990,12 +1012,11 @@ fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    let binding = &mut document.bindings[0];
-    binding.routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header, rid],
         strip_lineage: true,
     });
-    binding.sessions = rule;
+    document.set_rule(0, rule);
     engine_of(&document)
 }
 
@@ -1061,16 +1082,13 @@ impl LentRing for Scripted {
 fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
     let stated = |pair, generation| {
         let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = document.bindings[0]
-            .sessions
-            .take()
-            .expect("the stock rule");
+        let mut rule = document.rule(0).cloned().expect("the stock rule");
         rule.assignment = Assignment::MinLoad;
         if pair {
             document = PolicySpec::pair_presets("manual", "manual").expect("the pair presets");
         }
         document.generation = generation;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         AppliedSpec::validate(&document).expect("the document validates")
     };
     let members = PublishedList::new(pool(4));

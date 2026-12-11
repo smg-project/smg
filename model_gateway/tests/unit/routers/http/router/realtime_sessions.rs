@@ -190,7 +190,7 @@ async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
         document.view.labels.push("tier=gold".to_owned());
         let binding = document.bindings.first_mut();
         let binding = binding.expect("the preset's binding");
-        binding.matcher.labels.push("tier=gold".to_owned());
+        binding.labels.push("tier=gold".to_owned());
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(

@@ -16,6 +16,10 @@ There the place one pick decides for a single request the one call places has no
 The binding of the place one pick decides names no admission, or one that states limits alone, whose charge the pick is made behind.
 No binding that names an admission has a decision with no request made.
 The placement owes its send, which the load limits take by its worker.
+Where no stage of the document reads a count, a load limit alone reads that send, over the workers its pools ever took.
+There the place one pick decides owes no send over a list that shares no worker with those.
+A worker that enters a pool later is read without the sends such places put on it.
+The load limit reads it low by each until its request ends, or until a report of the worker sampled behind the send states it.
 A request the call built keeps its lease there, as a request whose binding names an admission with a load limit does.
 Every other pick of a document whose counts alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing of has none, a request with no session key among them.
@@ -262,7 +266,7 @@ The check refuses four shapes of the field, each by the field's path:
 - a name other than `prefill` and `decode`.
 
 A fifth shape is a list that leaves out a side whose picker leaves the placement to the rule.
-It is not in this build, by the path of that side's profile: a binding holds one rule.
+It is not in this build, by the path of that side's profile: a binding names one rule.
 
 The engine over worker lists keeps its session table across documents.
 A document that takes a side out of the list leaves that side's pins there.
@@ -276,12 +280,14 @@ And `manual` on one side of a pair has its rule written with that side named: th
 
 The settings still refuse three pairs:
 
-- `manual` on one side with the override on the other, which needs two rules on one binding.
+- `manual` on one side with the override on the other, which needs one binding to name two rules.
   The refusal names three ways out: `manual` on both sides, `consistent_hashing` in its place, or the override off;
 
 - `manual` on both sides under settings that differ as written: the two sides name two values, and the document holds one for every side;
 
-- `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the override's header list leaves the routing key header out: the two sides then read two lists of key sources, and a binding names one.
+- `manual` or `consistent_hashing` beside `prefix_hash` where the configured list omits the routing key header.
+  The two sides read two lists of key sources and a spec names one.
+  Across bindings the limit holds too, but `prefix_hash` with no header stands beside `manual`: it reads no key.
 
 The session table takes no new key once it holds 4,194,304 keys ([the session table's size](metrics.md#the-session-tables-size) names the series that shows its count).
 A request of such a key is placed with no pin, until keys leave the table.

@@ -14,9 +14,10 @@ use smg_worker::{
         manager::{WorkerManager, WorkerManagerConfig},
         port::{HealthSink, ProbeAnswer},
     },
+    jobs::WorkerJobs,
     registry::{WorkerId as ObjectId, WorkerRegistry},
     settings::UnhealthyRemovalScope,
-    worker::{HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
+    worker::{ConnectionMode, HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
 };
 use tokio::sync::watch;
 
@@ -116,6 +117,10 @@ impl HealthSink for Counted {
 /// arms each row that carries a verdict by the row's own grid
 /// ([`first_due`]), which every replica holds, and probes at once a row
 /// whose point found no loop.
+///
+/// The loop asks the replica's discovery queue for a label refresh where a
+/// worker comes into service ([`Self::asking`]). It asks for no removal:
+/// the configuration turns those off.
 pub(crate) struct Prober {
     workers: Arc<WorkerObjects>,
     fence: Arc<Fence>,
@@ -124,6 +129,9 @@ pub(crate) struct Prober {
     config: WorkerManagerConfig,
     /// The probes that completed here, through every term.
     counts: Arc<ProbeCounts>,
+    /// The queue of the replica's discovery, where it has one: each
+    /// term's loop asks it for a label refresh.
+    jobs: Option<Arc<dyn WorkerJobs>>,
 }
 
 impl Prober {
@@ -142,7 +150,24 @@ impl Prober {
                 remove_unhealthy: UnhealthyRemovalScope::Disabled,
             },
             counts: Arc::default(),
+            jobs: None,
         }
+    }
+
+    /// The prober whose loops ask `jobs`, the queue of the replica's
+    /// discovery, for a label refresh where a worker comes into service.
+    /// A worker that answers its probes again may be another engine
+    /// process at its address, and the queue has the worker's source
+    /// register it again. A replica with no discovery found no worker, and
+    /// its loops ask nothing.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "discovery"),
+        expect(dead_code, reason = "the queue of a discovery alone is asked")
+    )]
+    pub(crate) fn asking(mut self, jobs: Arc<dyn WorkerJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// The reader of the probes that completed on this replica, for the
@@ -224,10 +249,14 @@ impl Prober {
     /// neither knows of no loop before this one, and arms each such object
     /// one interval out, as a start that states no time does. So does an
     /// object the holder holds no row for.
+    ///
+    /// The loop starts with each KV worker marked as owed a read of its
+    /// engine's id ([`owe_engine_ids`]).
     fn start(&self, lead: Arc<dyn Lead>, term: u64, ended: Option<Instant>) -> WorkerManager {
         let sink = self.counted(lead, term);
         let holder = self.workers.holder();
         let registry = Arc::clone(holder.registry());
+        owe_engine_ids(&registry);
         let (now, served) = (clock(), self.lag.heard().max(ended));
         let due = |object: &ObjectId| {
             let row = holder.remainder(object)?;
@@ -235,7 +264,8 @@ impl Prober {
             let interval = worker.metadata().health_config.check_interval_secs;
             first_due(now, served?, row.admitted_at, Duration::from_secs(interval))
         };
-        WorkerManager::start_with_sink_due(registry, sink, self.config.clone(), None, due)
+        let jobs = self.jobs.clone();
+        WorkerManager::start_with_sink_due(registry, sink, self.config.clone(), jobs, due)
     }
 
     /// The sink of `term`'s loop: the term's adapter behind the count.
@@ -263,6 +293,31 @@ impl Prober {
 /// loop arms its probes on.
 fn clock() -> Instant {
     tokio::time::Instant::now().into_std()
+}
+
+/// Marks each KV worker of `registry` as owed a read of its engine's KV
+/// transfer id: a prefill or a decode worker on gRPC that names a KV
+/// connector, the kind whose id the worker crate's health loop reads. A
+/// term's loop starts with it. The three tests copy the ones that loop
+/// puts ahead of its read: a change of them there is owed here.
+///
+/// While this replica stood by it laid each object from its row and read
+/// no engine, and the mark of a read its last leader still owed is on no
+/// wire. An engine that came back as another process reports another id,
+/// so a change of leader inside that window would keep the earlier id on
+/// every replica until the worker's next outage. Marked, a ready worker's
+/// next probe that passes reads its engine once, and the tell behind it
+/// writes the row again where the id moved. A take costs that one read of
+/// each such worker.
+fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
+    for worker in registry.get_all() {
+        let spec = &worker.metadata().spec;
+        let pairs = matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode);
+        let over_grpc = spec.connection_mode == ConnectionMode::Grpc;
+        if pairs && over_grpc && spec.kv_connector.is_some() {
+            worker.set_kv_engine_id_confirmed(false);
+        }
+    }
 }
 
 /// How long from `now` a row's first probe waits under a term's new loop,

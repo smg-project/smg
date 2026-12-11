@@ -30,19 +30,19 @@ fn the_first_open_numbers_and_seeds_and_later_opens_draw_the_same_remainder() {
     let mut decision = open.on_this_thread();
     let first = decision.open(900);
     assert_ne!(first, 0, "a decision's number is never zero");
-    assert_eq!(left_and_seed(decision.budget()), (900, 900));
-    decision.budget().draw(400);
+    assert_eq!(left_and_seed(&decision), (900, 900));
+    decision.draw(400);
     // The other side of a pair, or another plugin: the same decision,
     // whatever budget its facts carry, and the remainder as drawn.
     assert_eq!(decision.open(700), first);
-    assert_eq!(left_and_seed(decision.budget()), (500, 900));
+    assert_eq!(left_and_seed(&decision), (500, 900));
     decision.close();
     assert_eq!(decision.open(700), first, "an open is still to close");
     decision.close();
     decision.close();
     let second = decision.open(300);
     assert_ne!(second, first, "the last close ended the decision");
-    assert_eq!(left_and_seed(decision.budget()), (300, 300));
+    assert_eq!(left_and_seed(&decision), (300, 300));
 }
 
 /// The remainder only falls, and never below zero: a draw past it
@@ -52,7 +52,7 @@ fn a_draw_past_the_remainder_leaves_nothing() {
     let open = OpenDecisions::new();
     let mut decision = open.on_this_thread();
     decision.open(900);
-    let budget = decision.budget();
+    let budget = &mut *decision;
     assert!(!budget.is_spent());
     budget.draw(899);
     assert_eq!(left_and_seed(budget), (1, 900));
@@ -73,7 +73,7 @@ fn the_widest_budget_is_read_whole_in_a_frames_width() {
     let open = OpenDecisions::new();
     let mut decision = open.on_this_thread();
     decision.open(u32::MAX);
-    let budget = decision.budget();
+    let budget = &mut *decision;
     assert_eq!(
         left_and_seed(budget),
         (u64::from(u32::MAX), u64::from(u32::MAX))
@@ -105,12 +105,12 @@ fn a_budget_alone_holds_its_bound_and_a_seed_of_zero() {
 fn each_thread_holds_a_decision_of_its_own() {
     let open = OpenDecisions::new();
     let here = open.on_this_thread().open(900);
-    open.on_this_thread().budget().draw(899);
+    open.on_this_thread().draw(899);
     let there = std::thread::scope(|scope| {
         let other = scope.spawn(|| {
             let mut decision = open.on_this_thread();
             let number = decision.open(500);
-            (number, decision.budget().remaining_micros)
+            (number, decision.remaining_micros)
         });
         other.join()
     });
@@ -123,7 +123,7 @@ fn each_thread_holds_a_decision_of_its_own() {
         here,
         "this thread's decision is the one it opened"
     );
-    assert_eq!(open.on_this_thread().budget().remaining_micros, 1);
+    assert_eq!(open.on_this_thread().remaining_micros, 1);
 }
 
 #[test]

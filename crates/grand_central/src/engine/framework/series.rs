@@ -17,15 +17,18 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the admissions' and the tenants' families writes none of them. Two
+//! the admissions' and the tenants' families writes none of them. Three
 //! writers stand under every document: [`render_spec`] writes the spec's
-//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
-//! is nothing until the first shed is counted.
+//! two, [`render_hosts`] the count of hosts that the engine's host
+//! stated, and [`Engine::render_sheds`] the sheds an engine answered,
+//! which is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
-    admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
+    admission::{
+        self, AdmissionCount, AdmissionResult, PutOutCount, TicketCounts, WAIT_BOUNDS_MICROS,
+    },
     limits::{Counts, KINDS, RESULTS},
     Engine,
 };
@@ -43,6 +46,14 @@ const TICKETS: Family = Family {
     name: "smg_policy_admission_tickets_total",
     kind: "counter",
     help: "Tickets by their end.",
+};
+/// Placed requests that an arrival put out ahead of their first byte, by
+/// `admission`, by their own `band` and by the band of that arrival,
+/// `by_band`: under a queue that says `can_preempt`.
+const PREEMPTED: Family = Family {
+    name: "smg_policy_admission_preempted_total",
+    kind: "counter",
+    help: "Placed requests put out ahead of their first byte.",
 };
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.
@@ -119,6 +130,15 @@ const SPEC_APPLIES: Family = Family {
     name: "smg_policy_spec_apply_total",
     kind: "counter",
     help: "Policy spec documents handed to the engine, by result (applied, rejected).",
+};
+/// The count of hosts that decide alone under one spec, as the engine's
+/// host stated it last: what an admission's `share: auto` divides by in
+/// this program. Zero while the host stated none.
+const HOSTS: Family = Family {
+    name: "smg_policy_hosts",
+    kind: "gauge",
+    help:
+        "Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).",
 };
 /// The sheds an engine answered, by `reason` and `name`: why the request
 /// was shed ([`shed_reason`]), and the stage or the check that stopped its
@@ -241,6 +261,7 @@ impl Engine {
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
         });
+        admitted.put_outs(|put_out| text.put_out(&put_out));
         text.write(out);
     }
 }
@@ -260,6 +281,16 @@ pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mu
     let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
 }
 
+/// Appends the family of the count of hosts to `out` ([`HOSTS`]): its two
+/// head lines and its one row, `hosts`, a zero too. The count is its
+/// caller's: the engine over worker lists keeps the one its host stated
+/// last.
+pub(crate) fn render_hosts(hosts: u32, out: &mut String) {
+    let Family { name, kind, help } = HOSTS;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {hosts}");
+}
+
 /// A load limit's use over its ceiling. A load limit that counts no worker
 /// has no ceiling to stand under: it reads 1, the ratio a crossed load
 /// limit begins at. A load limit of the encoders that closes nothing is not
@@ -272,7 +303,7 @@ fn ratio(used: f64, ceiling: f64) -> f64 {
     }
 }
 
-/// The rows of the admission's nine families as they are told, a family
+/// The rows of the admission's ten families as they are told, a family
 /// a text.
 #[derive(Default)]
 struct Text {
@@ -285,9 +316,23 @@ struct Text {
     limit_requests: String,
     limit_counters: String,
     limit_tokens: String,
+    preempted: String,
 }
 
 impl Text {
+    /// One pair of bands of the requests that an arrival put out: its row,
+    /// by the request's band and by the arrival's.
+    fn put_out(&mut self, put_out: &PutOutCount<'_>) {
+        let admission = escaped(put_out.admission);
+        let (band, by) = (band_label(put_out.band), band_label(put_out.by));
+        let name = PREEMPTED.name;
+        let _ = writeln!(
+            self.preempted,
+            "{name}{{admission=\"{admission}\",band=\"{band}\",by_band=\"{by}\"}} {}",
+            put_out.count
+        );
+    }
+
     /// One count: its row of the requests, by the answer's name.
     fn count(&mut self, count: &AdmissionCount<'_>) {
         let admission = escaped(count.admission);
@@ -433,6 +478,7 @@ impl Text {
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
             (LIMIT_TOKENS, self.limit_tokens),
+            (PREEMPTED, self.preempted),
         ] {
             if rows.is_empty() {
                 continue;

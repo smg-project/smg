@@ -11,6 +11,9 @@
 //!   (`request_id`, serving worker, prompt/cached/oracle tokens and the
 //!   cached tokens restored from the shared tier, queue wait), oldest first,
 //!   `seq` strictly greater than `since`.
+//! - `GET /admin/received/{worker}?since=<seq>&limit=<n>`: one receipt for
+//!   each generation request that reached the worker (`all`: every worker),
+//!   oldest first, `seq` strictly greater than `since`.
 //! - `GET /admin/cache/{worker}`: the worker's cached block keys.
 //! - `POST /admin/reset/{worker}` and `POST /admin/reset`: clear one or every
 //!   cache and publish `AllBlocksCleared` (an engine restart, to the index).
@@ -26,7 +29,12 @@
 //!   load report while B is `true` (see the README).
 //! - `GET /admin/ops/{worker}`: what the gateway's admin fan-out reached on
 //!   the worker: its flushes, its profiling runs and the last trace written,
-//!   and the generation requests the worker received (`all`: every worker).
+//!   and the generation requests the worker received or was told to stop
+//!   (`all`: every worker).
+//! - `POST /admin/load/{worker}` with the fields of a load report: what the
+//!   worker states in every load report from then on, in the place of its
+//!   own counts (`all`: every worker); `GET` reads what is stated and
+//!   `DELETE` clears it (see the README).
 //! - `POST /admin/truth/{worker}` with `{"token_ids": [...]}`: what the
 //!   worker would serve from cache for that prompt right now;
 //!   `GET /admin/truth`: per worker, what it served over every admitted
@@ -71,7 +79,7 @@ use crate::{
     config::Config,
     engine::{self, Engine, FaultScope, RequestFault},
     overrides::for_port,
-    script,
+    script, stated_load,
     zmq::rank_output_counts,
 };
 
@@ -84,6 +92,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/health", get(health))
         .route("/admin/fleet", get(fleet))
         .route("/admin/requests", get(requests))
+        .route("/admin/received/{worker}", get(received))
         .route("/admin/cache/{worker}", get(cache))
         .route("/admin/reset", post(reset_all))
         .route("/admin/reset/{worker}", post(reset_one))
@@ -108,6 +117,10 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/fault/{worker}/load-fail", post(fault_load_fail))
         .route("/admin/fault/{worker}/load-mute", post(fault_load_mute))
         .route("/admin/ops/{worker}", get(ops_status))
+        .route(
+            "/admin/load/{worker}",
+            get(load_status).post(load_set).delete(load_clear),
+        )
         .route("/admin/truth", get(truth_served))
         .route("/admin/truth/{worker}", post(truth_prompt))
         .route(
@@ -177,27 +190,54 @@ async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> 
             }
         }
     }
-    script_state(script::enqueue(&worker, answers))
+    worker_state(script::enqueue(&worker, answers))
 }
 
 /// The worker's queued answers, the ones filed under a text, its hits and
 /// misses, and the keyed answers of the process.
 async fn script_status(Path(worker): Path<String>) -> Response {
-    script_state(script::status(&worker))
+    worker_state(script::status(&worker))
 }
 
 /// Drop the worker's queued answers and the ones filed under a text (`all`:
 /// every worker's); keyed answers stay.
 async fn script_clear(Path(worker): Path<String>) -> Response {
-    script_state(script::clear(&worker))
+    worker_state(script::clear(&worker))
 }
 
-/// A script route's answer: the state, or 404 for a name no worker of the
-/// process has (the fault routes' answer to the same mistake).
-fn script_state(state: Option<Value>) -> Response {
+/// A script or load route's answer: the state, or 404 for a name no worker
+/// of the process has (the fault routes' answer to the same mistake).
+fn worker_state(state: Option<Value>) -> Response {
     match state {
         Some(state) => Json(state).into_response(),
         None => (StatusCode::NOT_FOUND, "unknown worker").into_response(),
+    }
+}
+
+/// What is stated for the worker's load reports: its name with the body
+/// last posted, `null` where none stands (`all`: every worker's).
+async fn load_status(Path(worker): Path<String>) -> Response {
+    worker_state(stated_load::status(&worker))
+}
+
+/// Body: the fields of a load report the worker states from now on, in the
+/// place of its own counts ([`stated_load`] names them). It replaces what
+/// was stated before; a body it refuses is a 400 with the reason, and what
+/// was stated stands.
+async fn load_set(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
+    replace_load(&worker, Some(body))
+}
+
+/// The worker reports its own counts again (`all`: every worker).
+async fn load_clear(Path(worker): Path<String>) -> Response {
+    replace_load(&worker, None)
+}
+
+/// Sets or clears what is stated and answers as [`load_status`] does.
+fn replace_load(worker: &str, body: Option<Value>) -> Response {
+    match stated_load::replace(worker, body) {
+        Ok(state) => worker_state(state),
+        Err(why) => (StatusCode::BAD_REQUEST, why).into_response(),
     }
 }
 
@@ -484,12 +524,34 @@ fn engine_row(e: &Engine, cfg: &Config) -> Value {
     })
 }
 
-async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+/// `since` and `limit` of a paged list: 0 and 100,000 where unset.
+fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     let since = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0u64);
     let limit = q
         .get("limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000usize);
+    (since, limit)
+}
+
+/// The receipts of the generation requests that reached the worker (`all`:
+/// every worker), paged as `GET /admin/requests` is. A ZMQ rank, which
+/// counts no `requests`, is a known name with no receipts.
+async fn received(
+    Path(worker): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !script::knows(&worker) {
+        return (StatusCode::NOT_FOUND, "unknown worker").into_response();
+    }
+    let (since, limit) = page_params(&q);
+    let records = AdminOps::received(&worker, since, limit);
+    let next = records.last().map(|r| r.seq).unwrap_or(since);
+    Json(json!({ "records": records, "next": next })).into_response()
+}
+
+async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let (since, limit) = page_params(&q);
     let records = engine::records_since(since, limit);
     let next = records.last().map(|r| r.seq).unwrap_or(since);
     let rows: Vec<Value> = records

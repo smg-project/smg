@@ -1090,6 +1090,40 @@ async fn persistent_decode_errors_fail_inflight_requests() {
     assert!(matches!(result, Err(Error::Shared(_))), "{result:?}");
 }
 
+#[tokio::test]
+async fn persistent_decode_errors_leave_the_last_message_out_of_the_request_error() {
+    let (client, mut engine, _ns) = connect().await;
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+        engine
+            .send_output(vec![Bytes::from_static(b"\xaaframe-text")])
+            .await
+            .unwrap();
+    }
+
+    let error = match stream.next().await.expect("an error item") {
+        Err(error @ Error::Shared(_)) => error,
+        other => panic!("expected the shared terminal error, got {other:?}"),
+    };
+    let text = error.to_string();
+    assert!(
+        !text.contains("frame-text"),
+        "the request error holds the message: {text}"
+    );
+    assert!(
+        text.contains("consecutive output messages undecodable"),
+        "{text}"
+    );
+}
+
 /// The generic connector drives the TokenSpeed protocol over the same shared
 /// transport: it frames a tagged `TokenizedGenerateReqInput` and streams
 /// `BatchTokenIDOutSlim` batches back until a finish reason is seen.

@@ -6,10 +6,24 @@
 
 use std::cell::Cell;
 
-use super::*;
+use super::{
+    targets::{NUMBERED, TARGET},
+    *,
+};
 
 /// The word of a binding that lets a request name its profile.
 const ALLOWED: &str = r#","override":"allowed""#;
+
+/// The stages of `cold` and of `turns` in the document of most cases
+/// here: a scorer by load, and a rotation.
+const STOCK: [&str; 2] = [
+    r#""filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best""#,
+    r#""filter":["healthy"],"pick":"round-robin""#,
+];
+
+/// The stages of the plain hash ring: the one profile under which a
+/// request reads the target header.
+const RING: &str = r#""filter":["healthy"],"score":["consistent-hash"],"pick":"best""#;
 
 /// Requests of 512 estimated uncached tokens or more under `cold`, every
 /// other request under `warm`, each binding with the words `cold` and
@@ -17,14 +31,24 @@ const ALLOWED: &str = r#","override":"allowed""#;
 /// shows one header, which no binding reads. Every decision is kept as a
 /// sample. The engine is that of a host of the placing calls that hands a
 /// request's name, over an index of cache events its host hands.
-fn named_by_estimate(cold: &str, warm: &str) -> (&'static InProcess, Arc<ChainIndex>) {
+fn named_by_estimate(cold: &str, warm: &str, key: &str) -> (&'static InProcess, Arc<ChainIndex>) {
+    named_over(STOCK, [cold, warm], key)
+}
+
+/// [`named_by_estimate`] over a document whose profiles `cold` and `turns`
+/// hold the stages `first` and `named` write.
+fn named_over(
+    [first, named]: [&str; 2],
+    [cold, warm]: [&str; 2],
+    key: &str,
+) -> (&'static InProcess, Arc<ChainIndex>) {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
-        "view":{{"headers":["x-tier"]}},
+        "view":{{"headers":["x-tier"]{key}}},
         "profiles":{{
-          "cold":{{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+          "cold":{{{first}}},
           "warm":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-          "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+          "turns":{{{named}}}}},
         "bindings":[
           {{"match":{{"model":"*","uncached_tokens":{{"min":512}}}},"profile":"cold"{cold}}},
           {{"match":{{"model":"*"}},"profile":"warm"{warm}}}]}}"#
@@ -80,7 +104,7 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
         (("", ALLOWED), ("cold", Some(0)), ("turns", Some(1))),
     ];
     for ((cold, warm), unheld, held) in cases {
-        let (engine, index) = named_by_estimate(cold, warm);
+        let (engine, index) = named_by_estimate(cold, warm, "");
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
         let named = |tokens: &[u32], id: &str| named(engine, &members, None, tokens, id);
@@ -107,7 +131,7 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
 /// stands for its second.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call() {
-    let (engine, index) = named_by_estimate(ALLOWED, "");
+    let (engine, index) = named_by_estimate(ALLOWED, "", "");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let other: Vec<u32> = (50_000..50_160).collect();
@@ -133,6 +157,96 @@ fn one_estimate_stands_for_a_named_requests_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
+/// A request's headers that carry none, and that have a worker's cache
+/// events store a prompt at the second read of the target header: behind
+/// the lookup of a name's binding, which reads that header once, and ahead
+/// of the placing.
+struct StoresAtItsSecondNumber<'a>(StoresAtItsSecondRead<'a>);
+
+impl HeaderRead for StoresAtItsSecondNumber<'_> {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        if name == TARGET {
+            self.0.header(name)
+        } else {
+            None
+        }
+    }
+}
+
+/// One estimate stands for a named request's call under a document that
+/// names a target source too. Here the view names one, and the request
+/// carries no number. A request reads the target header under the plain
+/// hash ring alone, so the first binding's profile and the profile the
+/// request names are that ring. The lookup of the binding whose word
+/// counts reads the target header once and takes the estimate. A worker's
+/// events store the prompt at the second read of that header, ahead of
+/// the placing. The lookup found the first binding, and the request is
+/// decided by the profile it names under that binding: the placing states
+/// the lookup's count. A placing that took an estimate of its own would
+/// read the prompt as held and decide under the locked binding, as the
+/// next call does.
+#[test]
+fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
+    let (engine, index) = named_over([RING; 2], [ALLOWED, ""], NUMBERED);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other: Vec<u32> = (50_000..50_160).collect();
+    prompt_entry::stores(engine, &index, list[1].as_ref(), &other);
+    let long: Vec<u32> = (0..1_600).collect();
+    let headers = StoresAtItsSecondNumber(StoresAtItsSecondRead {
+        engine,
+        index: &index,
+        holder: list[1].as_ref(),
+        tokens: &long,
+        reads: Cell::new(0),
+    });
+    let moved = named(engine, &members, Some(&headers), &long, "moved");
+    assert_eq!(moved, ("turns", Some(0)));
+    assert!(
+        headers.0.reads.get() >= 2,
+        "the placing read the target header behind the lookup"
+    );
+    assert_eq!(
+        named(engine, &members, None, &long, "held"),
+        ("warm", Some(1))
+    );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A target header leaves the estimate in force under a profile with no
+/// ring. A worker holds the prompt whole. With or without the header the
+/// estimate finds the locked warm binding. Its rotation places the
+/// request even when the number is past the list.
+#[test]
+fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
+    let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let long: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
+    assert_eq!(
+        named(engine, &members, None, &long, "held"),
+        ("warm", Some(1))
+    );
+    let mut turns = Vec::new();
+    for (turn, number) in ["3", "0", "1", "4"].into_iter().enumerate() {
+        let id = format!("numbered-{turn}");
+        let carried = [(TARGET, number)];
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        request.prompt.tokens = Some(&long);
+        request.request_id = Some(&id);
+        request.headers = &carried;
+        let placed = engine.place_overriding(&request, b"turns");
+        let (at, profile) = overriding::went(&list, placed);
+        turns.push(at);
+        let record = engine.explained(id.as_bytes());
+        let binding = record.expect("the decision is kept").binding;
+        assert_eq!((profile, binding), ("warm", Some(1)), "{number}");
+    }
+    assert!(overriding::rotates(&turns), "{turns:?}");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// A named request whose binding its estimate found is cut to its
 /// tenant's highest band, as every placed request is. Here the binding of
 /// cold prompts lets a request name its profile and names an admission in
@@ -149,9 +263,10 @@ fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
           "cold":{"filter":["healthy"],"pick":"round-robin"},
           "warm":{"filter":["healthy"],"pick":"round-robin"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,"mode":"enforce",
-          "load_limits":[{"used":{"sent.requests":1},"capacity":1}],
-          "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}},
+        "admissions":{"batch":{
+          "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+          "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+            "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
         "tenants":{"acme":{"max_priority":-100}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"cold",

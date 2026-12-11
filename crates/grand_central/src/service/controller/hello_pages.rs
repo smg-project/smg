@@ -1,4 +1,5 @@
-//! The pages of a `Hello` (design 4.3 and 5.2): the leases a gateway still
+//! The pages of a `Hello` (`docs/design-controller.md`, "On main, call
+//! by call"): the leases a gateway still
 //! holds, said behind its `Hello` and ahead of its `Welcome`. A controller
 //! that took the lead holds none of the leases an earlier leader issued,
 //! and learns the gateway's requests in flight here.
@@ -109,14 +110,15 @@
 //! request stands.
 //!
 //! A key's own rule is not known until a decision reads it. So a restored
-//! pin ends as a key of the shortest idle time among the sessions rules of
-//! the document in force does ([`pins_end`]): at that rule's first sweep
-//! at or after the end of its idle time, counted from its last request.
-//! That request is dated `idle_ms` before the read of the last page, so a
-//! pin can stand longer by the time its pages took. A key of a longer rule
-//! can be forgotten early. Where no rule states an idle time the pin has
-//! no end, as a read under such a rule leaves it. Under a document with no
-//! sessions rule no pin is restored: no decision reads the table.
+//! pin ends as a key of the shortest idle time among the sessions rules
+//! that the bindings of the document in force name does ([`pins_end`]): at
+//! that rule's first sweep at or after the end of its idle time, counted
+//! from its last request. That request is dated `idle_ms` before the read
+//! of the last page, so a pin can stand longer by the time its pages took.
+//! A key of a longer rule can be forgotten early. Where no rule states an
+//! idle time the pin has no end, as a read under such a rule leaves it.
+//! Under a document whose bindings name no sessions rule no pin is
+//! restored: no decision reads the table.
 //!
 //! A pin stated at the field's most, 49.7 days, idled that long or longer.
 //! Its age is not known, so it is restored only where no rule states an
@@ -827,7 +829,7 @@ fn pins_end(engine: &Engine) -> Option<(Option<u64>, u64)> {
 /// pin on a worker that does not stand at its rank, as `listed` answers,
 /// is not restored. Neither is one past the end the document's rules give
 /// it ([`pins_end`]), one of a key a full table has no room for, or any
-/// pin under a document with no sessions rule.
+/// pin under a document whose bindings name no sessions rule.
 ///
 /// A pin stated at the field's most idled that long or longer: a gateway
 /// states a longer time so, and its age is not known. Where a rule states

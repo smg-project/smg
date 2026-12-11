@@ -21,7 +21,10 @@
 //! ticket of the one before until it is asked so. An ask with no answer
 //! keeps its ticket on file ([`InProcess::asked_kept`]), and its host asks
 //! again behind a pause: a refusal's retry time, or a second where no
-//! time was named. An ask that states a ticket waits for its answer as
+//! time was named. A ticket of the host's own whose ask found its stream
+//! with no credit asks again as soon as the link has room, and behind
+//! that second at the latest ([`Again::Room`]). An ask that states a
+//! ticket waits for its answer as
 //! long as the ticket has left ([`InProcess::asked_left`]), so a late
 //! answer ends the ticket's wait. A ticket that is answered again waits
 //! again, to the deadline it had.
@@ -165,6 +168,23 @@ fn waiter_until(deadline: Instant, seed: u64, terms: Terms) -> Arc<Waiter> {
         seed,
         terms,
     })
+}
+
+/// When a request that keeps its ticket asks again, where its ask had no
+/// answer ([`InProcess::asked_kept`]).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine::in_process) enum Again {
+    /// At the next session's start: the ask found no session.
+    Session,
+    /// Behind this pause: a refusal's retry time, or the pause of an ask
+    /// that named none.
+    Pause(Duration),
+    /// As soon as the link has room for an ask, and behind this pause at
+    /// the latest: the ask found its stream with no credit, and nothing
+    /// was sent. A ticket the file minted itself waits for room so
+    /// ([`Link::holds_for_room`]). Its controller tells the turn of a
+    /// ticket it issued, and such a ticket waits the pause.
+    Room(Duration),
 }
 
 /// The tickets a controller issued this host's requests and the ones
@@ -387,12 +407,15 @@ impl InProcess {
     /// longest wait runs on, from the request's first answer.
     ///
     /// That wait ends as a turn does where a session stands on the
-    /// ticket's link, and `pause` behind this call: the refusal's retry
-    /// time, or the pause of an ask that named none. With no `pause` the
-    /// ask found no session, and the wait ends at the next one: at once
-    /// where one stands by now, which told the waiters it found. A turn
-    /// that the link kept for the ticket ends it at once too
-    /// ([`Link::holds`]): one told since the wait before this one ended.
+    /// ticket's link, and as `again` says behind this call. Behind a
+    /// pause: the refusal's retry time, or the pause of an ask that named
+    /// none. At the next session, where the ask found none: at once where
+    /// one stands by now, which told the waiters it found. As soon as the
+    /// link has room, where the ask of a ticket this file minted found
+    /// its stream with no credit ([`Link::holds_for_room`]), and behind
+    /// that word's pause at the latest. A turn that the link kept for the
+    /// ticket ends it at once too ([`Link::holds`]): one told since the
+    /// wait before this one ended.
     ///
     /// `None` for a ticket that is on file no more, for one of the
     /// engine's own file, and behind the close: the host's engine decides
@@ -400,11 +423,17 @@ impl InProcess {
     pub(in crate::engine::in_process) fn asked_kept(
         &self,
         id: u64,
-        pause: Option<Duration>,
+        again: Again,
     ) -> Option<Ticket> {
         if !asked(id) {
             return None;
         }
+        let (pause, room) = match again {
+            Again::Session => (None, false),
+            Again::Pause(pause) => (Some(pause), false),
+            // Its controller tells the turn of a ticket it issued.
+            Again::Room(pause) => (Some(pause), !wired(id)),
+        };
         let now = Instant::now();
         let (waiter, link, left) = {
             let mut file = self.tickets.asked.file.lock();
@@ -412,10 +441,14 @@ impl InProcess {
                 return None;
             }
             let held = file.held.get_mut(&id)?;
-            let again = pause.and_then(|pause| now.checked_add(pause));
-            let ends = again.map_or(held.until, |again| again.min(held.until));
+            let paused = pause.and_then(|pause| now.checked_add(pause));
+            let ends = paused.map_or(held.until, |paused| paused.min(held.until));
             held.waiter = waiter_until(ends, held.waiter.seed, held.waiter.terms);
-            held.link.holds(id, &held.waiter);
+            if room {
+                held.link.holds_for_room(id, &held.waiter);
+            } else {
+                held.link.holds(id, &held.waiter);
+            }
             let left = held.until.saturating_duration_since(now);
             (Arc::clone(&held.waiter), held.link.clone(), left)
         };
@@ -454,13 +487,15 @@ impl InProcess {
     /// then comes at once and waits on that end, with no frame
     /// ([`Self::asked_first`]). With no such end the wait counts from
     /// this call, and no controller tells the ticket's turn: it asks
-    /// again as a request that kept its ticket does, behind `pause`
-    /// ([`Self::asked_kept`]), and its frame states no ticket. The
+    /// again as a request that kept its ticket does, as `again` says
+    /// ([`Self::asked_kept`]), and its frame states no ticket. An ask
+    /// that found its stream with no credit is made again as soon as the
+    /// link has room ([`Again::Room`]). The
     /// admission's cap bounds how many of the admission's requests wait
     /// so. Behind the host's close the request reads the close's shed.
     /// A request that is shed here lets its first ask go.
     ///
-    /// A band that an entry of the admission's `bands` names reads the
+    /// A band that an entry of the admission's hold names reads the
     /// entry's own words here too: its ticket waits the entry's longest
     /// wait, and the entry's cap bounds how many requests of its bands
     /// wait so, beside the admission's cap over every band.
@@ -473,6 +508,14 @@ impl InProcess {
     /// ([`Self::asked_waiting`]). Its controller counts the request once
     /// a frame: again where a new frame leaves.
     ///
+    /// The ticket and the shed at a cap are the host's own answers, so
+    /// each names the scheduler's `refusal` block of that admission in
+    /// the cell that the request lends
+    /// ([`PlaceRequest::refusal_block_kept`]), as where the host's own
+    /// engine files a request: for the wait that runs out, and for the
+    /// full queue. The close's shed is no refusal of the scheduler's, and
+    /// names none.
+    ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by
     /// some of the model's bindings alone: a request's own binding is
@@ -484,7 +527,7 @@ impl InProcess {
         &self,
         link: &Link,
         request: &PlaceRequest<'_>,
-        pause: Option<Duration>,
+        again: Again,
         first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
@@ -505,6 +548,10 @@ impl InProcess {
             queue_size: hold.queue_size,
             retry_after: hold.retry_after_s,
         };
+        // The scheduler's `refusal` block of that admission, in the cell
+        // that the request lends: said where this mint holds the request,
+        // and where it sheds it at a cap.
+        let told = move || super::super::refusal::told_scheduler(own, stated, name);
         // The host answers the request itself from here: its first
         // decision of it, where a cut of its band is counted.
         own.count_cut(stated, request.priority);
@@ -523,7 +570,7 @@ impl InProcess {
         file.minted += 1;
         let seed = file.minted;
         let waiting = file.own.get(name).copied().unwrap_or(0);
-        // An entry of the admission's `bands` that names the band bounds
+        // An entry of the admission's hold that names the band bounds
         // the tickets of its own bands that the file minted itself: they
         // are counted here, up to the entry's cap, and none is counted
         // while the admission's own tickets are fewer than that. A band
@@ -553,6 +600,10 @@ impl InProcess {
             // The host refuses its own ticket here: the shed is its own
             // answer, and is counted as one.
             self.count_shed(reason, emptied_by);
+            // A full queue is the scheduler's refusal; the close is not.
+            if emptied_by == ADMISSION {
+                told();
+            }
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,
@@ -562,10 +613,10 @@ impl InProcess {
         }
         let id = LeaseId::OWN | UNANSWERED | seed;
         // The ask that waits on a kept end comes at once.
-        let pause = if first.is_some() {
-            Some(Duration::ZERO)
+        let again = if first.is_some() {
+            Again::Pause(Duration::ZERO)
         } else {
-            pause
+            again
         };
         let name: Arc<str> = Arc::from(name);
         *file.own.entry(Arc::clone(&name)).or_default() += 1;
@@ -584,6 +635,8 @@ impl InProcess {
         file.held.insert(id, held);
         drop(file);
         admitted.judged(admission, request.priority, Judged::Held);
+        // For the refusal that the ticket's wait may end in.
+        told();
         let wait = longest.as_micros();
         let ticket = Ticket {
             id,
@@ -591,7 +644,7 @@ impl InProcess {
         };
         // The request asks again as one that kept its ticket. Behind a
         // close that came since, its wait reads the close.
-        Some(Unplaced::Held(self.asked_kept(id, pause).unwrap_or(ticket)))
+        Some(Unplaced::Held(self.asked_kept(id, again).unwrap_or(ticket)))
     }
 
     /// The admission that holds `request` for its controller alone under
@@ -599,7 +652,7 @@ impl InProcess {
     /// every binding of the request's model names, in `enforce`, for the
     /// request's band, under a host that holds requests. Beside it, the
     /// longest wait of the request's band there: the admission's, or the
-    /// one that an entry of its `bands` states for the band. `None` where
+    /// one that an entry of its hold states for the band. `None` where
     /// this host places the request itself.
     /// A band outside the one range that the document's admissions hold
     /// leaves ahead of its model's bindings. The document alone is read:

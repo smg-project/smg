@@ -52,6 +52,10 @@ pub enum Job {
         config: Box<WorkerSpec>,
         registration_mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for
+        /// discovery-queued `https://` pool registrations (kept outside
+        /// [`WorkerSpec`]).
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     UpdateWorker {
         url: String,
@@ -242,10 +246,16 @@ impl QueueJob for Job {
 impl From<WorkerJob> for Job {
     fn from(job: WorkerJob) -> Self {
         match job {
-            WorkerJob::Add { spec, mode, asker } => Self::AddWorker {
+            WorkerJob::Add {
+                spec,
+                mode,
+                asker,
+                expected_pool_tls_digest,
+            } => Self::AddWorker {
                 config: spec,
                 registration_mode: mode,
                 asker,
+                expected_pool_tls_digest,
             },
             WorkerJob::Update { url, update, asker } => Self::UpdateWorker { url, update, asker },
             WorkerJob::RefreshLabels { url, asker } => Self::RefreshWorkerLabels { url, asker },
@@ -550,6 +560,7 @@ impl JobHost for AppContext {
                 config,
                 registration_mode,
                 asker,
+                expected_pool_tls_digest,
             } => {
                 // A DELETE that came before this job started ended the
                 // registration (`cancel_registration`): the job ends as a
@@ -571,12 +582,13 @@ impl JobHost for AppContext {
                         + 30,
                 );
 
-                let workflow_data = create_worker_workflow_data(
+                let mut workflow_data = create_worker_workflow_data(
                     (**config).clone(),
                     registration_mode.clone(),
                     Arc::clone(context),
                     asker.clone(),
                 );
+                workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)
@@ -637,20 +649,35 @@ impl JobHost for AppContext {
                     // its end is read as any other. The job writes the
                     // engine's words for the wait that ended.
                     Err(_) => {
-                        let waited_out = format!(
-                            "Workflow timeout after {}s for {label}",
-                            timeout_duration.as_secs()
-                        );
-                        engine.cancel_workflow(instance_id).await.map_err(|e| {
-                            format!("{waited_out}; its run could not be cancelled: {e:?}")
-                        })?;
-                        let state = engine
-                            .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                        // The wait reads its run up to two seconds apart, and
+                        // a cancel writes over any status: a run that
+                        // completed after the last read keeps its end.
+                        let completed = engine
+                            .get_status(instance_id)
                             .await
-                            .map_err(|e| {
-                                format!("{waited_out}; its cancelled run did not end: {e}")
+                            .is_ok_and(|state| state.status == WorkflowStatus::Completed);
+                        if completed {
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await?;
+                            let outcome = wfaas::completion_outcome(&state, &label);
+                            (state, outcome)
+                        } else {
+                            let waited_out = format!(
+                                "Workflow timeout after {}s for {label}",
+                                timeout_duration.as_secs()
+                            );
+                            engine.cancel_workflow(instance_id).await.map_err(|e| {
+                                format!("{waited_out}; its run could not be cancelled: {e:?}")
                             })?;
-                        (state, Err(format!("{waited_out}; its run was cancelled")))
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await
+                                .map_err(|e| {
+                                    format!("{waited_out}; its cancelled run did not end: {e}")
+                                })?;
+                            (state, Err(format!("{waited_out}; its run was cancelled")))
+                        }
                     }
                 };
                 // A POST's registration that put its worker in the registry
@@ -909,6 +936,7 @@ impl JobHost for AppContext {
                         config: Box::new(config),
                         registration_mode: WorkerRegistrationMode::Upsert,
                         asker: WorkerJobAsker::Startup,
+                        expected_pool_tls_digest: None,
                     };
 
                     if let Some(queue) = context.worker_job_queue.get() {
@@ -1075,6 +1103,7 @@ async fn submit_external_worker_jobs(
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
         };
 
         if let Some(queue) = context.worker_job_queue.get() {

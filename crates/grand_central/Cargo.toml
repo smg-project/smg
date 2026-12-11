@@ -2,7 +2,7 @@
 name = "smg-grand-central"
 version = "0.1.0"
 edition = "2021"
-description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and, in later steps, the standalone controller's store, ingestion, API and election"
+description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 keywords = ["routing", "policy", "load-balancing", "llm"]
@@ -78,8 +78,10 @@ blake3 = { workspace = true, optional = true }
 # The header map a request's headers are read from (the `in-process` feature).
 http = { workspace = true, optional = true }
 # Worker discovery (the `discovery` feature): the discovery crate with its
-# four providers, each of which the controller's flags can select.
-smg-service-discovery = { workspace = true, features = ["consul", "file", "kubernetes", "slurm"], optional = true }
+# four providers, each of which the controller's flags can select. And that
+# crate's watch on a directory with no provider (the `fs-watch` feature).
+# Each feature names what it builds of the crate.
+smg-service-discovery = { workspace = true, optional = true }
 
 # The standalone controller (the `controller` feature): the listeners, the
 # health service, the admin endpoints and the binary. Every dependency below
@@ -162,6 +164,7 @@ protocol = [
 controller = [
     "operator",
     "in-process",
+    "fs-watch",
     "protocol",
     "worker-host",
     "dep:axum",
@@ -196,6 +199,7 @@ controller = [
 follower = [
     "in-process",
     "operator",
+    "fs-watch",
     "protocol",
     "worker-host",
     "dep:rustls",
@@ -233,8 +237,29 @@ worker-host = [
 ]
 
 # Worker discovery on the leading controller, over the replica's worker
-# objects. Off by default.
-discovery = ["controller", "dep:smg-service-discovery"]
+# objects, with the discovery crate's four providers. Off by default.
+discovery = [
+    "controller",
+    "dep:smg-service-discovery",
+    "smg-service-discovery/consul",
+    "smg-service-discovery/file",
+    "smg-service-discovery/kubernetes",
+    "smg-service-discovery/slurm",
+]
+
+# The watch of a policy spec file is woken by the file system's change
+# notices: the discovery crate's watch on a directory, with none of its
+# providers, over the two features that build the spec file's watch. Off by
+# default: it brings the discovery crate and the watcher package.
+# `controller` and `follower` turn it on, so a controller and a gateway are
+# woken so. A host that builds `in-process` alone names it, or keeps the
+# look at its file each second.
+fs-watch = [
+    "in-process",
+    "operator",
+    "dep:smg-service-discovery",
+    "smg-service-discovery/fs-watch",
+]
 
 # The engine in a gateway's own process: one front over the gateway's worker
 # objects, which reads a worker's health where the worker crate keeps it. It
@@ -355,6 +380,12 @@ required-features = ["controller"]
 [[example]]
 name = "in_process"
 required-features = ["in-process"]
+
+# A controller that dials its workers with a client of the program's own:
+# a client of a made-up protocol, handed to the controller's bind.
+[[example]]
+name = "own_client"
+required-features = ["controller"]
 
 # With no block here, Cargo finds a test program only at `tests/*.rs` and at
 # `tests/*/main.rs`. A program's root anywhere else under `tests/` takes a

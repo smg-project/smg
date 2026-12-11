@@ -43,7 +43,8 @@ use super::*;
 use crate::{
     app_context::worker_follower_tests::{
         binding_the_tenant_alone, controller_config, gateway_no_controller_answers,
-        kept_by_the_controller, link, until, until_one_waits, MODEL, PUSHED,
+        kept_by_the_controller, link, proven_from_its_first_lead, until, until_one_waits, MODEL,
+        PUSHED,
     },
     config::types::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
@@ -86,7 +87,7 @@ const TURNS: &str = PUSHED[1];
 
 /// [`TURNS`] under a sessions rule that issues ids: a request that brings
 /// no key under `x-talk` is issued one, and pinned by it.
-const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 /// Serves a controller for the time of `cases`, leading, over the policy
 /// spec `spec`. It takes a gateway's name as told.
@@ -94,11 +95,31 @@ pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,
     cases: impl FnOnce(Served) -> Cases,
 ) {
+    under_a_controller_behind(spec, |_| {}, cases).await;
+}
+
+/// [`under_a_controller`] for a controller whose list of workers is proven
+/// from its first lead ([`proven_from_its_first_lead`]).
+async fn under_a_proven_controller<Cases: Future<Output = ()>>(
+    spec: &str,
+    cases: impl FnOnce(Served) -> Cases,
+) {
+    under_a_controller_behind(spec, proven_from_its_first_lead, cases).await;
+}
+
+/// [`under_a_controller`] behind `ahead`, which is handed the controller
+/// once it is bound, before it serves.
+async fn under_a_controller_behind<Cases: Future<Output = ()>>(
+    spec: &str,
+    ahead: fn(&Controller),
+    cases: impl FnOnce(Served) -> Cases,
+) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), spec).expect("the spec is written");
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    ahead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");
@@ -510,7 +531,10 @@ async fn a_model_with_no_realtime_worker_at_the_controller_is_shed_under_the_dem
 /// controller sheds inside the wait is refused as a pool that is down,
 /// with its retry hint, and the gateway's own engine is not asked. One
 /// whose answer came behind the wait is decided here and lands on that
-/// worker, so the case asks until one is shed.
+/// worker, so the case asks until one is shed. The controller's list is
+/// proven from its first lead ([`under_a_proven_controller`]): under an
+/// unproven list it would answer `Busy`, and shed nothing for want of a
+/// worker.
 #[tokio::test]
 async fn a_controllers_shed_is_a_set_ups_answer() {
     let case = |served: Served| async move {
@@ -539,7 +563,7 @@ async fn a_controllers_shed_is_a_set_ups_answer() {
         let hint = shed.headers().get(RETRY_AFTER);
         assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("1"));
     };
-    under_a_controller(TURNS, case).await;
+    under_a_proven_controller(TURNS, case).await;
 }
 
 /// A set-up asked of a controller states its caller, at the ask and where

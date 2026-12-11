@@ -1,4 +1,4 @@
-//! The decision slots (design 5.5): the threads the controller's decisions
+//! The decision slots: the threads the controller's decisions
 //! run on, each behind one bounded queue.
 //!
 //! A model's decisions all run on one decider ([`DecisionSlots::of`]): the
@@ -170,6 +170,14 @@
 //! right after the fence and before the budget is read, so the count
 //! holds every text a leader took.
 //!
+//! A leader whose list of workers is unproven answers so too, under none
+//! of these counts. While it holds a watch for the list, every request is
+//! answered so ([`Deciding::judged`]). Ahead of that watch one request is:
+//! the one its decision would shed for want of a worker under no stage's
+//! name ([`over_no_worker`]), since the worker it needs may still
+//! register. Once the list is proven, or at its bound, such a request is
+//! shed.
+//!
 //! A decision that panics costs its own request alone. Its decider frees
 //! the panic's payload under a catch of its own, since a payload's drop
 //! can panic too, takes the next request on new buffers, so that one reads
@@ -186,10 +194,10 @@
 //! refuses the request ([`frame_decision::decide`]). Its decider answers
 //! and counts that request as one its own catch held.
 //!
-//! What this step leaves to the next ones. A decision reads no load report
-//! under a document with a stage that keeps reports. An encode request has
-//! no decision, and neither has a decode frame that names no lease under a
-//! plan that pairs the decode phase.
+//! A decision reads no load report under a document with a stage that
+//! keeps reports. A frame of the encode phase that states no
+//! `DecideRequest.encode` has no decision, and neither has a decode frame
+//! that names no lease under a plan that pairs the decode phase.
 
 use std::{
     io, mem,
@@ -218,12 +226,12 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::Decision,
+        decision::{Decision, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine, Issuing},
-        in_process::Asker,
+        in_process::{self, Asker},
         view::{fingerprint, Phase},
     },
     service::{
@@ -323,9 +331,9 @@ pub(crate) struct DecideStats {
     pub(crate) busy: [AtomicU64; 9],
     /// Decisions that panicked.
     pub(crate) faults: AtomicU64,
-    /// Requests that have no decision over worker lists: an encode
-    /// request, which has none yet, and a decode frame that names no
-    /// lease under a plan that pairs the decode phase.
+    /// Requests that have no decision over worker lists: a frame of the
+    /// encode phase that states no `DecideRequest.encode`, and a decode
+    /// frame that names no lease under a plan that pairs the decode phase.
     pub(crate) pair_sides: AtomicU64,
     /// Requests that carried their prompt as text.
     pub(crate) texts: AtomicU64,
@@ -990,6 +998,13 @@ impl Deciding {
         let decided = catch_unwind(AssertUnwindSafe(|| {
             self.decide(&request, gateway, received)
         }));
+        // The amount that a rate limit under `count-only` had no room for,
+        // as the request's charge left it with this thread: taken behind
+        // each frame's decision, whatever became of it, so the next frame
+        // finds none. A decision that leaves states it. The word of a
+        // frame that is answered `Busy`, or whose decision panicked, ends
+        // here.
+        let would_refuse = in_process::take_would_refuse();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let answer = match decided {
@@ -1020,6 +1035,7 @@ impl Deciding {
                     lease,
                     encode,
                     minted,
+                    would_refuse,
                 }
             }
             Ok(Err(reason)) => {
@@ -1276,8 +1292,25 @@ impl Deciding {
                     // nothing either: its pair stands as it stood, and its
                     // gateway keeps the decode first decided. A pick runs
                     // none of this arm.
+                    //
+                    // No shed for want of a worker leaves under an unproven
+                    // list ([`MemoryStore::list_unproven`]): the replica's
+                    // registrations are still to come, and the worker that
+                    // the request needs may be one of them. A shed would
+                    // say that nobody serves the request, and the list
+                    // does not say so yet. That is no decision, as under a
+                    // watch held for the list ([`Self::judged`]), and the
+                    // request is its gateway's to decide. The proof ends
+                    // it, and so does the bound: a request with no worker
+                    // then is shed. A shed that names a stage leaves, since
+                    // a worker stood in the list for it, and so does a
+                    // decode call's. The word is read behind a shed under
+                    // no stage, and there alone.
                     Ok(None) => {
                         if !matches!(entry, Entry::Decode(_)) {
+                            if over_no_worker(&decision) && store.list_unproven(now) {
+                                return Err(Reason::Unspecified);
+                            }
                             world.front().count_answered(&decision);
                         }
                         Ok((term, decision, None))
@@ -1452,6 +1485,17 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
     }
 }
 
+/// Whether `decision` is a shed under no stage's name ([`NO_STAGE`]): the
+/// engine's answer over a pool that holds no worker for the request, which
+/// it sheds for no endpoint. The request's model has no worker in the
+/// list, or none in a role the request asks, or none that its gateway
+/// dials. A pair one of whose sides holds no worker is decided so too:
+/// one side alone is no pair ([`frame_decision::decide_pair`]). A shed
+/// that names a stage judged a worker, and is none of these.
+fn over_no_worker(decision: &Decision) -> bool {
+    matches!(decision, Decision::Shed(shed) if shed.emptied_by == NO_STAGE)
+}
+
 /// The path a request takes to its decision.
 #[derive(Clone, Copy)]
 enum Entry {
@@ -1578,8 +1622,7 @@ fn stands_alone(
 /// pair's side with no lease to decide behind: it has no decision, is
 /// answered `Busy` with no reason and counted with the sides, and its
 /// gateway decides it locally. Under any other plan it stands alone
-/// ([`stands_alone`]): a binding of one profile listed ahead of the pair's
-/// for the decode phase so decides it.
+/// ([`stands_alone`]).
 ///
 /// Out of line: no other request carries a part of it.
 #[inline(never)]
@@ -1615,9 +1658,10 @@ fn decode_alone(
 /// the decode side of `lease` (`DecideRequest.decode_of`). The store's own
 /// test of the lease comes first ([`MemoryStore::held_pair`]), so a call it
 /// refuses runs no stage. A call whose frame names its worker where the
-/// decode's side reads the number is refused next, as one whose decode
-/// never stood chosen ([`frame_decision::names_decode`]): the decode its
-/// request named stands, and no stage runs. Then the decode is decided
+/// decode's side reads the number, under the spec that decides the call, is
+/// refused next, as one whose decode never stood chosen
+/// ([`frame_decision::names_decode`]): the decode its request named
+/// stands, and no stage runs. Then the decode is decided
 /// again behind the held prefill ([`frame_decision::decide_decode`]) and,
 /// for a pick, issued under the lease's id
 /// ([`frame_decision::issue_decode`]). The lease filed is the decode
@@ -1648,7 +1692,7 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world.spec(), taken.request) {
+    if frame_decision::names_decode(world, objects, taken, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =

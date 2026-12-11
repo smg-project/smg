@@ -930,7 +930,16 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             "Workflow deadlocked: no steps ready and none running"
         };
 
-        self.mark_failed(instance_id, failed_step.as_ref()).await?;
+        if !self
+            .set_terminal_status_if_active(
+                instance_id,
+                WorkflowStatus::Failed,
+                failed_step.as_ref(),
+            )
+            .await?
+        {
+            return Ok(());
+        }
         self.event_bus
             .publish(WorkflowEvent::WorkflowFailed {
                 instance_id,
@@ -938,26 +947,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 error: error_message.to_string(),
             })
             .await;
-        Ok(())
-    }
-
-    /// Mark the run failed. Its current step becomes the first step that
-    /// failed, where one did: an attempt of another branch that began later
-    /// does not name the run's failure. A deadlock with no failed step keeps
-    /// the last step an attempt named.
-    async fn mark_failed(
-        &self,
-        instance_id: WorkflowInstanceId,
-        failed_step: Option<&StepId>,
-    ) -> WorkflowResult<()> {
-        self.state_store
-            .update(instance_id, |s| {
-                s.status = WorkflowStatus::Failed;
-                if let Some(step) = failed_step {
-                    s.current_step = Some(step.clone());
-                }
-            })
-            .await?;
         Ok(())
     }
 
@@ -1175,7 +1164,12 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let failed_step = tracker.read().first_failed.clone();
 
         if let Some(ref step) = failed_step {
-            self.mark_failed(instance_id, Some(step)).await?;
+            if !self
+                .set_terminal_status_if_active(instance_id, WorkflowStatus::Failed, Some(step))
+                .await?
+            {
+                return Ok(());
+            }
             self.event_bus
                 .publish(WorkflowEvent::WorkflowFailed {
                     instance_id,
@@ -1184,11 +1178,12 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 })
                 .await;
         } else {
-            self.state_store
-                .update(instance_id, |s| {
-                    s.status = WorkflowStatus::Completed;
-                })
-                .await?;
+            if !self
+                .set_terminal_status_if_active(instance_id, WorkflowStatus::Completed, None)
+                .await?
+            {
+                return Ok(());
+            }
 
             let duration = start_time.elapsed();
             self.event_bus
@@ -1516,19 +1511,62 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Cancel a running workflow
+    /// Honor an explicit cancellation, including a workflow that settled
+    /// after the caller selected it. Deadline cancellation should use
+    /// [`Self::cancel_workflow_if_active`] instead.
     pub async fn cancel_workflow(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<()> {
         self.state_store
-            .update(instance_id, |s| {
-                s.status = WorkflowStatus::Cancelled;
+            .update(instance_id, |state| {
+                state.status = WorkflowStatus::Cancelled;
             })
             .await?;
-
         self.event_bus
             .publish(WorkflowEvent::WorkflowCancelled { instance_id })
             .await;
-
         Ok(())
+    }
+
+    /// Cancel only if a terminal outcome has not already won. The status
+    /// check and write share the state store's update lock.
+    pub async fn cancel_workflow_if_active(
+        &self,
+        instance_id: WorkflowInstanceId,
+    ) -> WorkflowResult<bool> {
+        let cancelled = self
+            .set_terminal_status_if_active(instance_id, WorkflowStatus::Cancelled, None)
+            .await?;
+        if cancelled {
+            self.event_bus
+                .publish(WorkflowEvent::WorkflowCancelled { instance_id })
+                .await;
+        }
+        Ok(cancelled)
+    }
+
+    /// Completion, failure and cancellation compete under the same lock;
+    /// a task finishing after cancellation cannot overwrite its outcome.
+    async fn set_terminal_status_if_active(
+        &self,
+        instance_id: WorkflowInstanceId,
+        status: WorkflowStatus,
+        failed_step: Option<&StepId>,
+    ) -> WorkflowResult<bool> {
+        let mut changed = false;
+        self.state_store
+            .update(instance_id, |s| {
+                if matches!(
+                    s.status,
+                    WorkflowStatus::Pending | WorkflowStatus::Running | WorkflowStatus::Paused
+                ) {
+                    s.status = status;
+                    if let Some(step) = failed_step {
+                        s.current_step = Some(step.clone());
+                    }
+                    changed = true;
+                }
+            })
+            .await?;
+        Ok(changed)
     }
 
     /// Get workflow status
@@ -1575,6 +1613,24 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let max_poll_interval = Duration::from_millis(2000);
         let poll_backoff = Duration::from_millis(200);
         loop {
+            let state = self
+                .get_status(instance_id)
+                .await
+                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
+            let step_on_its_task = state
+                .step_states
+                .values()
+                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
+            match state.status {
+                WorkflowStatus::Cancelled if step_on_its_task => {}
+                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                    return Ok(state);
+                }
+                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {}
+            }
+            // The status is read before the bound: a run that ended during
+            // the last sleep is answered with its end, not as a timeout.
             if start.elapsed() > timeout_duration {
                 // Only removes already-terminal state; a still-running
                 // workflow stays readable and is reclaimed by the periodic
@@ -1586,28 +1642,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                     label
                 ));
             }
-            let state = self
-                .get_status(instance_id)
-                .await
-                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
-            let step_on_its_task = state
-                .step_states
-                .values()
-                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
-            match state.status {
-                WorkflowStatus::Cancelled if step_on_its_task => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
-                    self.state_store.cleanup_if_terminal(instance_id).await;
-                    return Ok(state);
-                }
-                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-            }
+            tokio::time::sleep(poll_interval).await;
+            poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
         }
     }
 

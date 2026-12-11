@@ -18,21 +18,21 @@ A *recorder* is an ignored test beside classic's own code that runs it and write
 The sheets are in `crates/grand_central/tests/classic/sheets/`.
 A crate test replays each line through the crate and compares.
 
-On main: 24 sheets, 642 lines.
+On main: 24 sheets, 646 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 23 | 637 |
+| replayed and passing | 23 | 641 |
 | recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
 | replayed through the engine (`InProcess`) | **10**, and 31 lines of `prefix_hash` | **227** |
-| replayed lines held to an answer of the crate's own, not classic's | | 6 |
+| replayed lines held to an answer of the crate's own, not classic's | | 8 |
 
 A replay of all twenty decision sheets through `InProcess` over worker objects is in work and not on main yet.
 On main ten sheets and 31 lines of `prefix_hash` replay through it.
 The ten are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines), `ruled_turns` (8 lines) and `ruled_pair_turns` (15 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that recorded a decision then.
-They are 397 of the 560 lines that point 1 below counts today, and the 11 of a rank sheet that has left with its rule.
+They are 397 of the 564 lines that point 1 below counts today, and the 11 of a rank sheet that has left with its rule.
 The engine answers 286 as classic recorded and 28 differently, and 94 cannot be asked yet.
 
 Of the 94, 25 are declined because the request states a hard demand, 16 need a word a request cannot state, 52 are encode requests and 1 is refused at validation.
@@ -43,7 +43,7 @@ Five things follow, and they are the first work of section 16.
 1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns`, `ruled_pair_turns` and 31 lines of `prefix_hash` (227 lines) go through the engine** in main's own tests.
    The other replays of a decision sheet call the decision function over hand-built candidates.
 
-   Twenty sheets (560 lines) record a decision, and each has to replay through `InProcess` over worker objects.
+   Twenty sheets (564 lines) record a decision, and each has to replay through `InProcess` over worker objects.
    The other four (82 lines: `overload` 25, `pair_index` 31, `minimum_tokens` 18, `sticky_rank` 8) record an answer of the host.
 
    The engine reads the overload verdict that the host's load monitor wrote on the worker object.
@@ -69,6 +69,9 @@ Five things follow, and they are the first work of section 16.
    One answer under a cap differs from classic's, by decision 13 (section 15): the engine moves a prefill side's pin where the pair forms, and classic where it selects the prefill.
 
    Each of the 23 is made equal to classic or named as an accepted difference, and the rows above say where each stands.
+   Two lines recorded since are held to the crate's answer too: one of `cache_aware` and one of `bucket`, each by the rule its module's entry states.
+   With the 4 of `sticky_rank` and the 2 of `prefix_hash` they are the 8 of the table.
+   The line of `bucket` is a worker that serves its model again behind a registration it missed: the engine lists it at once, and classic at the next registration.
 3. **Four policies have no sheet over a healthy pool**: `random`, `passthrough`, `least_load` and `consistent_hashing`.
    Their only recorded lines are over pools in trouble.
    New recorders are decision 2.
@@ -207,7 +210,7 @@ One tenant flooded a limit of 240 requests a minute by tenant, while three other
 
 A hold ran over six mock workers that each ran eight requests at a time; the controller read their load every ten seconds.
 One admission held the bands below 0 at a capacity of 8 a worker, over the workers' running and queued requests and the controller's own sends.
-Its longest wait (`queue_timeout_ms`) was 60 seconds, its `queue_size` 500 requests, and its `Retry-After` 10 to 30 seconds.
+Its one queue's longest wait (`timeout_ms`) was 60 seconds, the queue's `size` 500 requests, and its `Retry-After` 10 to 30 seconds.
 A bulk tenant in band -100 sent from 48 clients with no pause between requests.
 An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, that paused one to three seconds.
 
@@ -225,7 +228,7 @@ An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, th
 - Three gateways shared one hold: each gateway's bulk requests were answered 94 to 96 times in every whole minute.
 - A longest wait of 2 seconds, the bulk tenant alone: a wait that ran out was refused at the longest wait and not before.
   The run's 223 refusals were each a 429 under `policy_hold_timeout` after 2,003 to 2,028 ms, with a `Retry-After` of 10 to 30 seconds.
-- A `queue_size` of 4, the bulk tenant alone: a full hold refused at once.
+- A queue's `size` of 4, the bulk tenant alone: a full hold refused at once.
   The run's 216 refusals were each a 429 under `policy_hold_full` with a `Retry-After` of 10 to 30 seconds.
   A refusal of the measured window took 2.2 ms at p50, and the controller never held more than 4 tickets.
 - The controller's pod deleted under the load: the gateway decided by its own engine from 2.2 to 15.2 seconds after the delete, and under the controller again at 16.2 seconds.

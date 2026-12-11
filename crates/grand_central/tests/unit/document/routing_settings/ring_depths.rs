@@ -123,7 +123,7 @@ fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
             );
             let applied = validated(&both).unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
             let place = applied.engine().place_for("", Phase::Single);
-            assert_ne!(place, Place::NoSide, "{named}");
+            assert_ne!(place, Place::Unbound, "{named}");
         }
     }
 }

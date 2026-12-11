@@ -53,7 +53,7 @@ use crate::{
     engine::{view::fingerprint, InProcess},
     service::{
         client::{plain, Error, Link},
-        protocol::SESSION_REPLACED,
+        protocol::{SESSION_REPLACED, WATCH_LEAD_LOST},
         watcher::{WatchPositionLost, WatchStreamEnd, Watcher},
     },
     stages::StageRegistry,
@@ -448,7 +448,9 @@ impl LinkKeeper {
     /// task goes at once to the leader a replica names, twice in a row at
     /// most. A watch that fails while the session stands opens again on
     /// that session: the link is not dialed again for it, which would end
-    /// the asks its session carries.
+    /// the asks its session carries. It waits as a dial does at that
+    /// instant, and the 30 seconds start again where the controller ends a
+    /// watch by its word that it no longer leads.
     ///
     /// It spawns the task, so it is called inside a Tokio runtime. Dropping
     /// the keeper ends the task too, without the wait [`Self::stop`] makes.
@@ -480,6 +482,14 @@ impl LinkKeeper {
     /// does. The keeper owns the reader's life, so its host writes no
     /// thread: the reader is polled on a blocking thread of the runtime,
     /// off the threads that serve requests.
+    ///
+    /// The reader states the controller's count of gateways to `engine`
+    /// ([`InProcess::set_hosts`]), as that call does, and says the word of
+    /// a host that states one on `catalog`
+    /// ([`StageRegistry::stating_hosts`]). So a pushed document's
+    /// `share: auto` follows that count, whatever the catalog said that its
+    /// host handed over: `engine` decides the requests its controller
+    /// leaves to it at one part in the count that the controller told last.
     ///
     /// [`Self::stop`] ends the reader ahead of the keeper's task and waits
     /// for it: for one push at the most, with its pass and its apply. A
@@ -630,7 +640,8 @@ fn part_of(gateway_id: &str) -> Duration {
     Duration::from_millis(fingerprint(gateway_id.as_bytes()) % 1000)
 }
 
-/// The keeper's waits between two dials of its link.
+/// The keeper's waits between two dials of its link, and between two
+/// watches on a session that stands.
 ///
 /// A wait is [`FIRST_RETRY`] at first and doubles behind each dial that
 /// fails, up to [`MAX_RETRY`]: a controller that stays away is dialed once
@@ -638,6 +649,16 @@ fn part_of(gateway_id: &str) -> Duration {
 /// end of a session that stood, a wait is cut at [`QUICK_RETRY`]: a
 /// controller that stops and starts again in place is dialed once in that
 /// long instead. A wait that begins later doubles on from the cut.
+///
+/// A watch that fails while its session stands waits by the same rule
+/// ([`kept`]). Such a time starts too where the controller ends a watch
+/// by its word that it no longer leads ([`lead_lost`]). A leader whose
+/// lease renewal lands late ends each watch so and leads again with its
+/// next renewal: the list it then tells is asked for once in a second,
+/// not once in the wait that a long absence left. Each such word starts
+/// the time again, however short the watch stood: a leader that takes a
+/// watch and loses its lead over and over is asked once in a second for
+/// as long as it does.
 ///
 /// A session stood where it ended [`MAX_RETRY`] or longer behind its
 /// welcome. One that ended sooner starts no such time: a controller that
@@ -653,9 +674,9 @@ fn part_of(gateway_id: &str) -> Duration {
 /// doubling made it two or more: no wait is longer than the doubling
 /// alone makes it.
 struct Waits {
-    /// The next wait as the doubling makes it. A watch that fails while its
-    /// session stands waits by it and doubles it too ([`kept`], [`follow`]),
-    /// and a watch event at a place starts it again.
+    /// The next wait as the doubling makes it. A watch that ends with no
+    /// place while its session stands waits by it and doubles it too
+    /// ([`follow`]), and a watch event at a place starts it again.
     delay: Duration,
     /// The instant up to which a wait is cut at [`QUICK_RETRY`].
     quick_until: Instant,
@@ -680,13 +701,21 @@ impl Waits {
     /// A session that was welcomed at `welcomed` ended at `now`.
     fn ended(&mut self, welcomed: Instant, now: Instant) {
         if now.saturating_duration_since(welcomed) >= MAX_RETRY {
-            self.quick_until = now + QUICK_FOR;
-            self.spread = true;
+            self.quick_from(now);
         }
     }
 
-    /// The wait that begins at `now`, behind a dial that failed or a
-    /// session that ended: the doubling's, cut at [`QUICK_RETRY`] where
+    /// A quick time starts at `now`: behind the end of a session that
+    /// stood, and where the controller ended a watch by its word that it
+    /// no longer leads.
+    fn quick_from(&mut self, now: Instant) {
+        self.quick_until = now + QUICK_FOR;
+        self.spread = true;
+    }
+
+    /// The wait that begins at `now`, behind a dial that failed, a session
+    /// that ended or a watch that failed while its session stands: the
+    /// doubling's, cut at [`QUICK_RETRY`] where
     /// `now` is inside a quick time, and longer by the part where it is
     /// the first that this time cuts. The doubling goes on from the wait
     /// as it was cut, without the part.
@@ -704,6 +733,25 @@ impl Waits {
         } else {
             wait
         }
+    }
+
+    /// A watch event came at a place: the doubling starts again at
+    /// [`FIRST_RETRY`].
+    fn start_again(&mut self) {
+        self.delay = FIRST_RETRY;
+    }
+
+    /// The wait behind a watch that ended with no place, as the doubling
+    /// makes it.
+    fn doubling(&self) -> Duration {
+        self.delay
+    }
+
+    /// The wait behind a watch that ended with no place ran to its end: the
+    /// doubling goes on from it. A wait that its session's end cut short
+    /// leaves the doubling where it stood.
+    fn double(&mut self) {
+        self.delay = next_delay(self.delay);
     }
 }
 
@@ -745,6 +793,21 @@ fn replaced(error: &DialError) -> bool {
     status.code() == Code::Aborted && status.message() == SESSION_REPLACED
 }
 
+/// Whether `error` is the end of a watch that its controller took and then
+/// ended because it no longer leads under the watch's term: the
+/// controller's `ABORTED`, in the controller's own words
+/// ([`WATCH_LEAD_LOST`]). A leader whose lease renewal lands late ends each
+/// watch so, with its sessions standing, and leads again with its next
+/// renewal. The words tell it: a controller answers `ABORTED` for other
+/// ends too. A controller whose build says other words reads as any other
+/// end, and the watch waits as every failed watch does.
+fn lead_lost(error: &Error) -> bool {
+    let Error::Status(status) = error else {
+        return false;
+    };
+    status.code() == Code::Aborted && status.message() == WATCH_LEAD_LOST
+}
+
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
 /// watch on it until that session ends. Between two turns it waits
 /// ([`Waits`]), but ahead of a leader that a replica named: the next turn
@@ -767,8 +830,8 @@ async fn run<G: Generation>(
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
                 let welcomed = Instant::now();
-                let (after, told, delay) = (&after_event, &progress, &mut waits.delay);
-                let ended = kept(&link, &mut watcher, after, told, delay, &mut followed).await;
+                let (after, told) = (&after_event, &progress);
+                let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;
                 waits.ended(welcomed, Instant::now());
                 ended
             }
@@ -801,13 +864,15 @@ async fn run<G: Generation>(
 
 /// Follows the watch on `link`'s session until that session ends, and
 /// answers why it ended. A watch that fails while the session stands opens
-/// again on it, behind the wait.
+/// again on it, behind the wait a dial takes at that instant ([`Waits`]).
+/// One that its controller ended by its word that it no longer leads
+/// starts a quick time first ([`lead_lost`]).
 async fn kept<G: Generation>(
     link: &Link,
     watcher: &mut Watcher<G>,
     after_event: &impl Fn(),
     progress: &watch::Sender<bool>,
-    delay: &mut Duration,
+    waits: &mut Waits,
     followed: &mut u32,
 ) -> DialError {
     let mut closed = pin!(link.closed());
@@ -815,19 +880,23 @@ async fn kept<G: Generation>(
         let error = tokio::select! {
             biased;
             () = &mut closed => break,
-            error = follow(link, watcher, after_event, progress, delay, followed) => error,
+            error = follow(link, watcher, after_event, progress, waits, followed) => error,
         };
         // A watch the session's end took with it is that end's to tell.
         if !link.stands() {
             break;
         }
-        warn!(error = %with_sources(&error), delay = ?*delay, "Retrying the controller's worker watch on its link");
+        let now = Instant::now();
+        if lead_lost(&error) {
+            waits.quick_from(now);
+        }
+        let delay = waits.next(now);
+        warn!(error = %with_sources(&error), ?delay, "Retrying the controller's worker watch on its link");
         tokio::select! {
             biased;
             () = &mut closed => break,
-            () = sleep(*delay) => {}
+            () = sleep(delay) => {}
         }
-        *delay = next_delay(*delay);
     }
     link.ended()
         .map_or(DialError::Client(Error::LinkEnded), DialError::Session)
@@ -858,7 +927,7 @@ async fn follow<G: Generation>(
     watcher: &mut Watcher<G>,
     after_event: &impl Fn(),
     progress: &watch::Sender<bool>,
-    delay: &mut Duration,
+    waits: &mut Waits,
     followed: &mut u32,
 ) -> Error {
     // Whether a stream since the last place brought none and was followed
@@ -897,7 +966,7 @@ async fn follow<G: Generation>(
                 // hear of a fleet.
                 after_event();
                 placed = true;
-                *delay = FIRST_RETRY;
+                waits.start_again();
                 *followed = 0;
                 if !*progress.borrow() {
                     progress.send_replace(true);
@@ -907,8 +976,8 @@ async fn follow<G: Generation>(
         let at_once = opens_at_once(placed, lost_by, told);
         told = !placed && (told || at_once);
         if !at_once {
-            sleep(*delay).await;
-            *delay = next_delay(*delay);
+            sleep(waits.doubling()).await;
+            waits.double();
         }
     }
 }

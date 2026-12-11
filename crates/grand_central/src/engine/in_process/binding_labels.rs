@@ -1,7 +1,7 @@
 //! A request whose binding holds its workers to labels.
 //!
-//! A document's binding may list label selectors in its `match`
-//! (`match.labels`): its requests are placed among the workers whose rows
+//! A document's binding may list label selectors under `labels`.
+//! Its requests are placed among the workers whose rows
 //! carry every one of them ([`Engine::hold_to_labels`]). The engine over
 //! worker lists holds each such request itself, here, ahead of every way
 //! its decision can run ([`decide`]). The request is decided held to the
@@ -299,9 +299,9 @@ impl InProcess {
     /// - The document holds no binding to labels: one read of a flag.
     /// - The binding that takes the model's every request lists none.
     /// - No one binding takes them: its first asks a fact of the request,
-    ///   or none names the model.
-    /// - The binding's plan places no request of the phase: a pair's phase
-    ///   under a single binding, the single phase under a pair's.
+    ///   or none matches the model at this phase.
+    /// - The binding has the `single` plan and the phase is `prefill`,
+    ///   `decode` or `encode`.
     ///
     /// The count is the length of the list's own cut for the binding's
     /// labels, made once a list: the cut the engine holds a request of the

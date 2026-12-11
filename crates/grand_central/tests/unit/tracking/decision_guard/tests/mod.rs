@@ -627,6 +627,7 @@ mod linked {
                     .collect(),
             })),
             trace: None,
+            would_refuse: 0,
         }
     }
 

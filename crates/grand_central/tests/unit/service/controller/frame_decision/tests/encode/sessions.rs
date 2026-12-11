@@ -59,16 +59,17 @@ fn ruled_encode_plan_in(
             "prefills": {{ "filter": {filters}, "pick": "random" }},
             "decodes": {{ "filter": {filters}, "pick": "random" }}
           }},
+          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
-              "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }}
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+              "sessions": "sticky" }}
           ]
         }}"#
     );
     let mut document: PolicySpec =
         serde_json::from_str(&document).expect("a document of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     set(rule.expect("the binding's rule"));
     staged(&document, catalog)
 }
@@ -110,7 +111,7 @@ pub(super) fn leased_encode(
         })
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed);
+    let answer = wire::decided(id, 1, &decision, None, placed, None);
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 

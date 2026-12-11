@@ -9,7 +9,7 @@ use crate::{engine::view::Header, stages::StageRegistry};
 /// A hard filter of a host's own. It refuses the first encoder of a bed,
 /// and it says that it reads the request's text.
 #[derive(Debug)]
-struct RefusesFirst;
+pub(super) struct RefusesFirst;
 
 impl framework::Filter for RefusesFirst {
     fn name(&self) -> &'static str {
@@ -40,7 +40,7 @@ fn canaried(by: &str, refuses: bool) -> PolicySpec {
     }
     spec.profiles.insert("next-encode".to_owned(), next);
     spec.view.headers.insert(0, "x-canary".to_owned());
-    let canary = format!(r#"{{"profiles":{{"encode":"next-encode"}},{by}}}"#);
+    let canary = format!(r#"{{"profile":{{"encode":"next-encode"}},{by}}}"#);
     spec.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(spec.bindings[0].canary.is_some(), "{canary}");
     spec
@@ -57,7 +57,7 @@ fn built(spec: &PolicySpec) -> Engine {
 }
 
 /// The canary's header, carried.
-const CARRIED: [Header<'static>; 1] = [Header {
+pub(super) const CARRIED: [Header<'static>; 1] = [Header {
     name: 0,
     value: "on",
 }];

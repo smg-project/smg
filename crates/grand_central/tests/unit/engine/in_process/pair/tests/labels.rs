@@ -1,4 +1,4 @@
-//! A pair whose binding holds its workers to labels (`match.labels`).
+//! A pair whose binding holds its workers to labels (`labels`).
 //! Each side is decided among the workers of its own list that carry
 //! them, ahead of the request's demand, and a side the labels leave
 //! nobody sheds the pair under the labels' name. Beside those: what
@@ -6,7 +6,7 @@
 //! list wholly over its thresholds, and a pair's draw.
 
 use super::*;
-use crate::document::spec::{BindingSpec, Bounds};
+use crate::document::spec::{BindingSpec, Bounds, ProfileNames};
 
 /// No standing veto of the host on either list.
 const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
@@ -34,7 +34,7 @@ fn gold(prefill: &str, decode: &str) -> AppliedSpec {
     let rest = document.bindings[0].clone();
     let mut held = rest.clone();
     held.matcher.model = MODEL.into();
-    held.matcher.labels = vec!["tier=gold".into()];
+    held.labels = vec!["tier=gold".into()];
     document.bindings = vec![held, rest];
     applied(document)
 }
@@ -167,15 +167,16 @@ fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels(
     let long = document.profiles["prefill"].clone();
     document.profiles.insert("long".to_owned(), long);
     let mut rest = document.bindings[0].clone();
-    rest.matcher.labels = vec!["tier=gold".into()];
+    rest.labels = vec!["tier=gold".into()];
     let mut first = rest.clone();
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(LONG),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings = vec![first, rest];
     // Prefills 1 and 3 carry the label, and decodes 0 and 2.
     let carries: [&[bool]; 2] = [&[false, true, false, true], &[true, false, true, false]];
@@ -408,15 +409,15 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
     let mut document = pair.expect("the pair presets");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
     rule.sides = Some(vec!["decode".to_owned()]);
     let rest = document.bindings[0].clone();
     let mut ruled = rest.clone();
     ruled.matcher.model = MODEL.into();
-    ruled.matcher.labels = vec!["tier=gold".into()];
-    ruled.sessions = Some(rule);
+    ruled.labels = vec!["tier=gold".into()];
     document.bindings = vec![ruled, rest];
+    document.set_rule(0, Some(rule));
     // Prefill 1 carries the label, and decodes 1 and 2.
     let carries: [&[bool]; 2] = [&[false, true], &[false, true, true, false]];
     let host = carrying(applied(document), carries);
@@ -598,7 +599,7 @@ fn a_labelled_pair_whose_labelled_decodes_are_all_over_their_thresholds_is_shed_
     let mut document =
         PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
     let binding = &mut document.bindings[0];
-    binding.matcher.labels = vec!["tier=gold".into()];
+    binding.labels = vec!["tier=gold".into()];
     let mut overload = binding.overload.take().unwrap_or_default();
     overload.shed_when_all_vetoed = true;
     binding.overload = Some(overload);
@@ -648,7 +649,7 @@ fn a_labelled_pair_is_asked_by_no_draw_and_another_bindings_pair_still_is() {
 
     // One labelled pair alone: no pair of the document draws.
     let mut alone = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
-    alone.bindings[0].matcher.labels = vec!["tier=gold".into()];
+    alone.bindings[0].labels = vec!["tier=gold".into()];
     assert!(!applied(alone).engine().pairs_drawn());
 
     // A single request's binding lists the label, ahead of the pair's.
@@ -657,7 +658,7 @@ fn a_labelled_pair_is_asked_by_no_draw_and_another_bindings_pair_still_is() {
     document.profiles.extend(turns.profiles);
     let mut single = BindingSpec::default();
     single.matcher.model = "single-1".into();
-    single.matcher.labels = vec!["tier=gold".into()];
+    single.labels = vec!["tier=gold".into()];
     single.profile = Some("round_robin".into());
     document.bindings.insert(0, single);
     let spec = applied(document);
@@ -682,9 +683,9 @@ fn a_labelled_pair_that_its_canary_takes_is_held_to_its_labels() {
             document.profiles.insert(format!("zz-{side}"), twin);
         }
         let binding = &mut document.bindings[0];
-        binding.matcher.labels = vec!["tier=gold".into()];
+        binding.labels = vec!["tier=gold".into()];
         let sides = r#"{ "prefill": "zz-prefill", "decode": "zz-decode" }"#;
-        let share = format!(r#"{{ "profiles": {sides}, "percent": 100 }}"#);
+        let share = format!(r#"{{ "profile": {sides}, "percent": 100 }}"#);
         binding.canary = serde_json::from_str(&share).ok();
         assert!(binding.canary.is_some(), "the canary reads");
         document.generation = 3;

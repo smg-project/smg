@@ -4,7 +4,7 @@
 //! the engine's task.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
     sync::{
@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec, ProfileNames},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -47,6 +47,8 @@ use crate::{
         DecisionGuard, Lease, Placement, PlacementSide, ReleaseReason, Side,
     },
 };
+
+mod start_warning;
 
 impl InProcess {
     /// The engine with the document in force, for a case that asks a
@@ -705,10 +707,8 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no
-/// phase needs one. Where a ring picker stands under the single phase
-/// alone, a single request needs the ring and a pair's two phases need
-/// none: a ring that another phase's profile alone needs is not read for
-/// them. A request of several phases needs it where one of them does. The
+/// phase needs one. Here the pair uses round robin and the single binding
+/// uses a ring. A request needs a ring if any of its phases does. The
 /// word is the document's in force. An engine says it as the document it
 /// was made with says it, and it turns each way where one is applied. A
 /// refused apply leaves the word.
@@ -726,13 +726,12 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!engine.needs_ring(&single), "no ring picker");
     assert!(!engine.needs_ring(&pair), "no ring picker");
 
-    // A ring picker under the single phase alone, ahead of a plain
-    // binding of every phase.
+    // Pair requests take the plain binding ahead of the ring picker.
     let ringed = || {
-        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-        let mut rest = plain();
+        let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = pair.expect("the pair presets");
+        let mut rest = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
         document.profiles.append(&mut rest.profiles);
-        document.bindings[0].matcher.phase = vec![Phase::Single];
         document.bindings.append(&mut rest.bindings);
         document
     };
@@ -1182,7 +1181,7 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
                         model: name.clone(),
                         ..Match::default()
                     },
-                    profile: Some(name),
+                    profile: Some(ProfileNames::One(name)),
                     ..BindingSpec::default()
                 };
                 document.bindings.insert(0, elsewhere);
@@ -1861,4 +1860,30 @@ fn a_public_value_that_holds_a_document_is_send_and_sync() {
     sent::<Placement<'static>>();
     sent::<PlacementSide>();
     sent::<DecisionGuard<&'static InProcess>>();
+}
+
+thread_local! {
+    /// What a case runs behind an apply's store of its document, once. A
+    /// thread that kept no document reads the new one of the engine's
+    /// cell there, while the call that put it in force still runs.
+    static BEHIND_THE_STORE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set, and takes it away.
+///
+/// [`InProcess::apply`] calls it under the test gate, behind the store of
+/// its document. A case reaches that instant by this call alone. A hook
+/// that every build kept would cost each apply a load and a branch.
+pub(super) fn run_behind_the_store() {
+    if let Some(step) = BEHIND_THE_STORE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` behind the store of the next document that this thread
+/// puts in force, once. The cases of the asking call set one, so it stands
+/// under their feature.
+#[cfg(feature = "follower")]
+pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
+    BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }

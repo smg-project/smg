@@ -5,13 +5,18 @@
 //! requests are asked their decision as under any document. The cases of
 //! a document that matches by a fact of the request stand apart
 //! ([`by_request`]): there the draw is under the binding a request's own
-//! facts find.
+//! facts find. So do the cases of a plain request that states a route's
+//! rule ([`ruled`]): its place is drawn among the workers the rule takes.
 
 use std::collections::BTreeSet;
 
 use tokio::task::AbortHandle;
 
-use super::{bare::stated, unleased::counted, *};
+use super::{
+    bare::{stated, two_by},
+    unleased::counted,
+    *,
+};
 use crate::{
     engine::{
         decision::BINDING,
@@ -22,6 +27,7 @@ use crate::{
 };
 
 mod by_request;
+mod ruled;
 
 /// The `power_of_two` preset as it stands, for a case to edit: its picker
 /// draws two rows for every request, and its count of sends is all that
@@ -186,7 +192,7 @@ fn a_document_whose_every_single_place_is_drawn_asks_the_draw_first() {
     );
 
     let mut keyed = stock();
-    keyed.bindings[0].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-conversation".to_owned()),
             ..KeySourceSpec::default()
@@ -198,6 +204,15 @@ fn a_document_whose_every_single_place_is_drawn_asks_the_draw_first() {
         SingleFirst::Decision,
         "a source of a routing value"
     );
+
+    // `least-requests` says it reads no fact of a request. In the preset's
+    // scorer's place the document is asked its decision: a plain request
+    // is answered its place inside that decision, with no request made
+    // (the bare road's case holds it). Beside the preset's scorer the draw
+    // is asked first, as under the preset.
+    let words = [&["least-requests"][..], &["least-load", "least-requests"]]
+        .map(|scorers| first_under(&two_by(scorers)));
+    assert_eq!(words, [SingleFirst::Decision, SingleFirst::Drawn]);
 }
 
 /// A profile is drawn because its filters test a worker's health as the
@@ -372,7 +387,9 @@ fn reported(document: &PolicySpec) -> (&'static InProcess, TestFeed, AbortHandle
 /// ready is placed, and none over its threshold beside one that stands. A
 /// decision that names no worker has the place refuse as it does. The
 /// workers report three loads by turns: two drawn rows tie, and the seed
-/// orders them, or one is the lighter.
+/// orders them, or one is the lighter. The same holds with
+/// `least-requests` beside the preset's scorer, over workers that hold
+/// different counts in flight.
 #[tokio::test(start_paused = true)]
 async fn the_place_drawn_is_the_bare_decisions_first_target_at_one_seed() {
     // Lists that stand, from one worker up, at the size a decision asks
@@ -423,6 +440,18 @@ async fn the_place_drawn_is_the_bare_decisions_first_target_at_one_seed() {
     assert_eq!(emptied, ["healthy", "not-overloaded"]);
     task.abort();
     task_too.abort();
+    // The preset's scorer with `least-requests` beside it: the draw is asked
+    // first there too. Each worker holds as many requests in flight as its
+    // place in the list: two drawn rows are told apart, and the busiest
+    // wins no draw.
+    let list = pool(8);
+    for (at, worker) in list.iter().enumerate() {
+        (0..at).for_each(|_| worker.increment_load());
+    }
+    let both = hosted(two_by(&["least-load", "least-requests"]));
+    let (placed, emptied) = held_over(both, &list);
+    assert!(placed.len() > 2 && emptied.is_empty(), "{placed:?}");
+    assert!(!placed.contains(&7), "{placed:?}");
 }
 
 /// The call places a plain request by that draw: a worker of its list that
@@ -546,9 +575,10 @@ fn a_request_of_a_model_with_no_place_is_declined_under_its_binding() {
     assert_eq!((reason, emptied_by), (ShedReason::PolicyDeclined, BINDING));
 }
 
-/// A request that states a rule of its route, and one that is not plain,
-/// are asked their decision under such a document as under any: the rule is
-/// asked, and a retry leaves the workers it tried.
+/// A request that states a rule of its route over a list under sixteen
+/// workers, and one that is not plain, are asked their decision under such
+/// a document as under any: the rule is asked, and a retry leaves the
+/// workers it tried.
 #[test]
 fn a_request_with_a_rule_or_a_retry_is_asked_its_decision() {
     let engine = hosted(engine_of(&stock()));

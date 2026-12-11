@@ -6,9 +6,7 @@ The README beside this folder is the user's first page (the gateway's three mode
 A policy document's fields stand on a page of their own, [`policy-spec.md`](policy-spec.md), and [`REFERENCE.md`](../REFERENCE.md) holds the rest of the guide.
 This file is the design.
 
-It describes the crate as it stands on main and what is planned.
-It was read whole at commit `882be6f4f` (2026-11-22).
-Four subjects were read again at commit `ce421ddd3` (2026-11-23): the gateway's option (sections 1 and 9), who sends a worker's data (4.3, 4.5, 10.1 and 10.2), the one engine (5.7) and a gateway under a controller (11).
+It describes the crate and what is planned.
 Every part has one of three marks:
 
 - **[built]**: on main as described.
@@ -21,6 +19,7 @@ Every part has one of three marks:
 Section 14 holds a table of the crate's parts, each with its mark and what it is missing.
 Section 15 lists the decisions that are open, each with its options, their cost and one recommendation.
 Section 16 is the order of work.
+Section 17 points to the target design of the policy spec.
 
 Paths without a crate name are under `crates/grand_central/src/`.
 
@@ -34,7 +33,7 @@ Paths without a crate name are under `crates/grand_central/src/`.
 | policy document | A YAML or JSON file that says how workers are chosen. The code calls it a policy spec (`PolicySpec`, `--policy-spec FILE`). Section 3. |
 | profile | One way to choose: filters, then scorers, then one picker. |
 | stage | A filter, a scorer or a picker. |
-| binding | A rule of the document: which requests use which profile. |
+| binding | A rule of the document: which requests use which profile. Section 17 plans that it names each thing that serves them. |
 | engine | The code that takes a document, a request and a worker list and answers with a decision. |
 | host | A program that embeds the engine: the gateway, or the controller. |
 | controller | The standalone service built from this crate. Gateways can ask it over gRPC. |
@@ -42,7 +41,7 @@ Paths without a crate name are under `crates/grand_central/src/`.
 | lease | The engine's note that a decision's request is on its way. It ends when the request ends. |
 | prefill, decode, encode | The roles of workers that serve one request in stages. |
 | single request, pair, encode request | The three shapes of a request. One worker serves a single request. A prefill worker and a decode worker serve a pair. An encode request is a pair that also carries items for encode workers. |
-| routing key | A value read from a request, where its binding says. Policies use it to keep the requests of one key on one worker. |
+| routing key | A value read from a request by the spec's `view.routing_key`, or by a binding's sessions rule where the view writes none. Policies use it to keep the requests of one key on one worker. |
 
 [The glossary](glossary.md) holds the other words of the crate's pages, and the design's own under [In the design](glossary.md#in-the-design).
 
@@ -198,3 +197,33 @@ Moved to [`design-decisions.md`](design-decisions.md#15-decisions).
 ## 16. The order of work
 
 Moved to [`design-status.md`](design-status.md#16-the-order-of-work).
+
+## 17. The target design of the policy spec **[partly]**
+
+The next shape of the policy document stands on [`design-target-spec.md`](design-target-spec.md), and [`full-spec.md`](full-spec.md) shows that document whole, in one file.
+Main now uses one `profile` key, holds workers to the binding's `labels` and requires each tenant a binding or canary names to be listed.
+In short:
+
+- One filter, `has-capacity`, asks whether a worker is overloaded, and it reads load limits.
+
+- A load limit is a limit for one worker and a list of metrics, written by role.
+  It has one test: each worker by itself.
+
+- A scheduler holds requests in up to eight queues, each of one priority value.
+  What a document writes is enforced: the key `mode` goes.
+
+- A rate limit is each tenant's own budget.
+
+- One table under `view` says how a request's priority is read.
+
+- A block `refusal` states the status and the headers of a refusal, at each place that refuses.
+
+- A binding says who and what: which requests, and the plan, the profile, the admission and the sticky rule that serve them, each by its name.
+
+- The routing key stands once, under `view`, and the sticky rules stand in a block of their own.
+
+- Under a document the gateway's own prefill admission and decode admission do not apply.
+
+That design breaks the document's format, and no layer reads the old layout.
+Until it is built, the other sections of this design state the document as main reads it.
+Four pages say at their top which of their parts it turns: [`design-document.md`](design-document.md), [`admission.md`](admission.md), [`admission-spec.md`](admission-spec.md) and [`rate-limit.md`](rate-limit.md).

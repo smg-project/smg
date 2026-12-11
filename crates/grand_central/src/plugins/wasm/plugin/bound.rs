@@ -30,6 +30,9 @@ use super::{
     bump, thread_cpu_micros, Call, Exports, Fault, Frame, Instance, LoadError, OwnTime, Plugin,
     DESTRUCTOR_BOUND_MICROS, DESTRUCTOR_FRAME_MICROS, INIT_FRAME_MICROS,
 };
+// What the controller's snapshot reads of the plugin.
+#[cfg(feature = "controller")]
+use crate::plugins::shared::Shown;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -233,6 +236,29 @@ impl Loaded for Plugin {
     }
 }
 
+#[cfg(feature = "controller")]
+impl Plugin {
+    /// What the plugin shows an operator ([`Shown`]), by atomic reads
+    /// alone. Its digest is of the component's bytes as the host handed
+    /// them. Its instances are the ones that stand now: the apply's own
+    /// until a decider takes it, and each one a decider keeps. Its budget
+    /// hits are the two its breaker counts: a decision whose frame budget
+    /// was gone on arrival, and a call that ran past the plugin's own
+    /// frame. A budget the decision's other stages spent is no hit
+    /// ([`Stats::budget_spent`](super::Stats::budget_spent)).
+    pub(crate) fn shown(&self) -> Shown {
+        let stats = self.stats();
+        Shown {
+            digest: Some(self.digest),
+            instances: u32::try_from(self.standing.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
+            traps: stats.traps,
+            budget_hits: stats.budget_gone.saturating_add(stats.fuel_exhausted),
+            declines: stats.declined,
+            breaker_open: self.breaker.is_open(self.runtime.now_micros()),
+        }
+    }
+}
+
 /// A plugin bound to one profile: the three stage adapters of a profile
 /// share it, so one decision constructs one `decision` resource per phase
 /// whichever stages the profile asks of the plugin.
@@ -291,7 +317,7 @@ impl PluginBinding {
         let mut on_thread = plugin.runtime.decisions.on_this_thread();
         let decision = on_thread.open(facts.budget_micros);
         open.decision = decision;
-        let budget = on_thread.budget();
+        let budget = &mut *on_thread;
         if plugin.note_open(decision) {
             // The plugin already failed this decision (the other side of a
             // pair, another binding): its part in the decision is over, with
@@ -566,7 +592,7 @@ impl PluginBinding {
             }
             decision = open.decision;
             open.reset();
-            last = plugin.note_close(decision, on_thread.budget());
+            last = plugin.note_close(decision, &on_thread);
         }
         walk.returned = true;
         let emptied = plugin.emptied.get_or_default().replace(false);
@@ -578,8 +604,7 @@ impl PluginBinding {
         // asks the plugin, which instantiates it under its own remainder as
         // a thread's first does.
         let rebuilds = emptied
-            && (!framework::ShadowRun::on_this_thread()
-                || on_thread.budget().take_whole(INIT_FRAME_MICROS));
+            && (!framework::ShadowRun::on_this_thread() || on_thread.take_whole(INIT_FRAME_MICROS));
         drop(on_thread);
         // A slot this decision emptied (a call interrupted or trapped, an
         // answer outside the contract, a destructor that ran out) is rebuilt
@@ -633,7 +658,7 @@ impl PluginBinding {
         let mut guard = plugin.slot().borrow_mut();
         let resource = open.live(guard.as_ref())?;
         let mut on_thread = plugin.runtime.decisions.on_this_thread();
-        let frame = open.frame(on_thread.budget(), plugin.frame.fuel_per_micro);
+        let frame = open.frame(&mut on_thread, plugin.frame.fuel_per_micro);
         let answer = plugin.call(&mut guard, frame, |inst| call(inst, resource));
         Ok((answer, guard))
     }

@@ -15,12 +15,14 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 | `plan` | Profiles the binding names | What Grand Central picks |
 |---|---|---|
 | `single` (the default) | `profile` | One worker. |
-| `pd-pair` | `profiles.prefill` and `profiles.decode` | A prefill worker and a decode worker that can accept its KV cache, in one decision. |
-| `epd` | `profiles.encode`, `profiles.prefill` and `profiles.decode` | A pair, then an encoder for each media item. |
+| `pd-pair` | `profile.prefill` and `profile.decode` | A prefill worker and a decode worker that can accept its KV cache, in one decision. |
+| `epd` | `profile.encode`, `profile.prefill` and `profile.decode` | A pair, then an encoder for each media item. |
 
 Each role is one *side* of the plan, with a profile of its own.
-A plan with several sides serves each of them, and a binding whose `match.phase` lists phases must list every side.
-A request is refused when the first binding that matches it names no side for it.
+A single request passes over a binding of `pd-pair` or `epd`, so a spec writes those bindings first.
+Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+A pair's request passes over no binding: it is declined where a `single` binding matches it first.
+
 A single request needs `single`, a pair needs `pd-pair` or `epd`, and a request with media items needs `epd`.
 Which of the three a request is depends on how the gateway serves its model: by single workers, by pairs, or by pairs with encoders.
 
@@ -42,7 +44,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
 ```
 
 | Filter | Side | What it reads |
@@ -153,7 +155,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
 ```
 
 Grand Central first picks a pair whose prefill can accept the encoders' output.
@@ -163,9 +165,31 @@ A request with no media items needs no encoder, and is placed as its pair alone.
 - The gateway states each item's content hash as its key, so an encode profile with `consistent-hash` can place each item by that hash.
   Where the encoders push their encoded output to the prefill, it can also state one key over all the hashes, which places the items together.
 - Images and videos need an encoder that accepts images, and a request can also need a decode worker that accepts them.
+- A decode worker is held to that on one runtime alone, the one whose encoders push their output: a decode of any other named runtime takes the request.
 - Every choice is made before anything is sent.
 - An [admission](admission.md) holds an encode request as it holds a pair's, with an item or with none: a held request takes no encoder until its turn.
   [What works where](what-works-where.md) lists the programs.
+
+### What the controller reads from a registration
+
+The controller decides an encode request by what each worker's registration states.
+The gateway's built-in policies read a worker's labels and its runtime, and the two part in three cases.
+
+- **An encoder's form of handoff.**
+  The controller takes the form that the registration states in `spec.encode.handoff`, whatever the encoder's runtime.
+  The built-in policies take the form from the runtime.
+
+- **A label that takes an encoder's transfer back.**
+  A registration with no `spec.encode` block keeps the worker's earlier block, so the controller still hands that encoder items.
+  The built-in policies read the label as it stands.
+  To take the transfer back at the controller, register an empty `spec.encode` block.
+
+- **An encoder that says it processes references.**
+  The controller hands such an encoder references under any form of handoff.
+  The built-in policies hand an encoder that meets its prefill at a rendezvous processed items alone.
+
+In each case the gateway holds each encoder that the controller names to its own reading.
+Where the two part, it drops the controller's answer and decides by itself, so the request is served or refused as the built-in policies would.
 
 ## What the gateway's spec binds
 
@@ -184,5 +208,6 @@ To see the spec your own flags build, run the gateway with `--print-policy-spec`
 
 ## Limits
 
+- Under a controller, a second pick asked right behind the prefill's send can be answered `Busy` under `decode_prefill_not_held`: the controller has not yet recorded that send.
+  The gateway asks once, so the route then uses the decode from the first answer.
 - A sessions rule places no encode item.
-- A canary on an `epd` binding is refused in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes): its prompt size, tenant, priority or a header.

@@ -82,11 +82,18 @@ Under `merged` and a `tree` index, a request that is not one side of a [prefill-
 
 Cache events are blocks of tokens, so a request that has only its text is never matched against them.
 Under this preset an SMG gateway keeps two such trees, one of token ids and one of text.
-A standalone service keeps one tree for both kinds of request, and the stage reads it only while the index holds no block.
-While the index holds a block, a request with only its text has no holder at such a service.
+A standalone service keeps one tree for both kinds of request.
+The stage reads it for a request with token ids only while the index holds no block, and for a request with only its text whatever the index holds.
 [The `index` block](#the-index-block) bounds those trees.
 
-The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.
+The exception is a profile that is named no rows.
+Such a profile holds a [plugin](policy-spec.md#plugins)'s stage, a host-registered stage that is shown the whole pool, or two `warmup-slice` windows of different rules.
+
+For the second row such a profile reads the tree for a request that carries no list of block hashes.
+For a request that carries its list it reads the record of sent prefixes.
+An SMG gateway's request carries none, unless a stage of the spec reads the hashes itself.
+Such a stage is `consistent-hash` with `prefix_tokens`, a binding's `match.uncached_tokens`, or a plugin's stage that declares the hashes.
+For the last row it reads the record of sent prefixes.
 
 For one side of such a pair, the stage decides worker by worker.
 A worker with blocks in the index is matched by its cache events, and any other worker by the record of prefixes sent to it.
@@ -162,7 +169,8 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
 A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
-While the model's index of cache events is empty, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) warms nobody.
+While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
+A request of text, or one that states no prompt, warms nobody either.
 
 ## `prefix_hash`
 
@@ -171,6 +179,10 @@ This is the preset's spec:
 <!-- preset: prefix_hash -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -184,9 +196,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```
 
 A request with an `x-smg-routing-key` header is placed by that key.
@@ -219,6 +228,16 @@ This is the preset's spec:
 <!-- preset: consistent_hashing -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+      - header: x-smg-target-worker
+        target: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
@@ -227,15 +246,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-        - header: x-smg-target-worker
-          target: true
 ```
 
 A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.
@@ -309,11 +319,12 @@ A prompt shorter than one block is not recorded there.
 A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
 Set that field to the size of your workers' cache blocks.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
+The service's leader writes one warning for each model whose recorded block size is another, with both sizes.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.
-Under the `cache_aware` preset, the service stops using its tree for such a request once the model's index of cache events holds a block.
-The request then has no holder, since Grand Central's own record is not read for it either.
+Under the `cache_aware` preset, the service keeps using its tree for such a request once the model's index of cache events holds a block.
+Such a request reads no cache event, so its holders are the workers that the tree names.
 [A request hashed by its text](stages.md#a-request-hashed-by-its-text) has the rules.
 
 Under `consistent_hashing`, a routing key keeps the worker that the gateway's own ring gives it.

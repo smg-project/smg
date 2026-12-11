@@ -251,10 +251,12 @@ impl Format {
             parallel: turn.parallel,
             answer: turn.answer.filter(|_| !forced),
         };
-        // The grammar's length comes before the grammar: one over the bound is never built.
+        // The grammar's length comes before the grammar: one over the bound is never built, and
+        // its values are measured only until those measured pass the bound.
+        let bound = OutputSpelling::MAX_TAG_BYTES;
         if spelling
-            .payload_len(&output)
-            .is_none_or(|len| len > OutputSpelling::MAX_TAG_BYTES)
+            .measure(&Length::up_to(bound), &output)
+            .is_none_or(|len| len > bound)
         {
             return Ok(None);
         }
@@ -802,7 +804,12 @@ impl OutputSpelling {
     /// `None` where that is `None`, worked out without building the grammar: a turn over a size
     /// bound is refused in about the time it takes to read its tools.
     pub fn payload_len(&self, request: &Output<'_>) -> Option<usize> {
-        let format = self.build(&Length::new(), request)?;
+        self.measure(&Length::new(), request)
+    }
+
+    /// [`OutputSpelling::payload_len`] as `length` measures it.
+    fn measure(&self, length: &Length, request: &Output<'_>) -> Option<usize> {
+        let format = self.build(length, request)?;
         let payload = json_len(&serde_json::json!({"format": null})) - json_len(&Value::Null);
         Some(payload.saturating_add(format))
     }

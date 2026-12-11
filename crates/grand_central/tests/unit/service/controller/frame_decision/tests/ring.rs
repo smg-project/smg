@@ -255,11 +255,11 @@ fn ringed_naming(
         document.profiles.extend(other.profiles);
     }
     let binding = &mut document.bindings[0];
-    binding.profile = Some(own.to_owned());
+    binding.profile = Some(own.into());
     binding.profile_override = Override::Allowed;
     if let Some(long) = long {
         let mut first = document.bindings[0].clone();
-        first.profile = Some(long.to_owned());
+        first.profile = Some(long.into());
         first.matcher.prompt_tokens = Some(Bounds {
             min: Some(1_024),
             max: None,
@@ -435,7 +435,7 @@ fn an_items_key_that_carries_its_text_takes_the_encoder_the_ring_gives_it() {
       },
       "bindings": [
         { "plan": "epd",
-          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
+          "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
       ]
     }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");

@@ -645,6 +645,7 @@ impl Bed {
                 None,
                 None,
                 None,
+                None,
                 wire,
                 &[],
                 placement::Stated::nothing,
@@ -662,6 +663,7 @@ impl Bed {
                         CachePartitionDemand::default(),
                         context,
                         miss,
+                        None,
                     );
                     return refused(refusal).await;
                 }

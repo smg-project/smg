@@ -3,9 +3,9 @@
 //! request that the placing call takes, of one that names its profile and
 //! of one that its host makes, and which requests the engine counts.
 //! The table's own cases stand with it
-//! (tests/unit/engine/framework/tenant_bands), a pair's and an encode
-//! request's with their admission steps, and a controller's frame with
-//! its service.
+//! (tests/unit/engine/framework/request_match/tenant_bands.rs), a pair's
+//! and an encode request's with their admission steps, and a controller's
+//! frame with its service.
 
 use std::{sync::Arc, time::Instant};
 
@@ -48,12 +48,12 @@ fn bounds() -> Value {
 fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
-        "enabled": true,
-        "mode": mode,
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "scheduler": {
+            "mode": mode,
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let written = json!({
         "apiVersion": "smg.policy/v1",

@@ -1,7 +1,9 @@
-//! The standalone Grand Central's command line and start-up (design 2:
-//! the `remote` mode of the engine), as one function: the stock
+//! The standalone Grand Central's command line and start-up
+//! (`docs/service.md`, "Start the service"), as one function: the stock
 //! binary calls [`run`] with the stock catalog, a host's own binary with
-//! the stages it added. The command line is the operator's surface: the
+//! the stages it added. A host's binary that dials its workers with a
+//! client of its own calls [`run_dialing`]: [`run`] with that client's
+//! connector. The command line is the operator's surface: the
 //! controller's identity, its listeners, their TLS, the election, the
 //! shutdown bounds, logging and worker discovery. The routing policy
 //! arrives over the control scope.
@@ -13,11 +15,13 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
 use clap::Parser;
 use smg_worker::{
+    connection::engine::EngineConnector,
     health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
     metrics::handles,
 };
@@ -178,6 +182,12 @@ struct Cli {
     #[arg(long, default_value_t = Config::DEFAULT_LOAD_POLL_INTERVAL.as_secs(), help_heading = "Load Monitoring")]
     load_monitor_interval: u64,
 
+    /// Milliseconds between two load polls, 100 at the least. When set it
+    /// is the interval, and --load-monitor-interval is not read for it; the
+    /// gateway's flag of the same name
+    #[arg(long, value_parser = load_monitor_interval_ms, help_heading = "Load Monitoring")]
+    load_monitor_interval_ms: Option<Duration>,
+
     /// Queued requests a worker's load report states, at or above which an
     /// engine's worker that registers no count of its own is vetoed as
     /// overloaded; from 1 to 2^63 - 1, the most a load report states; the
@@ -314,6 +324,15 @@ fn overload_token_usage(typed: &str) -> Result<f64, Refusal> {
     Ok(usage)
 }
 
+/// The interval `--load-monitor-interval-ms` is typed with, held to the
+/// configuration's bound where the command line is read: zero is refused,
+/// and so is a count under the least the monitor polls at.
+fn load_monitor_interval_ms(typed: &str) -> Result<Duration, Refusal> {
+    let every = Duration::from_millis(typed.parse()?);
+    Config::load_poll_in_bounds(every)?;
+    Ok(every)
+}
+
 impl Cli {
     /// Where the lease flags put the lease: a named object, a file, or
     /// this process when neither is given.
@@ -397,13 +416,25 @@ impl Cli {
                 }),
             })
             .collect();
+        // The milliseconds, where typed, are the interval, and the seconds
+        // are not read for it. A zero of the seconds is refused beside them
+        // all the same, as the gateway refuses it: the two programs take
+        // and refuse the same lines. Typed alone, a zero of the seconds
+        // reaches the configuration, whose check refuses it.
+        let load_poll_interval = match self.load_monitor_interval_ms {
+            Some(_) if self.load_monitor_interval == 0 => {
+                return Err(ConfigError::ZeroLoadPollInterval);
+            }
+            Some(every) => every,
+            None => Duration::from_secs(self.load_monitor_interval),
+        };
         Ok(Config {
             controller_id: self.controller_id.clone(),
             listeners,
             admin: self.admin_listen,
             shutdown_settle: Duration::from_secs(self.shutdown_settle_secs),
             shutdown_grace: Duration::from_secs(self.shutdown_grace_period_secs),
-            load_poll_interval: Duration::from_secs(self.load_monitor_interval),
+            load_poll_interval,
             worker_overload: OverloadThresholds {
                 waiting_requests: Some(self.worker_overload_waiting_requests),
                 token_usage: Some(self.worker_overload_token_usage),
@@ -580,14 +611,16 @@ impl Cli {
 
 /// Binds the controller over `catalog`, names the listeners that take
 /// identities as told, then takes the spec's source: a refusal of any
-/// arrives before anything is served.
+/// arrives before anything is served. `connector` is a host's own
+/// ([`run_dialing`]): with none the controller dials as the stock one.
 async fn bind(
     config: Config,
     catalog: StageRegistry,
+    connector: Option<Arc<dyn EngineConnector>>,
     as_told: &[String],
     spec: SpecSource,
 ) -> Result<Controller, Error> {
-    let mut controller = Controller::bind_with(config, catalog).await?;
+    let mut controller = Controller::bound(config, catalog, connector).await?;
     for listener in as_told {
         controller.identity_as_told(listener)?;
     }
@@ -624,7 +657,23 @@ async fn bind(
 pub fn run(catalog: StageRegistry) -> ExitCode {
     let cli = Cli::parse();
     set_once(&cli);
-    run_with(cli, catalog)
+    run_with(cli, catalog, None)
+}
+
+/// [`run`] for a host that dials its workers with a client of its own:
+/// `connector` makes every engine connection of the replica, in the place
+/// of the engine clients' gRPC connector ([`Controller::bind_dialing`]).
+/// The command line, the start-up sequence and the exit codes are
+/// [`run`]'s. So the discovery that the flags select registers each worker
+/// it finds through `connector`.
+///
+/// # Panics
+///
+/// As [`run`].
+pub fn run_dialing(catalog: StageRegistry, connector: Arc<dyn EngineConnector>) -> ExitCode {
+    let cli = Cli::parse();
+    set_once(&cli);
+    run_with(cli, catalog, Some(connector))
 }
 
 /// What a process sets once, ahead of [`run_with`]: its log, and its word
@@ -642,8 +691,13 @@ fn set_once(cli: &Cli) {
 /// [`run`] from its parsed command line on, the log set: configure, take
 /// the spec's source, then the runtime, bind and serve on it. Apart from
 /// the parse, which reads the process's own arguments, and from the log
-/// and the recorder's word, which a process sets once.
-fn run_with(cli: Cli, catalog: StageRegistry) -> ExitCode {
+/// and the recorder's word, which a process sets once. `connector` is a
+/// host's own ([`run_dialing`]).
+fn run_with(
+    cli: Cli,
+    catalog: StageRegistry,
+    connector: Option<Arc<dyn EngineConnector>>,
+) -> ExitCode {
     let config = match cli.config() {
         Ok(config) => config,
         Err(error) => {
@@ -666,7 +720,7 @@ fn run_with(cli: Cli, catalog: StageRegistry) -> ExitCode {
         }
     };
     served(runtime, async {
-        let bound = bind(config, catalog, &cli.identity_as_told, spec);
+        let bound = bind(config, catalog, connector, &cli.identity_as_told, spec);
         let controller = match bound.await {
             Ok(controller) => controller,
             Err(error) => {

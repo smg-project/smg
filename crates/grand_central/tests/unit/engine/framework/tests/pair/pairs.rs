@@ -671,46 +671,6 @@ fn a_pair_with_no_decode_at_all_is_dropped_as_unpartnered() {
 }
 
 #[test]
-fn the_pair_takes_its_decode_profile_from_the_binding_the_prefill_resolved() {
-    // A decode-phase binding to the strict profile sits before the pair
-    // binding, whose decode side is lenient; the pair uses its own.
-    let lenient = Profile {
-        name: "lenient".into(),
-        filters: vec![Box::new(Healthy)],
-        scorers: vec![],
-        picker: Box::new(Best),
-    };
-    let engine = Engine::new(
-        vec![lenient, strict_profile()],
-        vec![
-            Binding {
-                model: "*".into(),
-                phases: vec![Phase::Decode],
-                plan: Plan::Single,
-                profile: 1,
-                decode_profile: None,
-                shadow: None,
-                decode_shadow: None,
-                sessions: None,
-            },
-            pair_binding(),
-        ],
-        1,
-        Needs::default(),
-    );
-    let mut prefills = [candidate(0, 0)];
-    prefills[0].pair_class = 7;
-    let mut decodes = [candidate(0, 0)];
-    decodes[0].pair_class = 7;
-    decodes[0].health.overloaded = true;
-    let decision = decide_pair(&engine, &prefills, &decodes);
-    assert!(
-        decision.pick().is_some(),
-        "the pair binding's lenient decode side keeps the overloaded decode: {decision:?}"
-    );
-}
-
-#[test]
 fn a_pair_that_exists_is_found_past_the_prefill_pickers_targets() {
     // Five tied prefills and one decode, partnered with the fifth alone:
     // the prefill pool narrows to that one before the picker's four.
@@ -905,11 +865,7 @@ fn a_class_zero_prefill_is_passed_over_for_a_classed_one() {
     }
 }
 
-/// A pair's decode profile is a decode row of the pair binding's glob,
-/// whatever phases the binding covers: an engine built by hand may bind
-/// a pair for the prefill phase alone, and a decode decision of that
-/// model carries the pair's decode profile. A pair bound off the prefill
-/// phase starts no pair: it writes no decode row.
+/// A pair's decode profile is a decode row of the binding's glob.
 #[test]
 fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     #[derive(Debug)]
@@ -944,7 +900,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
         vec![quiet, fed],
         vec![Binding {
             model: "pd/*".into(),
-            phases: vec![Phase::Prefill],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -968,7 +923,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
         vec![least_requests_profile(), fed],
         vec![Binding {
             model: "pd/*".into(),
-            phases: vec![Phase::Prefill],
             plan: Plan::Epd { encode: 1 },
             profile: 0,
             decode_profile: Some(0),
@@ -984,28 +938,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     assert_eq!(engine.needs_for_phase(Phase::Encode), encode);
     assert_eq!(engine.needs_for("pd/x", Phase::Decode), Needs::default());
     assert_eq!(engine.needs_rows(), [("pd/*", Phase::Encode, encode)]);
-    // No prefill lookup resolves to a pair bound for another phase.
-    let fed = Profile {
-        filters: vec![Box::new(Fed)],
-        ..least_requests_profile()
-    };
-    let engine = Engine::new(
-        vec![least_requests_profile(), fed],
-        vec![Binding {
-            model: "pd/*".into(),
-            phases: vec![Phase::Encode],
-            plan: Plan::PdPair,
-            profile: 0,
-            decode_profile: Some(1),
-            shadow: None,
-            decode_shadow: None,
-            sessions: None,
-        }],
-        1,
-        Needs::default(),
-    );
-    assert_eq!(engine.needs_for("pd/x", Phase::Decode), Needs::default());
-    assert!(engine.needs_rows().is_empty(), "{:?}", engine.needs_rows());
 }
 
 #[test]
@@ -1022,7 +954,6 @@ fn the_pair_plan_pairs_the_prefill_with_a_decode_of_its_class() {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(0),
@@ -1146,7 +1077,6 @@ fn a_prefill_without_partners_is_passed_over_for_the_next() {
         vec![least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(0),
@@ -1225,7 +1155,6 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
             ],
             vec![Binding {
                 model: "*".into(),
-                phases: vec![],
                 plan: Plan::PdPair,
                 profile: 0,
                 decode_profile: Some(1),
@@ -1335,7 +1264,6 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -1409,16 +1337,9 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
-        // A writer says whether its host admits the row's place: each
-        // row here states its own bit.
-        let mut write_left = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_capacity
-        };
-        let mut write_right = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_room
-        };
+        // Each row states its own bits, which the profiles' filters read.
+        let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
         engine.decide_pair_drawn(
             drawn,
             facts,

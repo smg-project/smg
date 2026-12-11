@@ -1,6 +1,6 @@
 //! The cases of the applied generation: what a generation answers (how
 //! deep its stages read the block hashes, its engine's needs, its view's
-//! lists, a binding's key sources and whether it names a target, the
+//! lists, a binding's key sources and whether the view names a target, the
 //! bindings' overload switch, its pairing mode, and its digest, computed
 //! or handed on), what a host's build refuses or builds at a validation,
 //! and what a later generation keeps of the standing one: a profile's
@@ -93,9 +93,12 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     read_from(&mut held, AffinitySource::Merged);
     assert_eq!(applied(&held).block_hashes_read(Text, 4), 128);
     // A generation reads as deep as the deepest of its profiles.
-    let two = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},"q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},"bindings":[{"match":{"model":"a*"},"profiles":{"single":"p"}},{"match":{"model":"*"},"profiles":{"single":"q"}}]}"#,
-    );
+    let two = doc(r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{
+              "p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},
+              "q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},
+            "bindings":[{"match":{"model":"a*"},"profile":"p"},
+                {"match":{"model":"*"},"profile":"q"}]}"#);
     assert_eq!(applied(&two).block_hashes_read(Token, 0), 32);
     // Under a view's boundaries a prefix key is read at the deepest one
     // a request reaches, so the generation reads as deep as that one,
@@ -381,8 +384,10 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
 
 /// A later spec whose view differs in its header list alone keeps its
 /// profiles, however the list changed: it grew, it shrank, or it
-/// changed inside. Each other field of the view, changed alone, builds
-/// every profile anew, beside the same header list and beside another.
+/// changed inside. So does one whose view differs in its routing key
+/// alone: a host reads both for a request, and no stage is built from
+/// either. Each other field of the view, changed alone, builds every
+/// profile anew, beside the same header list and beside another.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
@@ -409,6 +414,23 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         let mut next = applied(&listing(later));
         next.keep_from(&standing);
         assert_eq!(kept(&next, &standing), ([true; 3], true), "lists {at}");
+    }
+    // The routing key alone: named, changed and left out again.
+    let keyed = |sources: &str| {
+        let mut spec = listing(&["x-a"]);
+        let block = format!(r#"{{"sources":[{sources}]}}"#);
+        spec.view.routing_key = Some(serde_json::from_str(&block).expect("a routing key"));
+        spec
+    };
+    let plain = listing(&["x-a"]);
+    let by_header = keyed(r#"{"header":"x-a"}"#);
+    let by_id = keyed(r#"{"header":"x-a"},{"rid":true}"#);
+    let keys = [(&plain, &by_header), (&by_header, &by_id), (&by_id, &plain)];
+    for (at, (stood, later)) in keys.into_iter().enumerate() {
+        let standing = applied(stood);
+        let mut next = applied(later);
+        next.keep_from(&standing);
+        assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
     }
     // Each other field of the view, changed alone.
     type Edit = fn(&mut ViewSpec);
@@ -1177,37 +1199,40 @@ fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
     assert_eq!(shared, 0, "the entries of no standing count");
 }
 
-/// The applied document answers a request's key sources from whichever
-/// spelling its binding writes: the `routing_key` block, or a sessions
-/// rule's own headers. A binding with neither names none.
+/// The applied document answers a request's key sources from the view's
+/// routing key block. Without the block it answers the headers of the
+/// binding's sessions rule, or none where the binding has no rule.
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
-    let applied = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
+    let applied = |text: &str| AppliedSpec::validate(&doc(text)).expect("the document validates");
+    let spec = r#"{"apiVersion":"smg.policy/v1","view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},"profiles":{"p":{"pick":"best"}},"bindings":[
+            {"match":{"model":"chat/*"},"profile":"p"}]}"#;
+    let keyed = applied(spec);
+    let key = keyed
+        .key_sources_for("chat/a", Phase::Single)
+        .expect("the view's sources");
+    assert_eq!(
+        key.headers().collect::<Vec<_>>(),
+        ["x-smg-routing-key", "cookie"]
+    );
+    assert!(key.reads_rid());
+
+    let ruled = applied(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
-    ))
-    .expect("the document validates");
-    let read = |model: &str| {
-        applied
-            .key_sources_for(model, Phase::Single)
-            .map(|sources| (sources.headers().collect::<Vec<_>>(), sources.reads_rid()))
-    };
-    assert_eq!(
-        read("chat/a"),
-        Some((vec!["x-smg-routing-key", "cookie"], true))
     );
-    assert_eq!(
-        read("code/a"),
-        Some((vec!["x-tenant-session", "x-session-id"], false))
-    );
-    assert_eq!(read("other"), None, "a binding with no source");
-    // A rule's own header is on the view's allow-list: its key leaves in
-    // the clear.
-    let rule = applied
+    let rule = ruled
         .key_sources_for("code/a", Phase::Single)
         .expect("the rule's headers");
+    assert_eq!(
+        rule.headers().collect::<Vec<_>>(),
+        ["x-tenant-session", "x-session-id"]
+    );
+    assert!(!rule.reads_rid());
+    assert_eq!(ruled.key_sources_for("other", Phase::Single), None);
+    // A rule's own header is on the view's allow-list: its key leaves in
+    // the clear.
     let derived = rule
         .derive(|name| (name == "x-session-id").then_some(&b"s-1"[..]), None)
         .expect("a key");
@@ -1215,22 +1240,21 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(AppliedSpec::unbound()
         .key_sources_for("chat/a", Phase::Single)
         .is_none());
-    // The first binding of the three keys by the request's own id, so
-    // the document does. So does one where the second binding does,
-    // behind a sessions rule's. That document less its one source does
-    // not, and neither does one that binds nothing.
-    assert!(applied.reads_request_id());
-    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
-            {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
-            {"profile":"p"}]}"#;
-    let reads = |text: &str| {
-        let applied = AppliedSpec::validate(&doc(text));
-        applied.expect("the document validates").reads_request_id()
-    };
-    assert!(reads(second));
-    assert!(!reads(&second.replace(r#",{"rid":true}"#, "")));
+    // The host reads the request's own id where the view lists it.
+    assert!(keyed.reads_request_id());
+    assert!(!applied(&spec.replace(r#",{"rid":true}"#, "")).reads_request_id());
+    assert!(!ruled.reads_request_id());
     assert!(!AppliedSpec::unbound().reads_request_id());
+    // A document that writes no binding is decided under one binding of
+    // its one profile, and that binding's requests read the view's block.
+    let unwritten = applied(
+        r#"{"apiVersion":"smg.policy/v1","view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},"profiles":{"p":{"pick":"best"}}}"#,
+    );
+    let key = unwritten
+        .key_sources_for("chat/a", Phase::Single)
+        .expect("the view's sources");
+    assert_eq!(key.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
+    assert!(unwritten.reads_request_id());
 }
 
 /// The applied document answers a request's key sources by the request
@@ -1242,8 +1266,7 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 /// bindings name two keys. The question asked of a request answers by the
 /// binding that takes it: here by the prompt's size, read of facts that
 /// hold no key. A pair's request and an encode request are answered so at
-/// each of their phases, under a routing key on each of their model's
-/// bindings.
+/// each of their phases, under the rule of the binding that takes them.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     /// The headers `sources` read, in order.
@@ -1258,9 +1281,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
         ..Default::default()
     };
     let plain = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-talk"}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{}},"bindings":[
+                {"match":{"model":"chat/*"},"profile":"p"},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     ))
     .expect("the document validates");
@@ -1274,16 +1297,16 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
         }
     }
     let of_code = plain.key_sources_for("code/a", Phase::Single);
-    assert_eq!(headers(of_code), Some(vec!["x-talk"]));
+    assert_eq!(headers(of_code), Some(vec!["x-smg-routing-key"]));
 
     // Rules of two keys beside the match: taken over a catalog that says its
     // host keys a request by the request's own binding, and refused over
     // the stock table, which does not say so: by the later binding's rule,
     // with the place of the earlier one.
     let sized = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-chat"}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},"bindings":[
+                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
                 {"profile":"p"}]}"#,
     );
     let refused = AppliedSpec::validate(&sized).err();
@@ -1304,10 +1327,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     assert_eq!(of_model("other"), None);
     assert_eq!(of_request("other", 8), None);
 
-    // A routing key on each of two bindings of a plan of several sides
-    // beside the match: refused over the stock table and taken over the
-    // word. A pair's request and an encode request are answered their own
-    // binding's sources at each of their phases.
+    // The two rules of a plan of several sides read different headers.
+    // At each phase a pair or an encode request reads the header of
+    // the rule its binding names.
     let pair = [Phase::Prefill, Phase::Decode];
     let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
     let plans = [
@@ -1320,16 +1342,22 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     ];
     for (plan, sides, phases) in plans {
         let keyed = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profiles":{sides},
-                 "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
-                {{"match":{{"model":"code/*"}},"plan":"{plan}","profiles":{sides},
-                 "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},
+                "sessions":{{"talk":{{"sticky_header":"x-talk"}},"chat":{{"sticky_header":"x-chat"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
+                 "sessions":"talk"}},
+                {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
+                 "sessions":"chat"}}]}}"#
         ));
         let refused = AppliedSpec::validate(&keyed).err();
-        assert!(
-            matches!(refused, Some(SpecError::NotInBuild { .. })),
-            "{plan}: {refused:?}"
+        assert_eq!(
+            refused,
+            Some(SpecError::NotAlikeInBuild {
+                path: "bindings[1].sessions".to_owned(),
+                what: "a sessions key chosen by a fact of the request",
+                other: 0,
+            }),
+            "{plan}"
         );
         let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
         let keyed = keyed.expect("the document validates over the word");
@@ -1350,11 +1378,12 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 /// as the read by each request does. Where the later of the two states no
 /// rule the stock table refuses the document, and over a catalog that
 /// says its host keys by the binding the read by the model answers none.
-/// Two bindings that state no rule name no key: the stock table takes
+/// Two bindings that follow no rule name no key: the stock table takes
 /// them, and the read answers none, as before.
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
-    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    const TALK: &str = r#","sessions":"sticky""#;
+    const RULE: &str = r#""sticky":{"sticky_header":"x-talk"}"#;
     /// The headers `sources` read, in order.
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
         sources.map(|sources| sources.headers().collect())
@@ -1366,15 +1395,16 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
         prompt_tokens: tokens,
         ..Default::default()
     };
-    let spec = |long: &str, rest: &str| {
+    let spec = |long: &str, rest: &str, rules: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
                 {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
                 {{"profile":"p"}}]}}"#
         ))
     };
-    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    let one =
+        AppliedSpec::validate(&spec(TALK, TALK, RULE)).expect("the stock table takes one key");
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
         let by_model = one.key_sources_for("code/a", phase);
         assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
@@ -1385,7 +1415,7 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     }
     assert_eq!(one.key_sources_for("other", Phase::Single), None);
 
-    let alone = spec(TALK, "");
+    let alone = spec(TALK, "", RULE);
     let refused = AppliedSpec::validate(&alone).err();
     let at = refused.as_ref().map(ToString::to_string);
     let rule = concat!(
@@ -1402,90 +1432,102 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     assert_eq!(headers(long), Some(vec!["x-talk"]));
     assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
 
-    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    let none = AppliedSpec::validate(&spec("", "", "")).expect("no rule, as before");
     assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
-/// Whether a binding names a key source at all is decided when the
-/// document is applied. One binding of several is enough: a `routing_key`
-/// block, or a sessions rule, whose own headers are its sources. A
-/// document that names none says so, as the generation no document was
-/// applied to does: the engine's own call then looks no binding up for a
-/// request's sources.
+/// A view's routing key or one binding's sessions rule gives requests
+/// a key source. A document that names none says so when it is applied,
+/// as the generation no document was applied to does.
 #[cfg(feature = "in-process")]
 #[test]
-fn the_applied_document_says_whether_a_binding_names_a_key_source() {
-    let applied = |second: &str| {
+fn the_applied_document_says_whether_its_requests_have_a_key_source() {
+    // `rules` are the document's sticky rules: where it writes one, the
+    // last binding names it.
+    let applied = |key: &str, rules: &str| {
+        let named = if rules.is_empty() {
+            ""
+        } else {
+            r#","sessions":"sticky""#
+        };
         AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p"}},
-                {{"profile":"p"{second}}}]}}"#
+                {{"profile":"p"{named}}}]}}"#
         )))
         .expect("the document validates")
     };
-    assert!(!applied("").names_key_source());
-    let keyed = applied(r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#);
+    assert!(!applied("", "").names_key_source());
+    let keyed = applied(
+        r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
+        "",
+    );
     assert!(keyed.names_key_source());
-    assert!(applied(r#","sessions":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(applied("", r#""sticky":{"sticky_header":"x-talk"}"#).names_key_source());
     assert!(!AppliedSpec::unbound().names_key_source());
 }
 
-/// Whether a binding names a target source is decided when the document
-/// is applied. One binding of several is enough, and its sources alone
-/// say so. A document that names none says so, as the generation no
-/// document was applied to does.
+/// A view that names a target gives each binding that source. A document
+/// that names none says so, as the generation no document was applied to
+/// does.
 #[test]
-fn the_applied_document_says_whether_a_binding_names_a_target() {
-    let applied = |second: &str| {
+fn the_applied_document_says_whether_the_view_names_a_target() {
+    let applied = |sources: &str| {
         AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"chat/*"}},"profile":"p","routing_key":{{"sources":[{{"header":"x-smg-routing-key"}}]}}}},
-                {{"profile":"p"{second}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"routing_key":{{"sources":[{sources}]}}}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"chat/*"}},"profile":"p"}},
+                {{"profile":"p"}}]}}"#
         )))
         .expect("the document validates")
     };
-    assert!(!applied("").names_target());
-    let named = applied(
-        r#","routing_key":{"sources":[{"header":"x-b"},{"header":"x-smg-target-worker","target":true}]}"#,
-    );
+    assert!(!applied(r#"{"header":"x-smg-routing-key"}"#).names_target());
+    let named = applied(r#"{"header":"x-b"},{"header":"x-smg-target-worker","target":true}"#);
     assert!(named.names_target());
-    let sources = |model| named.key_sources_for(model, Phase::Single);
-    let first = sources("chat/a").expect("the first binding's sources");
-    assert!(!first.names_target());
-    let second = sources("other").expect("the second binding's sources");
-    assert!(second.names_target());
-    assert_eq!(
-        second.headers().collect::<Vec<_>>(),
-        ["x-b"],
-        "no key's source"
-    );
+    for model in ["chat/a", "other"] {
+        let sources = named
+            .key_sources_for(model, Phase::Single)
+            .expect("the view's sources");
+        assert!(sources.names_target(), "{model}");
+        assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-b"], "{model}");
+    }
     assert!(!AppliedSpec::unbound().names_target());
 }
 
 /// A generation limits tokens where an admission that is on writes a limit
 /// of `tokens_per_minute`, or of one kind of token. A limit of requests
-/// alone is none, and neither is a limit of an admission that is off. A
-/// preset's generation says no, as the generation no document was applied
-/// to does.
+/// alone is none, and neither is a limit of an admission that no binding
+/// names: it is off. A preset's generation says no, as the generation no
+/// document was applied to does.
 #[test]
 fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
-    let limits = |admissions: &[&str]| {
-        let read = |text: &&str| serde_json::from_str::<Admission>(text).expect("an admission");
-        let admissions: Vec<Admission> = admissions.iter().map(read).collect();
-        limits_tokens(admissions.iter())
+    // Each admission beside whether a binding names it: one that a binding
+    // names is on.
+    let limits = |admissions: &[(&str, bool)]| {
+        let (mut listed, mut bindings) = (Vec::new(), Vec::new());
+        for (at, (text, named)) in admissions.iter().enumerate() {
+            listed.push(format!(r#""a{at}":{text}"#));
+            if *named {
+                bindings.push(format!(
+                    r#"{{"match":{{"model":"m{at}/*"}},"profile":"p","admission":"a{at}"}}"#
+                ));
+            }
+        }
+        let (listed, bindings) = (listed.join(","), bindings.join(","));
+        limits_tokens(&doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},
+                "admissions":{{{listed}}},"bindings":[{bindings}]}}"#
+        )))
     };
-    let of_tokens =
-        r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
-    let of_requests = r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5}]}"#;
-    let off = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
-    assert!(limits(&[of_tokens]));
-    assert!(limits(&[of_requests, off, of_tokens]));
+    let of_tokens = r#"{"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"rate_limits":[{"requests_per_minute":5}]}"#;
+    let off = (r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#, false);
+    assert!(limits(&[(of_tokens, true)]));
+    assert!(limits(&[(of_requests, true), off, (of_tokens, true)]));
     for kind in ["uncached", "cached", "output"] {
-        let of_a_kind =
-            format!(r#"{{"enabled":true,"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
-        assert!(limits(&[of_requests, &of_a_kind]), "{kind}");
+        let of_a_kind = format!(r#"{{"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
+        assert!(limits(&[(of_requests, true), (&of_a_kind, true)]), "{kind}");
     }
-    assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
+    assert!(!limits(&[(of_requests, true), off, ("{}", true)]));
     assert!(!limits(&[]));
 
     let mut preset = PolicySpec::preset("random").expect("a preset of this build");
@@ -1503,9 +1545,12 @@ fn a_generation_stores_its_limits_word_where_it_is_made() {
     limited.generation = 1;
     let built = limited.built(&STOCK, &[]).expect("the document validates");
     let digest = limited.digest().expect("the document has a digest");
-    let of_tokens = r#"{"enabled":true,"rate_limits":[{"tokens_per_minute":9000}]}"#;
+    let of_tokens = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
     let budget = serde_json::from_str(of_tokens).expect("an admission");
     limited.admissions.insert("budget".to_owned(), budget);
+    // A binding names the admission, so it is on.
+    let named = serde_json::from_str(r#""budget""#).expect("a binding's word");
+    limited.bindings[0].admission = named;
     assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
 }
 
@@ -1703,55 +1748,6 @@ fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
     assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
 }
 
-/// A shadow that one profile names stands outside the single phase where
-/// its binding's phase list is not empty and leaves `single` out. A host
-/// that asks a lone request at the `single` phase alone would load it and
-/// never run it, and [`PolicySpec::shadows_run`] refuses it for that host
-/// by the shadow's path. The crate's own check takes the document: the
-/// engine asks such a shadow at whichever phase a lone request is asked
-/// in. A shadow under no phase list, one under a list that holds `single`
-/// and a pair's shadows by side are no refusal.
-#[test]
-fn a_shadow_outside_the_single_phase_is_refused_for_a_host_of_single_alone() {
-    use crate::{
-        document::{ShadowSpec, SpecError},
-        engine::view::Phase,
-    };
-
-    // One model's single binding with a shadow, ahead of a pair's binding.
-    let pairs = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = pairs.expect("the presets of a pair");
-    let random = PolicySpec::preset("random").expect("a preset of this build");
-    document.profiles.extend(random.profiles);
-    let mut single = PolicySpec::preset("round_robin").expect("a preset of this build");
-    document.profiles.append(&mut single.profiles);
-    let mut ahead = single.bindings.pop().expect("the single binding");
-    ahead.matcher.model = "one-model".to_owned();
-    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
-    document.bindings.insert(0, ahead);
-    assert_eq!(document.shadows_run(), Ok(()), "under no phase list");
-    document.bindings[0].matcher.phase = vec![Phase::Single, Phase::Decode];
-    assert_eq!(document.shadows_run(), Ok(()), "a list that holds `single`");
-    let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
-    let pair = document.bindings.last_mut().expect("the pair's binding");
-    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
-    assert_eq!(document.shadows_run(), Ok(()), "a pair's shadows by side");
-
-    document.bindings[0].matcher.phase = vec![Phase::Decode];
-    AppliedSpec::validate(&document).expect("the crate's check takes the document");
-    let refused = document
-        .shadows_run()
-        .expect_err("outside the single phase");
-    let path = "bindings[0].shadow".to_owned();
-    let what = "a shadow outside the single phase";
-    assert_eq!(refused, SpecError::NotInBuild { path, what });
-    let said = "bindings[0].shadow: a shadow outside the single phase is not in this build";
-    assert_eq!(refused.to_string(), said);
-
-    document.bindings[0].shadow = None;
-    assert_eq!(document.shadows_run(), Ok(()), "no shadow by one profile");
-}
-
 /// The view's boundaries that lie past the blocks a request is hashed to,
 /// ascending, as the view states them. A boundary is keyed by its whole
 /// blocks at the document's block size, and it is past where they are more
@@ -1930,4 +1926,35 @@ fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
     assert_eq!(handed.pairing(), Pairing::Strict);
     let own = AppliedSpec::validate(&document).expect("a preset validates");
     assert_eq!(own.pairing(), Pairing::Strict);
+}
+
+/// The generation of a profile that a request may name shares the
+/// `refusal` blocks of its document's own generation. A named profile
+/// rewrites no admission and no binding's admission, so one table serves
+/// them all, and no such generation keeps a copy of a block's headers.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" }, "q": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [{
+            "requests_per_minute": 600,
+            "refusal": { "status": 529, "headers": { "x-busy": "limit" } }
+          }] } },
+          "bindings": [{ "profile": "p", "admission": "batch", "override": "allowed" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    // The binding's own profile holds no generation; the other holds one.
+    let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
+    let shared: Vec<bool> = named
+        .map(|spec| Arc::ptr_eq(&spec.refusals, &applied.refusals))
+        .collect();
+    assert_eq!(shared, [true], "the one other profile's generation");
 }

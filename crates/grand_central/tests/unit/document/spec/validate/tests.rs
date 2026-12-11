@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    document::spec::tests::{doc, spec_with_binding},
+    document::spec::tests::{doc, spec_with_binding, spec_with_rule},
     engine::view::Phase,
 };
 
@@ -26,9 +26,10 @@ use crate::{
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let built = |plan: &str, profiles: &str, sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"{plan}","profiles":{profiles},"sessions":{sessions}}}"#
-        ))
+        spec_with_rule(
+            &format!(r#""plan":"{plan}","profile":{profiles}"#),
+            sessions,
+        )
         .validate()
     };
     let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
@@ -49,11 +50,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(under("pd-pair", pair, untold), None);
     let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err()
+        spec_with_rule(&format!(r#""plan":"pd-pair","profile":{pair}"#), sessions)
+            .validate_in(&some, &[])
+            .err()
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
@@ -63,7 +62,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
     // The single plan takes each of the three, under either host.
     for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
-        let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
+        let single = spec_with_rule(r#""profile":"q""#, rule);
         assert_eq!(single.validate().err(), None, "{rule}");
         assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
     }
@@ -75,11 +74,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     // The build of a host that tells a lease's words off a file: whether
     // its engine reads the count of a key's requests under `epd`.
     let epd_on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"epd","profiles":{epd},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .map(|built| built.needs().session_in_flight)
+        spec_with_rule(&format!(r#""plan":"epd","profile":{epd}"#), sessions)
+            .validate_in(&some, &[])
+            .map(|built| built.needs().session_in_flight)
     };
     assert_eq!(
         epd_on_file(uncapped),
@@ -98,7 +95,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     // The rule's needs are the pair's two sides': the encode phase
     // takes none of them, by any of the engine's three answers.
     let ruled = built("epd", epd, capped).expect("a rule under epd");
-    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profiles":{epd}}}"#))
+    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profile":{epd}}}"#))
         .validate()
         .expect("the plan alone");
     for side in [Phase::Prefill, Phase::Decode] {
@@ -143,11 +140,11 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `sticky`, whose picker leaves the placement to the rule.
     let bound = |binding: &str, sides: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{{binding},"sessions":{{"sticky_header":"x-session-id"{sides}}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
         ))
     };
     let pair = |prefill: &str, decode: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"{decode}"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}"#)
     };
     let named = |sides: &str| format!(r#","sides":{sides}"#);
     let plain = pair("q", "q");
@@ -172,7 +169,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // The rule as a document writes it.
     let written = |sides: &str| {
         let document = serde_json::to_value(bound(&plain, sides)).expect("a document");
-        document["bindings"][0]["sessions"].clone()
+        document["sessions"]["sticky"].clone()
     };
     assert_eq!(written("").get("sides"), None);
     let decode = written(&named(r#"["decode"]"#));
@@ -185,7 +182,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `pd-pair`: the rule covers the sides it names.
     let three = |prefill: &str, decode: &str| {
         format!(
-            r#""plan":"epd","profiles":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
+            r#""plan":"epd","profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
         )
     };
     let epd = three("q", "q");
@@ -209,11 +206,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let (three_by_prefill, three_by_decode) = (three("sticky", "q"), three("q", "sticky"));
     let other = "`prefill`, `decode` or both: a rule covers no other side";
     for (binding, sides, reason) in [
-        (
-            r#""profile":"q""#,
-            r#"["prefill"]"#,
-            "left out under the single plan: a single request has one side",
-        ),
         (
             plain.as_str(),
             "[]",
@@ -255,29 +247,31 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (plain.as_str(), r#"[" decode "]"#, other),
     ] {
         let refused = bound(binding, &named(sides)).validate().err();
-        let by_name = SpecError::BadSessions {
-            index: 0,
-            name: "sides",
+        let list: Vec<String> = serde_json::from_str(sides).expect("a list");
+        let by_path = SpecError::BadField {
+            path: "sessions.sticky.sides".into(),
+            value: format!("{list:?}"),
             reason,
         };
-        assert_eq!(refused.as_ref(), Some(&by_name), "{sides}");
-        assert_eq!(by_name.field_path(), "bindings[0].sessions.sides");
-        assert_eq!(
-            by_name.to_string(),
-            format!("binding 0: sessions sides is not {reason}")
-        );
+        assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
-    // A refusal names its own binding: the second of two here.
-    let second = doc(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}}}},"bindings":[{{"match":{{"model":"other"}},"profile":"q"}},{{{plain},"sessions":{{"sticky_header":"x-session-id","sides":[]}}}}]}}"#
-    ));
+    // A list under the single plan is the fault of the binding that names
+    // the rule, by its place: the second of two here.
+    let second = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+    );
     let by_name = SpecError::BadSessions {
         index: 1,
+        rule: "sticky".into(),
         name: "sides",
-        reason: "a list of one side at least: leave it out for both",
+        reason: "left out under the single plan: a single request has one side",
     };
+    assert_eq!(
+        by_name.to_string(),
+        r#"binding 1: sessions rule "sticky": sides is not left out under the single plan: a single request has one side"#
+    );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
-    assert_eq!(by_name.field_path(), "bindings[1].sessions.sides");
+    assert_eq!(by_name.field_path(), "sessions.sticky.sides");
     // A side whose picker leaves the placement to the rule is not left
     // out: the binding's one rule would not place it, and it holds no
     // second.
@@ -288,7 +282,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (&three_by_decode, r#"["prefill"]"#, "decode"),
     ] {
         let lacking = SpecError::NotInBuild {
-            path: format!("bindings[0].profiles.{side}"),
+            path: format!("bindings[0].profile.{side}"),
             what: BY_RULE_ON_A_SIDE_LEFT_OUT,
         };
         let refused = bound(binding, &named(sides)).validate().err();
@@ -299,10 +293,10 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // the side it stands.
     let says = StageRegistry::builtin().following_first_decisions();
     for (sides, side) in [(r#"["decode"]"#, "prefill"), (r#"["prefill"]"#, "decode")] {
-        let canary = format!(r#""canary":{{"profiles":{{"{side}":"sticky"}},"percent":5}}"#);
+        let canary = format!(r#""canary":{{"profile":{{"{side}":"sticky"}},"percent":5}}"#);
         let binding = format!("{plain},{canary}");
         let lacking = SpecError::NotInBuild {
-            path: format!("bindings[0].canary.profiles.{side}"),
+            path: format!("bindings[0].canary.profile.{side}"),
             what: BY_RULE_ON_A_SIDE_LEFT_OUT,
         };
         let refused = bound(&binding, &named(sides)).validate_in(&says, &[]);
@@ -312,7 +306,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,
-        "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out",
+        "a picker that places by the sessions rule on a side the rule's `sides` leaves out",
     );
     // Such a side stands under a rule that names it, alone or beside
     // the other side, and under one that names none.
@@ -446,7 +440,7 @@ impl Callers for TenantsAlone {
 }
 
 /// The catalog of a host that states both facts of a caller and takes a
-/// pair's canary. It says neither word of this file's last cases.
+/// pair's canary. It leaves the word of this file's last cases unsaid.
 fn stating() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
@@ -463,28 +457,13 @@ fn refused(path: &str, value: &str, reason: &'static str) -> SpecError {
     }
 }
 
-/// The refusal of the shadow of the binding at `index`.
-fn outside(index: usize) -> SpecError {
-    SpecError::NotInBuild {
-        path: format!("bindings[{index}].shadow"),
-        what: "a shadow outside the single phase",
-    }
-}
-
 /// A binding of the pair plan with a canary on its decode side that takes
 /// the pairs of `tenants`, the ids of a JSON list. `matcher` is its match,
 /// the fields of a JSON object.
 fn pair_canary(matcher: &str, tenants: &str) -> String {
     format!(
-        r#"{{"match":{{{matcher}}},"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},"canary":{{"profiles":{{"decode":"q"}},"tenants":{tenants}}}}}"#
+        r#"{{"match":{{{matcher}}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"canary":{{"profile":{{"decode":"q"}},"tenants":{tenants}}}}}"#
     )
-}
-
-/// A binding whose shadow by one profile no lone request reaches under a
-/// host that asks one at the `single` phase alone. `profile` is its live
-/// profile.
-fn never_run(profile: &str) -> String {
-    format!(r#"{{"match":{{"phase":["decode"]}},"profile":"{profile}","shadow":"q"}}"#)
 }
 
 /// Over a catalog whose host says what a caller of its requests can be
@@ -593,10 +572,10 @@ fn a_caller_no_request_of_the_host_has_is_refused_at_each_place_a_document_names
 }
 
 /// Of two faults the validator answers the one it asks first. The host's
-/// judge comes first, then the callers, then the shadow no lone request
-/// reaches, then the document's content. The callers are asked binding by
-/// binding in the document's order, and in a binding its tenants come
-/// first, its match's and then its canary's, then its band.
+/// judge comes first, then the callers, then the document's content. The
+/// callers are asked binding by binding in the document's order, and in a
+/// binding its tenants come first, its match's and then its canary's, then
+/// its band.
 #[test]
 fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
     let hosts = |document: &PolicySpec| match document.generation {
@@ -608,10 +587,7 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
         _ => Ok(()),
     };
     let judged = Some(refused("generation", "7", "a number this host runs"));
-    let both = stating()
-        .judged_by(hosts)
-        .resolving_callers(Resolved)
-        .asking_singles_at_the_single_phase();
+    let both = stating().judged_by(hosts).resolving_callers(Resolved);
     let answered = |bindings: &str, generation: u64| {
         let mut document = spec_with_binding(bindings);
         document.generation = generation;
@@ -646,20 +622,6 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
         nobody("bindings[0].match.tenant")
     );
 
-    // A caller ahead of a shadow no lone request reaches, in either order
-    // of their bindings, and that shadow ahead of the content's fault.
-    let shadow = never_run("p");
-    assert_eq!(
-        answered(&format!("{shadow},{by_tenant}"), 1),
-        nobody("bindings[1].match.tenant")
-    );
-    assert_eq!(
-        answered(&format!("{by_tenant},{shadow}"), 1),
-        nobody("bindings[0].match.tenant")
-    );
-    assert_eq!(answered(&shadow, 1), Some(outside(0)));
-    assert_eq!(answered(&never_run("nowhere"), 1), Some(outside(0)));
-
     // A caller ahead of the content's fault: a profile the document does
     // not hold, and a version this build does not read.
     let unheld = r#"{"match":{"tenant":"nobody"},"profile":"nowhere"}"#;
@@ -673,25 +635,21 @@ fn of_two_faults_the_one_the_validator_asks_first_is_answered() {
 
     // The host's judge ahead of each.
     assert_eq!(answered(unheld, 7), judged);
-    assert_eq!(answered(&shadow, 7), judged);
-    assert_eq!(answered(&format!("{by_band},{shadow}"), 7), judged);
+    assert_eq!(answered(by_band, 7), judged);
 }
 
-/// A catalog that says neither word is asked nothing: the validator
+/// A catalog that leaves the word out is asked nothing: the validator
 /// answers a document over it as it did. A host that states both facts of
 /// a caller takes any tenant and any band, and the stock table refuses the
-/// field as not in this build. A shadow no lone request reaches under
-/// another host stands over both. A word a host says alone asks its own
-/// question alone, and a question of [`Callers`] a host does not write
-/// answers nothing.
+/// field as not in this build. A question of [`Callers`] a host does not
+/// write answers nothing.
 #[test]
-fn a_catalog_that_says_neither_word_answers_as_it_did() {
+fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     let named = [
         r#"{"match":{"tenant":"nobody"},"profile":"p"}"#.to_owned(),
         r#"{"profile":"p","canary":{"profile":"q","tenants":["nobody"]}}"#.to_owned(),
         r#"{"match":{"priority":{"min":10}},"profile":"p"}"#.to_owned(),
         pair_canary("", r#"["acme"]"#),
-        never_run("p"),
     ];
     let over = |catalog: &StageRegistry, bindings: &str| {
         spec_with_binding(bindings).validate_in(catalog, &[]).err()
@@ -699,7 +657,7 @@ fn a_catalog_that_says_neither_word_answers_as_it_did() {
     for bindings in &named {
         assert_eq!(over(&stating(), bindings), None, "{bindings}");
     }
-    // The stock table opens no field of a caller, and takes the shadow.
+    // The stock table opens no field of a caller.
     let stock = StageRegistry::builtin();
     let lacking = |path: &str, what: &'static str| {
         Some(SpecError::NotInBuild {
@@ -719,17 +677,6 @@ fn a_catalog_that_says_neither_word_answers_as_it_did() {
         over(&stock, &named[2]),
         lacking("bindings[0].match.priority", "the priority matcher")
     );
-    assert_eq!(over(&stock, &named[4]), None);
-
-    // The shadow's word alone asks nothing of a caller, and the callers'
-    // word alone takes the shadow.
-    let singles = stating().asking_singles_at_the_single_phase();
-    for bindings in &named[..4] {
-        assert_eq!(over(&singles, bindings), None, "{bindings}");
-    }
-    assert_eq!(over(&singles, &named[4]), Some(outside(0)));
-    let resolving = stating().resolving_callers(Resolved);
-    assert_eq!(over(&resolving, &named[4]), None);
 
     // A host that writes the tenant's question alone: the band is asked
     // of the trait's own answer, which refuses nothing.
@@ -749,41 +696,6 @@ fn a_catalog_that_says_neither_word_answers_as_it_did() {
             NO_BAND
         ))
     );
-}
-
-/// A host that asks a lone request at the `single` phase alone says so on
-/// its catalog ([`StageRegistry::asking_singles_at_the_single_phase`]),
-/// and the validator refuses over it a shadow by one profile whose binding
-/// leaves the `single` phase out, as not in this build and by the shadow's
-/// path. Under no phase list, and under one that holds `single`, the
-/// shadow is taken. A pair's shadows by side are taken: they are reached
-/// where the pair is decided.
-#[test]
-fn a_shadow_no_lone_request_reaches_is_refused_over_a_host_that_says_so() {
-    let singles = StageRegistry::builtin().asking_singles_at_the_single_phase();
-    let answered = |bindings: &str| spec_with_binding(bindings).validate_in(&singles, &[]).err();
-    let scoped =
-        |phases: &str| format!(r#"{{"match":{{"phase":{phases}}},"profile":"p","shadow":"q"}}"#);
-    for phases in [r#"["decode"]"#, r#"["prefill"]"#, r#"["prefill","decode"]"#] {
-        assert_eq!(answered(&scoped(phases)), Some(outside(0)), "{phases}");
-    }
-    for phases in ["[]", r#"["single"]"#, r#"["single","decode"]"#] {
-        assert_eq!(answered(&scoped(phases)), None, "{phases}");
-    }
-    assert_eq!(answered(r#"{"profile":"p","shadow":"q"}"#), None);
-    // The first such binding is named, by its own place.
-    let second = format!(
-        r#"{{"match":{{"model":"m"}},"profile":"p"}},{}"#,
-        never_run("p")
-    );
-    assert_eq!(answered(&second), Some(outside(1)));
-    // The refusal as a document's writer reads it.
-    let said = answered(&never_run("p")).map(|refusal| refusal.to_string());
-    let reads = "bindings[0].shadow: a shadow outside the single phase is not in this build";
-    assert_eq!(said.as_deref(), Some(reads));
-    // A pair's shadows by side.
-    let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":{"prefill":"q","decode":"q"}}"#;
-    assert_eq!(answered(pair), None);
 }
 
 /// A document whose `tenants` is the JSON object `section`.

@@ -27,5 +27,8 @@ tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros", "ti
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

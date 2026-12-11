@@ -373,8 +373,10 @@ fn fault_text(fault: &(dyn Any + Send)) -> String {
 }
 
 /// Runs `pass`, a document's own, with its fault held: a panic of it is a
-/// refusal by name.
-fn holding<T>(pass: impl FnOnce() -> Result<T, SpecRejected>) -> Result<T, SpecRejected> {
+/// refusal by name. A host's check at its file's watch runs under it too.
+pub(super) fn holding<T>(
+    pass: impl FnOnce() -> Result<T, SpecRejected>,
+) -> Result<T, SpecRejected> {
     panic::catch_unwind(AssertUnwindSafe(pass)).unwrap_or_else(|fault| {
         // The text first: a payload's own drop can panic, and it is freed
         // under a catch of its own.
@@ -452,6 +454,12 @@ pub fn dry_run_against(
 /// fault held. Nothing is applied, held or counted. It answers the
 /// generation the document validated into, none where it is the standing
 /// document again, and the document as read under its number.
+///
+/// One standing document is a change under its own digest: one whose
+/// `share: auto` stands as one host alone, where `stages` state a count of
+/// hosts ([`StageRegistry::stating_hosts`]). Under them its `auto` follows
+/// the count, so it validates into the next number. A host that started
+/// under its controller's document takes that document's first push so.
 #[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,
@@ -462,7 +470,9 @@ pub(crate) fn pushed_against(
 ) -> Result<(Option<AppliedSpec>, PolicySpec), SpecRejected> {
     let validator: (Validate, &StageRegistry, &[&str]) =
         (AppliedSpec::validate_digested, stages, denied_headers);
-    let stands = (standing.generation(), standing.digest());
+    let admitted = standing.engine().admitted();
+    let alone = stages.states_hosts() && admitted.is_some_and(|admitted| admitted.alone());
+    let stands = (standing.generation(), standing.digest().filter(|_| !alone));
     let (checked, read) =
         holding(|| check_keeping(validator, stands, document, format, Line::Pushed))?;
     Ok((checked.next, read))
@@ -776,6 +786,13 @@ impl DocumentManager {
             door: self,
             applying: self.applying.lock(),
         }
+    }
+
+    /// The catalog a document is validated over, the host's own stages and
+    /// plugins among its rows.
+    #[cfg(feature = "controller")]
+    pub(crate) fn catalog(&self) -> &StageRegistry {
+        &self.catalog
     }
 
     /// Whether a document is held: a source applied one, or a leader's

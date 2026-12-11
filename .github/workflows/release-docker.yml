@@ -14,6 +14,7 @@ on:
     paths:
       - .cargo/config.toml
       - .github/workflows/release-docker.yml
+      - .github/workflows/_build-gateway-arm64.yml
       - docker/Dockerfile
       - docker/grand-central.Dockerfile
       - docker/ol9.Dockerfile
@@ -23,6 +24,14 @@ on:
         description: 'Image tag (e.g. v1.0.1). Leave empty to use version from pyproject.toml'
         required: false
         type: string
+      gateway_release_tag:
+        description: 'Backfill only the versioned gateway image from a final release tag, e.g. v1.15.0'
+        required: false
+        type: string
+      dry_run:
+        description: 'Build and validate the images without publishing to either registry'
+        type: boolean
+        default: false
       mirror_existing:
         description: 'Mirror the existing Docker Hub release to GHCR without rebuilding'
         required: false
@@ -33,32 +42,60 @@ permissions:
   contents: read
 
 jobs:
+  gateway-arm64:
+    if: github.repository == 'smg-project/smg' && !inputs.mirror_existing
+    uses: ./.github/workflows/_build-gateway-arm64.yml
+    permissions:
+      contents: read
+    with:
+      source-ref: ${{ inputs.gateway_release_tag && format('refs/tags/{0}', inputs.gateway_release_tag) || github.sha }}
+      release-tag: ${{ inputs.gateway_release_tag }}
+
   # Always runs: validates the Dockerfile builds successfully.
   # Pushes only on a manual dispatch.
   build-and-push:
+    needs: gateway-arm64
     name: Build and push Docker image
-    if: github.repository == 'smg-project/smg'
-    runs-on: ${{ vars.SMG_RUNNER_DOCKER || 'cpu-e5' }}
+    if: >-
+      !cancelled() && github.repository == 'smg-project/smg' &&
+      (needs.gateway-arm64.result == 'success' ||
+       (needs.gateway-arm64.result == 'skipped' && inputs.mirror_existing))
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       MIRROR_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.mirror_existing }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      GATEWAY_RELEASE_TAG: ${{ inputs.gateway_release_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.gateway_release_tag && format('refs/tags/{0}', inputs.gateway_release_tag) || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine version tag
         id: version
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ -n "${INPUT_TAG}" ]]; then
-            VERSION="${INPUT_TAG}"
-          else
-            VERSION=$(grep -m1 '^version = ' bindings/python/pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          SOURCE_VERSION=$(grep -m1 '^version = ' bindings/python/pyproject.toml | sed 's/version = "\(.*\)"/\1/')
+          if [[ "${DRY_RUN}" == "true" && "${MIRROR_EXISTING}" == "true" ]]; then
+            echo "::error::A build-only run cannot mirror registry tags."
+            exit 1
           fi
+          if [[ -n "${GATEWAY_RELEASE_TAG}" ]]; then
+            if [[ ! "${GATEWAY_RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "${GATEWAY_RELEASE_TAG}" != "v${SOURCE_VERSION}" ]]; then
+              echo "::error::The release tag must match the version in the checked-out source (v${SOURCE_VERSION})."
+              exit 1
+            fi
+            if [[ -n "${INPUT_TAG}" || "${MIRROR_EXISTING}" == "true" ]]; then
+              echo "::error::A gateway backfill derives its image tag from source and builds the image. Leave tag and mirror_existing unset."
+              exit 1
+            fi
+          fi
+          VERSION="${INPUT_TAG:-${SOURCE_VERSION}}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Using version: ${VERSION}"
 
@@ -69,7 +106,7 @@ jobs:
         run: |
           # Only a manual dispatch publishes; a push run validates the build.
           PUSH="false"
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" != "true" ]]; then
             PUSH="true"
           fi
           echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
@@ -87,7 +124,7 @@ jobs:
           # and the Oracle Linux 9 router every tag with `-ol9` appended.
           TAGS="lightseekorg/smg:${VERSION}"$'\n'"ghcr.io/${OWNER}/smg:${VERSION}"
           LATEST="false"
-          if [[ "${VERSION}" != *-* ]]; then
+          if [[ "${VERSION}" != *-* && -z "${GATEWAY_RELEASE_TAG}" ]]; then
             TAGS+=$'\n'"lightseekorg/smg:latest"$'\n'"ghcr.io/${OWNER}/smg:latest"
             LATEST="true"
           fi
@@ -115,6 +152,17 @@ jobs:
             echo "latest=${LATEST}"
           } >> "$GITHUB_OUTPUT"
           echo "Tags: ${TAGS//$'\n'/ }, ${SLURM_TAGS//$'\n'/ }, ${CONTROLLER_TAGS//$'\n'/ } and ${OL9_TAGS//$'\n'/ } (latest moves: ${LATEST})"
+
+      - name: Free disk space for Docker layers
+        if: env.MIRROR_EXISTING != 'true'
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+
+      - name: Download the native ARM64 gateway layers
+        if: needs.gateway-arm64.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: gateway-arm64-cache
+          path: ${{ runner.temp }}/gateway-arm64-cache
 
       - name: Set up QEMU
         if: env.MIRROR_EXISTING != 'true'
@@ -148,14 +196,41 @@ jobs:
           target: router-image
           push: ${{ steps.should-push.outputs.push }}
           tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha
+            type=local,src=${{ runner.temp }}/gateway-arm64-cache
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
+
+      - name: Verify the published gateway manifests
+        id: verify-gateway
+        if: inputs.gateway_release_tag && steps.should-push.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest=$(mktemp)
+          trap 'rm -f "$manifest"' EXIT
+          for image in "lightseekorg/smg:${VERSION}" "ghcr.io/${GITHUB_REPOSITORY_OWNER}/smg:${VERSION}"; do
+            docker buildx imagetools inspect --raw "$image" > "$manifest"
+            read -r hash _ < <(sha256sum "$manifest")
+            if [[ "sha256:$hash" != "$DIGEST" ]]; then
+              echo "::error::$image resolved to sha256:$hash, expected $DIGEST."
+              exit 1
+            fi
+            if ! jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] |
+                sort == ["amd64", "arm64"]' "$manifest" > /dev/null; then
+              echo "::error::$image is missing the expected linux/amd64 and linux/arm64 manifests."
+              exit 1
+            fi
+            echo "Verified $image at $DIGEST for linux/amd64 and linux/arm64."
+          done
 
       # The same build plus one apt layer: every other layer is a cache hit from the step above.
       - name: Build and push the variant with the Slurm clients
         id: build-slurm
-        if: env.MIRROR_EXISTING != 'true'
+        if: env.MIRROR_EXISTING != 'true' && !inputs.gateway_release_tag
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -163,7 +238,9 @@ jobs:
           target: router-slurm-image
           push: ${{ steps.should-push.outputs.push }}
           tags: ${{ steps.tags.outputs.slurm_tags }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha
+            type=local,src=${{ runner.temp }}/gateway-arm64-cache
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
 
@@ -174,7 +251,7 @@ jobs:
       # the router's build, and this one with it.
       - name: Build and push the Grand Central image
         id: build-controller
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.gateway_release_tag }}
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -188,7 +265,7 @@ jobs:
       # images, and an optional variant's failure does not skip this build.
       - name: Build and push the Oracle Linux 9 router
         id: build-ol9
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.gateway_release_tag }}
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -236,6 +313,7 @@ jobs:
       - name: Summary
         if: always()
         env:
+          GATEWAY_VERIFICATION: ${{ steps.verify-gateway.outcome }}
           PUSH: ${{ steps.should-push.outputs.push }}
           PUBLISH_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build.outcome }}
           SLURM_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build-slurm.outcome }}
@@ -246,6 +324,10 @@ jobs:
           CONTROLLER_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build-controller.outcome }}
           CONTROLLER_DIGEST: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outputs.digest_grand_central || steps.build-controller.outputs.digest }}
         run: |
+          if [[ -n "${GATEWAY_RELEASE_TAG}" && "${PUSH}" == "true" && "${PUBLISH_OUTCOME}" == "success" && "${GATEWAY_VERIFICATION}" != "success" ]]; then
+            echo "### Gateway registry verification incomplete (\`${GATEWAY_VERIFICATION:-unknown}\`)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           IMAGE="lightseekorg/smg:${VERSION}"
           LATEST_IMAGE="lightseekorg/smg:latest"
           GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/smg:${VERSION}"
@@ -296,31 +378,33 @@ jobs:
               if [[ "${SLURM_PUBLISHED}" == "true" ]]; then
                 echo ""
                 echo "Digest of the \`-slurm\` variant: \`${SLURM_DIGEST}\`"
-              else
+              elif [[ -z "${GATEWAY_RELEASE_TAG}" ]]; then
                 echo ""
                 echo "The \`-slurm\` variant was **not** published (outcome: \`${SLURM_OUTCOME}\`, digest: \`${SLURM_DIGEST:-none}\`)."
               fi
               if [[ "${CONTROLLER_PUBLISHED}" == "true" ]]; then
                 echo ""
                 echo "Digest of the Grand Central image: \`${CONTROLLER_DIGEST}\`"
-              else
+              elif [[ -z "${GATEWAY_RELEASE_TAG}" ]]; then
                 echo ""
                 echo "The Grand Central image was **not** published (outcome: \`${CONTROLLER_OUTCOME}\`, digest: \`${CONTROLLER_DIGEST:-none}\`)."
               fi
             } >> "$GITHUB_STEP_SUMMARY"
-            if [[ "${SLURM_PUBLISHED}" != "true" ]]; then
+            if [[ -z "${GATEWAY_RELEASE_TAG}" && "${SLURM_PUBLISHED}" != "true" ]]; then
               echo "::warning::The -slurm variant of ${IMAGE} was not published (outcome: ${SLURM_OUTCOME}, digest: ${SLURM_DIGEST:-none})."
             fi
-            if [[ "${CONTROLLER_PUBLISHED}" != "true" ]]; then
+            if [[ -z "${GATEWAY_RELEASE_TAG}" && "${CONTROLLER_PUBLISHED}" != "true" ]]; then
               echo "::warning::The Grand Central image ${IMAGE}-grand-central was not published (outcome: ${CONTROLLER_OUTCOME}, digest: ${CONTROLLER_DIGEST:-none})."
             fi
           elif [[ "${PUBLISH_OUTCOME}" == "success" ]]; then
             {
-              echo "### ⚠️ Docker images built but NOT pushed"
+              echo "### Docker build validation passed"
               echo ""
-              echo "\`${IMAGE}\` was built and validated (its \`-slurm\` variant: \`${SLURM_OUTCOME}\`, the Grand Central image: \`${CONTROLLER_OUTCOME}\`), but not published — the images are published on a manual dispatch only."
+              echo "Built \`${IMAGE}\` for linux/amd64 and linux/arm64."
+              if [[ -z "${GATEWAY_RELEASE_TAG}" ]]; then
+                echo "Slurm build: \`${SLURM_OUTCOME}\`. Grand Central build: \`${CONTROLLER_OUTCOME}\`."
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Docker image ${IMAGE} was built but not pushed."
           else
             if [[ "${MIRROR_EXISTING}" == "true" ]]; then
               {
@@ -340,7 +424,7 @@ jobs:
           fi
 
       - name: Oracle Linux 9 summary
-        if: always()
+        if: always() && !inputs.gateway_release_tag
         env:
           PUSH: ${{ steps.should-push.outputs.push }}
           OL9_OUTCOME: ${{ env.MIRROR_EXISTING == 'true' && steps.mirror.outcome || steps.build-ol9.outcome }}

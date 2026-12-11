@@ -1,9 +1,9 @@
 //! The decision engine: the stages run over one request's candidate workers,
-//! what a decision reads (the view) and what it returns, and the engine that
-//! decides over the policy store. Behind the `in-process` feature,
-//! `InProcess` is the engine in a gateway's own process: it gives the
-//! gateway's own placement its pick over the gateway's worker objects, read
-//! in place.
+//! what a decision reads (the view) and what it returns, and the engine
+//! itself: the validated profiles and the ordered bindings over them.
+//! Behind the `in-process` feature, `InProcess` is the engine in a
+//! gateway's own process: it gives the gateway's own placement its pick
+//! over the gateway's worker objects, read in place.
 //!
 //! [`PromptHashes`] are the block hashes of a request's prompt, made under
 //! its [`HashSeeds`]. A caller writes them into the request facts of the
@@ -37,8 +37,8 @@ pub(crate) mod warm_up;
 pub use decision::{
     refuses_under, Decision, DecodePlacing, LiftedVeto, LimitAmount, Overlap, OverlapSource, Pair,
     PairSide, Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets,
-    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
-    TARGET_WORKER, TRACE_TOP,
+    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, ADMISSION_PREEMPTED, BINDING, MAX_TARGETS,
+    PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
     AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,
@@ -80,6 +80,12 @@ pub use in_process::place::Asked;
 pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
+#[cfg(feature = "in-process")]
+pub use in_process::put_out::Preemptible;
+#[cfg(feature = "in-process")]
+pub use in_process::refusal::RefusalBlock;
+#[cfg(feature = "in-process")]
+pub(crate) use in_process::refusal::Refusals;
 #[cfg(feature = "in-process")]
 pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]

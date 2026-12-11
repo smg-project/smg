@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -80,13 +80,13 @@ use super::super::{
     workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
-    ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES,
+    spec_file::Leading, ApplyOutcome, Format, SpecRejected,
 };
 use crate::{
     document::{
         operator::{
-            above, audit, over_bound, Checked, DocumentManager, DryRun, EnforceOutcome,
-            EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
+            above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
+            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -95,16 +95,6 @@ use crate::{
     store::{MemoryStore, Position},
     worker_host::{Members, Objects},
 };
-
-/// The lead a source read its bytes under ([`Generations::lead`]): its
-/// entry is admitted under that lead, and under no other.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Leading {
-    /// A replica alone over its lease: its source writes always.
-    Alone,
-    /// A replica under a shared lease, whose fence showed this term.
-    Term(u64),
-}
 
 /// The lead a replica writes under now, by the fence its door was built
 /// under: alone where it was built under none, else the term the fence
@@ -229,6 +219,9 @@ pub(crate) struct Generations {
     /// first lead applies it or refuses it, or a followed generation
     /// stands ([`Generations::defer`], [`Generations::deferred_now`]).
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
+    /// Held by the one caller that hands the start's deferred document
+    /// through the door ([`Generations::deferred_now`]).
+    handing: Mutex<()>,
     /// A file is this door's source: it handed a document that passed, at
     /// a start or at a look ([`Generations::sourced`]). Never unset.
     file_sourced: AtomicBool,
@@ -242,8 +235,9 @@ pub(crate) struct Generations {
     fence: Option<Arc<Fence>>,
     /// The takes this replica made ([`Generations::at_take`]): behind one
     /// the file's watch reads its file as a start does, while the file's
-    /// document has not stood here since the file took it.
-    takes: AtomicU64,
+    /// document has not stood here since the file took it. The count is a
+    /// channel: a take wakes that watch ([`Generations::taken`]).
+    takes: watch::Sender<u64>,
     /// What became of the document the source handed last
     /// ([`Generations::source_stood`]). A replica that follows writes it
     /// under the lock of `held`, which a generation enters under: the
@@ -412,9 +406,10 @@ impl Generations {
             dry_turn: SerialTurn::new(DRY_RUNS_WAITING),
             write_turn: SerialTurn::new(WRITES_WAITING),
             deferred: Mutex::new(None),
+            handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
             fence,
-            takes: AtomicU64::new(0),
+            takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
             entered: watch::Sender::new(0),
@@ -827,14 +822,14 @@ impl Generations {
     /// The take is counted, and the file's watch reads the file behind it
     /// as a start does, though it never moved, while the file's document
     /// has not stood on this replica since the file took it
-    /// ([`SpecFile`](super::spec_file::SpecFile),
+    /// ([`SpecFile`](crate::document::operator::spec_file::SpecFile),
     /// [`Generations::source_stood`]): a leader runs what its file says,
     /// and a mount that lags brings nothing older back. The standing
     /// document again is no change, another one is the next generation.
     /// The start's deferred document goes through the source's entry here
     /// ([`Generations::deferred_now`]).
     pub(crate) fn at_take(&self) {
-        self.takes.fetch_add(1, Ordering::Relaxed);
+        self.takes.send_modify(|takes| *takes += 1);
         self.deferred_now();
     }
 
@@ -859,12 +854,22 @@ impl Generations {
     /// refuses them. A refusal is counted, though the same bytes passed at
     /// the start. A refused document is not handed again at the next
     /// opening: the watch's next look reads the file as it stands.
+    ///
+    /// One caller hands the bytes at a time. The elector's take and the
+    /// file's watch can call at once: the second waits for the first's pass
+    /// and finds what it left, so a refusal is counted once.
     pub(crate) fn deferred_now(&self) {
+        let _handing = self.handing.lock();
+        let lead = self.lead();
+        // The door would answer `Waits`: no copy of the bytes for that.
+        if lead.is_none() && self.standing().0 == 0 {
+            return;
+        }
         let Some((document, format)) = self.deferred.lock().clone() else {
             return;
         };
         let followed = |standing| (standing != 0).then_some(ApplyOutcome::Unchanged(standing));
-        match self.apply_where(self.lead(), document, format, false, followed) {
+        match self.apply_where(lead, document, format, false, followed) {
             // No term shows, or the lead ended under the pass: it waits on.
             Ok(ApplyOutcome::Waits(_)) => return,
             Ok(ApplyOutcome::Generation(_) | ApplyOutcome::Unchanged(_)) => {}
@@ -901,7 +906,14 @@ impl Generations {
     /// document has not stood on this replica since the file took it
     /// ([`Generations::source_stood`]).
     pub(crate) fn takes(&self) -> u64 {
-        self.takes.load(Ordering::Relaxed)
+        *self.takes.borrow()
+    }
+
+    /// The count of takes as a channel, for the file's watch: it changes at
+    /// each take, so a look that read the count ahead of a take is followed
+    /// by one that reads it behind.
+    pub(crate) fn taken(&self) -> watch::Receiver<u64> {
+        self.takes.subscribe()
     }
 
     /// Whether the document the source handed last stood on this replica
@@ -1131,6 +1143,55 @@ impl Generations {
             audit,
         };
         Ok(following(turn, Some((next, kept))))
+    }
+}
+
+/// The door of a controller's spec file: each word of the file's watch is
+/// this door's own, by the same name.
+impl Door for Generations {
+    fn lead(&self) -> Option<Leading> {
+        Self::lead(self)
+    }
+
+    fn deferred_now(&self) {
+        Self::deferred_now(self);
+    }
+
+    fn takes(&self) -> u64 {
+        Self::takes(self)
+    }
+
+    fn taken(&self) -> Option<watch::Receiver<u64>> {
+        Some(Self::taken(self))
+    }
+
+    fn source_stood(&self) -> bool {
+        Self::source_stood(self)
+    }
+
+    fn shown(&self, document: Option<&[u8]>, format: Format) {
+        Self::shown(self, document, format);
+    }
+
+    fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
+        Self::start_with(self, document, format)
+    }
+
+    fn apply_under(
+        &self,
+        lead: Option<Leading>,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<ApplyOutcome, SpecRejected> {
+        Self::apply_under(self, lead, document, format)
+    }
+
+    fn reject(&self, rejected: SpecRejected) -> SpecRejected {
+        DocumentManager::reject(self, rejected)
+    }
+
+    fn nap(&self, most: Duration) -> Duration {
+        Self::nap(self, most)
     }
 }
 

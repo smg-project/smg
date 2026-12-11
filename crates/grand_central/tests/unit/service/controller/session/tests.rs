@@ -74,8 +74,10 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
+mod counts;
 mod floors;
 mod generations;
+mod named;
 mod pages;
 mod turns;
 mod vetoes;
@@ -343,6 +345,8 @@ fn not_leader(seq: u64, term: u64, leader_address: &str) -> proto::ControllerFra
             leader_address: leader_address.to_owned(),
             successor_id: String::new(),
         })),
+        // A replica that does not lead states a count of 0.
+        gateways: Some(0),
     }
 }
 
@@ -380,6 +384,9 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 pins_restored: 0,
                 vetoes_restored: 0,
             })),
+            // No count of gateways yet: the replica took the lead inside
+            // this grace period. The 0 is written on the frame.
+            gateways: Some(0),
         }
     );
     assert_eq!(GRACE_PERIOD, Duration::from_secs(10));
@@ -1107,7 +1114,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
         .welcome(gateway, GATEWAY, 1, now)
         .expect("a seat");
     let (sender, _out) = mpsc::channel(OUT_QUEUE);
-    let mut answers = Answers { sender, seq: 0 };
+    let mut answers = Answers::over(sender, &bed.shared.gateways);
 
     // While its seat stands the session's frame is applied.
     let report = frame(1, Some(Frame::Completed(a_completed(1, served))));

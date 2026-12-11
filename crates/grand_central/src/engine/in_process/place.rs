@@ -8,7 +8,7 @@
 //! ([`Made`]), under the document that decides:
 //!
 //! - the routing value and the client's value come from the sources the
-//!   document's binding names, read in the caller's headers and in the
+//!   request's binding reads, in the caller's headers and in the
 //!   request's own id ([`AppliedSpec::key_sources_for`]), with where the
 //!   value stands on the hash ring the caller lends
 //!   ([`PlaceRequest::ring`]). Under a document a binding of which matches
@@ -56,17 +56,19 @@
 //! ([`hold_to_rule`]): those of a single request's list, and those of each
 //! of a pair's two, whatever kept its targets from being sent to, and
 //! where a pair's first decision shed the request as saturated. Under a
-//! picker that takes turns, a single request whose rule refuses a worker
+//! picker that takes turns, or a scorer that orders by its rows, a single
+//! request whose rule refuses a worker
 //! of its list and takes another is held so ahead of its first decision,
-//! but for one exception named there (`ruled`): its
+//! but for one exception named there (`ruled`). Under such a picker its
 //! turn goes among the workers the rule takes, and it takes no turn of
-//! the whole list. The
+//! the whole list. Under such a scorer its figure counts no worker the
+//! rule refuses. The
 //! caller is answered a [`Placement`], which it keeps with the request, or
 //! the reason there is none ([`Unplaced`]).
 //!
-//! A single request that names its worker, under a document whose binding
-//! says which header names it, is held to that one worker and goes to no
-//! other ([`target`]). A pair that names its worker is held so on each
+//! A single request names its worker by the spec's target source only
+//! where its profile uses the hash ring keyed by no prefix, and then goes
+//! to no other ([`target`]). A pair that names its worker is held so on each
 //! side whose profile is the hash ring keyed by no prefix. Where its
 //! prefill's is another, each decision counts the decode's number behind
 //! the prefill it picks.
@@ -103,8 +105,10 @@
 mod asked;
 mod decode_again;
 mod encode;
+mod key_reads;
 mod overriding;
 mod pair;
+mod rule_places;
 mod single;
 pub(crate) mod target;
 
@@ -123,7 +127,11 @@ use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
-use self::single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single};
+use self::{
+    key_reads::{key_verdicts, states_key_read},
+    rule_places::{hold_ahead, hold_to_rule, taken_ahead},
+    single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single},
+};
 use super::{
     call::{Call, Named, ASKED_AGAIN},
     document::SingleFirst,
@@ -151,12 +159,13 @@ use crate::{
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
+        sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
     fresh_seed,
     policies::consistent_hashing::LentRing,
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Encoders, Placement},
+    tracking::{lease::ReleaseReason, DecisionGuard, Encoders, KeyRead, Placement},
 };
 
 impl<'a> Made<'_, 'a> {
@@ -170,6 +179,12 @@ impl<'a> Made<'_, 'a> {
         let (keys, ring, places, decode_places) = stated;
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
+        // The kind of the key's source is kept where a sessions rule of the
+        // document can override a picker. Under any other document no side
+        // states a word, and the walk asks nothing for a key.
+        let overridden = keys.session.filter(|_| spec.engine().a_rule_overrides());
+        let from = overridden.map(|derived| KeyRead::of(derived.source));
+        self.key_from.set(from.unwrap_or(KeyRead::NONE));
         // The headers the document's view shows a stage, each named by its
         // place in that list. A value that is not text is passed over. A
         // view that lists no header states none: no list is made for it,
@@ -368,9 +383,9 @@ impl RequestMaker for Made<'_, '_> {
         plain_of(self.request, self.missed, self.places)
     }
 
-    // By the sources its binding names in the decision's document, read
+    // By the sources its binding reads in the decision's document, read
     // as the making reads them ([`Self::keys`]): a request its call makes
-    // with no key states none, and neither does one whose binding names no
+    // with no key states none, and neither does one whose binding reads no
     // source. What is derived here is kept for that making.
     fn states_session_key(&self, spec: &AppliedSpec) -> bool {
         let request = self.request;
@@ -386,10 +401,10 @@ impl RequestMaker for Made<'_, '_> {
         session.is_some()
     }
 
-    // By the client sources its binding names in the decision's document,
+    // By the client sources its binding reads in the decision's document,
     // read as the making reads them ([`Self::keys`]): a request its call
     // makes with no key states none, and neither does one whose binding
-    // names no source. The engine asks behind a first word that found no
+    // reads no source. The engine asks behind a first word that found no
     // routing value, under the same document, and what is found here is
     // kept for that making.
     //
@@ -491,7 +506,9 @@ impl RequestMaker for Made<'_, '_> {
     // that read for the write of where the prompt went: ready, on one read
     // of its state. The route's rule is asked of no encoder. The answer is
     // kept ([`Answered`]) and the call takes it, so an encoder is read once
-    // a decision, however many the request's items are placed on.
+    // a decision, however many the request's items are placed on. The
+    // first answer of a decision takes the room its thread keeps for them
+    // ([`encode::room`]), and the ask of an encode request puts it back.
     fn sends_to_encoder(&self, position: u32) -> bool {
         let WorkerLists::Encode(lists) = &self.request.lists else {
             return true;
@@ -500,7 +517,11 @@ impl RequestMaker for Made<'_, '_> {
         kept.unwrap_or_else(|| {
             let worker = lists.encoders.workers.get(position as usize);
             let sendable = worker.is_some_and(|worker| ready(worker.as_ref()));
-            self.encoders.borrow_mut().0.push((position, sendable));
+            let mut answered = self.encoders.borrow_mut();
+            if answered.0.capacity() == 0 {
+                answered.0 = encode::room();
+            }
+            answered.0.push((position, sendable));
             sendable
         })
     }
@@ -665,7 +686,13 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// One walk of a whole decision's targets, best first: the first target
 /// that holds is taken. `sides` answers a target's workers where each can
 /// be sent to, or the ids of those that cannot: a single request's worker,
-/// or each side of a pair by its own id.
+/// or each side of a pair by its own id. `states` is handed the guard of
+/// the placement a leased walk makes, where it is made
+/// ([`Placement::taken`]): the call's word on the request's routing key.
+/// A pair's and an encode request's judge their sides there
+/// ([`states_key_read`]), and a single request's joins the kind of its
+/// key's source to what the guard was told
+/// ([`DecisionGuard::tell_key_from`]).
 ///
 /// `None` where no target holds. The decision is then given up by name
 /// ([`give_up`]), and the ids `sides` named join `missed`, each once: the
@@ -695,6 +722,10 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 ///
 /// [`owing`]: single::owing
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decision as its call holds it, what the placement owes under no lease and what states its word under one"
+)]
 pub(super) fn walk<'a>(
     engine: Loaded<'static, '_>,
     decided: &DecideOutcome,
@@ -702,9 +733,12 @@ pub(super) fn walk<'a>(
     now: Instant,
     missed: &mut Vec<WorkerId>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
+    states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    walk_naming_side(engine, decided, later, now, missed, None, owes, sides)
+    walk_naming_side(
+        engine, decided, later, now, missed, None, owes, states, sides,
+    )
 }
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is
@@ -730,6 +764,7 @@ pub(super) fn walk_naming_side<'a>(
     missed: &mut Vec<WorkerId>,
     unsent: Option<&mut Option<PairSide>>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
+    states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     // The decision is the engine's own: the asked road places a
@@ -780,7 +815,7 @@ pub(super) fn walk_naming_side<'a>(
         return Ok(None);
     };
     Ok(Placement::taken(
-        engine, decided, later, now, index, worker, decode, owes,
+        engine, decided, later, now, index, worker, decode, owes, states,
     ))
 }
 
@@ -797,83 +832,6 @@ pub(super) fn give_up(
         DecisionGuard::holding(engine, GatewayId::LOCAL, decided.copied(), later, now)
             .released(ReleaseReason::CommitFailed, now);
     }
-}
-
-/// Holds the later asks of a call to the workers of `list` its route's
-/// rule takes: a single request's one list, or one of a pair's two, a
-/// list at a time. An encode request's pair is a pair here, with the items
-/// the request carries or with none, and its encoders' list never comes
-/// here. The rule is asked of every worker of `list`, ready or not, in the
-/// list's order, among the places its caller states for the list
-/// (`stated`, and every place for `None`). The places it takes are kept in
-/// `held`, ascending, each once: a single request's in its call
-/// ([`Call::admitted`]), and each of a pair's two beside the asks that are
-/// lent them ([`pair`]). It is asked of a list once a call, while the call
-/// holds no decision: behind the call's first decision none of whose
-/// targets can be sent to, whether it refused them or they were not ready,
-/// and behind a pair's or an encode request's first decision that sheds
-/// the request: as saturated, or with no endpoint or for a wait where the
-/// pair's own test sends it to the rule ([`pair::goes_to_the_rule`]). A
-/// request that
-/// states no rule keeps no places: its later asks are made over its lists
-/// whole. A rule that panics here leaves no lease behind. Out of line: a
-/// request whose first decision takes a target runs none of it. A single
-/// request under a picker that takes turns is held ahead of its first
-/// ask ([`hold_ahead`]): where that hold kept places, this one finds them
-/// and asks nothing. Where it kept none and a decision named a worker,
-/// the rule took every worker then, and this hold asks it of the list a
-/// second time.
-///
-/// A worker that is not ready is asked too. A rule that takes no worker
-/// is so told from a rule whose workers are not ready: the first is the
-/// rule's own answer, and the second is the decision's, by the filter
-/// that left nobody.
-///
-/// Here the rule's workers are found behind the call's first ask that
-/// takes no target, so the two asks the call has left are made among
-/// them ([`ASKS`]). A call held ahead of its first ask makes all three
-/// among them ([`hold_ahead`]).
-///
-/// # Errors
-///
-/// The shed of a request whose rule takes no worker of the list
-/// ([`ShedReason::NoEndpoints`], under `admits`): a single request is
-/// asked no further decision. A pair's routine answers its first
-/// decision's shed in its place where that shed stands, or the shed of
-/// one decision more over the rule's prefills ([`pair::again`]).
-///
-/// [`ASKS`]: super::call::ASKS
-#[cold]
-#[inline(never)]
-fn hold_to_rule(
-    request: &PlaceRequest<'_>,
-    list: Option<LentList<'_>>,
-    stated: Option<&[u32]>,
-    held: &mut Option<Vec<u32>>,
-) -> Result<(), Unplaced> {
-    if held.is_some() || request.admits.is_none() {
-        return Ok(());
-    }
-    let workers = list.map_or(&[][..], |list| &list.workers[..]);
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let places: Vec<u32> = match stated {
-        None => (0..)
-            .zip(workers)
-            .filter_map(|(place, worker)| takes(worker).then_some(place))
-            .collect(),
-        // A place past the list's end names no worker: the caller's
-        // places may be those of an older list.
-        Some(stated) => stated
-            .iter()
-            .copied()
-            .filter(|&place| workers.get(place as usize).is_some_and(takes))
-            .collect(),
-    };
-    if places.is_empty() {
-        return Err(shed_under_admits());
-    }
-    *held = Some(places);
-    Ok(())
 }
 
 /// The shed of a request whose route's rule takes no worker of its list:
@@ -982,89 +940,8 @@ fn asked_on<'l>(
     if places.is_empty() {
         return Err(shed_under_admits());
     }
-    call.admitted = Some(places);
+    call.admitted = Some(places.into());
     Ok(None)
-}
-
-/// [`hold_to_rule`] ahead of a single request's first ask (`ruled`):
-/// the places of `list` whose worker the request's rule takes, kept in
-/// `call` where the rule refuses a worker of the list. The rule is asked
-/// of every worker, ready or not, in the list's order, each once. A rule
-/// that takes every worker keeps no places and allocates nothing: its
-/// request takes its list's turn, as one with no rule does, and the rule
-/// is asked of its pick. A rule that refuses a worker and takes another
-/// has its places kept in a list of their own, sized once for the list
-/// less the worker refused and filled as the rule answers. `rotation`
-/// says whether the picker that holds is the crate's own rotation
-/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)):
-/// the call is marked with it ([`Call::held_by_rotation`]). A list of no
-/// worker has none to refuse: its request goes on to a decision.
-///
-/// # Errors
-///
-/// What [`taken_by_none`] answers for a request whose rule takes no
-/// worker of a list that holds one: its shed under the rule's name, or a
-/// fault of the read of the list's records.
-fn hold_ahead(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    list: LentList<'_>,
-    call: &mut Call,
-    rotation: bool,
-) -> Result<(), Unplaced> {
-    let Some(places) = taken_ahead(request, list, None) else {
-        return Ok(());
-    };
-    if places.is_empty() {
-        return taken_by_none(engine, request, list);
-    }
-    call.admitted = Some(places);
-    call.held_by_rotation = rotation;
-    Ok(())
-}
-
-/// The places of `list` whose worker `request`'s rule takes, where the
-/// rule refuses a worker: the one read of a list ahead of a call's first
-/// ask, for a single request ([`hold_ahead`]) and for each of a pair's two
-/// lists ([`pair::Ahead`]). The rule is asked among the places `stated`
-/// for the list, in their order, and of every place for `None`: of each
-/// worker once, ready or not. `None` where it refuses none of them:
-/// nothing is allocated, and the list stands as it is lent. The places it
-/// takes are else kept in a list of their own, sized once for the places
-/// asked less the one refused and filled as the rule answers, and a list
-/// of no place says a rule that takes none. A stated place past the
-/// list's end names no worker: the rule is not asked of it, and it is no
-/// place the rule takes, as behind a first decision ([`hold_to_rule`]).
-///
-/// Inlined into each caller: a single request's hold then runs the scan
-/// as its own lines, with no stated place to test.
-#[inline(always)]
-fn taken_ahead(
-    request: &PlaceRequest<'_>,
-    list: LentList<'_>,
-    stated: Option<&[u32]>,
-) -> Option<Vec<u32>> {
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let Some(stated) = stated else {
-        let mut asked = (0..).zip(&list.workers[..]);
-        // The first place the rule refuses: every place ahead of it is
-        // one the rule took.
-        let (refused, _) = asked.by_ref().find(|(_, worker)| !takes(worker))?;
-        // One worker is refused: the list less that one holds every place
-        // the rule can take, so no place kept grows it.
-        let mut places = Vec::with_capacity(list.workers.len() - 1);
-        places.extend(0..refused);
-        places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
-        return Some(places);
-    };
-    let takes = |place: &&u32| list.workers.get(**place as usize).is_some_and(takes);
-    let mut asked = stated.iter();
-    let refused = asked.by_ref().position(|place| !takes(&place))?;
-    // The same bound over the places stated: one of them is refused.
-    let mut places = Vec::with_capacity(stated.len() - 1);
-    places.extend(stated.iter().take(refused));
-    places.extend(asked.filter(takes));
-    Some(places)
 }
 
 /// The answer of [`hold_ahead`] for a request whose rule takes no worker
@@ -1192,7 +1069,7 @@ fn worker_picked<'l>(
 /// call made it: nothing was charged.
 ///
 /// Under a document that takes a word on a lease and keeps no sample
-/// ([`InForce::notes_charged`](super::document::InForce::notes_charged))
+/// ([`FirstAsk::notes_charged`](super::first_ask::FirstAsk::notes_charged))
 /// the pass asks it too, and answers the pick as it answers a pick of no
 /// limit there: its place, or the pick noted with its lease.
 ///
@@ -1380,8 +1257,7 @@ impl InProcess {
     /// worker alone, the first a routing key reaches on its ring, is none
     /// of the three: three follow it. The first is given the request's
     /// whole budget ([`PlaceRequest::budget_micros`]), less the time of a
-    /// rule that a picker that takes turns had asked of the list ahead
-    /// of it, and each later one
+    /// rule asked of the list ahead of it (below), and each later one
     /// what the call has left of it: a request none of whose budget is
     /// left when a decision is due is shed ([`ShedReason::Deadline`],
     /// under `budget`). Once the excluded workers and the tried ones cover
@@ -1389,12 +1265,17 @@ impl InProcess {
     /// an excluded worker again.
     ///
     /// A worker the rule refuses is left out like one that is not ready.
-    /// Under a picker that keeps no order the rule is asked of a
+    /// Under a profile that holds no request to its rule, the rule is
+    /// asked of a
     /// decision's picks first: a request whose first pick it admits pays
     /// one call of it, inside the decision where that stores the prompt
-    /// for a worker. Under a picker that takes turns a single request's
-    /// rule is asked of its whole list first, but for the one exception
-    /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
+    /// for a worker. Under a picker that takes turns, or a scorer that
+    /// orders by its rows
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+    /// a single request's
+    /// rule is asked of its whole list first, but for the exceptions
+    /// the rule's own doc names ([`PlaceRequest::admits`]): a draw of two
+    /// workers asks it of the workers drawn. Behind the
     /// first decision
     /// none of whose picks can be sent to, whether the rule refused them
     /// or they were not ready, it is given up and the rule is asked of
@@ -1423,13 +1304,16 @@ impl InProcess {
     /// decision named and with no side. A pair held to its named prefill
     /// alone is shed under `target-worker` in both, on that list's side
     /// ([`Unplaced::Shed::side`]). Where no prefill of its lists
-    /// pairs with a decode, or the pair states a hard demand, that shed
-    /// answers with its side and the rule is not asked behind it. Behind
-    /// a hard demand a pair's decision is handed the workers that meet
-    /// it, a part of each list, and its shed is not judged by the count
-    /// of a list: it is saturated where the overload veto left a pass
-    /// nobody, and else has no endpoint. A pair that states no hard demand,
-    /// and whose host states no places of the prefills or the decodes
+    /// pairs with a decode, or the request hands three lists and states a
+    /// hard demand, that shed answers with its side and the rule is not
+    /// asked behind it. Behind a hard demand such a request's decision is
+    /// handed the workers that meet it, a part of each list, and its shed
+    /// is not judged by the count of a list: it is saturated where the
+    /// overload veto left a pass nobody, and else has no endpoint. A
+    /// pair's own request that states a hard demand is decided, and its
+    /// rule asked, among the workers that meet the demand: it is held to
+    /// no part. A pair held to no part, whose host states no places of
+    /// the prefills or the decodes
     /// ([`PairLists::prefill_places`](crate::engine::PairLists::prefill_places),
     /// [`PairLists::decode_places`](crate::engine::PairLists::decode_places)),
     /// is answered otherwise in three cases, under a document that sheds
@@ -1538,8 +1422,9 @@ impl InProcess {
     /// request that states a hard demand, as under every document. For
     /// a held request that decision judged the rule's workers alone.
     ///
-    /// A single request may name its worker. Under a document whose
-    /// binding names a target source
+    /// A single request may name its worker only where its profile uses
+    /// the hash ring keyed by no prefix. Under a document that names
+    /// a target source
     /// ([`KeySourceSpec::target`](crate::document::spec::KeySourceSpec::target)),
     /// the header's number counts, from 0 and in the list's order, the
     /// workers of the request's list it can be sent to when the call reads
@@ -1561,9 +1446,9 @@ impl InProcess {
     /// which a named worker outranks. A header that is absent, empty or
     /// not text names no worker.
     ///
-    /// A pair may name its worker too, a side at a time. A pair's binding
-    /// names one list of sources for its two sides, and its target source
-    /// is the side's whose profile is the hash ring keyed by no prefix.
+    /// A pair may name its worker too, a side at a time. Both sides
+    /// share the spec's target header. A side reads the number where its
+    /// profile uses the hash ring keyed by no prefix.
     /// The prefill's number counts, in the prefill list's order, the
     /// prefills that can be sent to and have a partner that can, at the
     /// places the caller states for each side: those with such a partner
@@ -1607,14 +1492,13 @@ impl InProcess {
     ///
     /// An encode request may name its worker too: the number names the
     /// workers of its pair, on each side that reads it, and no encoder.
-    /// One that names no worker is placed as under any other document: a
-    /// target source its binding names costs it one lookup of that
-    /// header. One that names a worker and that the encode pass is not
-    /// laid for, with no item and its decode held to no images, is
-    /// answered as a pair that names that worker is, by the pair's own
-    /// entry. For any other the pair is counted
-    /// as a pair's is, by the same lines, and the call then asks as an
-    /// encode request's does, lent its three lists with the pair held to
+    /// One that names no worker is placed as under any other document.
+    /// A bound request reads the spec's target header once where the
+    /// view names one. One that names a worker and that the encode pass
+    /// is not laid for, with no item and its decode held to no images,
+    /// is answered by the pair's own entry. For any other the pair is
+    /// counted by the same lines, and the call asks as an encode
+    /// request's does, lent its three lists with the pair held to
     /// the places the number reached. Each side is counted among the
     /// workers that meet its part of the request's hard demands: where
     /// the request carries an item, the media's part is its encoders' to
@@ -1637,8 +1521,13 @@ impl InProcess {
     /// rule is asked of no list there. It books its decode with
     /// its prefill, as a pair's own does. Under a binding whose decode
     /// side alone is such a ring, a request the pass is laid for that
-    /// names a worker is shed under `target-worker` for the decode's
-    /// side: an encode request's decision counts no number.
+    /// names a worker goes to the decode at its number, behind the
+    /// prefill its profile picks: its decision counts the number among
+    /// the decodes its encode pass admits. A number that reaches none of
+    /// them sheds the request under `target-worker` for the decode's
+    /// side. Under a binding that lists labels it goes on counting those
+    /// decodes, whatever their labels, and takes the one it reaches only
+    /// where that decode carries them.
     ///
     /// Declined by name ([`ShedReason::PolicyDeclined`]): a request that
     /// carries encode items over other lists than an encode request's
@@ -1754,7 +1643,7 @@ impl InProcess {
     /// this call: one dropped before its first poll gives the ticket up
     /// too. A ticket whose turn is never asked ends five seconds behind
     /// its turn or, with no turn, behind its longest wait. Until then a
-    /// waiting ticket counts toward `queue_size`, and a turned one keeps
+    /// waiting ticket counts toward the hold's cap, and a turned one keeps
     /// the part its turn booked: [`Self::give_up`] is the host's word for
     /// it.
     ///
@@ -1886,9 +1775,9 @@ fn placed_under<'a>(
         return placed_cut(own, request);
     }
     match request.lists {
-        // Whether a binding names a target source was decided when the
-        // document was applied: under one that names none, a request
-        // pays this test and no read of a header.
+        // Applying the document records whether it names a target source.
+        // Where it names none, a request pays this test and reads no
+        // header for a target.
         WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
             target::pair(own, request, lists, None)
         }

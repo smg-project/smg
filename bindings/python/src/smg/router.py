@@ -487,6 +487,11 @@ class Router:
             provided). Default: None
         server_cert_path: Path to server TLS certificate (PEM format). Default: None
         server_key_path: Path to server TLS private key (PEM format). Default: None
+        tls_client_ca_paths: Paths to CA certificate bundles (PEM format) for verifying
+            inbound client TLS certificates (mTLS). Default: []
+        tls_client_auth: Inbound client certificate verification mode ("required" or
+            "optional"). Defaults to "required" when tls_client_ca_paths is non-empty.
+            Default: None
     """
 
     def __init__(self, router: _Router):

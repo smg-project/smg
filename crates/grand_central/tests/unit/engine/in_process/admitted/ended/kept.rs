@@ -13,7 +13,7 @@ fn keeping() -> PolicySpec {
     let mut document = admitting(stock("round_robin"), 1, sends_alone(100));
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
 
@@ -98,7 +98,7 @@ fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = counting(number, None, delay_ms);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
 
@@ -223,7 +223,7 @@ fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_
 fn kept_by(mut document: PolicySpec) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
 
@@ -444,8 +444,8 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
         "load.queued"
     };
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { decode: 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { decode: 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));

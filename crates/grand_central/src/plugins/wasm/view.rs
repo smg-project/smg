@@ -969,6 +969,7 @@ pub(crate) fn release_reason(r: ReleaseReason) -> wit::ReleaseReason {
         ReleaseReason::CommitFailed => wit::ReleaseReason::CommitFailed,
         ReleaseReason::Expired => wit::ReleaseReason::Expired,
         ReleaseReason::WorkerRemoved => wit::ReleaseReason::WorkerRemoved,
+        ReleaseReason::Preempted => wit::ReleaseReason::Preempted,
     }
 }
 

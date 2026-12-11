@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
+    ProfileSpec, RoutingKeySpec, SessionsSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
 };
 
 impl PolicySpec {
@@ -36,6 +36,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -50,6 +51,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -78,6 +80,8 @@ struct Lineless<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: &'a BTreeMap<String, SessionsSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     admissions: &'a BTreeMap<String, Admission>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -108,6 +112,8 @@ struct ViewHashed<'a> {
     zones: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     engines: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_key: Option<&'a RoutingKeySpec>,
 }
 
 impl<'a> ViewHashed<'a> {
@@ -124,6 +130,7 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key,
         } = view;
         (!is_default(view)).then_some(Self {
             headers,
@@ -134,6 +141,7 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key: routing_key.as_ref(),
         })
     }
 }
@@ -162,6 +170,17 @@ impl fmt::Display for Digest {
 impl fmt::Debug for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+impl Digest {
+    /// SHA-256 over `bytes` as they stand, written as a document's digest
+    /// is: what an operator reads of the component a plugin was loaded
+    /// from. Built where a controller's snapshot can tell it: with the
+    /// WebAssembly kind, and for the snapshot's own cases.
+    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
     }
 }
 

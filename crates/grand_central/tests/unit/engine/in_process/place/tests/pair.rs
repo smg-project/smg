@@ -100,7 +100,7 @@ fn paired_told(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy,
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });
@@ -294,8 +294,8 @@ fn a_pairs_first_decision_is_kept_and_found_by_its_request() {
 }
 
 /// A kept decision is kept under the binding its request matches at its own
-/// phase. A binding of the single phase alone stands ahead of the pair's,
-/// for the same model. A pair's first decision, made at its prefill, is
+/// phase. A pair's binding stands ahead of a single binding for the same
+/// model. Its first decision, made at prefill, is
 /// kept under the pair's binding and names the pair's plan.
 #[test]
 fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
@@ -304,9 +304,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     document.explain.sample = 1;
     let single = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles.extend(single.profiles);
-    let mut ahead = single.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Single];
-    document.bindings.insert(0, ahead);
+    document.bindings.extend(single.bindings);
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
@@ -316,7 +314,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     };
     let _ = engine.place(&request).expect("a placement");
     let record = engine.explained(b"pair-1").expect("the decision is kept");
-    assert_eq!(record.binding, Some(1), "the pair's binding");
+    assert_eq!(record.binding, Some(0), "the pair's binding");
     let names = record.names(engine.standing_spec().engine());
     assert_eq!(names.expect("its names").plan, "pd-pair");
 }
@@ -711,9 +709,9 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         document.generation = 1;
         document.plans.pd_pair.decode = pick;
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+        let mut rule = manual.rule(0).cloned().expect("its rule");
         rule.assignment = Assignment::MinLoad;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         let engine = hosted(engine_of(&document));
         // The second worker of each side is the busier: the key's first
         // decision claims the first of each.
@@ -1318,9 +1316,9 @@ fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     for counted in [None, Some(0)] {
         let engine = hosted(engine_of(&document));
         // The first decode is the lighter: the key's first decision claims
@@ -1371,9 +1369,9 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     // The first decode is the lightest: the key's first decision claims it.
     let lists = Lists::of(1, 3);

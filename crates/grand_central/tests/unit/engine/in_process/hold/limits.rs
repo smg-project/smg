@@ -8,7 +8,7 @@ use smg_worker::worker::WorkerStatus;
 
 use super::{held, holding, hosted, in_order, pool, request, stated, stock, Asks, Open, Sides};
 use crate::{
-    document::spec::{Admission, BindingAdmission, DecodePick, PolicySpec},
+    document::spec::{Admission, DecodePick, PolicySpec},
     engine::{
         decision::{Decision, ShedReason},
         decision_engine::Request,
@@ -57,7 +57,7 @@ fn charged(engine: &InProcess) -> u64 {
 #[tokio::test]
 async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&limited(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -116,7 +116,7 @@ async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_an
 #[tokio::test]
 async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&limited(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -165,8 +165,8 @@ async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
     // Two prefills of one send each, and two decodes of four: the
     // prefills' load limit holds two pairs.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limited(presets, 1, load_limits, 1));
@@ -222,7 +222,7 @@ async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
 /// decision names four workers, and the call makes three.
 #[test]
 fn a_call_that_decides_again_under_a_hold_charges_its_request_once() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = in_order(limited(stock("random"), 1, load_limits, 8));
     let list = pool(14);
     for worker in &list[..8] {
@@ -246,8 +246,8 @@ fn a_call_that_decides_again_under_a_hold_charges_its_request_once() {
 #[test]
 fn a_pairs_decode_asked_again_is_charged_nothing() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = limited(presets, 1, load_limits, 8);
@@ -279,8 +279,8 @@ fn a_pairs_decode_asked_again_is_charged_nothing() {
 #[test]
 fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -290,12 +290,11 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     elsewhere.matcher.model = "elsewhere".into();
     document.bindings.insert(0, elsewhere);
     let limits = json!({
-        "enabled": true,
         "rate_limits": [{ "by": "admission", "requests_per_minute": 1_000_000 }],
     });
     let limits: Admission = serde_json::from_value(limits).expect("a well-formed admission");
     document.admissions.insert("rate_limits".to_owned(), limits);
-    document.bindings[1].admission = Some(BindingAdmission::Named("rate_limits".to_owned()));
+    document.bindings[1].admission = Some("rate_limits".to_owned());
     let engine = hosted(&document);
     let sides = Sides::two();
     let lists = PairLists {
@@ -442,8 +441,8 @@ fn a_pair_a_controller_asks_for_is_charged_ahead_of_its_hold() {
     // Two prefills of one send each, and two decodes of four: the
     // prefills' load limit holds two pairs.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limited(presets, 1, load_limits, 1));

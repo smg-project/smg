@@ -498,6 +498,8 @@ pub(crate) fn inference_pool_slice_workers(
                 kv_role: None,
                 kv_engine_id: None,
                 pairing_protocol: None,
+                transport_tag: None,
+                expected_pool_tls_digest: None,
                 compat_labels,
             })
         })

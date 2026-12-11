@@ -69,8 +69,6 @@ jobs:
         include:
           - crate: openai-protocol
             path: crates/protocols
-          - crate: reasoning-parser
-            path: crates/reasoning_parser
           - crate: data-connector
             path: crates/data_connector
           - crate: smg-auth
@@ -97,8 +95,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: tool-parser
-            path: crates/tool_parser
           - crate: smg-grpc-client
             path: crates/grpc_client
           - crate: smg-client

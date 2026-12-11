@@ -54,7 +54,7 @@ use crate::{
         records::worker_id,
         sticky_sessions::SessionVerdict,
         view::{
-            AffinityHolder, AffinityRows, Candidate, Constraints, Identity, Phase, PoolFacts,
+            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Identity, Phase, PoolFacts,
             RequestFacts, TreeMatch, WorkerId,
         },
     },
@@ -1349,6 +1349,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         thin: false,
         mean_in_flight: None,
         tree: Some(TreeMatch::head(matched, 256)),
+        cap: Cap::Unsaid,
     };
     let mut asked = request(7);
     asked.facts.named = Some(named(&holders[..1], 64));
@@ -1391,7 +1392,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
 #[test]
 fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
     let (engine, _) = bed_of("manual", Rule::Place(0), Some(Rule::Place(1)), |document| {
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").assignment = Assignment::Delegate;
     });
     let list = pool(4);

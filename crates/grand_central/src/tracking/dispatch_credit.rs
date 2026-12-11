@@ -21,7 +21,7 @@ use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{Credits, DispatchCounts, RankTable, SendSize, SentCredit},
+        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
         Lease, Membership, Side,
     },
 };
@@ -306,16 +306,14 @@ impl DispatchCredit {
     ///
     /// The notes of the workers that the standing count's membership
     /// changes named come with the map, and first
-    /// ([`Credits::take_notes`]): a row this count lays for such a worker
+    /// ([`Credits::succeed`]): a row this count lays for such a worker
     /// stands behind the worker's note, as the standing count's would.
     pub(crate) fn succeed(&self, standing: &Self) {
         debug_assert!(!std::ptr::eq(self, standing), "a count kept takes none");
         debug_assert_eq!(self.settings, standing.settings, "one pair of settings");
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
         debug_assert!(standing.follows.get().is_none(), "an engine's own count");
-        self.credits.take_notes(std::iter::once(&standing.credits));
-        let held = standing.credits.tally.load_full();
-        self.credits.tally.store(held);
+        self.credits.succeed(&standing.credits);
     }
 
     /// Takes a copy of the sends the `standing` counts hold, none of them
@@ -483,8 +481,24 @@ impl DispatchCredit {
     /// one whose rows it took over, whose ended sends came with their
     /// sends.
     #[cfg(feature = "in-process")]
-    pub(crate) fn ends_carried(&self, since: u64) {
+    fn ends_carried(&self, since: u64) {
         self.ends_since.store(since, Ordering::Release);
+    }
+
+    /// What the count takes of ends behind a take-over of the standing
+    /// counts, under a document that states a load limit. `stood` is the
+    /// generation that the standing count under its settings took ends
+    /// from, where that count handed this one its rows or hands it each
+    /// later word: the count takes ends on from there
+    /// ([`Self::ends_carried`]). Any other count takes the ends of the
+    /// leases of `generation` and of later ones, and reads every send it
+    /// holds as ended ([`Self::ends_from`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_behind(&self, stood: Option<u64>, generation: u64) {
+        match stood {
+            Some(since) => self.ends_carried(since),
+            None => self.ends_from(generation),
+        }
     }
 
     /// The count takes the ends of the leases issued under `generation`
@@ -577,9 +591,9 @@ impl DispatchCredit {
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
             let size = self.remainder(side, size, held);
             let copied = if ENDED {
-                row.record_told(at_micros, size, || true, &credits.copied)
+                credits.record_told(row, at_micros, size, || true)
             } else {
-                row.record_marked(at_micros, size, &credits.copied)
+                credits.record_marked(row, at_micros, size)
             };
             laid = Some((copied, at_micros, size));
         };
@@ -587,7 +601,8 @@ impl DispatchCredit {
         let rank = credits.dispatched(lease, target, side, since, present, credit);
         if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
             let word = move |heir: &Self, row: &RankCredit| {
-                row.record_told(at_micros, size, || heir.ahead(lease), &heir.credits.copied)
+                heir.credits
+                    .record_told(row, at_micros, size, || heir.ahead(lease))
             };
             self.forward((teller, copied), rank, present(), &word);
         }
@@ -608,7 +623,7 @@ impl DispatchCredit {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
         let word = |count: &Self, row: &RankCredit| {
-            row.record_marked(sent.at_micros, size, &count.credits().copied)
+            count.credits().record_marked(row, sent.at_micros, size)
         };
         let mut copied = 0;
         self.credits()
@@ -735,20 +750,51 @@ impl DispatchCredit {
         side: Side,
         held: u32,
     ) {
+        let decided = (lease.generation, lease.issued_micros);
+        self.ended_under(teller, rank, decided, || self.took(lease, side, held));
+    }
+
+    /// [`Self::send_ended`] for a send that no lease states
+    /// ([`Self::sent_from`]): `sent` names the rank, the send's issue and
+    /// its size, and `held` what its worker held of its prompt, as its
+    /// send stated them. The count took the send under the generation
+    /// `teller`, the engine's that tells its end: its placement tells the
+    /// end while the document that counted its send stands, and under no
+    /// other (`InProcess::sent_ended`).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent_ended(&self, teller: u64, sent: RankSend, held: u32) {
+        let took = || self.remainder(Side::Single, sent.size, held).read();
+        self.ended_under(teller, sent.rank, (teller, sent.at_micros), took);
+    }
+
+    /// The body of an end ([`Self::send_ended`], [`Self::sent_ended`]):
+    /// `decided` is the generation the end is reckoned by, a lease's own
+    /// or the one that counted a send no lease states, and the instant of
+    /// the send's issue. `took` reads the tokens this count took of it,
+    /// asked where the count takes the end. Built into each caller.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn ended_under(
+        &self,
+        teller: u64,
+        rank: (WorkerId, u16),
+        decided: (u64, u64),
+        took: impl FnOnce() -> u32,
+    ) {
+        let (generation, issued) = decided;
         let credits = self.credits();
-        let unmarked = || credits.copied.load(Ordering::Relaxed) == 0;
-        if !self.takes_ends() || (lease.generation < self.ends_since() && unmarked()) {
+        if !self.takes_ends() || (generation < self.ends_since() && credits.unmarked()) {
             return;
         }
-        let (took, issued) = (self.took(lease, side, held), lease.issued_micros);
-        let takes = move |count: &Self| lease.generation >= count.ends_since();
+        let took = took();
+        let takes = move |count: &Self| generation >= count.ends_since();
         let tally = credits.tally.load();
         let copied = tally.get(&rank).map_or(0, |row| {
-            row.send_ended(took, issued, || takes(self), &credits.copied)
+            credits.send_ended(row, took, issued, || takes(self))
         });
         if copied > teller {
             let word = move |heir: &Self, row: &RankCredit| {
-                row.send_ended(took, issued, || takes(heir), &heir.credits.copied)
+                heir.credits.send_ended(row, took, issued, || takes(heir))
             };
             self.forward((teller, copied), rank, false, &word);
         }
@@ -964,40 +1010,57 @@ pub(crate) struct UnlimitedPass<'a> {
 /// rule, and which pass reads is settled once a pass
 /// ([`DispatchCredit::limited`]): the pass of a count with no time limit
 /// and no report delay compares no cutoff and takes no delay off a sample.
-/// The count of sends of no stated size is as its word stands: beside a
-/// send that lands between the reads it may differ by that send.
+/// A pass makes its reads once ahead of the loop
+/// ([`DispatchCreditPass::rows`], [`UnlimitedPass::rows`]). The count of
+/// sends of no stated size is as its word stands: beside a send that lands
+/// between the reads it may differ by that send.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
 }
 
-impl ReportedSends for DispatchCreditPass<'_> {
+impl DispatchCreditPass<'_> {
+    /// The pass's reads for a stage's row loop, made once ahead of it: the
+    /// tally's slots, the cutoff and the delay are taken here, and the loop
+    /// loads none of them at a row.
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
-        reported_through(&self.tally, row, |sample| self.through(sample))
+    pub(crate) fn rows(&self) -> impl ReportedSends + '_ {
+        let (delay, cutoff) = (self.delay, self.cutoff);
+        RowReads {
+            ranks: self.tally.rows(),
+            through: move |sample| released_through(sample, delay, cutoff),
+        }
     }
 }
 
-impl ReportedSends for UnlimitedPass<'_> {
+impl UnlimitedPass<'_> {
+    /// [`DispatchCreditPass::rows`] for a count with no time limit and no
+    /// report delay: a row's read releases through its report's sample.
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
-        reported_through(&self.tally, row, |sample| sample)
+    pub(crate) fn rows(&self) -> impl ReportedSends + '_ {
+        RowReads {
+            ranks: self.tally.rows(),
+            through: |sample| sample,
+        }
     }
 }
 
-/// The sends of a row that holds a report, released through the instant
-/// `through` makes of the report's sample.
-#[inline(always)]
-fn reported_through(
-    tally: &Tally,
-    row: &Candidate,
-    through: impl FnOnce(u64) -> u64,
-) -> SentCredit {
-    debug_assert!(row.load.is_some(), "the row holds a report");
-    tally
-        .get(&(row.id, row.dp_rank))
-        .map_or_else(SentCredit::default, |since| {
-            since.sent_through(through(row.load_sampled_at_micros))
-        })
+/// One pass's reads of the rows that hold a report: the tally's slots, and
+/// the instant a row's read releases through, made of its report's sample.
+struct RowReads<'a, T> {
+    ranks: RankRows<'a>,
+    through: T,
+}
+
+impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
+    #[inline(always)]
+    fn reported(&self, row: &Candidate) -> SentCredit {
+        debug_assert!(row.load.is_some(), "the row holds a report");
+        self.ranks
+            .get(&(row.id, row.dp_rank))
+            .map_or_else(SentCredit::default, |since| {
+                since.sent_through((self.through)(row.load_sampled_at_micros))
+            })
+    }
 }
 
 #[cfg(test)]

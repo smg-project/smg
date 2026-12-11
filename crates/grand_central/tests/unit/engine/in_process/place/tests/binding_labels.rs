@@ -1,5 +1,5 @@
 //! The cases of a request placed under a document one of whose bindings
-//! holds its workers to labels (`match.labels`). The call that places a
+//! holds its workers to labels (`labels`). The call that places a
 //! request answers a worker that carries every label of the request's
 //! binding, on each way its decision runs, and sheds the request under the
 //! engine's own name for it where no worker it may take carries them.
@@ -97,8 +97,8 @@ fn labelled() -> &'static InProcess {
           "zoned":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"gold"},
-          {"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"zoned"},
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"gold"},
+          {"match":{"model":"zoned-*"},"labels":["zone","tier=gold"],"profile":"zoned"},
           {"match":{"model":"*"},"profile":"rest"}]}"#;
     holding(&serde_json::from_str(text).expect("a well-formed document"))
 }
@@ -113,7 +113,7 @@ fn long_held() -> &'static InProcess {
           "long":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     holding(&serde_json::from_str(text).expect("a well-formed document"))
@@ -131,7 +131,7 @@ fn with_second(labels: &str, second: &str) -> &'static InProcess {
               "next":{{"filter":["healthy","not-tried"],"score":["least-requests"],
                        "pick":"best"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":{labels}}},"profile":"live",{second}}}]}}"#
+              {{"match":{{"model":"*"}},"labels":{labels},"profile":"live",{second}}}]}}"#
     );
     holding(&serde_json::from_str(&text).expect("a well-formed document"))
 }
@@ -427,7 +427,7 @@ fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
           "long":{"filter":["healthy","not-tried","asks-again"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document = serde_json::from_str(text).expect("a well-formed document");
@@ -567,7 +567,7 @@ fn a_request_with_no_key_is_drawn_among_the_workers_that_carry_the_labels() {
         let mut document = PolicySpec::preset(preset).expect("a built-in preset");
         document.generation = 1;
         document.view.labels = vec!["tier=gold".to_owned()];
-        document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+        document.bindings[0].labels = vec!["tier=gold".to_owned()];
         let engine = holding(&document);
         let list = six();
         let members = PublishedList::new(Arc::clone(&list));
@@ -675,7 +675,7 @@ fn a_number_counts_the_workers_a_bindings_labels_leave_out() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let engine = holding(&document);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
@@ -707,7 +707,7 @@ fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_sat
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
     let binding = &mut document.bindings[0];
-    binding.matcher.labels = vec!["tier=gold".to_owned()];
+    binding.labels = vec!["tier=gold".to_owned()];
     let mut overload = binding.overload.take().unwrap_or_default();
     overload.shed_when_all_vetoed = true;
     binding.overload = Some(overload);
@@ -789,13 +789,11 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    document.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     document.generation = 1;
     let whole_list = holding(&document);
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let held = holding(&document);
 
     let list = six();
@@ -835,8 +833,8 @@ fn gold_turns(sampled: bool) -> PolicySpec {
             "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
                                   "pick":"round-robin"}}}},
             "bindings":[
-              {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
-              {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
+              {{"match":{{"model":"zoned-*"}},"labels":["zone","tier=gold"],"profile":"live"}},
+              {{"match":{{"model":"*"}},"labels":["tier=gold"],"profile":"live"}}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
 }
@@ -1205,7 +1203,7 @@ fn picked_among_gold(pick: &str, sampled: bool) -> &'static InProcess {
             "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
                                   "pick":"{pick}"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
+              {{"match":{{"model":"*"}},"labels":["tier=gold"],"profile":"live"}}]}}"#
     );
     holding(&serde_json::from_str(&text).expect("a well-formed document"))
 }
@@ -1501,7 +1499,7 @@ fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
     let mut two = PolicySpec::preset("power_of_two").expect("a built-in preset");
     two.generation = 1;
     two.view.labels = vec!["tier=gold".to_owned()];
-    two.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    two.bindings[0].labels = vec!["tier=gold".to_owned()];
     let two = holding(&two);
     let members = PublishedList::new(six());
     assert_eq!(labelled_over(two, &members, MODEL), None);
@@ -1525,7 +1523,7 @@ fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let in_order = holding(&document);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
@@ -1562,7 +1560,7 @@ fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
             let mut document = PolicySpec::preset(preset).expect("a built-in preset");
             document.generation = 1;
             document.view.labels = vec!["tier=gold".to_owned()];
-            document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+            document.bindings[0].labels = vec!["tier=gold".to_owned()];
             let engine = holding(&document);
             let carries = |place: usize| place % 3 == 1;
             let list: Arc<[Arc<dyn Worker>]> = (0..size)
@@ -1679,14 +1677,14 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
         "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let asked_first = holding(&serde_json::from_str(text).expect("a well-formed document"));
     assert_eq!(count(asked_first, MODEL, Phase::Single), None);
 
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+        "bindings":[{"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let named_alone = holding(&serde_json::from_str(text).expect("a well-formed document"));
     assert_eq!(count(named_alone, GOLD, Phase::Single), Some(3));
     assert_eq!(
@@ -1706,9 +1704,8 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
 /// of one profile it says no there, while the document holds a place for
 /// a lone request of that phase: another call's answer.
 ///
-/// Where a prompt's size chooses among a model's bindings, the word says
-/// yes where any of them has the side: a single binding behind a pair's
-/// that asks a size places the model's single requests.
+/// A single request passes over the pair. The route serves single requests
+/// when the binding behind the pair accepts their prompt size.
 #[test]
 fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
     use crate::engine::framework::Place;
@@ -1723,7 +1720,7 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
         let sides = if plan == "single" {
             r#""profile":"first""#.to_owned()
         } else {
-            format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"first","decode":"later"}}"#)
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"first","decode":"later"}}"#)
         };
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -1747,9 +1744,10 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
 
     let handle = planned("single").spec();
     let lone = handle.place_for(GOLD, Phase::Prefill);
-    assert!(
-        !matches!(lone, Place::Unbound | Place::NoSide),
-        "a lone prefill under a plan of one profile: {lone:?}"
+    assert_ne!(
+        lone,
+        Place::Unbound,
+        "a lone prefill under a plan of one profile"
     );
 
     // Two single bindings, the first of which asks a size: no pair.
@@ -1757,17 +1755,21 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
     assert!(asked_first.plan_places(MODEL, Phase::Single));
     assert!(!asked_first.plan_places(MODEL, Phase::Prefill));
 
-    // A pair's binding that asks a size, and a single one behind it.
+    // Pair requests take the first binding. The single binding asks a size.
     let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"first":{turns},"later":{turns}}},
             "bindings":[
-              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
-                "profiles":{{"prefill":"first","decode":"later"}}}},
-              {{"match":{{"model":"gold-*","phase":["single"]}},"profile":"first"}}]}}"#
+              {{"match":{{"model":"gold-*"}},"plan":"pd-pair",
+                "profile":{{"prefill":"first","decode":"later"}}}},
+              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"profile":"first"}}]}}"#
     );
     let by_size = holding(&serde_json::from_str(&text).expect("a well-formed document"));
     let said = phases.map(|phase| by_size.plan_places(GOLD, phase));
-    assert_eq!(said, [true, true, true, false], "a size chooses the plan");
+    assert_eq!(
+        said,
+        [true, true, true, false],
+        "a size selects single requests"
+    );
 }

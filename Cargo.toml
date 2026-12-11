@@ -1,6 +1,6 @@
 [workspace]
-members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/reasoning_parser", "crates/response_template", "crates/tool_parser", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
-    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
+members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
+    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/grand_central_perf", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
 resolver = "2"
 
 [workspace.package]
@@ -13,9 +13,7 @@ openai-protocol = { version = "1.18.0", path = "crates/protocols" }
 smg-worker = { version = "0.1.0", path = "crates/worker" }
 smg-service-discovery = { version = "0.1.0", path = "crates/service_discovery" }
 smg-mm-rdma = { version = "0.1.1", path = "crates/mm_rdma" }
-reasoning-parser = { version = "1.11.0", path = "crates/reasoning_parser" }
 smg-response-template = { version = "0.3.0", path = "crates/response_template" }
-tool-parser = { version = "1.11.0", path = "crates/tool_parser" }
 smg-symphony = { version = "0.3.0", path = "crates/symphony" }
 wfaas = { version = "1.1.1", path = "crates/workflow" }
 llm-tokenizer = { version = "2.0.0", path = "crates/tokenizer" }
@@ -35,6 +33,7 @@ engine-zmq-adapter = { version = "0.3.0", path = "crates/engine_zmq_adapter" }
 engine-servicer = { version = "0.4.0", path = "crates/engine_servicer" }
 smg-rl = { version = "0.3.1", path = "crates/rl" }
 smg-grand-central = { version = "0.1.0", path = "crates/grand_central", default-features = false }
+smg-gateway-api = { version = "0.1.0", path = "crates/gateway_api" }
 
 # Shared dependencies
 anyhow = "1.0"
@@ -68,7 +67,6 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 http = "1.4.2"
 lru = "0.18.0"
 memchr = "2"
-num-traits = "0.2"
 parking_lot = "0.13.0"
 rand = "0.10.1"
 reqwest = { version = "0.13.4", default-features = false }

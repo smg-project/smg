@@ -1,4 +1,5 @@
-//! The controller's gRPC service (design 5.2): the one implementation of
+//! The controller's gRPC service (`docs/design-controller.md`, "On main,
+//! call by call"): the one implementation of
 //! `smg.policy.v1.GrandCentral`, mounted on every listener beside the
 //! health service, one instance a listener, holding that listener's scopes.
 //!
@@ -9,19 +10,20 @@
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
 //! samples. A standby serves that watch too, while it is synced with its
-//! leader's log. The leader serves `StepDown` too: the planned hand-over
-//! of its lease. A controller given a spec source serves
+//! leader's log. The leader serves `StepDown` too (the planned hand-over
+//! of its lease), and a standby's `Replicate` on the replication scope
+//! ([`Replication`]). A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
 //! refused:
 //! `PERMISSION_DENIED` where the listener mounts none of the call's scopes
 //! (the contract: the scope does not cover the RPC), `UNAUTHENTICATED`
 //! where it does and the listener's layer placed no principal on the call
-//! ([`principal`]), `UNIMPLEMENTED` where one stands and
-//! no step serves the call yet. The step that serves a call replaces that
-//! call's one line here, behind [`Service::admit`], acts for the principal
-//! it hands back and for no other peer, and adds what it reads to
-//! [`Shared`], which [`Shared::new`] alone builds.
+//! ([`principal`]), and `UNIMPLEMENTED` where one stands, the call is a
+//! spec call and the controller was started with no spec source. A served
+//! call runs behind [`Service::admit`], acts for the principal it hands
+//! back and for no other peer, and adds what it reads to [`Shared`], which
+//! [`Shared::new`] alone builds.
 //!
 //! The leader serves `WatchRegime` on the control scope too
 //! ([`watch_regime`]): the overload word of each model and zone, for an
@@ -58,6 +60,8 @@ use tonic::{
 };
 use tracing::info;
 
+#[cfg(feature = "discovery")]
+use super::workers::membership::ReplicaMembershipWriter;
 use super::{
     config::{self, Scope},
     decide::{self, Streams},
@@ -134,6 +138,10 @@ const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing 
 /// does not lead and is not synced with a leader's log: a standby behind
 /// its leader, and a replica that follows none.
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
+
+/// The refusal of a call that writes by a replica that does not lead
+/// ([`Shared::writes_under`]).
+const DOES_NOT_LEAD: &str = "this replica does not lead";
 
 /// A standby's refusal of an operators' snapshot whose take a term's start
 /// landed under: its header would name a term the rows were not all read
@@ -325,14 +333,15 @@ impl Shared {
         deciders: usize,
     ) -> io::Result<Self> {
         // The sweep's clock carries the pass of the trees the worker objects
-        // were handed.
+        // were handed, and its read of the block sizes in their KV tables.
         let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
         );
-        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
+        let gateways = gateways.keeping(objects.sent_trees());
+        let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.
@@ -555,6 +564,87 @@ impl Shared {
         self.lead.led(now)
     }
 
+    /// The term a call that writes is admitted under at `now`: the one
+    /// this replica leads, once its store leads it ([`Self::led`]). A
+    /// replica that does not lead refuses `FAILED_PRECONDITION`
+    /// ([`not_led`]). [`Service::leading`] is this read, and says which
+    /// calls it guards.
+    fn writes_under(&self, now: Instant) -> Result<u64, Status> {
+        self.led(now)
+            .map_err(|refused| not_led(refused, Code::FailedPrecondition, DOES_NOT_LEAD))
+    }
+
+    /// `RegisterWorker` by `by`, through the membership door. The door
+    /// reads the term it writes under here, at its own instant
+    /// ([`Self::writes_under`]): no caller pairs the two.
+    pub(crate) fn register_worker(
+        &self,
+        by: &Principal,
+        request: &proto::RegisterWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.register(by, leading, request)
+    }
+
+    /// `PatchWorker` by `by`, through the membership door, under the term
+    /// of [`Self::register_worker`].
+    pub(crate) fn patch_worker(
+        &self,
+        by: &Principal,
+        request: &proto::PatchWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.patch(by, leading, request)
+    }
+
+    /// `DeregisterWorker` by `by`, through the membership door, under the
+    /// term of [`Self::register_worker`].
+    pub(crate) fn deregister_worker(
+        &self,
+        by: &Principal,
+        request: &proto::DeregisterWorkerRequest,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let leading = || self.writes_under(Instant::now());
+        self.door.deregister(by, leading, request)
+    }
+
+    /// The writer of the replica's own discovery: the membership door
+    /// under the replica's own principal. Each of its writes is admitted
+    /// as a control call's is, under the term this replica's store leads,
+    /// read at that write ([`Self::writes_under`]).
+    #[cfg(feature = "discovery")]
+    pub(crate) fn replica_writer(self: &Arc<Self>) -> ReplicaMembershipWriter {
+        let own = Arc::clone(self);
+        ReplicaMembershipWriter::new(
+            Arc::clone(&self.door),
+            Principal::replica(&self.controller_id),
+            move || own.writes_under(Instant::now()),
+        )
+    }
+
+    /// The gateways that answered a pushed document, as `GetPolicySpec`
+    /// lists them ([`Gateways::answers`]): each row in the wire's form.
+    /// The rows are copied under the presence table's lock, which no
+    /// session holds across a wait.
+    pub(crate) fn spec_acks(&self) -> Vec<proto::GatewayAckRow> {
+        let answers = self.gateways.answers();
+        answers.into_iter().map(wire::ack_row).collect()
+    }
+
+    /// The regime frames of `models` at `now`: one pass over the replica's
+    /// worker objects ([`watch_regime::read`]), under the spec's
+    /// `generation`. The load monitor's snapshot is taken off its channel
+    /// as a deciding thread takes it, and held for the one pass.
+    pub(crate) fn regimes(
+        &self,
+        models: &[String],
+        generation: u64,
+        now: Instant,
+    ) -> Vec<proto::Regime> {
+        let loads = Arc::clone(&self.loads.borrow());
+        watch_regime::read(&self.objects, &loads, models, generation, now)
+    }
+
     /// A receiver of the election's sights of the lease
     /// ([`Leadership::steps`]).
     pub(crate) fn steps(&self) -> watch::Receiver<ElectionObservation> {
@@ -572,6 +662,14 @@ impl Shared {
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
         self.store
             .with_snapshot(|world| world.front().turned_of(gateway))
+    }
+
+    /// Counts `frames` frames that a session wrote, each naming one lease
+    /// to be put out, in the engine of this state's store: a count of its
+    /// log alone.
+    pub(crate) fn named_sent(&self, frames: usize) {
+        self.store
+            .with_snapshot(|world| world.front().named_sent(frames));
     }
 
     /// A stream's hand at the leases' files of this state's store, opened
@@ -1154,7 +1252,7 @@ impl Service {
     /// replica that leads through [`Service::followed`].
     /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::FailedPrecondition, "this replica does not lead")
+        self.shared.writes_under(now)
     }
 
     /// What a watch of the rows opens under at `now`, and what the
@@ -1392,10 +1490,8 @@ impl GrandCentral for Service {
         request: Request<proto::RegisterWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::RegisterWorker, &request)?;
-        self.shared
-            .door
-            .register(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let registered = self.shared.register_worker(by, request.get_ref());
+        registered.map(Response::new)
     }
 
     async fn patch_worker(
@@ -1403,10 +1499,8 @@ impl GrandCentral for Service {
         request: Request<proto::PatchWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::PatchWorker, &request)?;
-        self.shared
-            .door
-            .patch(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let patched = self.shared.patch_worker(by, request.get_ref());
+        patched.map(Response::new)
     }
 
     async fn deregister_worker(
@@ -1414,26 +1508,25 @@ impl GrandCentral for Service {
         request: Request<proto::DeregisterWorkerRequest>,
     ) -> Result<Response<proto::WorkerEvent>, Status> {
         let by = self.admit(Call::DeregisterWorker, &request)?;
-        self.shared
-            .door
-            .deregister(by, || self.leading(Instant::now()), request.get_ref())
-            .map(Response::new)
+        let removed = self.shared.deregister_worker(by, request.get_ref());
+        removed.map(Response::new)
     }
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
-    /// slices this build serves, redacted, under the term of this
-    /// replica's store ([`Service::told_under`]). The leader serves each of
-    /// them. A standby that is synced with its leader's log serves three:
-    /// the worker rows and the spec's status as the log told them, and its
-    /// own cache index's summary. One that is not synced refuses the call
-    /// as it refuses a watch's open ([`Service::followed`]).
+    /// contract's slices, redacted, under the term of this replica's
+    /// store ([`Service::told_under`]). The leader serves each of them. A
+    /// standby that is synced with its leader's log serves four: the
+    /// worker rows and the spec's status as the log told them, and its own
+    /// plugins and cache index's summary. One that is not synced refuses
+    /// the call as it refuses a watch's open ([`Service::followed`]).
     ///
     /// The request's own rules come behind that, each field refused by its
     /// name, the spec slice of a controller with no spec source among
-    /// them. Behind them a standby refuses a request that names a slice of
+    /// them. Behind them a standby refuses a request that asks a slice of
     /// its leader's own state, whole and by the slices' names
     /// ([`SnapshotQuery::refused_by_a_standby`]): `UNAVAILABLE`, with the
-    /// leader it knows. A refused request takes no turn.
+    /// leader it knows. A request that names no slice asks every one, so
+    /// both refusals meet it too. A refused request takes no turn.
     ///
     /// One snapshot is taken at a time, off the runtime's workers
     /// ([`snapshot::in_turn`]), and its rows come by one of the roads of
@@ -1619,10 +1712,7 @@ impl GrandCentral for Service {
         self.admit(Call::GetPolicySpec, &request)?;
         let wanted = request.get_ref().generation;
         let mut document = generations.read(wanted).await.map_err(unanswered)?;
-        // The rows are copied under the presence table's lock, which no
-        // session holds across a wait.
-        let answers = self.shared.gateways.answers();
-        document.acks = answers.into_iter().map(wire::ack_row).collect();
+        document.acks = self.shared.spec_acks();
         Ok(Response::new(document))
     }
 

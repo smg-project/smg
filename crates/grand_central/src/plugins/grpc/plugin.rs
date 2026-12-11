@@ -36,7 +36,7 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Stage,
+        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
     stages::registry::StageKind,
@@ -485,6 +485,28 @@ impl Plugin {
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
     }
+
+    /// What the plugin shows an operator ([`Shown`]), by atomic reads and
+    /// a walk of its lanes that takes no lock. It was handed no bytes, so
+    /// it shows no digest. Its instances are its lanes: one stream for the
+    /// thread that loaded it and one for each thread that decides, open
+    /// or not. No call of it traps. Its budget hits are the two its
+    /// breaker counts: a decision whose budget was gone on arrival, and a
+    /// frame missed under the plugin's own bound. A budget the decision's
+    /// other stages spent is no hit ([`Stats::budget_spent`]). A Busy
+    /// frame is no hit either: it counts among the declines, by the
+    /// stages it declines.
+    pub(crate) fn shown(&self) -> Shown {
+        let stats = self.stats();
+        Shown {
+            digest: None,
+            instances: u32::try_from(self.lanes.iter().count()).unwrap_or(u32::MAX),
+            traps: 0,
+            budget_hits: stats.budget_gone.saturating_add(stats.own_misses),
+            declines: stats.declined,
+            breaker_open: self.inner.unit.is_open(self.inner.now()),
+        }
+    }
 }
 
 /// The plugin as a stage catalog takes it: a document names it by the name
@@ -769,9 +791,8 @@ impl PluginBinding {
             return;
         };
         let mut on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
-        let budget = on_thread.budget();
-        let (lane, waited) = self.wait(ticket, budget);
-        self.take(lane, open, ticket, waited, budget, shown);
+        let (lane, waited) = self.wait(ticket, &on_thread);
+        self.take(lane, open, ticket, waited, &mut on_thread, shown);
     }
 
     /// The wait between a frame's send and its take: this thread blocks
@@ -934,7 +955,7 @@ impl PluginBinding {
         // runtime built over the same open decisions) draws on it.
         let mut on_thread = inner.runtime.decisions().on_this_thread();
         open.stamp = on_thread.open(facts.budget_micros);
-        let budget = on_thread.budget();
+        let budget = &*on_thread;
         if inner.unit.enter(open.stamp) {
             // The plugin already failed this decision (the other side of a
             // pair, another binding): its part in the decision is over, with
@@ -1034,7 +1055,7 @@ impl PluginBinding {
             // The plugin's last close of the decision takes its sample: its
             // round trips in it, over the decision's budget or over their
             // frames where those are the lesser.
-            inner.unit.leave(stamp, on_thread.budget(), || inner.now());
+            inner.unit.leave(stamp, &on_thread, || inner.now());
         }
     }
 
@@ -1124,8 +1145,8 @@ impl PluginBinding {
                     }
                 }
                 open.named_survivors = true;
-                let mut on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
-                self.send(&mut open, on_thread.budget(), frame, PICK);
+                let on_thread = self.plugin.inner.runtime.decisions().on_this_thread();
+                self.send(&mut open, &on_thread, frame, PICK);
             }
         }
         if open.asked & PICK == 0 {

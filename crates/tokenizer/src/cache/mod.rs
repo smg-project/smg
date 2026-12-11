@@ -214,14 +214,16 @@ impl CachedTokenizer {
 
 impl Encoder for CachedTokenizer {
     fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-        // L0 cache lookup (exact match on input + add_special_tokens); a miss
-        // keeps the key it computed for the fill after the encode.
+        // L0 cache lookup (exact match on input + add_special_tokens); a hit
+        // copies the ids (of a short text while the entry is held, of a long
+        // one once its shard is released), a miss keeps the key it computed
+        // for the fill after the encode.
         let miss = match self
             .l0
             .as_ref()
-            .map(|l0| l0.lookup(input, add_special_tokens))
+            .map(|l0| l0.lookup(input, add_special_tokens, |cached| Encoding::clone(cached)))
         {
-            Some(L0Lookup::Hit(cached)) => return Ok((*cached).clone()),
+            Some(L0Lookup::Hit(encoding)) => return Ok(encoding),
             Some(L0Lookup::Miss(miss)) => Some(miss),
             None => None,
         };
@@ -660,7 +662,10 @@ impl Tokenizer for CachedTokenizer {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::test_encoders::{SplittingEncoder, Tail};
+    use super::{
+        l0::L0_HIT_READ_HELD_MAX_IDS,
+        test_encoders::{SplittingEncoder, Tail},
+    };
     use crate::{mock::MockTokenizer, *};
 
     /// A tokenizer over a [`SplittingEncoder`]. What it reports to a cache is
@@ -1528,6 +1533,24 @@ mod tests {
         let stats = cached.cache_stats().unwrap();
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 1);
+    }
+
+    #[test]
+    fn an_l0_hit_past_the_held_read_bound_returns_the_ids_of_the_inner_encoder() {
+        let counting = Arc::new(CountingTokenizer::new());
+        let cached = CachedTokenizer::new(counting.clone(), CacheConfig::default());
+        let text = "a long tool result ".repeat(L0_HIT_READ_HELD_MAX_IDS / 16);
+        let inner = counting.inner.encode(&text, false).unwrap();
+        assert!(inner.token_ids().len() > L0_HIT_READ_HELD_MAX_IDS);
+        counting.reset();
+
+        let miss = cached.encode(&text, false).unwrap();
+        let hit = cached.encode(&text, false).unwrap();
+        assert_eq!(miss.token_ids(), inner.token_ids());
+        assert_eq!(hit.token_ids(), inner.token_ids());
+        assert_eq!(counting.encode_calls(), 1, "the second encode is a hit");
+        let stats = cached.cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.misses), (1, 1));
     }
 
     #[test]

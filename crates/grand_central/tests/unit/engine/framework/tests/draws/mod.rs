@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(feature = "in-process")]
 mod claims;
+mod fewest_sessions;
 mod named_rows;
 mod refused_rows;
 mod rotations;
@@ -170,7 +171,7 @@ fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
                 *row = *fixed;
             };
             let mut buffer = vec![Candidate::default(); pool.len()];
-            let got = engine.decide_drawn(
+            let got = engine.decide_drawn::<false>(
                 draw.expect("a pair's draw"),
                 facts,
                 &shared,
@@ -440,7 +441,7 @@ fn a_small_pools_pick_of_two_over_least_requests_ends_its_draw_at_a_refused_row(
                 *row = *fixed;
             };
             let mut buffer = vec![Candidate::default(); pool.len()];
-            let got = engine.decide_drawn(
+            let got = engine.decide_drawn::<false>(
                 draw.expect("a draw of two"),
                 &facts,
                 &shared,
@@ -522,7 +523,8 @@ fn a_picker_that_reads_no_score_draws_beside_least_requests_as_the_pass_picks() 
 /// The word of `least-requests` moves no preset's road: each preset's
 /// profile draws first or does not, as listed, whatever that scorer says.
 /// `prefix_hash` names it under `best` with no sample, which draws nothing,
-/// and no other preset names it.
+/// and no other preset names it. No preset names `fewest-sessions`, so its
+/// word moves none either.
 #[test]
 fn every_preset_draws_first_or_not_as_listed() {
     const DRAWS: [(&str, bool); 11] = [
@@ -1329,42 +1331,6 @@ fn a_draws_trace_names_its_best_rows_as_a_passes_trace_does() {
             ..draw
         },
         pass
-    );
-}
-
-/// A decode decision of a model that also pairs is decided by its own
-/// profile, and the rows a host names for it are capped by that
-/// profile's sample ([`Engine::sample_for`]). A decode worker's needs
-/// carry the pair's decode side too ([`Engine::needs_for`]), whose
-/// sample is the larger here: a list capped by them stands past the
-/// cap.
-#[test]
-fn a_decode_decision_of_a_model_that_also_pairs_is_capped_by_its_own_profile() {
-    let alone = Binding {
-        model: "mixed".into(),
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let pair = Binding {
-        model: "mixed".into(),
-        profile: 1,
-        decode_profile: Some(1),
-        ..pair_binding()
-    };
-    let engine = sampled_under(vec![alone, pair]);
-    assert_eq!(engine.needs_for("mixed", Phase::Decode).sample, 16);
-    assert_eq!(engine.sample_for("mixed", Phase::Decode), 4);
-    assert_eq!(engine.sample_for("nobody", Phase::Decode), 0);
-    let holders: Vec<crate::engine::AffinityHolder> = (0..4).map(|row| holding(row, 12)).collect();
-    let facts = RequestFacts {
-        model: "mixed",
-        phase: Phase::Decode,
-        ..naming(1, &holders)
-    };
-    let got = drawn(&engine, &facts, &pool_of(64, |_| false));
-    assert!(
-        got.trace().drew_first(),
-        "capped by its own profile, it draws"
     );
 }
 

@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use super::{ID_KEPT, KEYS_LEFT, PIN_GENERATION, UNANSWERED};
 use crate::{
-    engine::decision::MAX_TARGETS,
+    engine::{decision::MAX_TARGETS, framework::admission::put_out::Mark},
     service::proto::{
         decision, gateway_frame, released, Decision, Lease, LeaseAssertion, Pin, Released, Side,
     },
@@ -256,6 +256,10 @@ pub(super) struct Held {
     pub(super) made: Instant,
     // A pair's decode that its first decision named and no call issued.
     chosen: bool,
+    // The mark of the wait that its host took for the request being put
+    // out, where it took one ([`Held::waits`]): the frame by which its
+    // controller names the lease takes it.
+    wait: Option<Arc<Mark>>,
 }
 
 /// A pair's decode side the link holds, beside the pair's prefill.
@@ -278,12 +282,29 @@ impl Decode {
 
     /// A decode call's answer takes the side's place, where the side
     /// stands chosen ([`Held::stands_chosen`]). A side that a call issued
-    /// or a dispatch booked stays, and `called` is let go.
+    /// or a dispatch booked stays, and `called` is let go. The side that
+    /// takes the place keeps the mark of the wait that the pair's host
+    /// took ([`Held::replaced_by`]): the pair is one request.
     #[inline]
     pub(super) fn called(&mut self, called: Held) {
         if self.side.stands_chosen() {
-            self.side = called;
+            self.side.replaced_by(called);
         }
+    }
+
+    /// The pair's host takes the wait for its request being put out, as
+    /// its decode side bears it ([`Held::waits_as`]): `prefill` is the
+    /// mark that the pair's prefill bears, where the link holds that side.
+    #[inline]
+    pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
+        self.side.waits_as(prefill)
+    }
+
+    /// The mark of the wait that the pair's host took, where the side
+    /// bears one ([`Held::wait`]).
+    #[inline]
+    pub(super) fn wait(&self) -> Option<Arc<Mark>> {
+        self.side.wait()
     }
 
     /// The pair's prefill left: whether the decode stays behind it. A side
@@ -373,6 +394,7 @@ impl Held {
                 sent: None,
                 made,
                 chosen: false,
+                wait: None,
             };
             held.target(0).map(|_| held)
         };
@@ -438,6 +460,37 @@ impl Held {
             chosen: self.stands_chosen(),
             worker_key: 0,
         }
+    }
+
+    /// The side's host takes the wait for its request being put out: the
+    /// mark of that wait, which the side keeps until it leaves the link. A
+    /// host that takes the wait again is handed the same mark.
+    pub(super) fn waits(&mut self) -> Arc<Mark> {
+        Arc::clone(self.wait.get_or_insert_with(|| Arc::new(Mark::new())))
+    }
+
+    /// [`Self::waits`] for a pair's decode side. A pair is one request, and
+    /// its host takes one wait for it: the side bears `prefill`, the mark
+    /// its prefill bears, and a mark of its own where the prefill left the
+    /// link.
+    fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
+        match prefill {
+            Some(mark) => Arc::clone(self.wait.insert(mark)),
+            None => self.waits(),
+        }
+    }
+
+    /// `called` takes the side's place ([`Decode::called`]) and bears the
+    /// mark of the wait that the side bore, where its host took one.
+    fn replaced_by(&mut self, called: Self) {
+        let wait = self.wait.take();
+        *self = called;
+        self.wait = wait;
+    }
+
+    /// The mark of the wait that the side's host took, where it took one.
+    pub(super) fn wait(&self) -> Option<Arc<Mark>> {
+        self.wait.clone()
     }
 
     /// Whether the side still stands chosen: a pair's decode that its

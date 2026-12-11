@@ -17,11 +17,11 @@ fn the_default_document_of_many_routers_binds_three_sides_ahead_of_single_worker
         serde_json::to_value(&document.bindings).expect("a written form"),
         json!([
             {
-                "match": { "model": "*", "phase": ["encode", "prefill", "decode"] },
+                "match": { "model": "*" },
                 "plan": "epd",
-                "profiles": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
+                "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*", "phase": [] }, "profile": "random" },
+            { "match": { "model": "*" }, "profile": "random" },
         ]),
     );
     assert_eq!(
@@ -66,9 +66,6 @@ fn many_routers_say_each_family_as_its_own_configuration_does() {
         // The pair binding leads over its two phases. The single binding
         // stands behind it as the regular configuration writes it.
         let mut bindings = paired.bindings.clone();
-        for binding in &mut bindings {
-            binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-        }
         bindings.extend(single.bindings.clone());
         assert_eq!(both.bindings, bindings, "{name}");
         let mut profiles = paired.profiles.clone();
@@ -109,31 +106,25 @@ fn a_setting_of_the_binding_lands_on_both_bindings_of_many_routers() {
     };
     keyed.routing_key_override.headers = vec!["x-user".to_string()];
     let single = keyed.policy_document().expect("the regular document");
-    let (overload, key) = single
-        .bindings
-        .first()
-        .map(|binding| (binding.overload.clone(), binding.routing_key.clone()))
-        .expect("the regular binding");
+    let regular = single.bindings.first().expect("the regular binding");
     // The block states its shed word and no number: a threshold off its
     // default lands on no binding.
     let sheds = OverloadSpec {
         shed_when_all_vetoed: true,
         ..OverloadSpec::default()
     };
-    assert_eq!(overload, Some(sheds));
-    assert!(key.is_some());
+    assert_eq!(regular.overload, Some(sheds));
+    assert!(single.view.routing_key.is_some());
 
     let both = many_routers(keyed)
         .policy_document()
         .expect("the document of many routers");
     assert_eq!(both.bindings.len(), 2);
     for binding in &both.bindings {
-        // One switch and one shed word stand for the pools of each
-        // family, and each family reads a request's key from the same
-        // sources.
-        assert_eq!(binding.overload, overload);
-        assert_eq!(binding.routing_key, key);
+        // One switch and one shed word stand for the pools of each family.
+        assert_eq!(binding.overload, regular.overload);
     }
+    assert_eq!(both.view.routing_key, single.view.routing_key);
     // The pairing mode is the pair plan's under a regular configuration too.
     assert_eq!(both.plans.pd_pair.pairing, Pairing::Strict);
 }
@@ -173,8 +164,8 @@ fn many_routers_write_the_view_and_index_of_a_main_policy_no_side_runs() {
 #[test]
 fn many_routers_keep_the_manual_rule_on_the_single_binding_alone() {
     // The manual policy places single workers while round robin places
-    // both sides of a pair. The session rule and the view's header are
-    // the single binding's, and the pair binding holds no rule.
+    // both sides of a pair. The single binding holds the manual rule,
+    // and the view lists its header. The pair binding holds no rule.
     let manual = at_flag_defaults("manual");
     let single = config(manual.clone())
         .policy_document()
@@ -186,7 +177,8 @@ fn many_routers_keep_the_manual_rule_on_the_single_binding_alone() {
 
     assert_eq!(both.bindings.len(), 2);
     let pair = both.bindings.first().expect("the pair binding");
-    assert_eq!((&pair.sessions, &pair.routing_key), (&None, &None));
+    assert_eq!(pair.sessions, None);
+    assert_eq!(both.view.routing_key, None);
     let rule = both.bindings.last().expect("the single binding");
     assert!(rule.sessions.is_some());
     assert_eq!(Some(rule), single.bindings.first());

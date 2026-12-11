@@ -4,8 +4,8 @@
 //! the controller is gone, the gateway's own engine decides the pair.
 //! Under a spec whose bindings facts of the request tell apart, the
 //! controller's answer places a pair by its request's own binding. Where
-//! such bindings state a routing key each, it decodes a pair by the key of
-//! the pair's own binding.
+//! such bindings name a sessions rule each, it decodes a pair by the key
+//! of the pair's own binding.
 //! Each side's shadow of the controller's spec is decided beside each pair
 //! the controller decides, and a canary by `tenants` takes its tenant's
 //! pairs whole.
@@ -16,6 +16,8 @@
 //! a chat stream is asked for its usage frame.
 //! A gateway that starts again under its name gives its controller's load
 //! limit back the pair that its process before left.
+//! A pair that its controller shed is asked once: that case stands in a
+//! file of its own ([`asked_once`]).
 //!
 //! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -45,8 +47,8 @@ use super::{
 };
 use crate::{
     app_context::worker_follower_tests::{
-        controller_config, each_side_is_shadowed, gateway_no_controller_answers, shadowed_pair,
-        side_shadows_in, until_one_waits, SIDES,
+        controller_config, each_side_is_shadowed, gateway_no_controller_answers,
+        proven_from_its_first_lead, shadowed_pair, side_shadows_in, until_one_waits, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -59,6 +61,8 @@ use crate::{
     },
     tenant::TenantKey,
 };
+
+mod asked_once;
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
@@ -624,17 +628,18 @@ const GOLD: &str = "auth:gold";
 /// `tier=talk`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_the_request() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier"],
                     "labels":["tier=gold","tier=talk","tier=rest"]}},
+            "tenants":{{"{GOLD}":{{}}}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","tenant":"{GOLD}","labels":["tier=gold"]}},{sides}}},
-                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}},
-                           "labels":["tier=talk"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","tenant":"{GOLD}"}},"labels":["tier=gold"],{sides}}},
+                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
+                  "labels":["tier=talk"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -780,16 +785,16 @@ where
 /// `tier=long`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_band_and_size() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","priority":{{"min":1}},"labels":["tier=high"]}},{sides}}},
-                {{"match":{{"model":"*","prompt_tokens":{{"min":256}},
-                           "labels":["tier=long"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","priority":{{"min":1}}}},"labels":["tier=high"],{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":256}}}},
+                  "labels":["tier=long"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -882,7 +887,7 @@ async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() 
     served.expect("the controller stops clean");
 }
 
-/// Under a controller whose spec states a routing key on each of two
+/// Under a controller whose spec names a sessions rule on each of two
 /// `pd-pair` bindings, beside a match on a header of the request
 /// ([`keyed_by_binding`]), the controller decodes a pair of the pair route
 /// by the key of the pair's own binding. The route's ask states that key,
@@ -962,7 +967,11 @@ const CANARIED: &str = "auth:canaried";
 /// canary by `tenants` too, which takes the pairs of [`CANARIED`].
 fn shadowed_by_side(canaried: bool) -> PolicySpec {
     let canary = canaried.then(|| json!({ "tenants": [CANARIED] }));
-    serde_json::from_value(shadowed_pair(false, canary)).expect("a policy spec")
+    let mut spec = shadowed_pair(false, canary);
+    if canaried {
+        spec["tenants"][CANARIED] = json!({});
+    }
+    serde_json::from_value(spec).expect("a policy spec")
 }
 
 /// A gateway of the pair mode under a controller that holds `document`,
@@ -1175,11 +1184,15 @@ async fn own_pair(
 /// own selection and meets the admission's word, so the case asks until one
 /// is shed, with a short wait between two asks. The queue's one place
 /// stayed its waiter's: the waiter is admitted once the first pair lets go.
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]): under an unproven list it would answer
+/// `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let document = document.expect("the pair presets");
     let (controller, [address, _], _file) = controller_holding(&document).await;
+    proven_from_its_first_lead(&controller);
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = controller.serve(async {
@@ -2094,7 +2107,9 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, _], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -2234,7 +2249,9 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-request-id".to_owned()];
     let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, control], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -2248,7 +2265,7 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
         until("the session with the controller", || stands(&app)).await;
         let (_, accepted, words) = answer_at(control).await;
         assert!(!accepted, "the gateway takes no such spec");
-        let refusal = "bindings[0].sessions.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
+        let refusal = "sessions.sticky.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
         assert_eq!(words, refusal);
         let engine = app.policy_registry.engine().expect("the engine runs");
         assert!(!engine.issues_session_ids(), "the spec it started with");

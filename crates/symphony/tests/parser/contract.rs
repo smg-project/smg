@@ -873,6 +873,16 @@ fn shaped_tags() -> Box<dyn Parser> {
 
 const FORMATS: &[Subject] = &[
     Subject {
+        name: "sarashina",
+        new: || Box::new(Engine::new(Table::Sarashina.format(), Declared::default())),
+        outputs: &[
+            "hello",
+            "[]",
+            "[{'name': 'get_weather', 'arguments': {'city': 'Paris'}}]",
+        ],
+        table: Some(Table::Sarashina),
+    },
+    Subject {
         name: "ripple",
         new: ripple,
         outputs: RIPPLE_OUTPUTS,

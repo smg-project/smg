@@ -22,7 +22,9 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, ShadowSpec},
+    document::spec::{
+        AppliedSpec, KeySourceSpec, PolicySpec, ProfileNames, RoutingKeySpec, ShadowSpec,
+    },
     engine::{
         decision_engine::{Decided, Decides},
         framework::Place,
@@ -429,7 +431,7 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
 fn a_records_json_holds_no_fact_of_its_request() {
     let mut document = sampling("least_load", 1);
     document.view.headers = vec!["x-session".into()];
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-session".into()),
             ..KeySourceSpec::default()
@@ -503,8 +505,11 @@ fn a_whole_decision_is_kept_as_it_was_answered() {
 #[test]
 fn a_singles_record_holds_what_its_shadow_said() {
     let mut document = sampling("power_of_two", 1);
-    let live = document.bindings[0].profile.clone();
-    let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let twin = document.profiles[live.expect("a binding of one profile")].clone();
     document.profiles.insert("twin".into(), twin);
     document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
     let engine = hosted(&document);
@@ -595,7 +600,7 @@ fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
 /// Under a document that keeps a sample and whose session table alone takes
 /// a word on a lease, a plain request of a place one pick decides is
 /// answered the place and counted toward the sample, as under a document
-/// that takes no word: its binding states no rule, so the table has no
+/// that takes no word: its binding names no rule, so the table has no
 /// word for its pick. The pick is kept, and no lease takes an id.
 #[test]
 fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {

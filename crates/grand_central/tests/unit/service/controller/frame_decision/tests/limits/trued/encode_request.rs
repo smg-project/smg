@@ -13,7 +13,7 @@
 //! thread and a gateway's session do.
 
 use super::{
-    pair::{side_ended, side_sent},
+    pair::{band_counts, side_ended, side_sent},
     *,
 };
 use crate::{engine::decision::DECODE_LATER, service::controller::frame_decision::decide_encode};
@@ -35,25 +35,25 @@ fn encode_bed_of(spec: &PolicySpec, each: u8) -> Bed {
 
 /// [`encode_bed_of`] the encode plan's spec of generation 1 whose admission
 /// holds no request and states `limits`, with two workers a side.
-fn encode_bed(limits: &Value) -> Bed {
+pub(super) fn encode_bed(limits: &Value) -> Bed {
     encode_bed_of(&encoding(1, limits), 2)
 }
 
 /// The `n`th encode request's frame of `size` tokens, which carries `keys`
 /// items and sends its decode `later` where the case says so.
-fn encode_asking(n: u8, keys: u64, size: u32, later: bool) -> proto::DecideRequest {
+pub(super) fn encode_asking(n: u8, keys: u64, size: u32, later: bool) -> proto::DecideRequest {
     let mut frame = sized(frame_of(ENCODED, n, keys, WireModes::NONE, None), size, 0);
     frame.decode_later = later;
     frame
 }
 
 /// What the pair's filing answers an encode request's frame.
-type Filed = Result<Option<(Lease, Option<Lease>)>, LeaseRefused>;
+pub(super) type Filed = Result<Option<(Lease, Option<Lease>)>, LeaseRefused>;
 
 /// An encode request's `frame` decided and filed under `term`, as a
 /// deciding thread does both under one load of the world: the decision,
 /// `between`, then what the pair's filing answers.
-fn asked_encode(
+pub(super) fn asked_encode(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
     term: u64,
@@ -77,7 +77,7 @@ fn asked_encode(
 /// [`asked_encode`] for a frame that is answered a pick under term 1: the
 /// prefill side's lease, and the decode side's where it was issued with
 /// its prefill.
-fn filed_encode(bed: &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
+pub(super) fn filed_encode(bed: &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
     let (decision, filed) = asked_encode(bed, frame, 1, &|| ());
     let filed = filed.expect("the store's own term");
     filed.unwrap_or_else(|| panic!("no pick: {decision:?}"))
@@ -213,33 +213,37 @@ fn an_encode_request_that_its_decision_declines_ahead_is_charged_nothing() {
     assert!(!take_unfiled().any(), "and none waits with its thread");
 }
 
-/// The encode plan's spec of generation 1 whose admission holds band 0
-/// under `enforce` on one load limit a side of the pair, of one send a
-/// worker, and states the rate limit of [`sixty`].
-fn holding_encodes() -> PolicySpec {
+/// The encode plan's spec of generation 1 whose `epd` binding names the
+/// one admission `admission`.
+fn encodes_admitting(admission: &Value) -> PolicySpec {
     let sides = json!({ "encode": "p", "prefill": "p", "decode": "p" });
-    let admission = json!({
-        "enabled": true,
-        "mode": "enforce",
-        "priority": { "min": 0, "max": 0 },
-        "load_limits": [
-            { "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity": 1.0 },
-            { "pool": "decode", "used": { "sent.requests": 1.0 }, "capacity": 1.0 }
-        ],
-        "queue_timeout_ms": 60000,
-        "queue_size": 2,
-        "retry_after_s": { "min": 1, "max": 2 },
-        "rate_limits": sixty()
-    });
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "view": { "max_report_age_ms": 60000 },
         "profiles": { "p": { "pick": "random" } },
         "admissions": { "batch": admission },
-        "bindings": [{ "plan": "epd", "admission": "batch", "profiles": sides }]
+        "bindings": [{ "plan": "epd", "admission": "batch", "profile": sides }]
     });
     serde_json::from_value(written).expect("a well-formed document")
+}
+
+/// [`encodes_admitting`] an admission that holds band 0 under `enforce` on
+/// one load limit a side of the pair, of one send a worker, and states the
+/// rate limit of [`sixty`].
+fn holding_encodes() -> PolicySpec {
+    encodes_admitting(&json!({
+        "load_limits": [
+            { "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 },
+            { "pool": "decode", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }
+        ],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 2, "timeout_ms": 60000 }],
+        },
+        "rate_limits": sixty()
+    }))
 }
 
 /// The frame of the encode request `n` with one item, of `size` tokens,
@@ -294,6 +298,30 @@ fn a_held_encode_requests_turn_keeps_the_word_made_again_under_its_lease() {
         [1, 0],
         "the turn's word, which the decode's end takes"
     );
+}
+
+/// An encode request that a limit of tokens charges is judged as any
+/// encode request is. The road that keeps the word of its charge asks its
+/// admission's judge once behind the limits' step, by its asker's word.
+/// The load limit here holds band 0 under `count-only`: it counts the
+/// request `passed`, and the request is placed with its word kept.
+#[test]
+fn a_charged_encode_request_is_judged_once_behind_its_charge() {
+    let admission = json!({
+        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 8, "timeout_ms": 1000 }],
+        },
+        "rate_limits": sixty()
+    });
+    let bed = encode_bed_of(&encodes_admitting(&admission), 2);
+    let (decision, filed) = asked_encode(&bed, encode_asking(1, 1, 40, false), 1, &|| ());
+    assert!(matches!(filed, Ok(Some(_))), "no pick: {decision:?}");
+    assert_eq!(band_counts(&bed.0), [1, 0], "the judge counted it once");
+    let (spent, words) = stands(&bed.0);
+    about(spent, 40.0);
+    assert_eq!(words, 1, "and its word is kept under its lease");
 }
 
 /// Two encode requests that state one seed, of two models, are decided on

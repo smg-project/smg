@@ -10,6 +10,7 @@ mod start;
 
 use std::{
     path::Path,
+    sync::atomic::AtomicU64,
     thread,
     time::{Duration, Instant},
 };
@@ -44,7 +45,7 @@ impl Generations {
     /// takes it: a case hands in a validator that faults, or one that
     /// stalls, and the fence of an election of its own where its replica
     /// stands under a shared lease.
-    pub(in crate::service::controller) fn validating(
+    pub(crate) fn validating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
         validate: Validate,
@@ -58,14 +59,14 @@ impl Generations {
     /// lease, and while the fence shows a term for one under a shared lease
     /// ([`Generations::stating`]). A case's question: the source takes its
     /// lead ahead of a read ([`Generations::lead`]).
-    pub(in crate::service::controller) fn source_writes(&self) -> bool {
+    pub(crate) fn source_writes(&self) -> bool {
         self.lead().is_some()
     }
 
     /// What an audit of `document` with no guard, as YAML, ran, on a door
     /// that leads and holds a standing document: the audit of a call
     /// whose turn it is ([`Generations::audit_in_turn`]).
-    pub(in crate::service::controller) fn audit_now(
+    pub(crate) fn audit_now(
         &self,
         document: impl Into<Vec<u8>>,
     ) -> Result<(u64, Digest), SpecRejected> {

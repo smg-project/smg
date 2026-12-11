@@ -46,6 +46,7 @@ use crate::{
 
 mod admitted;
 mod canary;
+mod credited;
 mod labelled;
 mod named;
 mod sessions;
@@ -96,7 +97,7 @@ fn decided_on(
         decided.expect("the engine decides").0
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed);
+    let answer = wire::decided(id, 1, &decision, None, placed, None);
     (decision, answer.encode)
 }
 
@@ -475,7 +476,7 @@ fn shadowed_encode_document() -> PolicySpec {
       },
       "bindings": [
         { "plan": "epd",
-          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+          "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
           "shadow": { "prefill": "next", "decode": "next" } }
       ]
     }"#;
@@ -940,7 +941,7 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
             decided.expect("the engine decides").0
         };
         let (id, placed) = frames.answered(request, &decision);
-        let answer = wire::decided(id, 1, &decision, None, placed);
+        let answer = wire::decided(id, 1, &decision, None, placed, None);
         (
             encoders_of(answer.encode.as_ref()),
             own.undialed.load(Ordering::Relaxed),
@@ -1145,9 +1146,9 @@ fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_fi
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[
               {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
-               "profiles":{"encode":"turns","prefill":"first","decode":"first"}},
+               "profile":{"encode":"turns","prefill":"first","decode":"first"}},
               {"plan":"epd",
-               "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
+               "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
     )
     .expect("a well-formed document");
     let catalog = Controller::served_catalog(StageRegistry::builtin());

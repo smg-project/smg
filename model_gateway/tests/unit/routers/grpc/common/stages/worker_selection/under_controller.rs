@@ -14,13 +14,17 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
-//! Under a spec whose bindings state a routing key each, beside a match on
+//! Under a spec whose bindings name a sessions rule each, beside a match on
 //! the request, the controller places a request by the key of its own
 //! binding, which the gateway's ask states: the decode of an encode request
 //! and of a pair of the pair mode, and a single request's worker.
 //!
 //! A request that an admission holds waits in the stage under a
 //! controller's address too, in each of the stage's modes.
+//! A gateway that starts again under its name gives its controller's load
+//! limit back the request that its process before left, in each of them.
+//! A pair's decode that a sessions rule kept from its profile goes back to
+//! the decodes' load limit so.
 //!
 //! A retry states its attempt to the controller, off the engines it tried.
 //! The controller steps it aside from the pair it names, and judges a
@@ -44,7 +48,8 @@
 //! request's, and an encode request's.
 //!
 //! A canary by a header takes the requests that carry it, as one by
-//! `tenants` takes its tenant's.
+//! `tenants` takes its tenant's. A canary by `percent` takes a session's
+//! requests whole or not at all: its share is drawn by the session's key.
 //!
 //! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -57,7 +62,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, Digest, PlanName, PolicySpec},
+    document::{DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -75,7 +80,8 @@ use crate::{
     app_context::{
         worker_follower_tests::{
             controller_config, counted_in, each_side_is_shadowed, gateway_no_controller_answers,
-            shadowed_pair, shadows_in, side_shadows_in, tell_over, until_one_waits, Refusal, SIDES,
+            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
+            until_one_waits, Refusal, SIDES,
         },
         AppContext,
     },
@@ -91,15 +97,25 @@ use crate::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
+            prefill_admission::PrefillLoadGuard,
             snapshot::test_support::grpc_worker,
         },
-        grpc::{backend_client::get_backend_client, context::LoadGuards},
+        grpc::{
+            backend_client::{get_backend_client, BasicWorkerBuilder},
+            common::stages::encode::test_capability,
+            context::LoadGuards,
+        },
     },
     server::http_client_builder,
     tenant::TenantKey,
 };
 
+mod canary_by_request;
 mod count_only_by_tenant;
+mod pair_decodes;
+mod put_out;
+mod tenant_band;
+mod ticket_order;
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
@@ -145,6 +161,15 @@ async fn served() -> Served {
     served_under(document.expect("the encode presets")).await
 }
 
+/// [`served`] for a controller whose list of workers is proven from its
+/// first lead ([`proven_from_its_first_lead`]).
+async fn served_proven() -> Served {
+    let document =
+        PolicySpec::epd_presets("round_robin", "consistent_hashing", "consistent_hashing");
+    let document = document.expect("the encode presets");
+    served_behind(document, proven_from_its_first_lead).await
+}
+
 /// The encode presets with every side by turns, and the pair's decode
 /// picked behind its prefill. An encode request then states its later
 /// decode: the controller's answer comes under the prefill's lease alone,
@@ -158,6 +183,12 @@ fn picking_the_decode_later() -> PolicySpec {
 
 /// Serves a controller under `document`.
 async fn served_under(document: PolicySpec) -> Served {
+    served_behind(document, |_| {}).await
+}
+
+/// [`served_under`] behind `ahead`, which is handed the controller once it
+/// is bound, before it serves.
+async fn served_behind(document: PolicySpec, ahead: fn(&Controller)) -> Served {
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&document).expect("the spec's text");
     let spec = tempfile::NamedTempFile::new().expect("a spec file");
@@ -175,6 +206,7 @@ async fn served_under(document: PolicySpec) -> Served {
             let mut controller = Controller::bind(controller_config())
                 .await
                 .expect("the controller binds");
+            ahead(&controller);
             controller
                 .identity_as_told("gateway")
                 .expect("a listener of the configuration");
@@ -296,6 +328,55 @@ impl Served {
         let joined = tokio::task::spawn_blocking(move || serving.join());
         let ended = joined.await.expect("the join is waited for");
         ended.expect("the controller's thread ends");
+    }
+}
+
+/// The policy crate's reading of a worker object states an encoder's and a
+/// prefill's end as this stage reads one ([`encode_offer`]), a connector
+/// past the blanks around it as that crate's store holds one. Two bodies
+/// read a worker so until this stage calls the worker crate's rule, and
+/// this case holds them to one answer: over every runtime, each side, and
+/// each way a worker's labels state a role, a connector and a
+/// prepared-input capability.
+#[test]
+fn the_policy_crates_reading_states_the_end_this_stage_reads_of_a_worker() {
+    use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
+    let runtimes = [
+        Vllm,
+        Sglang,
+        TokenSpeed,
+        Trtllm,
+        Mlx,
+        Generic,
+        External,
+        Unspecified,
+    ];
+    let transfers = ("supports_ec_transfer", "true");
+    for role in [WorkerType::Encode, WorkerType::Prefill] {
+        let capability = serde_json::to_value(test_capability(role, 2));
+        let capability = capability.expect("the capability as JSON").to_string();
+        let prepared = ("sglang_prepared", capability.as_str());
+        let labelled: [&[(&str, &str)]; 5] = [
+            &[],
+            &[transfers, ("ec_role", "ec_producer"), ("ec_connector", "c")],
+            &[transfers, ("ec_role", "ec_both"), ("ec_connector", " c ")],
+            &[("ec_role", "ec_consumer"), ("ec_connector", " ")],
+            &[prepared, ("mm_processor", "smg")],
+        ];
+        for runtime in runtimes {
+            for said in labelled {
+                let built = BasicWorkerBuilder::new("grpc://127.0.0.1:9990")
+                    .worker_type(role)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc);
+                let labels = said.iter().copied();
+                let built = labels.fold(built, |built, (name, value)| built.label(name, value));
+                let worker = built.build();
+                let found = worker_host::facts(&worker, None).encode;
+                let read = encode_offer(&worker).normalized();
+                assert_eq!(found, read, "{runtime:?} {role:?} under {said:?}");
+            }
+        }
     }
 }
 
@@ -865,10 +946,10 @@ fn naming_two_decode_profiles() -> PolicySpec {
             "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
             {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+             "profile":{"encode":"first","prefill":"turns","decode":"turns"},
              "override":"allowed"},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+             "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -951,38 +1032,42 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     served.stopped().await;
 }
 
-/// A spec whose two bindings of `plan` state a routing key each, told
+/// A spec whose two bindings of `plan` name a sessions rule each, told
 /// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
 /// by the header `x-talk`, and every other request by `x-chat`. Each
 /// binding places by `ring`, which reads the hash ring by the request's
 /// key: a `single` binding its one worker, and a pair's binding its decode,
 /// with its other workers in turn.
 fn keyed_by_size(plan: &str) -> PolicySpec {
-    let sides = if plan == "single" {
-        r#""profile":"ring""#.to_owned()
+    let (sides, pinned) = if plan == "single" {
+        (r#""profile":"ring""#.to_owned(), "")
     } else {
         let encode = if plan == "epd" {
             r#""encode":"turns","#
         } else {
             ""
         };
-        format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"turns","decode":"ring"}}"#)
+        let sides =
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#);
+        (sides, r#","sides":["decode"]"#)
     };
-    let binding = |size: &str, header: &str| {
-        format!(
-            r#"{{"match":{{"model":"*"{size}}},{sides},
-                "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
-        )
+    let binding = |size: &str, rule: &str| {
+        format!(r#"{{"match":{{"model":"*"{size}}},{sides},"sessions":"{rule}"}}"#)
     };
+    let rule =
+        |header: &str| format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-talk","x-chat"]}},
             "profiles":{{
                 "turns":{{"filter":["healthy"],"pick":"round-robin"}},
                 "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"talk":{talk},"chat":{chat}}},
             "bindings":[{long},{short}]}}"#,
-        long = binding(r#","prompt_tokens":{"min":1024}"#, "x-talk"),
-        short = binding("", "x-chat"),
+        talk = rule("x-talk"),
+        chat = rule("x-chat"),
+        long = binding(r#","prompt_tokens":{"min":1024}"#, "talk"),
+        short = binding("", "chat"),
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -998,7 +1083,7 @@ fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
     stated
 }
 
-/// Under a controller whose spec states a routing key on each of two `epd`
+/// Under a controller whose spec names a sessions rule on each of two `epd`
 /// bindings, beside a match on the prompt's size, the controller decodes
 /// an encode request by the key of the request's own binding. The
 /// gateway's ask states that key, read under the binding's own header: the
@@ -1102,7 +1187,7 @@ async fn the_controller_places_keyed(
     })
 }
 
-/// Under a controller whose spec states a routing key on each of two
+/// Under a controller whose spec names a sessions rule on each of two
 /// bindings, beside a match on the prompt's size, the controller places a
 /// request by the key of the request's own binding, in a stage of `mode`:
 /// a pair's decode in the pair mode, and a single request's worker. The
@@ -1264,12 +1349,13 @@ async fn the_controller_places_a_retry(
 fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
-        "admissions":{"batch":{"enabled":true,"priority":{"max":0},
-            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},"capacity":64}],
-            "queue_timeout_ms":60000,"queue_size":8,
-            "retry_after_s":{"min":3,"max":3}}},
+        "admissions":{"batch":{
+            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
+                "capacity_per_worker":64}],
+            "scheduler":{"retry_after_s":{"min":3,"max":3},
+                "queues":[{"priority":{"max":0},"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
-            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "profile":{"encode":"p","prefill":"p","decode":"p"},
             "admission":"batch"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
@@ -1353,10 +1439,12 @@ async fn a_retry_states_its_attempt_to_its_controller() {
 /// No classic line names a gap behind the shed, and the gateway's own
 /// engine is asked neither first nor once more. A request whose answer came
 /// behind the wait is decided here and placed, so the case asks until one
-/// is shed.
+/// is shed. The controller's list is proven from its first lead
+/// ([`served_proven`]): under an unproven list it would answer `Busy`, and
+/// shed nothing for want of a worker.
 #[tokio::test]
 async fn a_controllers_shed_is_an_encode_requests_answer() {
-    let served = served().await;
+    let served = served_proven().await;
     let (app, stage) = encode_gateway(Some(served.address)).await;
     for worker in fleet(8960) {
         hold_here(&app, worker);
@@ -2140,6 +2228,16 @@ async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestCon
     (ctx, placed)
 }
 
+/// Says the sends of the request a stage placed in `ctx`, as the dispatch
+/// behind the stage says them: a pair's prefill where it goes out, then the
+/// request's guards, a single request's or the decode's. What it answers
+/// holds those sends.
+fn say_sent(ctx: &mut RequestContext) -> (Option<PrefillLoadGuard>, LoadGuards) {
+    let prefill = ctx.state.pd_prefill_guard.take().map(PrefillAhead::sent);
+    let workers = ctx.state.workers.as_ref().expect("the stage placed it");
+    (prefill, LoadGuards::new(workers, None))
+}
+
 /// A request its controller's admission holds waits in a stage of `mode`,
 /// and is asked of the controller again at the turn the controller tells.
 /// The controller's catalog says that it holds requests, and its spec
@@ -2244,6 +2342,369 @@ async fn a_pair_of_the_encode_mode_its_controller_holds_waits_past_the_queue_bou
     Box::pin(a_request_its_controller_holds_waits_past_the_bound(mode)).await;
 }
 
+/// A controller bound under a spec that it read from a file, with its
+/// gateway listener and its control listener under identities as told. It
+/// is not served yet: a case serves it beside its own steps.
+struct BoundOver {
+    controller: Controller,
+    /// The gateway scope's address, which a gateway dials.
+    address: SocketAddr,
+    /// The control scope's address, which tells the leases on file.
+    control: SocketAddr,
+    /// The spec's file. The controller names its path, so a case holds this
+    /// field to its end: a pattern that leaves it out (`..`) drops the file
+    /// at its `let`.
+    _spec: tempfile::NamedTempFile,
+}
+
+/// Binds a controller under `spec`, which it reads from a file
+/// ([`BoundOver`]).
+async fn bound_over(spec: &PolicySpec) -> BoundOver {
+    // The file's reader takes JSON as it takes YAML.
+    let written = serde_json::to_vec(spec).expect("the spec's text");
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), written).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let of = |scope| addresses.of(scope).expect("the scope is mounted");
+    let (address, control) = (of(Scope::Gateway), of(Scope::Control));
+    BoundOver {
+        controller,
+        address,
+        control,
+        _spec: file,
+    }
+}
+
+/// A gateway that starts again under its name gives its controller's load
+/// limit back the request that the process before left, in a stage of
+/// `mode`. The controller's spec holds a request behind one send on a
+/// worker ([`holding_spec`]): a single request's worker, or a pair's
+/// prefill. A first gateway's stage places a request, and the case says
+/// its sends as the dispatch behind the stage says them: a single
+/// request's one, or a pair's two. The controller then holds the request's
+/// lease with each side dispatched. A second gateway's request waits in
+/// its stage on the controller's ticket, behind that send.
+///
+/// The first gateway goes with no word: the address it dialed ends its
+/// streams ([`front_that_ends`]), so the controller hears no end of its
+/// request. Inside the grace period a link keeper says `Hello` under the
+/// name the first gateway stated ([`keeper_under`]). It holds nothing, and
+/// its `Hello` says so. The controller releases each side that the process
+/// before left. The request that waited is told its turn and is placed.
+/// Once its own sends are said its lease stands alone on the controller's
+/// file: no side of the first request stays there.
+///
+/// A pair's load limit reads its prefill's sends alone, so the turn shows
+/// the prefill side's release. The controller's file shows the decode
+/// side's.
+async fn a_gateway_that_starts_again_gives_back_the_request_it_left(mode: WorkerSelectionMode) {
+    use crate::app_context::worker_follower_tests::{
+        dispatched_whole, front_that_ends, keeper_under, leases_the_controller_holds,
+    };
+    const FIRST: &str = "grpc://127.0.0.1:8431";
+    const DECODE: &str = "grpc://127.0.0.1:8432";
+
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = holding_spec(60_000, pair);
+    let pushed = spec.digest().expect("the spec's digest");
+    let BoundOver {
+        controller,
+        address,
+        control,
+        _spec,
+    } = bound_over(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let tell = |url, role| tell_over(&store, &holder, url, role, MODEL, WireModes::GRPC);
+        if pair {
+            tell(FIRST, Role::Prefill);
+            tell(DECODE, Role::Decode);
+        } else {
+            tell(FIRST, Role::Single);
+        }
+        // A pair's lease has two sides, each on a worker of its own.
+        let sides = if pair { 2 } else { 1 };
+        // The id of the one lease on the controller's file, once each of
+        // its sides stands dispatched.
+        let dispatched = dispatched_whole(sides);
+
+        // The process before: its stage places a request, the case says
+        // its sends, and the controller holds its lease, dispatched.
+        let (front, end) = front_that_ends(address).await;
+        let settings = RouterConfig::default();
+        let (before, stage) = stage_at(front, settings, pushed, sides, mode).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let (mut running, placed) = one_turn(&stage, &before).await;
+        assert!(placed, "the first request is placed");
+        let _its_sends = say_sent(&mut running);
+        let left = leases_the_controller_holds(control, "the running lease", &dispatched).await;
+
+        // Another gateway's request waits behind that send. Under port 0
+        // that gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let (other, asked) = stage_at(address, settings, pushed, sides, mode).await;
+        let turn = || Box::pin(one_turn(&asked, &other));
+        let (ahead, held) = until_one_waits(turn).await;
+        assert!(ahead.is_empty(), "no request passes the load limit");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let again = keeper_under(address, name).await;
+
+        // The controller released each side that the process before left.
+        // The request that waited is told its turn and is placed, and once
+        // its sends are said its lease stands alone on the controller's
+        // file.
+        let turned = tokio::time::timeout(WITHIN, held).await;
+        let (mut passed, placed) = turned.expect("the controller tells the turn");
+        assert!(placed, "the request is placed at its turn");
+        let _later_sends = say_sent(&mut passed);
+        let later = leases_the_controller_holds(control, "the later lease", &dispatched).await;
+        assert_ne!(later, left, "the lease of the process before is gone");
+        again.stop().await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_grpc_request_it_left() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_gateway_that_starts_again_gives_back_the_request_it_left(
+        mode,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_grpc_pair_it_left() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_gateway_that_starts_again_gives_back_the_request_it_left(
+        mode,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_encode_modes_pair_it_left() {
+    let mode = WorkerSelectionMode::EncodePrefillDecode;
+    Box::pin(a_gateway_that_starts_again_gives_back_the_request_it_left(
+        mode,
+    ))
+    .await;
+}
+
+/// A spec that holds a pair behind one send on a decode, beside a sessions
+/// rule that keeps a key's later decode from the profile. The admission is
+/// [`holding_spec`]'s, with its one load limit over the decodes: one send
+/// a worker. The rule covers the decode side alone and reads a key under
+/// [`SESSION_HEADER`], with no cap. A new key's decode is its profile's
+/// pick, which pins the key. The decode of the key's later pair follows
+/// that pin, and the profile is told nothing of it (`rule_placed:
+/// untold`).
+fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{{"headers":["{SESSION_HEADER}"]}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
+                                    "rule_placed":"untold","sides":["decode"]}}}},
+            "admissions":{{"batch":{{
+                "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
+                    "capacity_per_worker":1}}],
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
+                "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
+                "sessions":"sticky"}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// A gateway that starts again under its name gives the decodes' load
+/// limit back a decode that a sessions rule kept from its profile, in a
+/// stage of `mode`. The controller's spec holds a pair behind one send on
+/// a decode ([`keeping_decode_spec`]). One prefill and two decodes stand,
+/// so the load limit takes two sends.
+///
+/// A first gateway's stage places a session's first pair, and the case
+/// says its sends: each side's profile placed it, and the key's pin stands
+/// on its decode. That pair then ends, and its lease leaves the
+/// controller's file. The stage places the session's next pair. Its decode
+/// is the pin's, where its profile's turn would take the other decode, and
+/// the case says its sends. No profile's count takes that decode's send:
+/// the admissions' own count takes it at its dispatch.
+///
+/// A second gateway's pair that carries no key takes the place that is
+/// left on the load limit, and the case says its sends too: a lease that
+/// is not dispatched leaves the controller's file at its dispatch deadline,
+/// and its place with it. That gateway's next pair waits in its stage on
+/// the controller's ticket, behind the kept decode's send.
+///
+/// The first gateway goes with no word ([`front_that_ends`]), and inside
+/// the grace period a link keeper says `Hello` under its name
+/// ([`keeper_under`]). It holds nothing. The controller releases each side
+/// that the process before left, and no completion follows such a release:
+/// the admissions' own count is told the kept decode's end with it. The
+/// pair that waited is told its turn and is placed: the kept decode's end
+/// alone made its room. The pair with no key then ends, and once the later
+/// pair's sends are said its lease stands alone on the controller's file.
+///
+/// The pairs are a pair's own requests in a stage of the pair mode, and
+/// requests that carry no item in a stage of the encode mode.
+async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
+    mode: WorkerSelectionMode,
+) {
+    use crate::app_context::worker_follower_tests::{
+        dispatched_whole, front_that_ends, keeper_under, leases_the_controller_holds,
+    };
+    const PREFILL: &str = "grpc://127.0.0.1:8433";
+    /// The decodes. A key's first pair takes one at its profile's turn, and
+    /// that profile's next turn would take the other.
+    const DECODES: [&str; 2] = ["grpc://127.0.0.1:8434", "grpc://127.0.0.1:8435"];
+    /// The workers that each gateway holds: the prefill and the decodes.
+    const TOLD: usize = 1 + DECODES.len();
+    /// The session whose pairs the first gateway places.
+    const KEY: &str = "talk-07";
+
+    let spec = keeping_decode_spec(60_000);
+    let pushed = spec.digest().expect("the spec's digest");
+    let BoundOver {
+        controller,
+        address,
+        control,
+        _spec,
+    } = bound_over(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let tell = |url, role| tell_over(&store, &holder, url, role, MODEL, WireModes::GRPC);
+        tell(PREFILL, Role::Prefill);
+        for decode in DECODES {
+            tell(decode, Role::Decode);
+        }
+        // The id of the one lease on the controller's file, once both of
+        // its sides stand dispatched.
+        let dispatched = dispatched_whole(2);
+        // The decode of the pair a stage placed in `ctx`.
+        let decode_of = |ctx: &RequestContext| {
+            let workers = ctx.state.workers.as_ref().expect("the stage placed it");
+            let decode = workers.decode().expect("a pair's decode");
+            decode.url().to_owned()
+        };
+
+        // The process before, and one turn of its stage for a pair of the
+        // session: the request carries the session's key.
+        let (front, end) = front_that_ends(address).await;
+        let settings = RouterConfig::default();
+        let (before, stage) = stage_at(front, settings, pushed, TOLD, mode).await;
+        let name = before.stated_name.clone().expect("the name it stated");
+        let keyed_turn = || async {
+            let mut ctx = accepted_now(&before);
+            ctx.input.headers = Some(carrying(SESSION_HEADER, KEY));
+            let placed = stage.execute(&mut ctx).await.is_ok();
+            (ctx, placed)
+        };
+
+        // The session's first pair is its profiles' own, and pins the key
+        // to its decode. It ends: its lease leaves the controller's file.
+        let (mut first, placed) = keyed_turn().await;
+        assert!(placed, "the session's first pair is placed");
+        let pin = decode_of(&first);
+        let first_sends = say_sent(&mut first);
+        let pinned = leases_the_controller_holds(control, "the first lease", &dispatched).await;
+        drop((first_sends, first));
+        let ended = "the first pair's end";
+        leases_the_controller_holds(control, ended, |rows| rows.is_empty().then_some(())).await;
+
+        // The session's next pair: its decode follows the pin, where its
+        // profile's turn would take the other decode, and no profile's
+        // count takes that send.
+        let (mut running, placed) = keyed_turn().await;
+        assert!(placed, "the pin places the session's next pair");
+        assert_eq!(decode_of(&running), pin, "the pin's decode, not the turn's");
+        let _its_sends = say_sent(&mut running);
+        let left = leases_the_controller_holds(control, "the kept pair's lease", &dispatched).await;
+        assert_ne!(left, pinned, "a lease of its own");
+
+        // Another gateway's pairs. One that carries no key takes the place
+        // that is left on the decodes' load limit, and the case says its
+        // sends: its dispatch deadline would give that place back. The next
+        // pair waits behind the kept decode's send. Under port 0 that
+        // gateway states a name of its own.
+        let settings = RouterConfig {
+            port: 0,
+            ..RouterConfig::default()
+        };
+        let (other, asked) = stage_at(address, settings, pushed, TOLD, mode).await;
+        let (mut beside, placed) = one_turn(&asked, &other).await;
+        assert!(placed, "the load limit has one place left");
+        let beside_sends = say_sent(&mut beside);
+        let turn = || Box::pin(one_turn(&asked, &other));
+        let (ahead, held) = until_one_waits(turn).await;
+        assert!(ahead.is_empty(), "no pair passes the decodes' load limit");
+
+        // The first gateway goes with no word. Inside the grace period a
+        // keeper says `Hello` under its name, and holds nothing.
+        end.send_replace(true);
+        let again = keeper_under(address, name).await;
+
+        // The controller released each side that the process before left,
+        // the kept decode's among them. The pair with no key still stands,
+        // so that release alone makes room: the pair that waited is told
+        // its turn and is placed. The pair with no key then ends, and once
+        // the later pair's sends are said its lease stands alone on the
+        // controller's file.
+        let turned = tokio::time::timeout(WITHIN, held).await;
+        let (mut passed, placed) = turned.expect("the controller tells the turn");
+        assert!(placed, "the pair is placed at its turn");
+        drop((beside_sends, beside));
+        let _later_sends = say_sent(&mut passed);
+        let later = leases_the_controller_holds(control, "the later lease", &dispatched).await;
+        assert_ne!(later, left, "the lease of the process before is gone");
+        again.stop().await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_decode_a_sessions_rule_kept() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(mode)).await;
+}
+
 /// A spec that holds under the plan `epd`: the pair's spec of
 /// [`holding_spec`], with its binding under the plan `epd` and an encode
 /// side by the pair's one profile. Its three sides take their workers in
@@ -2252,7 +2713,10 @@ fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
     let mut spec = holding_spec(wait_ms, true);
     let binding = &mut spec.bindings[0];
     binding.plan = Some(PlanName::Epd);
-    binding.profiles.insert("encode".to_owned(), "p".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("a pair binding names its profiles by side");
+    };
+    sides.insert("encode".to_owned(), "p".to_owned());
     spec
 }
 
@@ -2617,11 +3081,24 @@ async fn an_encode_request_is_charged_once_in_a_limit_its_controller_counts() {
 }
 
 /// A gateway of `settings` under the controller `served`, with a stage of
-/// `mode` over its own registries. The gateway holds the `told` workers
-/// its controller told, its session stands, and its own engine runs the
-/// controller's spec, whose digest is `pushed`.
-async fn stage_under(
+/// `mode` over its own registries: [`stage_at`]'s own future, at that
+/// controller's address.
+fn stage_under(
     served: &Served,
+    settings: RouterConfig,
+    pushed: Digest,
+    told: usize,
+    mode: WorkerSelectionMode,
+) -> impl Future<Output = (AppContext, WorkerSelectionStage)> {
+    stage_at(served.address, settings, pushed, told, mode)
+}
+
+/// A gateway of `settings` that dials its controller at `address`, with a
+/// stage of `mode` over its own registries. The gateway holds the `told`
+/// workers its controller told, its session stands, and its own engine
+/// runs the controller's spec, whose digest is `pushed`.
+async fn stage_at(
+    address: SocketAddr,
     settings: RouterConfig,
     pushed: Digest,
     told: usize,
@@ -2629,7 +3106,7 @@ async fn stage_under(
 ) -> (AppContext, WorkerSelectionStage) {
     let config = RouterConfig {
         grand_central: true,
-        grand_central_address: Some(served.address.to_string()),
+        grand_central_address: Some(address.to_string()),
         ..settings
     };
     let app = AppContext::from_config(config, 60, None, None).await;
@@ -2647,7 +3124,7 @@ async fn stage_under(
 /// a pair's where `pair`: a request of any other band is bound to nothing.
 fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     let plan = if pair {
-        r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#
+        r#""plan":"pd-pair","profile":{"prefill":"p","decode":"p"}"#
     } else {
         r#""profile":"p""#
     };
@@ -2709,10 +3186,32 @@ enum Asker {
     /// A request that carries [`CANARY_HEADER`] under this value, and
     /// states no caller.
     Carrying(&'static str),
+    /// A request of the session of this key, carried under
+    /// [`SESSION_HEADER`]: it states no caller.
+    Keyed(&'static str),
 }
 
 /// The header a canary by a header reads in these cases.
 const CANARY_HEADER: &str = "x-canary";
+
+/// The header a spec of these cases reads a request's session key by.
+const SESSION_HEADER: &str = "x-session";
+
+/// A session that a share of 50 takes. A share is drawn by the session's
+/// key alone, so the key falls on that side at every run, as it does at
+/// every replica of a controller.
+const TAKEN: &str = "talk-01";
+
+/// Two sessions that a share of 50 leaves, by the same draw.
+const LEFT: [&str; 2] = ["talk-00", "talk-03"];
+
+/// The headers of a request that carries `name` under `value`, and no
+/// other header.
+fn carrying(name: &'static str, value: &'static str) -> HeaderMap {
+    let mut carried = HeaderMap::new();
+    carried.insert(name, HeaderValue::from_static(value));
+    carried
+}
 
 /// One turn of `stage` for a generate request of [`MODEL`] of `asker`. Its
 /// answer is [`turned`]'s. A stage of the encode mode is asked for an
@@ -2727,11 +3226,8 @@ async fn turn_as(
     let (caller, headers) = match asker {
         Asker::Nobody => (None, None),
         Asker::Tenant(key) => (Some(TenantRequestMeta::new(TenantKey::new(key))), None),
-        Asker::Carrying(value) => {
-            let mut carried = HeaderMap::new();
-            carried.insert(CANARY_HEADER, HeaderValue::from_static(value));
-            (None, Some(carried))
-        }
+        Asker::Carrying(value) => (None, Some(carrying(CANARY_HEADER, value))),
+        Asker::Keyed(key) => (None, Some(carrying(SESSION_HEADER, key))),
     };
     let mut ctx = accepted_now(app);
     ctx.input.tenant_request_meta = caller;
@@ -3010,30 +3506,42 @@ async fn a_shadow_of_its_controllers_spec_is_decided_beside_each_grpc_ask() {
     served.stopped().await;
 }
 
-/// How a case's canary names its requests: by `tenants`, or by a header.
+/// How a case's canary names its requests: by `tenants`, by a header, or
+/// by a share of the sessions.
 #[derive(Clone, Copy)]
 enum Draw {
     Tenants,
     Header,
+    Share,
 }
 
 impl Draw {
     /// The canary's rule in a spec's words: the requests of [`OWN_TENANT`],
-    /// or the requests that carry [`CANARY_HEADER`] under `on`.
+    /// the requests that carry [`CANARY_HEADER`] under `on`, or a share
+    /// of 50.
     fn rule(self) -> serde_json::Value {
         match self {
             Self::Tenants => serde_json::json!({ "tenants": [OWN_TENANT] }),
             Self::Header => serde_json::json!({
                 "header": { "name": CANARY_HEADER, "values": ["on"] },
             }),
+            Self::Share => serde_json::json!({ "percent": 50 }),
         }
     }
 
-    /// Lists the header this rule reads in the view of `spec`, a spec in
-    /// its words: a canary by a header reads one its spec's view lists.
+    /// Lists what this rule reads in `spec`, including its tenant. A canary
+    /// by a header reads one its spec's view lists. A share is drawn by a
+    /// request's session key, which the view reads from a listed header.
     fn viewed_in(self, spec: &mut serde_json::Value) {
-        if matches!(self, Self::Header) {
-            spec["view"] = serde_json::json!({ "headers": [CANARY_HEADER] });
+        let listed = |header: &str| serde_json::json!({ "headers": [header] });
+        match self {
+            Self::Tenants => spec["tenants"][OWN_TENANT] = serde_json::json!({}),
+            Self::Header => spec["view"] = listed(CANARY_HEADER),
+            Self::Share => {
+                spec["view"] = listed(SESSION_HEADER);
+                let keyed = serde_json::json!({ "sources": [{ "header": SESSION_HEADER }] });
+                spec["view"]["routing_key"] = keyed;
+            }
         }
     }
 
@@ -3042,14 +3550,17 @@ impl Draw {
         match self {
             Self::Tenants => Asker::Tenant(OWN_TENANT),
             Self::Header => Asker::Carrying("on"),
+            Self::Share => Asker::Keyed(TAKEN),
         }
     }
 
     /// The `turn`-th request the canary leaves, from one on: another
     /// tenant's, or one that carries the header under another value, in
-    /// turn with one that states nothing.
+    /// turn with one that states nothing. A share leaves the requests of
+    /// two sessions, in turn: a request of no session is drawn by itself.
     fn other(self, turn: u32) -> Asker {
         match (self, turn % 2 == 1) {
+            (Self::Share, odd) => Asker::Keyed(LEFT[usize::from(odd)]),
             (_, false) => Asker::Nobody,
             (Self::Tenants, true) => Asker::Tenant("auth:third"),
             (Self::Header, true) => Asker::Carrying("off"),
@@ -3147,8 +3658,8 @@ async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_requests_th
 
 /// The spec of [`shadowed_pair`] for a stage of the pair mode, or of the
 /// encode mode where `epd`. Where `canary` names a draw, the binding's
-/// canary takes the pairs that draw names, and the spec's view lists what
-/// the draw reads.
+/// canary takes the pairs that draw names. The spec lists the tenant or
+/// header that the draw reads.
 fn pair_shadowed_by_side(epd: bool, canary: Option<Draw>) -> PolicySpec {
     let mut spec = shadowed_pair(epd, canary.map(Draw::rule));
     if let Some(by) = canary {
@@ -3210,7 +3721,7 @@ async fn pair_stage_under(
 /// says which, and `port` the first port of the workers.
 async fn each_sides_shadow_is_decided_beside_each_pair(mode: WorkerSelectionMode, port: u16) {
     const AGREED: u64 = 5;
-    let (served, app, stage) = pair_stage_under(mode, None, port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, None, port)).await;
 
     let (mut asked, mut answered) = (0_u64, 0_u64);
     let mut page = String::new();
@@ -3269,10 +3780,12 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_encode
 /// encode requests of one image each in a stage of the encode mode: `mode`
 /// says which, and `port` the first port of the workers. `by` says how the
 /// canary names its pairs: under a header the pairs that carry it under
-/// its value stand in the tenant's place ([`Draw`]).
+/// its value stand in the tenant's place ([`Draw`]). Under a share the
+/// pairs of one session that the share takes stand there, and the pairs
+/// of two sessions that it leaves follow: no session's pairs are split.
 async fn a_canary_takes_its_own_pairs_whole(mode: WorkerSelectionMode, by: Draw, port: u16) {
     const ANSWERED: u64 = 4;
-    let (served, app, stage) = pair_stage_under(mode, Some(by), port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, Some(by), port)).await;
 
     asked_until_answered(&stage, &app, ANSWERED, || by.own()).await;
     let page = served.page().await;
@@ -3313,4 +3826,16 @@ async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_pairs_that_
 async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_encode_requests_that_carry_it() {
     let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Header);
     Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8460)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_grpc_pairs_or_none() {
+    let (mode, by) = (WorkerSelectionMode::PrefillDecode, Draw::Share);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8464)).await;
+}
+
+#[tokio::test]
+async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_encode_requests_or_none() {
+    let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Share);
+    Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8466)).await;
 }

@@ -66,7 +66,11 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
 /// modality and URL whatever its length, with its per-item hints when it
 /// carries some ([`media_id`]): a reference can carry a credential, and a
 /// record file keeps what this returns. A reference without hints folds as
-/// it did before hints existed.
+/// it did before hints existed. A constraint started at the first token
+/// (where the request has a constraint, as the engine reads it) and the chat
+/// template's kwargs (the value they parse to, so their spelling moves no
+/// key; text that does not parse keys as itself) are part of it only where the
+/// request sets them, so a request that sets neither keeps its key.
 pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
     use vllm::sampling_params::Constraint;
     let batches = || request.mm_inputs.iter().chain(&request.extra_mm_inputs);
@@ -112,7 +116,7 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
             .collect(),
         score_ids: &[],
     };
-    shaping.join(json!({
+    let mut asked = shaping.join(json!({
         "stream": request.stream,
         "max_new_tokens": params.max_tokens,
         "n": params.n,
@@ -136,7 +140,19 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
             Constraint::JsonObject(v) => constraint("json_object", *v),
             Constraint::Choice(v) => constraint("choice", v.choices.clone()),
         }),
-    }))
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if params.grammar_from_first_token && params.constraint.is_some() {
+            fields.insert("grammar_from_first_token".to_string(), json!(true));
+        }
+        if let Some(kwargs) = &request.chat_template_kwargs_json {
+            match serde_json::from_str::<Value>(kwargs) {
+                Ok(parsed) => fields.insert("chat_template_kwargs".to_string(), parsed),
+                Err(_) => fields.insert("chat_template_kwargs_json".to_string(), json!(kwargs)),
+            };
+        }
+    }
+    asked
 }
 
 pub(super) type Server = VllmEngineServer<MockScheduler>;
@@ -172,6 +188,7 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
         let asked = script::recorded().then(|| asked(&req));
         // An encode worker answers the encoder's completion alone: nothing
@@ -304,6 +321,7 @@ impl VllmEngine for MockScheduler {
                 encode_items: 0,
                 media: Box::new(move || media),
                 asked,
+                traceparent,
             })
             .await?;
         Ok(Response::new(Box::pin(
@@ -500,11 +518,11 @@ impl VllmEngine for MockScheduler {
         let loads: Vec<vllm::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
-            .map(|(dp_rank, s)| vllm::SchedulerLoad {
+            .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
@@ -514,7 +532,7 @@ impl VllmEngine for MockScheduler {
                 utilization: s.token_usage,
                 max_running_requests: s.max_running_requests,
                 num_waiting_uncached_tokens: s.num_waiting_uncached_tokens,
-                values: self.load_values(dp_rank),
+                values: fields.into_values(),
             })
             .collect();
         Ok(Response::new(vllm::GetLoadsResponse {
@@ -1061,6 +1079,28 @@ mod tests {
                 "score_ids": [],
             })])
         );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_481);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("vw-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "vLLM");
     }
 
     /// A call is kept as it takes its answer, beside the hit: one whose
@@ -2068,6 +2108,52 @@ mod tests {
             Value::String(legacy),
             "a plain reference folds as before hints existed"
         );
+    }
+
+    /// A constraint started at the first token and the chat template's
+    /// kwargs are part of what a request asks: each keys apart from the
+    /// request that sets neither, the start only where the request has a
+    /// constraint and the kwargs whatever their spelling; that request states
+    /// neither, as a line recorded before they were read does.
+    #[test]
+    fn a_first_token_grammar_and_template_kwargs_key_apart() {
+        let first_token = |mut req: vllm::GenerateRequest| {
+            if let Some(params) = req.sampling_params.as_mut() {
+                params.grammar_from_first_token = true;
+            }
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(vllm::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&first_token(plain.clone())),
+            asked(&plain),
+            "a first-token grammar keys apart"
+        );
+        // With no constraint the start leaves the answer alone.
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(asked(&first_token(free.clone())), asked(&free));
+        let kwargs = |text: &str| {
+            let mut req = plain.clone();
+            req.chat_template_kwargs_json = Some(text.to_string());
+            asked(&req)
+        };
+        let enabled = kwargs(r#"{"thinking_mode":"enabled"}"#);
+        assert_ne!(enabled, asked(&plain), "template kwargs key apart");
+        assert_eq!(enabled, kwargs(r#"{ "thinking_mode": "enabled" }"#));
+        assert_ne!(enabled, kwargs(r#"{"thinking_mode":"disabled"}"#));
+        // Text that does not parse keys as itself, apart from no kwargs.
+        assert_ne!(kwargs(""), asked(&plain));
+        let neither = asked(&plain);
+        for name in [
+            "grammar_from_first_token",
+            "chat_template_kwargs",
+            "chat_template_kwargs_json",
+        ] {
+            assert!(neither.get(name).is_none(), "{name}: {neither}");
+        }
     }
 
     /// An encode worker's completion counts each media reference under its

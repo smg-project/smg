@@ -1,14 +1,14 @@
 use super::{
-    super::{Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionVerdict;
+use crate::{document::spec::ProfileNames, engine::sticky_sessions::SessionVerdict};
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
         decision::Targets,
-        view::{Candidate, RequestFacts},
+        view::{Candidate, PoolFacts, RequestFacts},
     },
     stages::{
         filters::{Healthy, NotOverloaded, NotTried},
@@ -48,8 +48,7 @@ fn ruled(live: &str) -> PolicySpec {
     let mut document = preset(live);
     let manual = preset("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings.into_iter().next();
-    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     assert!(document.bindings[0].sessions.is_some(), "the preset's rule");
     document
 }
@@ -358,7 +357,7 @@ fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
 #[cfg(feature = "in-process")]
 fn manual_under(assignment: Assignment) -> PolicySpec {
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -415,7 +414,7 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
     let picker = InTheWay::Picker("manual");
     let mut unruled = preset("manual");
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut unfiltered = preset("manual");
     let profile = unfiltered.profiles.get_mut("manual");
     profile.expect("the preset's profile").filter.remove(1);
@@ -447,7 +446,7 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
 #[cfg(feature = "in-process")]
 fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
     let mut document = ruled(live);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -638,17 +637,16 @@ fn no_other_place_of_a_ring_is_one_picks() {
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
     ring_of(&mut second).score.push("least-load".into());
-    // A rule beside a `routing_key` block takes its key from the block's
+    // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
-    let rule = preset("manual").bindings.into_iter().next();
-    let mut rule = rule.and_then(|binding| binding.sessions);
+    let mut rule = preset("manual").rule(0).cloned();
     if let Some(rule) = rule.as_mut() {
         rule.sticky_header = String::new();
         rule.headers = Vec::new();
     }
     assert!(rule.is_some(), "the preset's rule");
-    ruled.bindings[0].sessions = rule;
+    ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
     ring_of(&mut drawn).pick = "random".into();
     // A canary's profile decides a share of the binding's requests, each
@@ -747,10 +745,12 @@ fn no_other_place_is_decided_with_no_request_made() {
 
     let scorer = InTheWay::Scorer("least-load");
     let counted = PolicySpec::power_of_two(PowerOfTwoMetric::Requests);
+    // `session-affinity` does not say what it reads: it scores a row by the
+    // request's session.
     let mut second = preset("power_of_two");
     two_draws_of(&mut second)
         .score
-        .push("least-requests".into());
+        .push("session-affinity".into());
     let mut unfiltered = preset("power_of_two");
     two_draws_of(&mut unfiltered).filter.remove(1);
     let mut canaried = preset("power_of_two");
@@ -800,8 +800,11 @@ type Undrawn = (&'static str, fn(&mut ProfileSpec));
 /// their size.
 #[cfg(feature = "in-process")]
 fn sized(mut document: PolicySpec) -> PolicySpec {
-    let named = document.bindings[0].profile.clone();
-    let long = document.profiles[&named.expect("a binding of one profile")].clone();
+    let named = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let long = document.profiles[named.expect("a binding of one profile")].clone();
     document.profiles.insert("long".into(), long);
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
@@ -871,7 +874,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
             own.pick = "round-robin".into();
         }),
         ("a second scorer", |own| {
-            own.score.push("least-requests".into());
+            own.score.push("session-affinity".into());
         }),
         ("a health test left out", |own| {
             own.filter.remove(1);
@@ -963,6 +966,88 @@ fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
     assert_eq!(found(&engine, "model-z", 8), (None, None), "nobody's");
 }
 
+/// A model's own bindings find a request what the lookup of every binding
+/// finds it: its profile and the place to lend its decision. A list of one
+/// model's workers keeps those bindings, each with its place, the sizes it
+/// takes and the profile it names, so the two are held alike here for a
+/// request of each binding and for one that none takes, with the bindings
+/// of two other models ahead of them and behind. They are the bindings
+/// whose pattern takes the model at the phase, in the document's order.
+/// A document that states no request field has none, under a table that
+/// holds its bindings and under one the engine walks.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_own_bindings_find_what_the_lookup_of_every_binding_finds() {
+    type Found = (Option<AloneProfile>, Option<usize>);
+    fn found(engine: &Engine, model: &str, takers: &ModelTakers, prompt_tokens: u32) -> Found {
+        let facts = RequestFacts {
+            model,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let among = takers.found(&facts);
+        let looked = engine.drawn_profile_of(&facts);
+        assert_eq!(among, looked, "{model} of {prompt_tokens} tokens");
+        among
+    }
+    // Five bindings: model-b's, then the model's three, then model-c's.
+    // The model's first asks a prompt of sixteen tokens or more, its
+    // second one of eight or more, and its third asks nothing.
+    let mut asking = sized(preset("power_of_two"));
+    for binding in &mut asking.bindings {
+        MODEL.clone_into(&mut binding.matcher.model);
+    }
+    let plain = asking.bindings[1].clone();
+    let of = |id: &str| {
+        let mut other = plain.clone();
+        id.clone_into(&mut other.matcher.model);
+        other
+    };
+    let mut longest = plain.clone();
+    longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":16}"#).ok();
+    assert!(longest.matcher.prompt_tokens.is_some(), "the size parses");
+    asking.bindings.insert(0, longest);
+    asking.bindings.insert(0, of("model-b"));
+    asking.bindings.push(of("model-c"));
+    let engine = engine_of(&asking);
+    assert!(engine.matches_requests(), "two bindings ask a request");
+
+    let (long, stock) = (Some(AloneProfile(0)), Some(AloneProfile(1)));
+    let takers = |model: &str| engine.takers_of(model, Phase::Single);
+    let own = takers(MODEL).expect("a table that asks");
+    assert_eq!(own.places(), [1, 2, 3], "the model's three, in order");
+    let other = takers("model-b").expect("a table that asks");
+    assert_eq!(other.places(), [0], "model-b's one");
+    let nobodys = takers("model-z").expect("a table that asks");
+    assert!(nobodys.places().is_empty(), "no binding takes the model");
+
+    let model = |size| found(&engine, MODEL, &own, size);
+    assert_eq!(model(16), (stock, Some(1)), "the longest, ahead of long");
+    assert_eq!(model(15), (long, Some(2)), "long");
+    assert_eq!(model(8), (long, Some(2)), "long, at its bound");
+    assert_eq!(model(7), (stock, Some(3)), "the one that asks nothing");
+    let another = found(&engine, "model-b", &other, 16);
+    assert_eq!(another, (stock, Some(0)), "model-b's own");
+    let nobody = found(&engine, "model-z", &nobodys, 16);
+    assert_eq!(nobody, (None, Some(5)), "the place past the last binding");
+
+    // No request field: no bindings are kept, and the lookup alone answers.
+    let mut walked = preset("power_of_two");
+    MODEL.clone_into(&mut walked.bindings[0].matcher.model);
+    let mut held = walked.clone();
+    for id in ["model-b", "model-c", "model-d", "model-e"] {
+        let mut other = held.bindings[0].clone();
+        id.clone_into(&mut other.matcher.model);
+        held.bindings.push(other);
+    }
+    for (what, document) in [("walked", walked), ("held in a table", held)] {
+        let engine = engine_of(&document);
+        assert!(!engine.matches_requests(), "{what}");
+        assert_eq!(engine.takers_of(MODEL, Phase::Single), None, "{what}");
+    }
+}
+
 /// `document`, of two bindings, with each thing a binding asks of a
 /// request beside its match, on either binding: a shadow, a canary, a
 /// label, and an admission that is on, of a load limit and of a rate limit.
@@ -984,17 +1069,16 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         turned.push((format!("a canary on binding {at}"), canaried));
         let mut labelled = document.clone();
         labelled.view.labels = vec!["tier=gold".to_owned()];
-        labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
+        labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
-            "enabled": true,
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
-            "queue_timeout_ms": 1000,
-            "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 },
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            },
         });
         let limit = serde_json::json!({
-            "enabled": true,
             "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
         });
         for (what, written) in [
@@ -1455,7 +1539,7 @@ fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
 fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
     let mut document = preset("manual");
     assert!(engine_of(&document).follows_settled(), "the preset");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     assert!(!engine_of(&document).follows_settled(), "a cap");
     let read = manual_under(Assignment::MinLoad);
@@ -1527,7 +1611,7 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
 
     // The same key, settled under a rule that holds a cap.
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     let capped = engine_of(&document);
     let binding = capped.binding_at(0).expect("the preset's binding");
@@ -1544,4 +1628,80 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
     assert_eq!(capped.follow_settled(0, key, clock, |_| Some(0)), None);
     assert_eq!(table.held(key), stood, "a cap: nothing is written");
     assert_eq!(reads, 0, "a cap: no clock is read");
+}
+
+/// A scorer of the listed scorer's name that says one word the listed
+/// type does not say: the word its field names. Every other word is
+/// [`Named`]'s.
+#[derive(Debug)]
+struct Says(&'static str);
+
+/// The scope [`Says`] states where its word is a scope. It opens and
+/// closes nothing.
+#[derive(Debug)]
+struct Idle;
+
+impl DecisionScope for Idle {
+    fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+    fn close(&self) {}
+}
+
+impl Lifecycle for Says {
+    fn hears(&self) -> EventSet {
+        if self.0 == "a lease" {
+            EventSet::LEASE
+        } else {
+            EventSet::NONE
+        }
+    }
+}
+
+impl Scorer for Says {
+    fn name(&self) -> &'static str {
+        "least-cost"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        self.0 == "a report"
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        (self.0 == "a scope").then_some(&Idle as &dyn DecisionScope)
+    }
+
+    fn owns(&self) -> bool {
+        self.0 == "a request"
+    }
+}
+
+/// The gate asks a scorer of the listed name each word that puts the
+/// listed type on the list, and leaves it unasked only where it says all
+/// four. A host's scorer that answers the listed name and says each word
+/// is left unasked beside the rotation's picker
+/// ([`a_name_is_read_only_where_the_builder_says_whose_the_stages_are`]).
+/// One that hears a lease, refuses a row by a report, states a scope or
+/// owns a request stays in the way under the same name: a type that a
+/// later build makes under it is asked whole until it says all four.
+#[test]
+fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
+    for word in ["a lease", "a report", "a scope", "a request"] {
+        let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
+        profile.filters = vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(NotTried),
+        ];
+        profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
+        let binding = Binding::of("*".to_owned(), 0);
+        let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+        engine.leave_unasked(&[None]);
+        let place = engine.place_for(MODEL, Phase::Single);
+        assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
+    }
 }

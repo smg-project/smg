@@ -15,7 +15,8 @@ use crate::service::controller::frame_decision::{self, FrameBuffers};
 fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity": 1 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 8 }, "capacity_per_worker": 1 }]);
     let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let bed = bed(Some(spec), true, (1, 8), steps);
     let fills = at_the_engine(&bed, held_frame(9, None));

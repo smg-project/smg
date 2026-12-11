@@ -1,7 +1,7 @@
 //! A binding that asks more of a request than its model and its phase.
 //!
 //! A document's binding may state facts of the request in its `match`
-//! beside the model and the phase: the prompt's size (`prompt_tokens`), the
+//! beside the model. They include the prompt's size (`prompt_tokens`), the
 //! tenant, the priority band and a header. Such a binding takes the
 //! requests every field of it holds for, and the first binding in the
 //! document's order that takes a request decides it.
@@ -15,17 +15,17 @@
 //!
 //! Three questions are asked of such a document:
 //!
-//! - **By a request** ([`Engine::entry_of`]): the first binding that names
-//!   the request's model and the phase and whose every field holds for it.
-//! - **Of a model alone** ([`Engine::entry`]): the first binding that names
-//!   the model and the phase, where that binding asks nothing of a request,
+//! - **By a request** ([`Engine::entry_of`]): the first binding that matches
+//!   the request's model at the phase asked and whose fields hold for it.
+//! - **Of a model alone** ([`Engine::entry`]): the first binding that matches
+//!   the model at that phase, where that binding asks nothing of a request,
 //!   so every request of the model is its own. Where it asks, no one
 //!   binding answers for the model, and the question is answered as for a
 //!   model no binding names. What a host must feed such a model is the
 //!   union over the bindings its requests can take ([`Engine::reads_for`]),
 //!   and no pick alone decides its place ([`Engine::place_for`]).
 //! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
-//!   binding that names the model and the phase, whether it asks or not. A
+//!   binding that matches the model at that phase, whether it asks or not. A
 //!   document's check holds the bindings one model's requests can take to
 //!   one plan, and under a plan of several sides to one overload block
 //!   ([`BesideAPair`]). So the first of them answers what a pair is asked
@@ -117,36 +117,69 @@ impl Tenant {
 pub(crate) struct HeaderAsked {
     /// The header's place in the view's list.
     at: u8,
-    /// The values that match, each compared byte for byte.
+    /// The values that match, each compared byte for byte. They stand in
+    /// the order of their bytes ([`Self::of`]).
     values: Box<[Box<str>]>,
 }
 
 impl HeaderAsked {
     /// The header at the place `at` of the view's list, with the `values`
-    /// a document's `match.header` names.
+    /// a document's `match.header` names. The values are sorted here,
+    /// once: a reader asks whether a value is among them, by a search, and
+    /// none asks the order a document wrote them in.
     pub(crate) fn of(at: u8, values: &[String]) -> Self {
         let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
-        Self {
-            at,
-            values: values.collect(),
-        }
+        let mut values: Box<[Box<str>]> = values.collect();
+        values.sort_unstable();
+        Self { at, values }
     }
 
     /// Whether the request of `facts` carries the header, with one of the
     /// values where the binding names any. A request's facts hold a header
-    /// whose value is text, and no other.
+    /// whose value is text, and no other. The request's value is searched
+    /// among the sorted values: a long list costs a request one search,
+    /// wherever the document wrote the value that matches.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
         let mut carried = facts.headers.iter();
-        carried
-            .find(|header| header.name == self.at)
-            .is_some_and(|header| {
-                self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
-            })
+        let Some(header) = carried.find(|header| header.name == self.at) else {
+            return false;
+        };
+        let values = &self.values;
+        values.is_empty()
+            || values
+                .binary_search_by(|value| (**value).cmp(header.value))
+                .is_ok()
+    }
+
+    /// Whether no request carries what both ask: the two name one header,
+    /// each with values, and share none of them. A request is read one
+    /// value of a header ([`Self::carried_by`]). Each value of the shorter
+    /// list is searched in the longer, which stands sorted
+    /// ([`Self::of`]). A call builds nothing: one long list held against
+    /// many short ones costs a search for each of their values.
+    fn apart_from(&self, other: &Self) -> bool {
+        if self.at != other.at || self.values.is_empty() || other.values.is_empty() {
+            return false;
+        }
+        let (few, many) = if self.values.len() <= other.values.len() {
+            (&self.values, &other.values)
+        } else {
+            (&other.values, &self.values)
+        };
+        !few.iter().any(|value| many.binary_search(value).is_ok())
     }
 }
 
-// `asks_nothing` and `holds` each name every field of the struct in one
-// pattern, so a field added later stops the build here until both have
+/// Whether two closed ranges that two matches state of one fact share no
+/// number: each match states one, and one ends ahead of the other's start.
+fn ranges_apart<T: PartialOrd>(one: Option<(T, T)>, other: Option<(T, T)>) -> bool {
+    let apart = |((least, most), (from, to)): ((T, T), (T, T))| most < from || to < least;
+    one.zip(other).is_some_and(apart)
+}
+
+// `asks_nothing`, `holds`, `apart_from` and, in a build with the engine in
+// process, `sizes_and_bands` each name every field of the struct in one
+// pattern, so a field added later stops the build here until each has
 // answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
@@ -205,6 +238,69 @@ impl RequestMatch {
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
             && (!ESTIMATED || uncached.is_none_or(left))
+    }
+
+    /// Whether no request holds for this match and for `other`, by a
+    /// fact that an estimate leaves as it is. Their prompt sizes share no
+    /// number, or their priority bands share none, or they name two
+    /// tenants, or one header with no value in common. A request states
+    /// one size, one band, one tenant and one value of a header, and its
+    /// estimated uncached tokens change none of them: that range is not
+    /// asked here. Two tenants are two where their fingerprints differ, as
+    /// a request that states its tenant by the fingerprint alone tells
+    /// them ([`Tenant::is`]).
+    ///
+    /// A document's check asks it of two bindings that an estimate could
+    /// move a request between: two such matches share no request, so the
+    /// estimate moves none.
+    pub(crate) fn apart_from(&self, other: &Self) -> bool {
+        let Self {
+            prompt_size,
+            uncached: _,
+            tenant,
+            priority,
+            header,
+        } = self;
+        let tenants = tenant.as_ref().zip(other.tenant.as_ref());
+        let headers = header.as_ref().zip(other.header.as_ref());
+        ranges_apart(*prompt_size, other.prompt_size)
+            || ranges_apart(*priority, other.priority)
+            || tenants.is_some_and(|(one, other)| one.hash != other.hash)
+            || headers.is_some_and(|(one, other)| one.apart_from(other))
+    }
+
+    /// The prompt sizes and the priority bands this match takes, where it
+    /// asks nothing else of a request: every size where it states none,
+    /// and every band. `None` where it asks a request's tenant, a header
+    /// or its estimated uncached tokens: such a match is asked of a
+    /// request's facts whole ([`Self::holds`]).
+    ///
+    /// A match that answers here holds for a request's facts where their
+    /// size lies in the first range and their band in the second, and
+    /// nowhere else: the two tests [`Self::holds`] runs for it. A host's
+    /// list of one model's workers keeps the two ranges of each binding
+    /// its model's requests can take ([`Engine::takers_at`]).
+    #[cfg(feature = "in-process")]
+    const fn sizes_and_bands(&self) -> Option<((u32, u32), (i32, i32))> {
+        let Self {
+            prompt_size,
+            uncached,
+            tenant,
+            priority,
+            header,
+        } = self;
+        if uncached.is_some() || tenant.is_some() || header.is_some() {
+            return None;
+        }
+        let sizes = match prompt_size {
+            Some(sizes) => *sizes,
+            None => (0, u32::MAX),
+        };
+        let bands = match priority {
+            Some(bands) => *bands,
+            None => (i32::MIN, i32::MAX),
+        };
+        Some((sizes, bands))
     }
 
     /// What a host feeds a request so that the fields can be asked of it:
@@ -292,7 +388,7 @@ impl ByModel {
     }
 
     /// A miss's answer to a question asked of a model alone: the place of
-    /// the first binding that names `model` and `phase`, where that
+    /// the first binding that matches `model` at `phase`, where that
     /// binding asks nothing of a request. `None` where it asks, and under
     /// a document that states no request field: its table held every
     /// binding.
@@ -310,7 +406,7 @@ impl ByModel {
     }
 
     /// A miss's answer to a request: the place of the first binding that
-    /// names the request's model and `phase` and whose every request field
+    /// matches the request's model at `phase` and whose every request field
     /// holds for `facts`. `None` where none does, and under a document
     /// that states no request field.
     ///
@@ -355,8 +451,7 @@ impl ByModel {
             None => band,
         };
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
-            entry.binding.matches_as(&entry.glob, facts.model, phase)
-                && asks.holds::<ESTIMATED>(facts, band)
+            entry.takes(facts.model, phase) && asks.holds::<ESTIMATED>(facts, band)
         };
         // Under a document that states no request field the list is empty.
         bindings
@@ -396,8 +491,8 @@ impl ByModel {
     }
 
     /// A miss's answer to a question the bindings a model's requests can
-    /// take answer alike: the place of the first binding that names `model`
-    /// and `phase`, whatever it asks of a request. `None` under a document
+    /// take answer alike: the place of the first binding that matches `model`
+    /// at `phase`, whatever it asks of a request. `None` under a document
     /// that states no request field: its table held every binding.
     ///
     /// Cold and out of line, as [`Self::unasked`] is.
@@ -479,11 +574,11 @@ impl ByModel {
     }
 }
 
-/// The place of the first of `bindings` that names `model` and `phase`,
+/// The place of the first of `bindings` that matches `model` at `phase`,
 /// whatever it asks of a request.
 fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
     let mut bindings = bindings.iter();
-    bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+    bindings.position(|entry| entry.takes(model, phase))
 }
 
 impl Engine {
@@ -633,7 +728,7 @@ impl Engine {
     }
 
     /// The binding a request resolves to, beside what the build derived
-    /// from it: the first that names the request's model and `phase` and
+    /// from it: the first that matches the request's model at `phase` and
     /// whose every request field holds for `facts`. `phase` is the phase
     /// asked, which a pair's lookup states apart from the request's own.
     ///
@@ -644,10 +739,7 @@ impl Engine {
     pub(super) fn entry_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry_of(&self.bindings, facts, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -706,12 +798,57 @@ impl Engine {
                 (at.and_then(|at| self.bindings.get(at)), Some(lent))
             }
             None => {
-                let mut bindings = self.bindings.iter();
-                let named =
-                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
-                (bindings.find(named), None)
+                let found = self.walk(facts.model, phase);
+                (found.map(|(_, entry)| entry), None)
             }
         }
+    }
+
+    /// The bindings a request of `model` can take at `phase` under a
+    /// document that states a request field, in the document's order:
+    /// each binding whose pattern takes the model and that covers the
+    /// phase. `kept` is handed each one's place, the binding, and the
+    /// prompt sizes and the priority bands it takes
+    /// ([`RequestMatch::sizes_and_bands`]), and says what its caller keeps
+    /// of it. Beside what it kept stands the place a lent word states
+    /// where none of them takes a request ([`Self::place_of_no_binding`]).
+    ///
+    /// `None` under a document that states no request field: its lookup
+    /// asks no request. `None` too where the two ranges do not say what
+    /// such a binding takes: one of them asks a request's tenant, a
+    /// header or its estimated uncached tokens, or one asks a band under
+    /// a document that states a tenant's highest band, where the band a
+    /// match reads is cut by a lookup of the tenant ([`ByModel::walked`]).
+    /// The engine's lookup then answers each request, as before.
+    ///
+    /// A host's list of one model's workers asks it once, at its first
+    /// single request ([`Self::takers_of`]). A plain request of that
+    /// model is then found its binding among these alone, by its size
+    /// and its band: the bindings of other models are not read, and no
+    /// name is compared.
+    #[cfg(feature = "in-process")]
+    pub(super) fn takers_at<T>(
+        &self,
+        model: &str,
+        phase: Phase,
+        mut kept: impl FnMut(u32, &Entry, (u32, u32), (i32, i32)) -> T,
+    ) -> Option<(Vec<T>, usize)> {
+        let table = self.by_model.as_deref()?;
+        if !table.asks_requests() {
+            return None;
+        }
+        let mut takers = Vec::new();
+        for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
+            if !entry.takes(model, phase) {
+                continue;
+            }
+            let (sizes, bands) = asks.sizes_and_bands()?;
+            if asks.priority.is_some() && table.bands.is_some() {
+                return None;
+            }
+            takers.push(kept(at, entry, sizes, bands));
+        }
+        Some((takers, self.place_of_no_binding()))
     }
 
     /// [`Self::resolve_of`] at the request's own phase, for a decision the
@@ -759,10 +896,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase)?,
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
-            }
+            None => self.walk(facts.model, phase)?.1,
         };
         let index = profile_index(&entry.binding, phase)?;
         let profile = self.profiles.get(usize::from(index))?;
@@ -819,10 +953,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase),
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -838,9 +969,36 @@ impl Engine {
         entry.is_some_and(|entry| matches!(entry.binding.plan, Plan::Epd { .. }))
     }
 
+    /// Whether a binding of the plan `epd` whose prefill profile reads who
+    /// holds a prompt names an admission that is on, one of whose load
+    /// limits reads the tokens left to prefill ([`Admitted::sized_at`]). An
+    /// encode request is sized by its estimate under such a binding alone:
+    /// its decision declines a request of any other plan's binding
+    /// ([`Self::binds_epd`]), a request is held by the admission that its
+    /// own binding names, and one whose prefill profile reads no holder
+    /// has no estimate. The side's own profile answers for its holders: no
+    /// canary of the plan reads them alone. A document reads the word once,
+    /// at its build.
+    ///
+    /// [`Admitted::sized_at`]: super::admission::Admitted::sized_at
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sizes_epd(&self) -> bool {
+        let Some(admitted) = self.admitted() else {
+            return false;
+        };
+        let mut bindings = self.bindings.iter().enumerate();
+        bindings.any(|(at, entry)| {
+            let prefill = profile_index(&entry.binding, Phase::Prefill).map(usize::from);
+            let needs = prefill.and_then(|index| self.profile_needs.get(index));
+            matches!(entry.binding.plan, Plan::Epd { .. })
+                && u32::try_from(at).is_ok_and(|at| admitted.sized_at(at))
+                && needs.is_some_and(|needs| needs.affinity)
+        })
+    }
+
     /// The first binding a request of `model` can take at `phase`: the
     /// model's own binding where one takes its every request
-    /// ([`Self::entry`]), and else the first that names the model and the
+    /// ([`Self::entry`]), and else the first that matches the model at the
     /// phase, which asks a fact of the request. It answers a question of a
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
@@ -855,10 +1013,7 @@ impl Engine {
     pub(super) fn first_taker(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.first_taker(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -884,8 +1039,8 @@ impl Engine {
         match &self.by_model {
             Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
+                let found = self.walk(model, Phase::Prefill);
+                found.map(|(_, entry)| entry)
             }
         }
     }
@@ -938,7 +1093,7 @@ impl Engine {
     }
 
     /// The bindings a request of `model` can take at `phase`, each with
-    /// what it asks of a request: those that name the model and the phase,
+    /// what it asks of a request: those that match the model at that phase,
     /// from the first to the first that asks nothing. None under a
     /// document that states no request field, and for a model no binding
     /// names.
@@ -965,7 +1120,9 @@ impl Engine {
         self.takers_placed(model, phase).map(|(at, ..)| at)
     }
 
-    /// [`Self::takers`], each with its place.
+    /// [`Self::takers`], each with its place. A document that states no
+    /// request field has no taker, and none of its bindings is asked
+    /// whether it matches: the walk is of an empty list there.
     fn takers_placed<'a, 'm>(
         &'a self,
         model: &'m str,
@@ -976,12 +1133,13 @@ impl Engine {
     {
         let asked = self.by_model.as_deref();
         let asked = asked.filter(|table| table.asks_requests());
+        let bindings: &[Entry] = if asked.is_some() { &self.bindings } else { &[] };
         // Whether the walk goes on: behind a binding that asks nothing no
         // other takes a request.
-        let mut open = asked.is_some();
-        let named = self.bindings.iter().enumerate();
+        let mut open = true;
+        let named = bindings.iter().enumerate();
         named
-            .filter(move |(_, entry)| entry.binding.matches_as(&entry.glob, model, phase))
+            .filter(move |(_, entry)| entry.takes(model, phase))
             .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
             .take_while(move |(.., asks)| {
                 let taken = open;
@@ -1320,7 +1478,7 @@ impl Engine {
             .map_or(0, |(_, index, _)| self.rows_word[usize::from(index)])
     }
 
-    /// The binding that names `model` and `phase` first, with its place,
+    /// The binding that matches `model` at `phase` first, with its place,
     /// where it asks a request field: the place no pick alone decides
     /// ([`Self::place_for`]'s miss). `None` under a document that states no
     /// request field, and for a model no binding names.
@@ -1422,7 +1580,9 @@ impl Engine {
     /// where it names its requests by their tenants (`canary.tenants`). An
     /// admission that is on reads the band where it states a load limit: it
     /// judges a request by it. One that states a limit by tenant reads
-    /// the tenant: the limit counts a request by it. A document that
+    /// the tenant: the limit counts a request by it. So does one whose
+    /// queue says `order: tenant-fair`: the order files a ticket by its
+    /// request's tenant. A document that
     /// states a tenant's highest band (`tenants`) reads both: the engine
     /// cuts a request's band by its tenant. A
     /// host whose catalog says it states the two facts may read each at a
@@ -1441,7 +1601,7 @@ impl Engine {
         let (tenant, priority) = asked.map_or((false, false), ByModel::asks_tenant_and_band);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         #[cfg(feature = "in-process")]
-        let tenant = tenant || self.limits_by_tenant();
+        let tenant = tenant || self.limits_by_tenant() || self.orders_by_tenant();
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)
     }
@@ -1468,9 +1628,9 @@ impl Engine {
 impl Engine {
     /// Takes the highest bands that the document's `tenants` states: the
     /// engine over worker lists cuts each request's band by them. A
-    /// section with no entry leaves the engine with no table. Called ahead
-    /// of [`Self::match_requests`], which hands the table to the walk of
-    /// the bindings.
+    /// section in which no entry states a band leaves the engine with no
+    /// table. Called ahead of [`Self::match_requests`], which hands the
+    /// table to the walk of the bindings.
     pub(crate) fn bound_tenants(&mut self, tenants: &BTreeMap<String, TenantSpec>) {
         self.tenant_bands = TenantBands::of(tenants);
     }
@@ -1484,8 +1644,8 @@ impl Engine {
     }
 
     /// The band that a request of `tenant` is decided in where it states
-    /// `band` ([`TenantBands::cut`]): `band` itself under a document that
-    /// writes no `tenants`.
+    /// `band` ([`TenantBands::cut`]): `band` itself under a document whose
+    /// `tenants` states no band.
     #[inline]
     pub(crate) fn cut_band(&self, tenant: Identity<'_>, band: i32) -> i32 {
         let bands = self.tenant_bands.as_deref();
@@ -1501,7 +1661,7 @@ impl Engine {
 /// reader behind that reads the cut band: an admission's range and its
 /// counts, a plugin's view. A binding's match cuts the band it reads by
 /// itself, of whatever facts it is asked (`ByModel::walked`). The table
-/// is one document's: the engine of a document with no such section holds
+/// is one document's: the engine of a document that states no band holds
 /// none, and a request under it pays one test.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
@@ -1517,15 +1677,18 @@ pub(crate) struct TenantBands {
 
 #[cfg(feature = "in-process")]
 impl TenantBands {
-    /// The table of `tenants`: `None` where the section writes no entry.
+    /// The table of `tenants`: `None` where no entry of the section states
+    /// a band. An entry with no band lists its tenant for the bindings
+    /// that name it, and bounds nothing.
     fn of(tenants: &BTreeMap<String, TenantSpec>) -> Option<Arc<Self>> {
+        let cuts = tenants.values().any(|entry| entry.max_priority.is_some());
         let others = tenants.get(EVERY_OTHER_TENANT);
         let others = others.and_then(|entry| entry.max_priority);
         let named = tenants.iter().filter(|(id, _)| *id != EVERY_OTHER_TENANT);
         let named = named.map(|(id, entry)| (Tenant::of(id), entry.max_priority));
         let mut named: Box<[_]> = named.collect();
         named.sort_by_key(|(tenant, _)| tenant.hash);
-        (!tenants.is_empty()).then(|| Arc::new(Self { named, others }))
+        cuts.then(|| Arc::new(Self { named, others }))
     }
 
     /// The band that a request of `tenant` is decided in where it states

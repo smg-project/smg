@@ -1027,6 +1027,7 @@ fn every_side_class_and_reason_reads_as_its_own() {
         (Reason::CommitFailed, ReleaseReason::CommitFailed),
         (Reason::Expired, ReleaseReason::Expired),
         (Reason::WorkerRemoved, ReleaseReason::WorkerRemoved),
+        (Reason::Preempted, ReleaseReason::Preempted),
     ] {
         assert_eq!(reason(wire.into()).expect("a reason"), read);
     }

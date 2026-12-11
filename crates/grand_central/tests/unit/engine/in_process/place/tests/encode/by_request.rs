@@ -5,13 +5,15 @@
 //! again on the placement runs the decode profile of the binding its call's
 //! request takes. A tenant and a priority band are facts of
 //! the request too, under a host that states them. The call reads the
-//! request's key off the binding that takes the request, by its routing
-//! key or its sessions rule, and the pass decides the pair under that
-//! binding's sessions rule, at its first decision and at a decode decided
+//! request's key from the view or the binding's sessions rule. The pass
+//! uses that binding's rule at the first decision and at a decode decided
 //! again.
 
 use super::*;
-use crate::{document::spec::Bounds, engine::view::fingerprint};
+use crate::{
+    document::spec::{Bounds, ProfileNames, TenantSpec},
+    engine::view::fingerprint,
+};
 
 /// A prompt the document's first binding takes, and one it leaves to the
 /// others.
@@ -41,7 +43,9 @@ fn by_request() -> &'static InProcess {
     document.bindings = vec![long, gold, rest];
     for (at, name) in ["long", "gold"].into_iter().enumerate() {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        let sides = &mut document.bindings[at].profiles;
+        let Some(ProfileNames::Sides(sides)) = &mut document.bindings[at].profile else {
+            panic!("expected profiles by side");
+        };
         sides.insert("prefill".to_owned(), name.to_owned());
     }
     hosted(engine_of(&document))
@@ -103,6 +107,9 @@ fn by_caller() -> &'static InProcess {
     let prefill = document.profiles["prefill"].clone();
     let rest = document.bindings[0].clone();
     let mut by_tenant = rest.clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     by_tenant.matcher.tenant = Some("acme".to_owned());
     let mut by_band = rest.clone();
     by_band.matcher.priority = Some(Bounds {
@@ -111,7 +118,9 @@ fn by_caller() -> &'static InProcess {
     });
     for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        let sides = &mut binding.profiles;
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
         sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings = vec![by_tenant, by_band, rest];
@@ -225,8 +234,10 @@ fn decodes_by_size() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("decode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
     document.bindings.insert(0, long);
     document
 }
@@ -356,8 +367,10 @@ fn encodes_by_size() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("encode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("encode".to_owned(), "turned".to_owned());
     document.bindings.insert(0, long);
     document
 }
@@ -411,7 +424,7 @@ fn gold_for_long_prompts() -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    long.matcher.labels = vec!["tier=gold".to_owned()];
+    long.labels = vec!["tier=gold".to_owned()];
     document.bindings.insert(0, long);
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -525,12 +538,16 @@ fn ruled_by_size(long: Option<&str>, rest: Option<&str>) -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
-    for (binding, rule) in document.bindings.iter_mut().zip([long, rest]) {
-        binding.sessions = rule.map(|rule| serde_json::from_str(rule).expect("a rule"));
+    for (at, rule) in [long, rest].into_iter().enumerate() {
+        document.set_rule(
+            at,
+            rule.map(|rule| serde_json::from_str(rule).expect("a rule")),
+        );
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -640,7 +657,7 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it(
     }
 }
 
-/// An encode request whose binding states no rule carries no key and moves
+/// An encode request whose binding names no rule carries no key and moves
 /// no pin, whichever of the model's `epd` bindings states one. Each side of
 /// its pair takes its list's turns, and the pinned session keeps its pair
 /// behind them.
@@ -711,7 +728,7 @@ fn an_encode_requests_later_decode_runs_under_the_sessions_rule_of_its_requests_
         max: None,
     });
     document.bindings.insert(0, long);
-    document.bindings[1].sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
+    document.set_rule(1, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -774,12 +791,16 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
     let prefill = document.profiles["prefill"].clone();
     document.profiles.insert("tenants".to_owned(), prefill);
     let mut first = document.bindings[0].clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     first.matcher.tenant = Some("acme".to_owned());
-    first
-        .profiles
-        .insert("prefill".to_owned(), "tenants".to_owned());
-    first.sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "tenants".to_owned());
     document.bindings.insert(0, first);
+    document.set_rule(0, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .asking_by_placing_calls();
@@ -814,14 +835,10 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
     assert_eq!(sent(Some("acme")), pinned);
 }
 
-/// The encode document of [`fewest`], its decode picked after its prefill,
-/// stated by two bindings with a routing key each, in a host that keys a
-/// request by its own binding. A prompt of eight token ids or more pairs
-/// under the prefill profile `long`, a copy of the other's, and its key is
-/// the value of `x-talk`. Every other request's key is the value of
-/// `x-chat`, else the request's own id. With a `rule`, the short prompts'
-/// binding states it beside its key: a sessions rule that names no header
-/// pins the binding's key.
+/// The encode document of [`fewest`], with the decode picked after prefill.
+/// Prompts of eight tokens or more use the prefill profile `long`.
+/// With a short-prompt rule, the view reads `x-chat` and then the request's
+/// id. Otherwise the two sessions rules read `x-talk` and `x-chat`.
 fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -833,20 +850,22 @@ fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, long);
-    let blocks = [
-        r#"{"sources":[{"header":"x-talk"}]}"#,
-        r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#,
-    ];
-    for (binding, block) in document.bindings.iter_mut().zip(blocks) {
-        let block = serde_json::from_str(block).expect("a routing key");
-        binding.routing_key = Some(block);
-    }
     if let Some(rule) = rule {
+        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
         let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
+    } else {
+        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
+            let rule = serde_json::from_str(&rule).expect("a sessions rule");
+            document.set_rule(at, Some(rule));
+        }
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -858,13 +877,10 @@ const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
 const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
 const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
 
-/// An encode request's routing key is read off the sources of the binding
-/// that takes its request, at each of its two calls, as a pair's is. The
-/// first decision names the key its own binding's sources read, in their
-/// order, with an item and with none, and the placement names that
-/// binding's prefill profile. The other binding's header is no key of the
-/// request, and a short prompt with no `x-chat` is keyed by its own id. A
-/// decode decided again reads by the binding its own call's request takes.
+/// Each call reads the key from the sessions rule of the binding that
+/// takes its request. With an item and with none, the first placement
+/// names that key and the binding's prefill profile. A request that
+/// carries only the other rule's header has no key.
 /// A call that states the request as the first call did reads the same
 /// key, and names none. A call that states a prompt of the other binding
 /// names that binding's key, where the first call read another or none.
@@ -909,10 +925,10 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
         ("short", &BOTH, [SHORT, SHORT], Some("c-1"), "prefill", None),
         ("plain", &CHAT_ALONE, [LONG, LONG], None, "long", None),
         (
-            "own-id",
+            "other-header",
             &TALK_ALONE,
             [SHORT, SHORT],
-            Some("own-id"),
+            None,
             "prefill",
             None,
         ),
@@ -955,17 +971,11 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
     }
 }
 
-/// A sessions rule pins the key an `epd` binding reads by its routing key,
-/// at each of an encode request's two calls, as it pins a pair's. Here the
-/// short prompts' binding states a rule that names no header beside its
-/// key, and the long prompts' binding states none. A session's first short
-/// request is sent on both sides, and pins its key there. Its second one
-/// asks its decode again behind the prefill's send, when the other decode
-/// holds the fewest requests: the key's pin answers the call, and the
-/// decode stays. A short request that carries the session's value under
-/// the long prompts' header alone is no request of the session, and
-/// neither is a long request of the session's headers. The decode call of
-/// each takes the decode that holds the fewest requests.
+/// The short prompts' rule pins the view's key at both calls. Its first
+/// request pins the key on both sides. Behind the second prefill's send
+/// the other decode holds fewer requests, but the pin keeps the decode.
+/// A short request with only `x-talk` carries no key. A long request
+/// takes the binding with no rule. Each takes the least loaded decode.
 #[test]
 fn a_rule_pins_an_encode_requests_routing_key_at_both_of_its_calls() {
     const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];

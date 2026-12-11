@@ -17,13 +17,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::Poll,
     time::Duration,
 };
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::{
         sse::{Event, Sse},
         IntoResponse, Response,
@@ -47,6 +48,7 @@ use crate::{
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
     script::{self, Answer, MatchedStop},
+    stated_load,
 };
 
 /// The bootstrap port a scheduler takes without being told one, and the
@@ -90,11 +92,16 @@ fn router(state: Arc<AppState>) -> Router {
     };
     Router::new()
         .route("/health", get(health))
+        // The HTTP PD router checks each side of a pair with this route: it
+        // answers as `/health` does.
+        .route("/health_generate", get(health))
         .route("/v1/models", get(models))
         .merge(generate_routes)
         .route("/v1/loads", get(loads))
         .route("/server_info", get(server_info))
         .route("/get_server_info", get(server_info))
+        .route("/model_info", get(model_info))
+        .route("/get_model_info", get(model_info))
         .route("/flush_cache", post(flush_cache))
         .route("/start_profile", post(start_profile))
         .route("/stop_profile", post(stop_profile))
@@ -161,6 +168,8 @@ pub async fn serve_with_listener_until(
     let name = format!("http:{port}");
     // The count before the name: a fleet list that names the worker finds it.
     let ops = AdminOps::register(&name);
+    // Held until the worker stops: its name leaves the load routes with it.
+    let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let engine = cfg
         .realistic
@@ -227,51 +236,42 @@ async fn loads(State(state): State<Arc<AppState>>) -> Response {
     if let Some(status) = state.engine.as_ref().and_then(|e| e.load_refused()) {
         return injected_error(status);
     }
-    let load = state
-        .engine
-        .as_ref()
-        .map(|e| e.load().as_reported_by(state.cfg.loads_like));
-    let mut value = match load {
-        Some(s) => json!({
-            "dp_rank": 0,
-            "num_running_reqs": s.num_running_reqs,
-            "num_waiting_reqs": s.num_waiting_reqs,
-            "num_waiting_uncached_tokens": s.num_waiting_uncached_tokens,
-            "num_total_reqs": s.num_running_reqs + s.num_waiting_reqs,
-            "num_used_tokens": s.num_used_tokens,
-            "max_total_num_tokens": s.max_total_num_tokens,
-            "token_usage": s.token_usage,
-            "gen_throughput": s.gen_throughput,
-            "cache_hit_rate": s.cache_hit_rate,
-            "utilization": s.token_usage,
-            "max_running_requests": s.max_running_requests,
-        }),
-        None => {
-            // Without an engine simulation the work in flight is the canned
-            // and scripted answers whose responses are still open on this
-            // worker (not the process's other workers): the running count a
-            // load poll asks about, and nothing waits.
-            let running = state.in_flight.get();
-            json!({
-                "dp_rank": 0,
-                "num_running_reqs": running,
-                "num_waiting_reqs": 0,
-                "num_waiting_uncached_tokens": 0,
-                "num_total_reqs": running,
-                "num_used_tokens": 0,
-                "max_total_num_tokens": 1_000_000,
-                "token_usage": 0.0,
-                "gen_throughput": 0.0,
-                "cache_hit_rate": 0.0,
-                "utilization": 0.0,
-                "max_running_requests": 0,
-            })
-        }
-    };
-    // The worker's named values (`--worker-load-values`), where it states
-    // any: a `values` key on its one entry, as a gRPC worker's rows carry.
-    let values = state.cfg.load_values(&state.name, 0);
-    if !values.is_empty() {
+    // Without an engine simulation the work in flight is the canned and
+    // scripted answers whose responses are still open on this worker (not
+    // the process's other workers): the running count a load poll asks
+    // about, and nothing waits.
+    let mut s = state.engine.as_ref().map_or_else(
+        || engine::LoadSnapshot::canned(state.in_flight.get()),
+        |e| e.load().as_reported_by(state.cfg.loads_like),
+    );
+    // What a test states for the worker stands over its own counts, and the
+    // worker's named values (`--worker-load-values`) where it states none: a
+    // `values` key on its one entry, as a gRPC worker's rows carry.
+    let fields = stated_load::current(&state.name)
+        .overlay(0, &mut s, || state.cfg.load_values(&state.name, 0));
+    let mut value = json!({
+        "dp_rank": 0,
+        "num_running_reqs": s.num_running_reqs,
+        "num_waiting_reqs": s.num_waiting_reqs,
+        "num_waiting_uncached_tokens": s.num_waiting_uncached_tokens,
+        // Held to the 32 bits a gateway reads the total in, whatever is
+        // stated, as the gRPC rows hold theirs.
+        "num_total_reqs": s.num_running_reqs.saturating_add(s.num_waiting_reqs),
+        "num_used_tokens": s.num_used_tokens,
+        "max_total_num_tokens": s.max_total_num_tokens,
+        "token_usage": s.token_usage,
+        "gen_throughput": s.gen_throughput,
+        "cache_hit_rate": s.cache_hit_rate,
+        "utilization": s.token_usage,
+        "max_running_requests": s.max_running_requests,
+    });
+    if fields.num_resident_tokens.is_some() {
+        value["num_resident_tokens"] = json!(s.num_resident_tokens);
+    }
+    if let Some(active) = fields.active_token_usage {
+        value["active_token_usage"] = json!(active);
+    }
+    if let Some(values) = fields.values {
         value["values"] = values
             .iter()
             .map(|stated| {
@@ -320,23 +320,31 @@ impl Route {
     }
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Chat, state, body).await
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(Route::Chat, state, headers, body).await
 }
 
-async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Completions, state, body).await
+async fn completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle(Route::Completions, state, headers, body).await
 }
 
 /// `POST /generate`, the engine-native route.
-async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle(Route::Generate, state, body).await
+async fn generate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle(Route::Generate, state, headers, body).await
 }
 
 /// `POST /v1/messages`, the Messages API: the same answers as chat, in the
 /// Messages shape ([`handle_messages`]).
-async fn messages(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    handle_messages(state, body).await
+async fn messages(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    receive(state, headers, body, handle_messages).await
 }
 
 /// `POST /flush_cache`: the engine's cache cleared at once (a canned worker
@@ -389,6 +397,14 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     Json(info).into_response()
+}
+
+/// `GET /model_info` (and its older spelling `/get_model_info`): the rest of
+/// the gateway's metadata read of an HTTP engine. It names the model path, as
+/// the server info does, and that the model generates; the gateway keeps
+/// each as a label of the worker.
+async fn model_info(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
 }
 
 /// What a disaggregated worker reads of the rendezvous the gateway injected
@@ -524,8 +540,76 @@ struct Incoming {
     prompt_ids: Vec<u32>,
 }
 
-fn incoming(state: &AppState, body: &[u8]) -> Result<Incoming, Response> {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+/// A closed HTTP connection is the gateway's stop signal while an answer is pending.
+struct AbortOnDrop {
+    ops: Arc<AdminOps>,
+    request_id: Option<String>,
+}
+
+impl AbortOnDrop {
+    fn finish(&mut self) {
+        self.request_id = None;
+    }
+
+    fn watch(mut self, response: Response) -> Response {
+        if response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
+        {
+            return response.map(|body| {
+                let mut frames = body.into_data_stream();
+                Body::from_stream(stream::poll_fn(move |cx| {
+                    let next = frames.poll_next_unpin(cx);
+                    // An injected stream error also ends the worker's answer.
+                    if matches!(next, Poll::Ready(None | Some(Err(_)))) {
+                        self.finish();
+                    }
+                    next
+                }))
+            });
+        }
+        self.finish();
+        response
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = &self.request_id {
+            self.ops.record_abort(id);
+        }
+    }
+}
+
+async fn receive<F>(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    answer: impl FnOnce(Arc<AppState>, Incoming, InFlight) -> F,
+) -> Response
+where
+    F: Future<Output = Response>,
+{
+    let in_flight = InFlight::enter_on(&state.in_flight);
+    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let rid = parsed.get("rid").and_then(Value::as_str);
+    let x_request_id = headers.get("x-request-id").and_then(|v| v.to_str().ok());
+    state
+        .ops
+        .record_request(state.cfg.role, rid.unwrap_or_default(), x_request_id);
+    let abort = AbortOnDrop {
+        ops: Arc::clone(&state.ops),
+        request_id: Some(rid.or(x_request_id).unwrap_or_default().to_string()),
+    };
+    let response = match incoming(&state, parsed) {
+        Ok(request) => answer(state, request, in_flight).await,
+        Err(refused) => refused,
+    };
+    abort.watch(response)
+}
+
+fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
     // A disaggregated worker reads the rendezvous the gateway injected before
     // anything is spent on the request: a request without it went to the
     // wrong pool, or came from a gateway that is not pairing. The check is
@@ -619,22 +703,26 @@ async fn submit_realistic(
     })
 }
 
-async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
+async fn handle(route: Route, state: Arc<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    receive(state, headers, body, |state, request, in_flight| {
+        completion_response(route, state, request, in_flight)
+    })
+    .await
+}
+
+async fn completion_response(
+    route: Route,
+    state: Arc<AppState>,
+    request: Incoming,
+    in_flight: InFlight,
+) -> Response {
     let endpoint = route.endpoint();
-    // In flight from here until the response is complete or its stream is
-    // done, so a shutdown knows what it waits for and this worker's load
-    // report counts it.
-    let in_flight = InFlight::enter_on(&state.in_flight);
-    state.ops.record_request();
     let Incoming {
         parsed,
         stream_requested,
         prompt_text,
         prompt_ids,
-    } = match incoming(&state, &body) {
-        Ok(incoming) => incoming,
-        Err(refused) => return refused,
-    };
+    } = request;
 
     // A prefill worker's answer: the prompt side's completion alone, ahead
     // of the script and of either engine mode. The decode side of the pair
@@ -731,18 +819,13 @@ async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
 /// tokens, then `message_stop`; no `[DONE]`. The stop reason comes from the
 /// answer's finish reason ([`stop_reason`]); logprobs and `n` have no
 /// Messages form, so one answer is taken and none are read.
-async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
-    let in_flight = InFlight::enter_on(&state.in_flight);
-    state.ops.record_request();
+async fn handle_messages(state: Arc<AppState>, request: Incoming, in_flight: InFlight) -> Response {
     let Incoming {
         parsed,
         stream_requested,
         prompt_text,
         prompt_ids,
-    } = match incoming(&state, &body) {
-        Ok(incoming) => incoming,
-        Err(refused) => return refused,
-    };
+    } = request;
     let model = state.cfg.model_id.clone();
     let prompt_tokens = u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX);
 
@@ -1926,6 +2009,14 @@ mod tests {
 
     use super::*;
 
+    async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
+        super::handle(route, state, HeaderMap::new(), body).await
+    }
+
+    async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
+        messages(State(state), HeaderMap::new(), body).await
+    }
+
     #[test]
     fn the_prompt_text_is_read_from_string_content_text_parts_and_prompt_arrays() {
         use serde_json::json;
@@ -2268,6 +2359,48 @@ mod tests {
 
     async fn json_of(response: Response) -> Value {
         serde_json::from_str(&text_of(response).await).expect("json")
+    }
+
+    /// The health generate check the HTTP PD router sends to each side of a
+    /// pair is answered as `/health` is: 200 with `OK`.
+    #[tokio::test]
+    async fn the_health_generate_check_answers_as_health_does() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/health", "/health_generate"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await.expect("a body"), "OK", "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
     }
 
     /// A chat body of 3 MiB, an inline image past axum's 2 MiB default,
@@ -2869,5 +3002,50 @@ mod tests {
             decode.get("disaggregation_bootstrap_port").is_none(),
             "{decode}"
         );
+    }
+
+    /// The gateway's metadata read asks `/model_info`, then `/get_model_info`:
+    /// both answer 200 with the model path and `is_generation: true`.
+    #[tokio::test]
+    async fn the_model_info_answers_under_both_spellings() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/model_info", "/get_model_info"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = response.text().await.expect("a body");
+            let info: Value = serde_json::from_str(&body).expect("a JSON body");
+            assert_eq!(info["model_path"], Config::default().model_id, "{path}");
+            assert_eq!(info["is_generation"], true, "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
     }
 }

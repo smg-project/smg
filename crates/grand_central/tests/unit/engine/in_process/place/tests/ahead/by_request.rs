@@ -67,7 +67,7 @@ fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
 /// asked first, and whether its pick is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.picked_by_request)
+    (in_force.single_first, in_force.first_ask.picked_by_request)
 }
 
 /// What a request is answered where no worker of its list is ready.
@@ -149,8 +149,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     for at in [0, 1] {
         let mut ruled = by_size("passthrough", "round_robin");
         ruled.view.headers.clone_from(&manual.view.headers);
-        let rule = &manual.bindings[0].sessions;
-        ruled.bindings[at].sessions.clone_from(rule);
+        ruled.set_rule(at, manual.rule(0).cloned());
         assert!(ruled.bindings[at].sessions.is_some(), "the preset's rule");
         let (first, picked) = asked_first(hosted_by_binding(&ruled));
         assert!(!picked, "a rule on binding {at}");
@@ -159,7 +158,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     // A source of a routing value, the request's own id: a request made
     // states its key and its placement names it, and a pick names none.
     let mut keyed = by_size("passthrough", "round_robin");
-    keyed.bindings[1].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()

@@ -6,7 +6,7 @@
 
 mod held;
 
-use std::{future::Future, num::NonZeroU16, pin::pin, task::Poll};
+use std::{future::Future, num::NonZeroU16, pin::pin, sync::mpsc, task::Poll, thread};
 
 use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
 use tokio::time::timeout;
@@ -31,7 +31,9 @@ use crate::{
         },
         protocol::gateway_id,
     },
-    store::{EncodeHandoff, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
+    store::{
+        identity, EncodeHandoff, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts,
+    },
     tracking::{lease::TransportClass, Placed, PlacedPair, PlacementSide, Stated},
     worker_host::{Members, Objects},
 };
@@ -43,6 +45,7 @@ mod frames;
 mod held_lists;
 mod pairs;
 mod profiles;
+mod put_out;
 mod vetoes;
 
 /// The id each case's request states: one byte, as the peer answers it.
@@ -259,6 +262,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
+        would_refuse: 0,
     })
 }
 
@@ -475,6 +479,78 @@ async fn a_target_is_placed_on_the_object_its_list_holds() {
         assert_eq!((gave_up, placement.profile), (None, "controller"));
         assert!(Arc::ptr_eq(&placement.worker, lent), "the list's object");
     }
+}
+
+/// A target of a next life's row is not placed on the old life's object.
+/// The lay of a key's next life writes the row's entry ahead of the
+/// registry's write. Between the two the registry lists the old life's
+/// object under the entry's id, and a list lent there holds that object,
+/// ready. The holder counts such a write, and the registry is asked
+/// nothing inside it: the target is passed over, and the host's own engine
+/// decides the request. Here the next life is another worker, whose wire
+/// moved. The case holds the old object's lock, so the lay stands ahead of
+/// the registry's write.
+#[tokio::test(start_paused = true)]
+async fn a_target_of_a_next_lifes_row_is_not_placed_on_the_old_lifes_object() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let key = "http://worker-0:8000".to_owned();
+    let next_row = identity(&key, 2);
+    let told = pick_of(&[next_row]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+
+    let (objects, store) = (&host.objects, &host.store);
+    let registry = objects.registry();
+    let id = objects.object(host.rows[0]).expect("the row's object");
+    let stood = registry.get(&id).expect("it stands").revision();
+    let another = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 2,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        reachable_from: Reachability::Any,
+        ..WorkerFacts::default()
+    };
+    let (holds, held) = mpsc::channel();
+    let (lets_go, let_go) = mpsc::channel();
+    let (places, placed) = mpsc::channel();
+    let ((placed, gave_up), late) = thread::scope(|scope| {
+        let hold = scope.spawn(move || {
+            registry.apply_if_revision(&id, stood, |_| {
+                holds.send(()).expect("the case waits on the hold");
+                let_go.recv().expect("the case lets the hold go");
+                ((), None)
+            })
+        });
+        held.recv().expect("the old object's lock is held");
+        let lay = scope.spawn(move || objects.upsert(store, another, Registrant::Control));
+        // The hold is let go behind the placing, or behind the case's
+        // patience where the placing waits on the lay: the case then fails.
+        let end = scope.spawn(move || {
+            let late = placed.recv_timeout(PATIENCE).is_err();
+            lets_go.send(()).expect("the hold waits");
+            late
+        });
+        let deadline = Instant::now() + PATIENCE;
+        while objects.object(next_row).is_none() {
+            assert!(Instant::now() < deadline, "the lay wrote no entry");
+            thread::yield_now();
+        }
+        let answer = asked.place_saying(&host.request());
+        // The end that ran out of patience took its receiver with it.
+        places.send(()).ok();
+        let late = end.join().expect("the end returned");
+        assert!(hold.join().expect("the hold ended").is_some());
+        assert!(lay.join().expect("the lay ended").is_some(), "a next life");
+        (answer, late)
+    });
+    assert!(!late, "the placing waited on the lay");
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let placement = placed.expect("the host's own placement");
+    assert!(host.decided_itself(&placement));
 }
 
 /// An answer none of whose targets holds is given up as a commit that
@@ -752,6 +828,76 @@ async fn a_controllers_refusal_under_a_limit_names_its_amount() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
+/// A controller's refusal writes no block. No step of the host's own
+/// engine refused that request, so the asked call names none in the cell
+/// that the request lends ([`PlaceRequest::refusal_block`]), though the
+/// host's own document writes a block on the limit of that amount. The
+/// host's own engine writes it where it refuses the request itself. The
+/// host reads none beside its controller's limit, its controller's full
+/// hold and a shed under any other name.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_refusal_writes_no_block() {
+    use crate::{
+        document::spec::AppliedSpec,
+        engine::{decision::ADMISSION, RefusalBlock},
+        stages::registry::StageRegistry,
+    };
+
+    // The host's own document: its binding names an admission of one
+    // request a minute, under a written block.
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "requests" } });
+    let admission = serde_json::json!({ "rate_limits": [
+        { "by": "admission", "requests_per_minute": 1, "mode": "enforce", "refusal": written },
+    ]});
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let admission = serde_json::from_value(admission).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+
+    // A window for the case's three asks.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::of(engine, 2, &peer);
+    let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
+    let mut request = host.request();
+    // The host's own engine places the minute's one request, and its
+    // limit refuses the next under its block.
+    request.refusal_block_kept = Some(&kept[0]);
+    drop(host.engine.place(&request).expect("a placement"));
+    assert!(host.engine.place(&request).is_err(), "the host's limit");
+    let own = request.refusal_block().map(|block| block.status().as_u16());
+    assert_eq!(own, Some(529), "the block of the host's own limit");
+    // Each ask lends a cell that holds none.
+    request.refusal_block_kept = Some(&kept[1]);
+    for (name, sent) in [
+        (ADMISSION_LIMIT, proto::LimitAmount::Requests),
+        (ADMISSION, proto::LimitAmount::Unspecified),
+        ("capacity", proto::LimitAmount::Unspecified),
+    ] {
+        let shed = proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: name.to_owned(),
+            retry_after_secs: 7,
+            amount: sent.into(),
+            ..proto::Shed::default()
+        };
+        let told = Answer::Decision(proto::Decision {
+            outcome: Some(Told::Shed(shed)),
+            ..proto::Decision::default()
+        });
+        let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+        assert!(asked.place(&request).is_err(), "a shed");
+        assert_eq!(request.refusal_block(), None, "{name}: {sent:?}");
+    }
+    assert!(silent(&mut peer), "a refusal holds no lease");
+}
+
 /// The word of an answer given up is said of an answer that picked, and
 /// of no other. A controller's shed and its queue, a controller that gave
 /// no answer, a request the call does not ask and one asked while no
@@ -946,7 +1092,6 @@ fn limited() -> InProcess {
         "generation": 1,
         "profiles": { "round_robin": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "enabled": true,
             "share": 0.5,
             "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
         } },
@@ -1052,7 +1197,7 @@ async fn a_host_reads_why_its_controller_gave_no_answer() {
 /// whatever it says and whether or not a target of it holds. Neither does
 /// a request the call asks no controller of by its own rule, whatever the
 /// link's state: a request over no list, and an encode request with items
-/// that names its worker.
+/// that names its worker, under a pair whose sides read the number.
 #[tokio::test(start_paused = true)]
 async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     let mut old = Peer::speaking(1, 1);
@@ -1107,6 +1252,21 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
     // The call's own rule states no cause, with a session and with none.
     let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
     assert!(host.ask(&no_list).await.unavailable().is_none());
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
+
+    peer.end_session().await;
+    let asked = host.ask(&host.request()).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    assert!(host.ask(&no_list).await.unavailable().is_none());
+
+    // An encode request with items names its worker where a side of its
+    // pair reads the number: here both sides are the plain hash ring's.
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let ring = "consistent_hashing";
+    let document = PolicySpec::epd_presets("round_robin", ring, ring).expect("the presets");
+    let pair = PairHost::of(engine_of(&document), 2, 2, &peer);
+    let host = &pair.host;
     let three = EncodeLists::of(
         pair.lists(&Open),
         pair.encoders.lent(),
@@ -1125,15 +1285,8 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
     assert!(host.ask(&naming).await.unavailable().is_none());
-    assert!(
-        poll(pin!(peer.requests.next())).is_pending(),
-        "neither left"
-    );
-
+    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
     peer.end_session().await;
-    let asked = host.ask(&host.request()).await;
-    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
-    assert!(host.ask(&no_list).await.unavailable().is_none());
     assert!(host.ask(&naming).await.unavailable().is_none());
     // The same items under no number are a request the call asks.
     let no_header: [(&str, &str); 0] = [];
@@ -1489,6 +1642,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
+        would_refuse: 0,
     })
 }
 

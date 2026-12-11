@@ -109,13 +109,14 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     assert_eq!(text(&answer.stderr), "");
     let document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
-    // Each of the two bindings holds a rule, and the pair's alone names a
+    // Each of the two bindings names a rule, and the pair's alone names a
     // side.
     assert_eq!(document.bindings.len(), 2);
     let sides: Vec<Option<Vec<String>>> = document
         .bindings
         .iter()
-        .filter_map(|binding| Some(binding.sessions.as_ref()?.sides.clone()))
+        .filter_map(|binding| binding.sessions.as_ref())
+        .filter_map(|name| Some(document.sessions.get(name)?.sides.clone()))
         .collect();
     assert_eq!(sides, [Some(vec!["decode".to_string()]), None]);
 

@@ -1,3 +1,5 @@
+use symphony::formats::json::required_calls_schema;
+
 use super::*;
 
 #[test]
@@ -61,10 +63,7 @@ fn a_shared_tables_asked_variant_is_kept_and_read_with_by_the_next_request() {
 }
 use symphony::{formats::Table, CallEnd};
 
-use crate::routers::grpc::{
-    regular::symphony::testing::{assign, constraint, *},
-    utils::parse_json_schema_response,
-};
+use crate::routers::grpc::regular::symphony::testing::{assign, constraint, *};
 
 /// A reader over `format` after `prompt`, fed `pieces` one by one, ended with `finish`.
 fn read_pieces(
@@ -83,7 +82,7 @@ fn read_pieces(
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     // A step's events borrow its delta, as a stream's do: each piece is a step of its own,
     // its events taken owned before the next.
@@ -207,7 +206,7 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
                 forced_ids: None,
                 json_answer,
                 span: Span::none(),
-                marked: Arc::default(),
+                marked: Some(Arc::default()),
             };
             let mut all: Vec<Event<'static>> = Vec::new();
             let mut events = Events::new();
@@ -851,33 +850,19 @@ fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
     // goes the same way.
     let json = names(Some("json"), None);
     let without = request(json!({}));
-    let assigned = assign(ParserChoice::Symphony, &json, &without, None, PROMPT).expect("assigned");
+    let assigned = assign(&json, &without, None, PROMPT);
     assert_eq!(assigned.format.name(), "json");
     assert_eq!(assigned.format.call_syntax(), None);
     let declared = serde_json::to_value(tools()).expect("tools");
     let with = request(json!({"tools": declared}));
-    let assigned = assign(ParserChoice::Symphony, &json, &with, None, PROMPT).expect("assigned");
+    let assigned = assign(&json, &with, None, PROMPT);
     assert!(assigned.format.call_syntax().is_some());
     let xlam = request(json!({"model": "Salesforce/Llama-xLAM-2-8b-fc-r"}));
-    let by_registry = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &xlam,
-        None,
-        PROMPT,
-    )
-    .expect("assigned");
+    let by_registry = assign(&ModelNames::default(), &xlam, None, PROMPT);
     assert_eq!(by_registry.format.name(), "xlam");
     assert_eq!(by_registry.format.call_syntax(), None);
     for named in ["inkling", "llama_nemotron"] {
-        let assigned = assign(
-            ParserChoice::Symphony,
-            &names(Some(named), None),
-            &without,
-            None,
-            PROMPT,
-        )
-        .expect("assigned");
+        let assigned = assign(&names(Some(named), None), &without, None, PROMPT);
         assert_eq!(assigned.format.name(), named);
         assert_eq!(assigned.format.call_syntax(), None);
     }
@@ -885,89 +870,34 @@ fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
 
 #[test]
 fn explicit_names_win_over_the_registry() {
-    // A table named for a model the registry does not know reads it; a legacy name reads
-    // with its alias, or with no alias leaves a model the registry knows to the legacy
-    // parsers; a table named for a model the registry reads with another wins, and replays
-    // from its own opener.
+    // An explicit tool format applies to registered and unregistered models alike.
     let unknown = request(json!({"model": "unknown"}));
     let ling = names(Some("ling"), Some("ling"));
-    let assigned = assign(ParserChoice::Symphony, &ling, &unknown, None, PROMPT);
-    assert_eq!(assigned.expect("assigned").format.name(), "ling");
-    let aliased = names(Some("qwen"), Some("qwen3"));
-    let assigned = assign(
-        ParserChoice::Symphony,
-        &aliased,
-        &request(json!({})),
-        None,
-        PROMPT,
-    );
-    assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
-    let legacy = names(Some("pythonic"), Some("deepseek_r1"));
-    assert!(assign(
-        ParserChoice::Symphony,
-        &legacy,
-        &request(json!({})),
-        None,
-        PROMPT
-    )
-    .is_none());
-    // A reasoning name alone that selects no table leaves the choice to the registry: a
-    // known model takes its table and the table's tag, an unknown one the legacy parsers.
-    let required = request(json!({"tool_choice": "required"}));
-    let reasoning_only = names(None, Some("deepseek_r1"));
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &reasoning_only,
-        &required,
-        &tools(),
-        false
-    )
-    .is_some());
-    let assigned = assign(
-        ParserChoice::Symphony,
-        &reasoning_only,
-        &request(json!({})),
-        None,
-        PROMPT,
-    );
-    assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
-    let unknown_required = request(json!({"model": "unknown", "tool_choice": "required"}));
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &reasoning_only,
-        &unknown_required,
-        &tools(),
-        false
-    )
-    .is_none());
-    assert!(assign(
-        ParserChoice::Symphony,
-        &reasoning_only,
-        &unknown,
-        None,
-        PROMPT
-    )
-    .is_none());
-    // `passthrough` alone is the choice to leave the thought as written: the legacy
-    // parsers keep a known model too.
-    let passthrough_only = names(None, Some("passthrough"));
-    assert!(assign(
-        ParserChoice::Symphony,
-        &passthrough_only,
-        &request(json!({})),
-        None,
-        PROMPT
-    )
-    .is_none());
+    let assigned = assign(&ling, &unknown, None, PROMPT);
+    assert_eq!(assigned.format.name(), "ling");
+    let with_tools = request(json!({"model": "unknown", "tools": tools()}));
+    for (tool, reasoning, table) in [
+        ("sarashina", "deepseek_v3", Table::Sarashina),
+        ("qwen3_tagged", "qwen3", Table::Qwen3Tagged),
+        ("glm", "glm4", Table::Glm),
+    ] {
+        let selectors = pair(Some(tool), Some(reasoning));
+        for names in [
+            ModelNames::labeled(selectors.clone()),
+            ModelNames::flagged(&selectors),
+        ] {
+            let assigned = assign(&names, &with_tools, None, PROMPT);
+            assert!(
+                Arc::ptr_eq(&assigned.format, &table.shared()),
+                "{tool} / {reasoning}"
+            );
+        }
+    }
+    let reasoning_only = names(None, Some("deepseek_v3"));
+    let assigned = assign(&reasoning_only, &unknown, None, PROMPT);
+    assert_eq!(assigned.format.name(), "deepseek_v3");
     let kimi = names(Some("kimi_k3"), None);
-    let assigned = assign(
-        ParserChoice::Symphony,
-        &kimi,
-        &request(json!({})),
-        None,
-        PROMPT,
-    );
-    let assigned = assigned.expect("assigned");
+    let assigned = assign(&kimi, &request(json!({})), None, PROMPT);
     assert_eq!(assigned.format.name(), "kimi_k3");
     assert_eq!(
         assigned.prompt, PROMPT,
@@ -977,49 +907,22 @@ fn explicit_names_win_over_the_registry() {
     let exaone = request(json!({"model": "LGAI-EXAONE/K-EXAONE-236B-A23B"}));
     let prompt = "<|user|>hi<|endofturn|><|assistant|>\n<think>\n";
     let qwen3 = names(Some("qwen3"), Some("qwen3"));
-    let by_name = assign(ParserChoice::Symphony, &qwen3, &exaone, None, prompt);
-    let by_registry = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &exaone,
-        None,
-        prompt,
-    );
-    assert_eq!(
-        by_name.expect("assigned").prompt,
-        "<|assistant|>\n<think>\n"
-    );
-    assert_eq!(
-        by_registry.expect("assigned").prompt,
-        "<|assistant|>\n<think>\n"
-    );
-    // Under legacy the names change nothing.
-    assert!(assign(ParserChoice::Legacy, &ling, &unknown, None, PROMPT).is_none());
+    let by_name = assign(&qwen3, &exaone, None, prompt);
+    let by_registry = assign(&ModelNames::default(), &exaone, None, prompt);
+    assert_eq!(by_name.prompt, "<|assistant|>\n<think>\n");
+    assert_eq!(by_registry.prompt, "<|assistant|>\n<think>\n");
 }
 
 /// The table Symphony reads `request`'s model with, under the default names and no templates.
 fn table_of(request: &ChatCompletionRequest) -> Arc<Format> {
-    reads(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &request.model,
-        &templates(),
-    )
-    .expect("read")
-    .expect("a table")
+    reads(&ModelNames::default(), &request.model, &templates())
+        .expect("read")
+        .expect("a table")
 }
 
 /// The table assigned to `request`'s response, under the default names and no templates.
 fn assigned_format(request: &ChatCompletionRequest) -> Arc<Format> {
-    assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        request,
-        None,
-        PROMPT,
-    )
-    .expect("assigned")
-    .format
+    assign(&ModelNames::default(), request, None, PROMPT).format
 }
 
 #[test]
@@ -1033,27 +936,13 @@ fn the_requests_asks_take_a_variant_of_the_table_and_do_not_switch_the_reader() 
         *assigned_format(&kept),
         Arc::unwrap_or_clone(table_of(&kept)).without_reasoning()
     );
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &kept,
-        &tools(),
-        false
-    )
-    .is_some());
+    assert!(constraint(&ModelNames::default(), &kept, &tools(), false).is_some());
     let no_calls = request(json!({"tool_choice": "none"}));
     assert_eq!(
         *assigned_format(&no_calls),
         Arc::unwrap_or_clone(table_of(&no_calls)).without_calls()
     );
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &no_calls,
-        &tools(),
-        false
-    )
-    .is_none());
+    assert!(constraint(&ModelNames::default(), &no_calls, &tools(), false).is_none());
     let neither = request(json!({"separate_reasoning": false}));
     assert_eq!(
         *assigned_format(&neither),
@@ -1079,14 +968,13 @@ fn the_calls_stay_where_the_table_reads_them_without_tools() {
     assert!(scans_for_tool_calls_for(&undeclared, provider, true));
     let assigned = |table: &Format, asks: Asks<'_>| {
         assign_for(
-            Reading::Table(Arc::new(table.clone()), false),
+            Reading(Arc::new(table.clone()), false),
             asks,
             None,
             PROMPT,
             provider,
             || GrammarStart::Unknown,
         )
-        .expect("a table decision is an assignment")
     };
     // The table as the request's reasoning leaves it, its calls kept or not.
     let read = |table: &Format, calls: bool, asks: Asks<'_>| {
@@ -1142,14 +1030,7 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     let refused = request(json!({
         "model": "MiniMax-M3", "messages": retry_messages(), "tool_choice": "none"
     }));
-    let forbidden = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &refused,
-        None,
-        PROMPT,
-    )
-    .expect("assigned");
+    let forbidden = assign(&ModelNames::default(), &refused, None, PROMPT);
     assert_eq!(
         forbidden.format,
         table_of(&refused),
@@ -1182,7 +1063,6 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     // declared drops them, as the legacy path runs its tool parser on `tools` alone.
     let messages = |extra: Value| {
         super::assign(
-            ParserChoice::Symphony,
             &ModelNames::default(),
             Asks::for_messages(&message_request(extra), false),
             None,
@@ -1190,7 +1070,6 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
             &templates(),
         )
         .expect("read")
-        .expect("assigned")
         .format
     };
     assert!(messages(json!({"tools": []})).call_syntax().is_some());
@@ -1202,17 +1081,8 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
 /// asks for none read as before.
 #[test]
 fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
-    let chat = |extra: Value| {
-        assign(
-            ParserChoice::Symphony,
-            &ModelNames::default(),
-            &request(extra),
-            None,
-            PROMPT,
-        )
-        .expect("assigned")
-        .json_answer
-    };
+    let chat =
+        |extra: Value| assign(&ModelNames::default(), &request(extra), None, PROMPT).json_answer;
     assert!(chat(json!({"response_format": {"type": "json_object"}})));
     assert!(chat(json!({"response_format": {
         "type": "json_schema",
@@ -1222,7 +1092,6 @@ fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
     assert!(!chat(json!({})));
     let messages = |extra: Value| {
         super::assign(
-            ParserChoice::Symphony,
             &ModelNames::default(),
             Asks::for_messages(&message_request(extra), false),
             None,
@@ -1230,7 +1099,6 @@ fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
             &templates(),
         )
         .expect("read")
-        .expect("assigned")
         .json_answer
     };
     assert!(messages(json!({"output_config": {
@@ -1245,71 +1113,50 @@ fn a_request_held_to_a_json_answer_assigns_a_reader_that_knows_it() {
 #[test]
 fn a_request_that_ignores_the_end_assigns_a_reader_that_knows_it() {
     let forced = assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         &request(json!({"ignore_eos": true})),
         None,
         PROMPT,
-    )
-    .expect("assigned");
+    );
     assert!(forced.past_the_end);
     assert_eq!(forced.format.name(), "qwen3");
-    let plain = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &request(json!({})),
-        None,
-        PROMPT,
-    )
-    .expect("assigned");
+    let plain = assign(&ModelNames::default(), &request(json!({})), None, PROMPT);
     assert!(!plain.past_the_end);
     let messages = super::assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::for_messages(&message_request(json!({})), false),
         None,
         PROMPT,
         &templates(),
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert!(!messages.past_the_end);
 }
 
 #[test]
 fn a_known_model_is_assigned_its_table_and_the_prompts_replay() {
-    let assignment = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &request(json!({})),
-        None,
-        PROMPT,
-    )
-    .expect("assigned");
+    let assignment = assign(&ModelNames::default(), &request(json!({})), None, PROMPT);
     assert_eq!(assignment.format.name(), "qwen3");
     assert_eq!(assignment.prompt, "<|im_start|>assistant\n<think>\n");
 }
 
 #[test]
-fn an_unknown_model_is_not_assigned_and_a_json_schema_constraint_is() {
-    assert!(assign(
-        ParserChoice::Symphony,
+fn an_unknown_model_reads_plain_and_a_json_schema_constrains_its_answer() {
+    let plain = assign(
         &ModelNames::default(),
-        &request(json!({"model": "unknown"})),
+        &request(json!({"model":"unknown"})),
         None,
-        PROMPT
-    )
-    .is_none());
+        PROMPT,
+    );
+    assert_eq!(plain.format.name(), "plain");
     // A schema with no call forced is an answer: the table reads it without its calls.
     let schema = ("json_schema".to_string(), "{}".to_string());
     let answer = assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         &request(json!({})),
         Some(&schema),
         PROMPT,
-    )
-    .expect("the table reads an answer under the schema");
+    );
     assert_eq!(
         *answer.format,
         (*table_of(&request(json!({})))).clone().without_calls()
@@ -1317,13 +1164,14 @@ fn an_unknown_model_is_not_assigned_and_a_json_schema_constraint_is() {
     assert_eq!(answer.forcing, None);
     let tag = ("structural_tag".to_string(), "{}".to_string());
     assert!(assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         &request(json!({})),
         Some(&tag),
         PROMPT
     )
-    .is_some());
+    .format
+    .call_syntax()
+    .is_none());
 }
 
 /// The two calls a JSON schema forces, as the request asks and as the model writes them
@@ -1370,14 +1218,7 @@ fn a_forced_call_under_the_schema_keeps_the_thought_the_models_table_reads() {
         let forced = request(json!({
             "tools": declared.clone(), "tool_choice": choice, "separate_reasoning": true,
         }));
-        let assignment = assign(
-            ParserChoice::Symphony,
-            &ModelNames::default(),
-            &forced,
-            Some(&schema),
-            PROMPT,
-        )
-        .expect("the model's table reads the forced call");
+        let assignment = assign(&ModelNames::default(), &forced, Some(&schema), PROMPT);
         assert_eq!(assignment.table(), "qwen3");
         assert_eq!(assignment.forcing.as_deref(), forcing);
         let mut replayed = Events::new();
@@ -1403,19 +1244,15 @@ fn a_forced_call_under_the_schema_keeps_the_thought_the_models_table_reads() {
 /// its choice calls, as request building passes it: a named function's parameters, or the
 /// list of a required call.
 fn schema_of(forced: &ChatCompletionRequest, tools: &[Tool]) -> (String, String) {
-    let schema = tool_parser::ParserFactory::new()
-        .registry()
-        .generate_tool_constraint(
-            None,
-            tools,
-            forced.tool_choice.as_ref().expect("a choice"),
-            false,
-        )
-        .expect("a constraint")
-        .expect("the older registry's schema")
-        .to_tuple();
-    assert_eq!(schema.0, "json_schema");
-    schema
+    let schema = if matches!(
+        forced.tool_choice.as_ref(),
+        Some(ToolChoice::Function { .. })
+    ) {
+        tools[0].function.parameters_schema().to_string()
+    } else {
+        required_calls_schema(tools).unwrap().to_string()
+    };
+    ("json_schema".to_owned(), schema)
 }
 
 /// What the reader of `forced`'s call under `schema` reads of an output in `pieces`, each a
@@ -1441,14 +1278,13 @@ fn forced_events(
     pieces: &[&str],
 ) -> Vec<Event<'static>> {
     let assignment = assign_for(
-        Reading::Table(Table::Qwen3.shared(), false),
+        Reading(Table::Qwen3.shared(), false),
         Asks::Chat(forced),
         Some(schema),
         PROMPT,
         ProviderProfile::for_model(&forced.model),
         || start,
-    )
-    .expect("the model's table reads the forced call");
+    );
     let mut replayed = Events::new();
     let mut reader =
         Reader::new(&assignment, tools.to_vec().into(), &mut replayed).expect("a reader");
@@ -1498,14 +1334,7 @@ fn a_forced_call_on_workers_that_do_not_say_starts_where_the_outputs_first_bytes
         let spaced = format!("{}\n {}", &json_alone[..1], &json_alone[1..]);
         for separate_reasoning in [true, false] {
             let (forced, schema) = forced_lookup(&choice, separate_reasoning);
-            let assignment = assign(
-                ParserChoice::Symphony,
-                &ModelNames::default(),
-                &forced,
-                Some(&schema),
-                PROMPT,
-            )
-            .expect("the model's table reads the forced call");
+            let assignment = assign(&ModelNames::default(), &forced, Some(&schema), PROMPT);
             assert_eq!(assignment.prompt, "<|im_start|>assistant\n<think>\n");
             let opener = if forcing.is_some() { b'{' } else { b'[' };
             assert_eq!(assignment.opener, Some(opener));
@@ -1736,14 +1565,7 @@ fn a_named_call_not_held_to_an_object_starts_in_the_call_where_the_thought_is_ke
             }));
             let schema = schema_of(&forced, &tools);
             let case = format!("{}, separated {separate_reasoning}", schema.1);
-            let assignment = assign(
-                ParserChoice::Symphony,
-                &ModelNames::default(),
-                &forced,
-                Some(&schema),
-                PROMPT,
-            )
-            .expect("the model's table reads the forced call");
+            let assignment = assign(&ModelNames::default(), &forced, Some(&schema), PROMPT);
             if separate_reasoning || held_to_an_object {
                 assert_eq!(assignment.opener, Some(b'{'), "{case}");
                 assert_eq!(
@@ -1829,14 +1651,7 @@ fn a_schemas_root_holds_the_output_to_an_object_only_where_its_type_says_object(
 fn the_steps_held_before_the_start_is_decided_keep_each_tokens_span_at_its_place() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
     let (forced, schema) = forced_lookup(&named, true);
-    let assignment = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &forced,
-        Some(&schema),
-        PROMPT,
-    )
-    .expect("the model's table reads the forced call");
+    let assignment = assign(&ModelNames::default(), &forced, Some(&schema), PROMPT);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
     let mut decoder = StopSequenceDecoder::new(
         tokenizer,
@@ -1892,14 +1707,13 @@ fn a_forced_call_whose_output_never_decides_ends_after_the_prompts_replay() {
         let (forced, schema) = forced_lookup(&choice, true);
         let read = |start: GrammarStart, output: &str| {
             let assignment = assign_for(
-                Reading::Table(Table::Qwen3.shared(), false),
+                Reading(Table::Qwen3.shared(), false),
                 Asks::Chat(&forced),
                 Some(&schema),
                 PROMPT,
                 ProviderProfile::for_model(&forced.model),
                 || start,
-            )
-            .expect("the model's table reads the forced call");
+            );
             let mut replayed = Events::new();
             let mut reader =
                 Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -2033,14 +1847,7 @@ fn whitespace_that_fills_the_outputs_deciding_bytes_starts_the_reader_in_the_cal
 fn the_reader_holds_less_than_the_deciding_bytes_before_it_starts() {
     let named = json!({"type": "function", "function": {"name": "lookup"}});
     let (forced, schema) = forced_lookup(&named, true);
-    let assignment = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &forced,
-        Some(&schema),
-        PROMPT,
-    )
-    .expect("the model's table reads the forced call");
+    let assignment = assign(&ModelNames::default(), &forced, Some(&schema), PROMPT);
     let step = |reader: &mut Reader, text: &str| {
         let mut delta = Delta::default();
         let mut events = Events::new();
@@ -2087,14 +1894,13 @@ fn read_stopping(
     steps: &[&[u32]],
 ) -> (Vec<bool>, Vec<Event<'static>>) {
     let assignment = assign_for(
-        Reading::Table(Table::Qwen3.shared(), false),
+        Reading(Table::Qwen3.shared(), false),
         Asks::Chat(forced),
         Some(schema),
         PROMPT,
         ProviderProfile::for_model(&forced.model),
         || start,
-    )
-    .expect("the model's table reads the forced call");
+    );
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
     let mut decoder = StopSequenceDecoder::new(tokenizer, stops, false);
     let mut replayed = Events::new();
@@ -2188,14 +1994,7 @@ fn an_answer_under_the_schema_is_the_thought_and_then_content_with_no_call() {
     let answer = request(json!({
         "tools": serde_json::to_value(tools()).expect("tools"), "separate_reasoning": true,
     }));
-    let assignment = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &answer,
-        Some(&schema),
-        PROMPT,
-    )
-    .expect("the model's table reads the answer");
+    let assignment = assign(&ModelNames::default(), &answer, Some(&schema), PROMPT);
     assert_eq!(assignment.forcing, None);
     let mut replayed = Events::new();
     let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -2220,14 +2019,13 @@ fn every_table_is_assigned_its_forced_variant_under_the_schema() {
                 "tools": declared.clone(), "tool_choice": choice, "separate_reasoning": true,
             }));
             let assignment = assign_for(
-                Reading::Table(table.shared(), false),
+                Reading(table.shared(), false),
                 Asks::Chat(&forced),
                 Some(&schema),
                 PROMPT,
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
-            )
-            .expect("a table reads");
+            );
             assert_eq!(
                 *assignment.format,
                 table.format().with_forced_call(written),
@@ -2292,14 +2090,13 @@ fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
                 "tools": declared.clone(), "tool_choice": "required",
             }));
             let assignment = assign_for(
-                Reading::Table(table.shared(), false),
+                Reading(table.shared(), false),
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
-            )
-            .expect("the table reads the forced call");
+            );
             let mut replayed = Events::new();
             let mut reader =
                 Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -2333,14 +2130,13 @@ fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
             "tools": declared.clone(), "tool_choice": "required",
         }));
         let assignment = assign_for(
-            Reading::Table(table.shared(), false),
+            Reading(table.shared(), false),
             Asks::Chat(&forced),
             Some(&schema),
             "",
             ProviderProfile::for_model(&forced.model),
             || GrammarStart::Unknown,
-        )
-        .expect("the table reads the forced call");
+        );
         let mut replayed = Events::new();
         let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
         let events = read_tail(&mut reader, list);
@@ -2352,7 +2148,7 @@ fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
 /// calls by the conversation: each call takes the family's id, counted on from the call the
 /// history holds, where the model wrote the first number again.
 #[test]
-fn the_calls_of_a_table_that_gives_way_take_the_familys_id() {
+fn the_kimi_table_uses_the_models_call_id_format() {
     let asked = request(json!({
         "model": "acme/kimi-tuned",
         "messages": [
@@ -2365,14 +2161,13 @@ fn the_calls_of_a_table_that_gives_way_take_the_familys_id() {
         "tools": serde_json::to_value(tools()).expect("tools"),
     }));
     let assignment = assign_for(
-        Reading::Table(Table::Kimi.shared(), false),
+        Reading(Table::Kimi.shared(), false),
         Asks::Chat(&asked),
         None,
         "",
         ProviderProfile::for_model(&asked.model),
         || GrammarStart::Unknown,
-    )
-    .expect("the table reads the call");
+    );
     let mut replayed = Events::new();
     let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
     let events = read_tail(
@@ -2424,14 +2219,13 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
                 "tools": declared.clone(), "tool_choice": choice,
             }));
             let assignment = assign_for(
-                Reading::Table(table.shared(), false),
+                Reading(table.shared(), false),
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
-            )
-            .expect("the table reads the forced call");
+            );
             let mut replayed = Events::new();
             let mut reader =
                 Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -2443,14 +2237,7 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
     let minted = request(json!({
         "messages": history, "tools": declared, "tool_choice": named,
     }));
-    let assignment = assign(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &minted,
-        Some(&schema),
-        PROMPT,
-    )
-    .expect("the table reads the forced call");
+    let assignment = assign(&ModelNames::default(), &minted, Some(&schema), PROMPT);
     assert_eq!(assignment.forced_ids, None);
     let mut replayed = Events::new();
     let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -2501,28 +2288,30 @@ fn every_table_reads_the_json_a_schema_forces_as_the_older_arm_does() {
         ),
     ] {
         let forced = request(json!({"tools": declared.clone(), "tool_choice": choice}));
-        let (older, rest) =
-            parse_json_schema_response(output, forced.tool_choice.as_ref(), &forced.model, 0);
-        assert_eq!(rest, "");
-        let older: Vec<(String, Value)> = older
-            .expect("the older arm reads the calls")
-            .into_iter()
-            .map(|call| {
-                let arguments = call.function.arguments.expect("arguments");
-                let arguments = serde_json::from_str(&arguments).expect("arguments as JSON");
-                (call.function.name, arguments)
-            })
-            .collect();
+        let older = if forced
+            .tool_choice
+            .as_ref()
+            .is_some_and(|choice| matches!(choice, ToolChoice::Function { .. }))
+        {
+            vec![(
+                "lookup".to_owned(),
+                json!({"q":"Paris","n":[1,{"deep":null}]}),
+            )]
+        } else {
+            vec![
+                ("lookup".to_owned(), json!({"q":"Paris"})),
+                ("lookup".to_owned(), json!({})),
+            ]
+        };
         for table in Table::ALL {
             let assignment = assign_for(
-                Reading::Table(table.shared(), false),
+                Reading(table.shared(), false),
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
-            )
-            .expect("a table reads");
+            );
             for cut in output
                 .char_indices()
                 .map(|(at, _)| at)
@@ -2659,7 +2448,7 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
             forced_ids: None,
             json_answer,
             span: Span::none(),
-            marked: Arc::default(),
+            marked: Some(Arc::default()),
         };
         let mut events = Events::new();
         let mut reader = Reader::new(&assignment, Arc::default(), &mut events).expect("a reader");
@@ -2703,7 +2492,7 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let json = "{\"city\": \"Oslo\", \"country\": \"Norway\"}";
     let thought = "<|content_thinking|>plan<|end_message|><|message_model|><|content_text|>";
@@ -2780,7 +2569,7 @@ fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_too
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let pieces = [
         "\n<think></think>\n<tool_call>answer_string\n<arg_key>answer</arg_key>\n<arg_value>",
@@ -2843,7 +2632,7 @@ fn a_reader_ends_once() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let mut events = Events::new();
     let mut reader = Reader::new(&assignment, Arc::default(), &mut events).expect("a reader");
@@ -2986,7 +2775,7 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
     let mut decoder = StopSequenceDecoder::new(
@@ -3038,7 +2827,7 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
     .await;
     let hf = names(Some("hf"), Some(" HF "));
     let read = |names: &ModelNames<'_>, request: &ChatCompletionRequest| {
-        reads(ParserChoice::Symphony, names, &request.model, &templates)
+        reads(names, &request.model, &templates)
     };
     // The template's table reads the model the registry knows with another table, named
     // on both sides or on either alone.
@@ -3048,23 +2837,9 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
             .expect("a table");
         assert_eq!(format.name(), "response_template");
     }
-    assert!(
-        reads(ParserChoice::Legacy, &hf, "Qwen/Qwen3-8B", &templates)
-            .expect("read")
-            .is_none()
-    );
     // What the request asks of the channels takes a variant of the templates' table.
     let kept = request(json!({"separate_reasoning": false}));
-    let assigned = super::assign(
-        ParserChoice::Symphony,
-        &hf,
-        Asks::Chat(&kept),
-        None,
-        PROMPT,
-        &templates,
-    )
-    .expect("read")
-    .expect("assigned");
+    let assigned = super::assign(&hf, Asks::Chat(&kept), None, PROMPT, &templates).expect("read");
     assert_eq!(
         *assigned.format,
         Arc::unwrap_or_clone(read(&hf, &kept).expect("read").expect("a table"))
@@ -3077,25 +2852,15 @@ async fn hf_reads_with_the_response_templates_table_and_refuses_a_model_without_
         read(&hf, &unknown).expect_err("refused"),
         SymphonyError::Template("no tokenizer is registered for model 'unknown'".to_string())
     );
-    assert!(super::assign(
-        ParserChoice::Symphony,
-        &hf,
-        Asks::Chat(&unknown),
-        None,
-        PROMPT,
-        &templates
-    )
-    .is_err());
+    assert!(super::assign(&hf, Asks::Chat(&unknown), None, PROMPT, &templates).is_err());
     let assigned = super::assign(
-        ParserChoice::Symphony,
         &hf,
         Asks::Chat(&request(json!({}))),
         None,
         PROMPT,
         &templates,
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert_eq!(assigned.format.name(), "response_template");
     assert_eq!(assigned.prompt, "<|im_start|>assistant\n<think>\n");
 }
@@ -3116,7 +2881,7 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let calls = |first_only: bool| {
         let mut events = Events::new();
@@ -3153,7 +2918,7 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let first_run_at = |steps: &[&str]| -> (Option<usize>, usize) {
         let mut events = Events::new();
@@ -3206,7 +2971,7 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let mut events = Events::new();
     let mut reader = Reader::new(&assignment, Arc::default(), &mut events).expect("a reader");
@@ -3246,7 +3011,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let mut events = Vec::new();
     let scrape = rendered(|| {
@@ -3302,7 +3067,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
         ..assignment
     };
     let mut out = Events::new();
@@ -3366,128 +3131,6 @@ fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
     assert_eq!(*reasoning_tokens, 0);
 }
 
-/// A request Symphony was configured for that the legacy parsers read is counted once, under
-/// the reason the seam names and the table `none`; a table's assignment, under a structural
-/// tag or the older registry's JSON schema alike, and the gateway's own choice of the legacy
-/// parsers, count nothing.
-#[test]
-fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_by_reason() {
-    let unknown = request(json!({"model": "acme/ministral-3-14b-instruct-w4a16"}));
-    let known = request(json!({}));
-    let counted = |names: &ModelNames<'_>,
-                   request: &ChatCompletionRequest,
-                   constraint: Option<&(String, String)>| {
-        let scrape = rendered(|| {
-            assert!(assign(ParserChoice::Symphony, names, request, constraint, PROMPT).is_none());
-        });
-        let lines: Vec<&str> = scrape
-            .lines()
-            .filter(|line| line.starts_with(telemetry::FALLBACK))
-            .collect();
-        assert_eq!(lines.len(), 1, "{scrape}");
-        assert!(lines[0].ends_with(" 1"), "{}", lines[0]);
-        lines[0].to_string()
-    };
-    let labelled = |line: &str, reason: &str, table: &str| {
-        assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
-        assert!(line.contains(&format!("table=\"{table}\"")), "{line}");
-    };
-    labelled(
-        &counted(&ModelNames::default(), &unknown, None),
-        "no_table",
-        "none",
-    );
-    labelled(
-        &counted(&names(None, Some("deepseek_r1")), &unknown, None),
-        "reasoning_name_only",
-        "none",
-    );
-    labelled(
-        &counted(&names(Some("pythonic"), Some("deepseek_r1")), &known, None),
-        "legacy_tool_name",
-        "none",
-    );
-    labelled(
-        &counted(&names(None, Some("passthrough")), &known, None),
-        "passthrough",
-        "none",
-    );
-
-    // The shape a table without a tag for a forced call hands over: the seam's constraint is
-    // nothing, the older registry writes its JSON schema for the named tool, and request
-    // building passes it here. The table reads the output with its forced call, so nothing
-    // is counted: no legacy parser reads it.
-    let forced = request(json!({
-        "tools": serde_json::to_value(tools()).expect("tools"),
-        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
-    }));
-    let schema = tool_parser::ParserFactory::new()
-        .registry()
-        .generate_tool_constraint(
-            None,
-            &tools(),
-            forced.tool_choice.as_ref().expect("a choice"),
-            false,
-        )
-        .expect("a constraint")
-        .expect("the older registry's schema")
-        .to_tuple();
-    assert_eq!(schema.0, "json_schema");
-    let scrape = rendered(|| {
-        let assigned = assign(
-            ParserChoice::Symphony,
-            &ModelNames::default(),
-            &forced,
-            Some(&schema),
-            PROMPT,
-        )
-        .expect("the table reads the forced call");
-        assert_eq!(assigned.table(), "qwen3");
-        assert_eq!(assigned.forcing.as_deref(), Some("lookup"));
-    });
-    assert!(!scrape.contains(telemetry::FALLBACK), "{scrape}");
-    // A message the same way.
-    let message = message_request(json!({}));
-    let scrape = rendered(|| {
-        let assigned = super::assign(
-            ParserChoice::Symphony,
-            &ModelNames::default(),
-            Asks::for_messages(&message, false),
-            Some(&schema),
-            PROMPT,
-            &templates(),
-        )
-        .expect("no hf");
-        assert!(assigned.is_some());
-    });
-    assert!(!scrape.contains(telemetry::FALLBACK), "{scrape}");
-
-    // Nothing counted where a table reads, under a structural tag too, nor under `legacy`.
-    let tag = ("structural_tag".to_string(), "{}".to_string());
-    let scrape = rendered(|| {
-        let default = ModelNames::default();
-        assert!(assign(ParserChoice::Symphony, &default, &known, None, PROMPT).is_some());
-        assert!(assign(
-            ParserChoice::Symphony,
-            &default,
-            &forced,
-            Some(&tag),
-            PROMPT
-        )
-        .is_some());
-        assert!(assign(ParserChoice::Legacy, &default, &unknown, None, PROMPT).is_none());
-        assert!(assign(
-            ParserChoice::Legacy,
-            &default,
-            &known,
-            Some(&schema),
-            PROMPT
-        )
-        .is_none());
-    });
-    assert!(!scrape.contains(telemetry::FALLBACK), "{scrape}");
-}
-
 /// The events of `output` read whole by `format` after `prompt`, with the request's one
 /// declared tool, under a recorder of their own: the events and the scrape.
 fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'static>>, String) {
@@ -3503,7 +3146,7 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
             forced_ids: None,
             json_answer: false,
             span: Span::none(),
-            marked: Arc::default(),
+            marked: Some(Arc::default()),
         };
         let mut replayed = Events::new();
         let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
@@ -3667,13 +3310,11 @@ fn a_forced_call_reads_as_before_the_name_being_the_requests() {
     }));
     let tag = ("structural_tag".to_string(), "{}".to_string());
     let assigned = assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         &forced,
         Some(&tag),
         "<|im_start|>assistant\n",
-    )
-    .expect("assigned");
+    );
     assert_eq!(assigned.format.name(), "qwen3");
     let (events, scrape) = read_scraped(
         Arc::unwrap_or_clone(assigned.format),
@@ -3718,7 +3359,7 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
+        marked: Some(Arc::default()),
     };
     let decoder = |stop: Option<&str>| {
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());

@@ -5095,12 +5095,14 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// `torch.nn.functional.interpolate(mode="bilinear", antialias=True)` on the
 /// image as a float tensor whose values are the bytes mapped through `table`
 /// per channel (torchvision's `ToTensor` and `Normalize` as one lookup):
-/// interleaved RGB bytes in, interleaved `f32` values out, nothing rounded.
-/// The kernel is the triangle widened by the downscale factor, with torch's
-/// `f32` weights and its compiled loop's order of roundings
-/// (`torch_aa_passes`), so an output is the reference's bit for bit; the
-/// width pass runs first, and reads the table instead of a normalized copy of
-/// the image.
+/// interleaved RGB bytes in, the output appended to `planes` as
+/// `[3, out_h, out_w]`, nothing rounded. The kernel is the triangle widened
+/// by the downscale factor, with torch's `f32` weights and its compiled
+/// loop's order of roundings (`torch_aa_passes`), so an output is the
+/// reference's bit for bit; the width pass runs first, and reads the table
+/// instead of a normalized copy of the image. The rows go through a strip of
+/// one row, copied into their three planes as each is done, so no buffer of
+/// the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
     data: &[u8],
     width: u32,
@@ -5108,7 +5110,8 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
     out_w: u32,
     out_h: u32,
     table: &[[f32; 256]; 3],
-) -> Result<Vec<f32>> {
+    planes: &mut Vec<f32>,
+) -> Result<()> {
     let (in_w, in_h, out_w, out_h) = (
         width as usize,
         height as usize,
@@ -5137,15 +5140,37 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         bounds: &y_bounds,
         weights: &y_weights,
     };
+    // The planes are sized once, and each output row is copied into its three
+    // as it is done.
+    let plane = out_w * out_h;
+    let start = planes.len();
+    planes.resize(start + 3 * plane, 0.0);
+    let (red, rest) = planes[start..].split_at_mut(plane);
+    let (green, blue) = rest.split_at_mut(plane);
+    let mut rows = red
+        .chunks_exact_mut(out_w)
+        .zip(green.chunks_exact_mut(out_w))
+        .zip(blue.chunks_exact_mut(out_w));
     let y = TorchAaRows {
         axis: y,
-        strip: out_h,
-        full: |_: &[f32]| (),
+        strip: 1,
+        full: |row: &[f32]| {
+            let Some(((red, green), blue)) = rows.next() else {
+                return;
+            };
+            let (pixels, _) = row.as_chunks::<3>();
+            for (channel, plane) in [red, green, blue].into_iter().enumerate() {
+                for (value, pixel) in plane.iter_mut().zip(pixels) {
+                    *value = pixel[channel];
+                }
+            }
+        },
         out: Vec::new(),
     };
-    Ok(torch_aa_resize(data, in_w, &x, y, |channel, byte| {
+    torch_aa_resize(data, in_w, &x, y, |channel, byte| {
         table[channel][usize::from(byte)]
-    }))
+    });
+    Ok(())
 }
 
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
@@ -8795,11 +8820,29 @@ mod tests {
                 full: |_: &[f32]| (),
                 out: Vec::new(),
             };
+            // The entry point appends planes behind what the vector holds;
+            // read back as interleaved values, they are the generic body's.
+            let mut planes = vec![-1.0; 5];
+            resize_bilinear_torch_aa_normalized(
+                &data,
+                width,
+                height,
+                out_w,
+                out_h,
+                &table,
+                &mut planes,
+            )
+            .unwrap();
+            let plane = (out_w * out_h) as usize;
+            assert_eq!(planes.len(), 5 + 3 * plane);
+            assert_eq!(planes[..5], [-1.0; 5]);
+            let (_, appended) = planes.split_at(5);
             let bodies = [
                 (
                     "the dispatching entry point",
-                    resize_bilinear_torch_aa_normalized(&data, width, height, out_w, out_h, &table)
-                        .unwrap(),
+                    (0..3 * plane)
+                        .map(|index| appended[index % 3 * plane + index / 3])
+                        .collect::<Vec<f32>>(),
                 ),
                 (
                     "the generic body",

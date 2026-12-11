@@ -33,9 +33,9 @@ use crate::{
     },
     worker_host::{
         tests::{
-            check_event_signal, check_expectations, check_guard, check_health_scope, check_maker,
-            check_one_row, check_provider, check_rank_rows, check_references, check_vision,
-            check_window, lay_standing, FindOne, Rows, StoreDoor,
+            check_encode, check_event_signal, check_expectations, check_guard, check_health_scope,
+            check_maker, check_one_row, check_provider, check_rank_rows, check_references,
+            check_vision, check_window, lay_standing, FindOne, Rows, StoreDoor,
         },
         MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Precondition, Remover,
         RowRevision, Stated,

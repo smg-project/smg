@@ -89,8 +89,7 @@ fn limited(refuses: bool) -> AppliedSpec {
     document.generation = 1;
     let mut written = serde_json::to_value(&document).expect("the document serializes");
     let limit = serde_json::json!({ "by": "admission", "tokens_per_minute": amount, "mode": mode });
-    written["admissions"] =
-        serde_json::json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     let document: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
     AppliedSpec::validate(&document).expect("the document validates")

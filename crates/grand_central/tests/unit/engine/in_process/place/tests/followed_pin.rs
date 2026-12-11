@@ -51,12 +51,7 @@ fn held(engine: &InProcess) -> Option<(SessionPins, SessionExpiry)> {
 fn manual(edit: impl FnOnce(&mut SessionsSpec)) -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    edit(
-        document.bindings[0]
-            .sessions
-            .as_mut()
-            .expect("the stock rule"),
-    );
+    edit(document.rule_mut(0).expect("the stock rule"));
     hosted(engine_of(&document))
 }
 
@@ -150,7 +145,7 @@ fn pinned(engine: &'static InProcess, members: &PublishedList) -> WorkerId {
 #[test]
 fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
     let engine = manual(|_| {});
-    let follows = engine.in_force().follows_settled;
+    let follows = engine.in_force().first_ask.follows_settled;
     assert!(follows, "the preset names a place that follows a pin");
     let members = PublishedList::new(pool(8));
     let home = pinned(engine, &members);
@@ -170,16 +165,16 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
 
 /// A placement names the routing value its document derived in the clear,
 /// and a request that follows its key's pin with none made names it too.
-/// Here the binding takes the key from the request's own id, which leaves
+/// Here the view takes the key from the request's own id, which leaves
 /// so: the first request, made and leased, and each one that follows the
 /// pin name the one value.
 #[test]
 fn a_followed_pin_names_the_key_its_document_derived() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").sticky_header = String::new();
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -394,7 +389,7 @@ fn a_place_or_a_document_that_asks_more_makes_every_keyed_request() {
         ("a stage that hears", heard),
     ];
     for (what, engine) in engines {
-        let follows = engine.in_force().follows_settled;
+        let follows = engine.in_force().first_ask.follows_settled;
         assert!(!follows, "{what}: the call asks no follow");
         let members = PublishedList::new(pool(8));
         let home = pinned(engine, &members);
@@ -430,7 +425,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let filters = ["healthy", "not-overloaded", "not-tried"];
     document["profiles"]["gold"] = serde_json::json!({"filter": filters, "pick": "round-robin"});
     let gold = serde_json::json!({
-        "match": {"model": "gold-*", "labels": ["tier=gold"]},
+        "match": {"model": "gold-*"}, "labels": ["tier=gold"],
         "profile": "gold",
     });
     let bindings = document["bindings"].as_array_mut();
@@ -443,7 +438,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     assert!(!allowed, "the rule's table takes a word of a lease");
     let first = engine.in_force().single_first;
     assert_eq!(first, SingleFirst::Decision, "no key is asked first");
-    let follows = engine.in_force().follows_settled;
+    let follows = engine.in_force().first_ask.follows_settled;
     assert!(!follows, "so the call asks no follow");
 
     let list = six();
@@ -492,7 +487,7 @@ fn a_keyed_request_of_a_pickers_place_is_made_beside_one_that_follows() {
     let engine = hosted(engine_of(&document));
     let asked = (
         engine.in_force().single_first,
-        engine.in_force().follows_settled,
+        engine.in_force().first_ask.follows_settled,
     );
     assert_eq!(asked, (SingleFirst::Key, true), "a key first, and a follow");
 

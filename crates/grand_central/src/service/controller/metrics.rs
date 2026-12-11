@@ -1,7 +1,6 @@
 //! The controller's process series: its state, its start time, the load
 //! monitor's counts, the decide call's, the store's and the holder's count
-//! of the members outside a list (design 14 names the rest, which arrive
-//! with the scopes, the replication and the election), and the engine's
+//! of the members outside a list, and the engine's
 //! families of the panics it held and of its shadow decisions and the
 //! worker crate's count of health probes, each as a gateway names it.
 //! They live on a
@@ -56,6 +55,10 @@ pub(crate) const START_TIME_SECONDS: &str = "smg_grand_central_start_time_second
 /// `1` while this replica does not lead and its standby is synced with its
 /// leader, `0` otherwise: a leader's is `0`.
 pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
+/// `1` on a replica under a shared lease that follows no leader, so copies
+/// nothing from it; `0` on one that follows and on one alone over its own
+/// lease. Set once, at the serve's start.
+pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
@@ -202,6 +205,9 @@ pub(crate) struct Metrics {
     /// The standby's sync and its lag, from the same sample as the state.
     synced: Gauge,
     lag: Gauge,
+    /// Whether this replica copies nothing from a leader, set at the
+    /// serve's start.
+    off: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
     loads: LoadCounters,
@@ -375,6 +381,11 @@ impl Metrics {
             "1 while this replica does not lead and its standby is synced with its leader, 0 otherwise".into(),
         );
         recorder.describe_gauge(
+            KeyName::from_const_str(REPLICATION_OFF),
+            None,
+            "1 on a replica under a shared lease that follows no leader and copies nothing from it, 0 otherwise".into(),
+        );
+        recorder.describe_gauge(
             KeyName::from_const_str(REPLICATION_LAG_SECONDS),
             None,
             "Seconds since the last frame that left this replica at its leader's head, 0 while this replica leads and before any such frame".into(),
@@ -481,6 +492,7 @@ impl Metrics {
         });
         let start = recorder.register_gauge(&Key::from_name(START_TIME_SECONDS), &metadata);
         let synced = recorder.register_gauge(&Key::from_name(REPLICATION_SYNCED), &metadata);
+        let off = recorder.register_gauge(&Key::from_name(REPLICATION_OFF), &metadata);
         let lag = recorder.register_gauge(&Key::from_name(REPLICATION_LAG_SECONDS), &metadata);
         let restores =
             recorder.register_counter(&Key::from_name(REPLICATION_RESTORES_ASKED_TOTAL), &metadata);
@@ -546,6 +558,7 @@ impl Metrics {
             state,
             synced,
             lag,
+            off,
             restores,
             loads,
             probes: Default::default(),
@@ -593,6 +606,12 @@ impl Metrics {
                 generations,
             }
         });
+    }
+
+    /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
+    /// lease and follows no leader. Written once, at the serve's start.
+    pub(crate) fn replication_off(&self, off: bool) {
+        self.off.set(if off { 1.0 } else { 0.0 });
     }
 
     /// One scrape's text form: the state and the standby's lag sampled once

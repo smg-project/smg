@@ -475,7 +475,7 @@ fn a_retry_under_a_document_of_two_kinds_is_decided_as_it_was() {
     let two = two.profiles.into_values().next().expect("its profile");
     document.profiles.insert("two".to_owned(), two);
     let mut other = document.bindings[0].clone();
-    other.profile = Some("two".to_owned());
+    other.profile = Some("two".into());
     "another-model".clone_into(&mut other.matcher.model);
     document.bindings.insert(0, other);
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("the document validates"));

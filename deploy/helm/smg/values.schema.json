@@ -45,7 +45,6 @@
             "secretKey": { "type": ["string", "null"] }
           }
         },
-        "parser": { "type": "string", "enum": ["", "legacy", "symphony"] },
         "mmTurbojpeg": {
           "type": "string",
           "enum": ["prefer", "require"],

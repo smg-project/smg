@@ -5,7 +5,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::InProcess;
-use crate::engine::{framework::render_spec, Engine};
+use crate::engine::{
+    framework::{render_hosts, render_spec},
+    Engine,
+};
 
 /// The documents an engine was handed, by what became of each: the two
 /// counts of `smg_policy_spec_apply_total`. The engine's own, for its
@@ -57,14 +60,14 @@ impl InProcess {
     /// spec's two stay on the recorder of the crate's controller, whose
     /// page appends the other families alone.
     ///
-    /// The admission's six, under a document that turns an admission on:
+    /// The admission's seven, under a document that turns an admission on:
     ///
     /// - `smg_policy_admission_requests_total{admission,band,result}`, a
     ///   counter: what [`Self::admission_counts`] tells, a count of zero
     ///   too. `band` is one of the contract's four numbers, or `other`.
     ///   `result` is `passed` or `would-hold` under `count-only`, and
     ///   `passed`, `held`, `full` or `closed` under an admission that
-    ///   holds requests. One that lists entries of `bands` writes
+    ///   holds requests. One whose queues give an entry writes
     ///   `band-full` too: a request shed at its entry's own cap while the
     ///   admission's hold had room. `full` counts the admission's cap, and
     ///   a request that found both caps reached.
@@ -76,7 +79,10 @@ impl InProcess {
     ///   `load_limit` is the load limit's place in its admission's list,
     ///   from zero. A load limit that counts no worker reads a ratio of 1:
     ///   its pool has no room. A load limit of the encoders whose pool
-    ///   holds no list with a worker reads 0: it closes nothing.
+    ///   holds no list with a worker reads 0: it closes nothing. A host
+    ///   under a controller writes neither row of a load limit that reads
+    ///   a load report: it hears none, so that load limit counts nothing
+    ///   there.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
     ///   counter: the tickets that ended, one end a ticket. `end` is
     ///   `turn` where the ask that followed the ticket's turn took it up,
@@ -84,13 +90,13 @@ impl InProcess {
     ///   file at [`Self::close_admission`], a turn not yet taken up too,
     ///   `client` where its host gave it up ([`Self::give_up`]), and
     ///   `abandoned` where no ask took its turn up within the turn's
-    ///   bound. An admission whose entries of `bands` state a
+    ///   bound. An admission whose queues state a
     ///   `starvation_threshold_ms` writes a sixth end, `aged`: a taken-up
     ///   turn that came to its ticket starved, in the place of `turn`. A
     ///   band keeps its rows behind a spec whose range leaves it out,
     ///   where a ticket of it ended.
     /// - `smg_policy_admission_held{admission}`, a gauge: the tickets
-    ///   that wait now, the count the admission's `queue_size` bounds, or
+    ///   that wait now, the count the scheduler's cap bounds, or
     ///   two such counts in a host under a controller (below). A ticket
     ///   whose turn came is not in it, taken up or not.
     /// - `smg_policy_admission_wait_seconds{admission}`, a histogram: one
@@ -98,6 +104,15 @@ impl InProcess {
     ///   its waiting ended. Its bounds are 0.01, 0.05, 0.1, 0.5, 1, 5,
     ///   10, 30, 60, 300, 900 and 3600 seconds, with `+Inf` behind them,
     ///   and its count is the sum of the tickets' rows.
+    /// - `smg_policy_admission_preempted_total{admission,band,by_band}`, a
+    ///   counter: the placed requests that an arrival put out ahead of
+    ///   their first byte, by their own band and by that arrival's
+    ///   (`can_preempt`, in a queue of a scheduler). A pair of the contract's
+    ///   four bands is told, a count of zero too, where the arrival's
+    ///   entry may put a request of the other band out. Any other pair is
+    ///   told where it counted a request. An arrival that looked and put
+    ///   nobody out counts nothing, and an admission whose entries state
+    ///   no such right writes no row.
     ///
     ///   No ticket is issued under `count-only`, so the three count nothing
     ///   more there. They read zero where the admission's name never held
@@ -110,7 +125,7 @@ impl InProcess {
     ///   `follower`), and counts it whole. Among the requests it is `held`
     ///   at the ticket's issue, or `full`, `band-full` or `closed` where it
     ///   is shed there. The ticket has one end with its wait, and the gauge
-    ///   counts it while it waits, beside the engine's own: `queue_size`
+    ///   counts it while it waits, beside the engine's own: the cap
     ///   bounds each of the two counts, so the gauge can read up to twice
     ///   that. Its end is `turn` where its controller's answer takes its
     ///   place, a pick, a shed and a ticket alike, and where its host's
@@ -211,6 +226,16 @@ impl InProcess {
     ///   the sheds of its own engine, where that engine decides the
     ///   request, and the refusal of a ticket of its own.
     ///
+    /// The hosts' one, under every document, behind the sheds:
+    ///
+    /// - `smg_policy_hosts`, a gauge with no label: how many hosts decide
+    ///   alone under one spec, as the engine's host stated it last
+    ///   ([`Self::set_hosts`]), and 0 while it stated none. It is the
+    ///   count that an admission's `share: auto` divides by in this
+    ///   program. The number is the engine's own, whatever document is
+    ///   in force: one whose every admission writes a number reads none
+    ///   of it.
+    ///
     /// The spec's two, under every document, behind the others:
     ///
     /// - `smg_policy_spec_generation`, a gauge with no label: the
@@ -238,14 +263,15 @@ impl InProcess {
     /// line ahead of its rows, and a family with no row is not written.
     /// A label's value is escaped as the format asks: a backslash, a
     /// quote and a line feed. Under a document that asks for none of the
-    /// other families, the spec's two are all that `out` gains from an
-    /// engine that answered no shed.
+    /// other families, the hosts' one and the spec's two are all that
+    /// `out` gains from an engine that answered no shed.
     ///
     /// The call is a scrape's, and no request's path makes it. A read
     /// that holds a lock copies its rows out under it and writes their
     /// text behind it, so no decision waits on a page's text.
     pub fn render_series(&self, out: &mut String) {
         self.render_admissions(out);
+        self.render_hosts(out);
         let generation = self.in_force().spec.generation();
         let applies = &self.spec_applies;
         let applied = applies.applied.load(Ordering::Relaxed);
@@ -253,13 +279,14 @@ impl InProcess {
         render_spec(generation, applied, rejected, out);
     }
 
-    /// Appends every family of [`Self::render_series`] but the spec's two
-    /// to `out`: the admissions', the tenants' cut and the sheds. It is the
-    /// page of a host whose recorder writes the spec's two names itself, as
-    /// a controller's does of the spec its source keeps: a family is one
-    /// writer's on a page. Under a document that asks for none of these
-    /// families, an engine that answered no shed leaves `out` as it was,
-    /// to the byte.
+    /// Appends every family of [`Self::render_series`] but the hosts' one
+    /// and the spec's two to `out`: the admissions', the tenants' cut and
+    /// the sheds. With the hosts' one behind it ([`Self::render_hosts`])
+    /// it is the page of a host whose recorder writes the spec's two
+    /// names itself, as a controller's does of the spec its source keeps:
+    /// a family is one writer's on a page. Under a document that asks for
+    /// none of these families, an engine that answered no shed leaves
+    /// `out` as it was, to the byte.
     pub(crate) fn render_admissions(&self, out: &mut String) {
         let document = self.in_force();
         let engine = document.spec.engine();
@@ -277,6 +304,15 @@ impl InProcess {
         let mut sheds = Vec::new();
         self.sheds_told(|reason, name, count| sheds.push((reason, name, count)));
         Engine::render_sheds(&sheds, out);
+    }
+
+    /// Appends the family of the count of hosts to `out`
+    /// (`smg_policy_hosts`): the count the engine's host stated last
+    /// ([`Self::set_hosts`]), and 0 while it stated none. It stands
+    /// behind the sheds on each page the engine writes, under any
+    /// document: the number is the engine's own, and no document's.
+    pub(crate) fn render_hosts(&self, out: &mut String) {
+        render_hosts(self.hosts_stated(), out);
     }
 }
 

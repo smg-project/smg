@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{
     document::spec::SpecError,
-    engine::{decision::LimitAmount, in_process::take_unfiled},
+    engine::{
+        decision::LimitAmount,
+        in_process::{take_unfiled, take_would_refuse},
+    },
     service::controller::{
         decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
         Controller,
@@ -32,8 +35,8 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
                 "decodes": { "filter": ["healthy"], "pick": "random" }
             }),
             json!([
-                { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                  "profiles": { "prefill": "prefills", "decode": "decodes" },
+                { "plan": "pd-pair",
+                  "profile": { "prefill": "prefills", "decode": "decodes" },
                   "admission": "batch" },
                 { "profile": "prefills" }
             ]),
@@ -58,7 +61,7 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
 /// [`admitting`] under an admission that is on with no load limit: `limits`, at
 /// `share`.
 fn limiting(pair: bool, generation: u64, share: f64, limits: &Value) -> PolicySpec {
-    let admission = json!({ "enabled": true, "share": share, "rate_limits": limits });
+    let admission = json!({ "share": share, "rate_limits": limits });
     admitting(pair, generation, &admission)
 }
 
@@ -159,9 +162,12 @@ fn a_frame_is_charged_at_its_controller_by_the_size_it_states() {
     let decided = |id: u8, size: u32, attempt: u32| {
         let frame = sized(frame_for(MODEL, id, u64::from(id)), size, attempt);
         let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
-        // The case files no lease. It takes the word that a charged
-        // frame's decision left with this thread, as a filing does.
+        // The case files no lease and stands in no decider's answer. It
+        // takes what a charged frame's decision left with this thread: the
+        // word of its charge, as a filing does, and the amount that a
+        // counted limit lacked, as a decider does behind each decision.
         let _unfiled = take_unfiled();
+        let _lacked = take_would_refuse();
         decision
     };
     let page = series_of(&store);
@@ -258,6 +264,50 @@ fn a_frame_over_a_limit_in_enforce_is_refused_at_its_controller() {
     assert_eq!([counts(0), counts(1)], [[2, 1], [2, 1]]);
 }
 
+/// A limit's seconds of burst hold where a controller decides the frame:
+/// each bucket is that part of the limit's whole amount, whatever `share`
+/// the admission states. A wave of frames passes what the bucket holds,
+/// and the next is told the seconds until the bucket has room. A frame
+/// larger than the bucket passes a full bucket, and the one behind it
+/// waits its debt out. One over a minute's amount is told that no retry
+/// helps, whatever the bucket holds.
+#[test]
+fn a_frame_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
+    let deciding = |amount: &str, a_minute: u32| {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        for name in ["w0", "w1"] {
+            ready(&store, &objects, name, MODEL, Role::Single, WireModes::HTTP);
+        }
+        let stated = json!({ "by": "admission", amount: a_minute, "burst_s": 2 });
+        let mut limits = json!([stated]);
+        limits[0]["mode"] = json!("enforce");
+        let applied = store.apply(served_spec(&limiting(false, 1, 0.5, &limits)));
+        applied.expect("above the unbound start");
+        let now = Instant::now();
+        move |id: u8, size: u32| {
+            let frame = sized(frame_for(MODEL, id, u64::from(id)), size, 0);
+            let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+            // The case files no lease, as the case above.
+            let _unfiled = take_unfiled();
+            (limited(&decision), lacking(&decision))
+        }
+    };
+    // Sixty requests a minute under two seconds of burst: a bucket of two,
+    // which fills one a second.
+    let decided = deciding("requests_per_minute", 60);
+    assert_eq!(decided(1, 0), (None, None));
+    assert_eq!(decided(2, 0), (None, None));
+    assert_eq!(decided(3, 0), (Some(1), Some(LimitAmount::Requests)));
+    // Sixty tokens a minute under two seconds of burst: a bucket of two.
+    // Sixty-one are over a minute's amount. Four pass the full bucket, and
+    // the next frame waits until they are paid and it has room.
+    let decided = deciding("tokens_per_minute", 60);
+    assert_eq!(decided(1, 61), (Some(0), Some(LimitAmount::Tokens)));
+    assert_eq!(decided(2, 4), (None, None));
+    assert_eq!(decided(3, 1), (Some(3), Some(LimitAmount::Tokens)));
+}
+
 /// A pair's frame is charged and refused where its controller decides it,
 /// as a single request's is: once, by the size the frame states, ahead of
 /// its two sides. A pair over a limit in `enforce` is answered the limits'
@@ -279,7 +329,11 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
     let now = Instant::now();
     let decided = |n: u8, size: u32| {
         let frame = sized(at_prefill(n, WireModes::HTTP, None), size, 0);
-        served_pair(&store, &objects, frame, GATEWAY, now)
+        let decision = served_pair(&store, &objects, frame, GATEWAY, now);
+        // The case stands in no decider's answer: it takes the amount that
+        // a counted limit lacked, as a decider does behind each decision.
+        let _lacked = take_would_refuse();
+        decision
     };
     assert_eq!(pairs_of(&decided(1, 15)).len(), 1);
     // The second pair's fifteen tokens have no room of the five left: the
@@ -303,8 +357,9 @@ fn a_pairs_frame_is_charged_and_refused_at_its_controller() {
 /// The catalog a controller serves takes an admission's rate limits, alone and
 /// beside a load limit under either mode. It takes the admission's `enforce`,
 /// limits and all: a controller holds requests, for the gateways that say
-/// they do. It refuses a limit in `enforce` whose amount times `share` is
-/// under 1 as a gateway's does, by the limit's path: the document is one
+/// they do. It refuses a limit in `enforce` whose amount times a `share`
+/// written as a number is under 1 as a gateway's does, by the limit's
+/// path: the document is one
 /// for the fleet, and each gateway would refuse it.
 #[test]
 fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
@@ -319,12 +374,12 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     // halves run.
     let lined = |mode: &str| {
         json!({
-            "enabled": true,
-            "mode": mode,
-            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
-            "queue_timeout_ms": 1000,
-            "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 },
+            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+            "scheduler": {
+                "mode": mode,
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            },
             "rate_limits": limits
         })
     };
@@ -364,7 +419,7 @@ fn counting(stock: &PolicySpec) -> PolicySpec {
     let mut written = serde_json::to_value(stock).expect("the document serializes");
     written["generation"] = json!(1);
     let limit = json!({ "by": "admission", "tokens_per_minute": 10 });
-    written["admissions"] = json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["admissions"] = json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = json!("batch");
     serde_json::from_value(written).expect("a well-formed document")
 }
@@ -387,10 +442,12 @@ fn charged(store: &MemoryStore) -> [u64; 2] {
 }
 
 /// A single request's frame that names its worker is charged by the size
-/// it states on each road its number takes: under a binding that names no
+/// it states on each road its number takes: under a view that names no
 /// target source, at the place the number reaches, and where no worker can
 /// be counted. The limit counts ten tokens a minute: a frame of eleven is
-/// counted over, and one charged no size would pass.
+/// counted over, and one charged no size would pass. On each road the
+/// frame's decision leaves the amount that the limit lacked with its
+/// thread: the case takes it, as a decider does behind each decision.
 #[test]
 fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -404,8 +461,9 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
     assert!(decision.pick().is_some());
     assert_eq!(charged(&store), [0, 1], "under no target source");
+    assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens));
 
-    // The stock hash ring document's binding names a target source.
+    // The stock hash ring's view names a target source.
     let ring = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let store = store_serving(&counting(&ring));
     let objects = holder(&store);
@@ -415,7 +473,9 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     }
     let asked = |id: u8| {
         let frame = naming(sized(frame_for(PAIRED, id, u64::from(id)), 11, 0), 1);
-        served(&store, &objects, frame, GATEWAY, (now, now), None)
+        let decision = served(&store, &objects, frame, GATEWAY, (now, now), None);
+        assert_eq!(take_would_refuse(), Some(LimitAmount::Tokens), "{id}");
+        decision
     };
     assert!(asked(1).pick().is_some());
     assert_eq!(charged(&store), [0, 1], "at the place its number reaches");
@@ -432,9 +492,10 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
 }
 
 /// A pair's frame that names its worker is charged by the size it states
-/// on each road its number takes: under a binding that names no target
+/// on each road its number takes: under a view that names no target
 /// source, where both sides read the number, and where the decode's side
-/// alone reads it.
+/// alone reads it. On each road the pair's decision leaves the amount
+/// that the limit lacked with its thread.
 #[test]
 fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     let now = Instant::now();
@@ -458,6 +519,8 @@ fn a_pairs_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
         let decision = served_pair(&store, &objects, frame, GATEWAY, now);
         assert_eq!(pairs_of(&decision).len(), 1, "road {road}");
         assert_eq!(charged(&store), [0, 1], "road {road}");
+        let lacked = take_would_refuse();
+        assert_eq!(lacked, Some(LimitAmount::Tokens), "road {road}");
     }
 }
 
@@ -474,8 +537,8 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
             "prefills": { "filter": ["healthy"], "pick": "random" },
             "decodes": { "filter": ["healthy"], "pick": "random" }
         },
-        "admissions": { "batch": { "enabled": true, "rate_limits": limits } },
-        "bindings": [{ "plan": "epd", "profiles": sides, "admission": "batch" }]
+        "admissions": { "batch": { "rate_limits": limits } },
+        "bindings": [{ "plan": "epd", "profile": sides, "admission": "batch" }]
     });
     serde_json::from_value(written).expect("a well-formed document")
 }

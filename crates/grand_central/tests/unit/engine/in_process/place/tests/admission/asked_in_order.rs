@@ -1,15 +1,17 @@
 //! A route's rule asked on of the list in its order, under the crate's own
-//! `passthrough`: a call that opens no hold where no picker of the
-//! document takes turns, the worker the held decision names too, each
+//! `passthrough`: a call that opens no hold where no profile of the
+//! document holds a ruled request, the worker the held decision names too,
+//! each
 //! worker asked once as far as that place, a rule that finds no worker,
 //! a refused pick decided again everywhere else, the request's budget,
 //! and a placement that names no routing value.
 
 use super::*;
 
-/// Under a document none of whose pickers takes turns, a ruled request's
+/// Under a document none of whose pickers takes turns, and none of whose
+/// scorers orders by its rows, a ruled request's
 /// call opens no hold: the build's mark says so in one read
-/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)),
+/// ([`Engine::some_hold_ahead`](crate::engine::framework::Engine::some_hold_ahead)),
 /// and the request goes to its first ask at once. Its rule is still asked
 /// of its pick, and decides. Under `passthrough`, whose every pick is the
 /// list's first worker, a rule that refuses that worker is asked of the
@@ -21,8 +23,8 @@ use super::*;
 fn a_rule_is_asked_of_the_pick_where_no_picker_of_the_document_takes_turns() {
     for policy in ["passthrough", "random"] {
         let engine = hosted(preset(policy));
-        let turns = engine.spec().engine().some_take_turns();
-        assert!(!turns, "{policy}: no picker of the document takes turns");
+        let holds = engine.spec().engine().some_hold_ahead();
+        assert!(!holds, "{policy}: no profile holds a ruled request");
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
         let id = |at: usize| worker_id(list[at].as_ref());
@@ -47,7 +49,7 @@ fn a_rule_is_asked_of_the_pick_where_no_picker_of_the_document_takes_turns() {
     // A document one of whose pickers takes turns is marked, though the
     // model's own does not: its call asks that picker's word of the model.
     let mixed = beside("random", "round_robin");
-    assert!(mixed.spec().engine().some_take_turns());
+    assert!(mixed.spec().engine().some_hold_ahead());
 }
 
 /// The `passthrough` preset keeping a sample of its decisions: a pick its
@@ -320,7 +322,7 @@ fn a_refused_pick_is_decided_again_but_under_the_crates_own_passthrough() {
     // is asked on. It takes the second and the fourth worker: the pick,
     // then the next.
     let engine = beside("passthrough", "round_robin");
-    assert!(engine.spec().engine().some_take_turns());
+    assert!(engine.spec().engine().some_hold_ahead());
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let id = |at: usize| worker_id(list[at].as_ref());
@@ -372,7 +374,7 @@ fn a_rule_asked_on_in_order_spends_the_requests_budget() {
 /// A request whose rule is asked on of its list is placed with no request
 /// made, as one whose pick the rule takes is: its placement names no
 /// routing value. Under `passthrough` with a routing key by the request's
-/// own id on its binding, a request with no rule and one whose rule
+/// own id in its view, a request with no rule and one whose rule
 /// refuses the first of four workers are each placed with no value named,
 /// the second of them on the second worker. The same preset keeping a
 /// sample decides the refused pick again, and that decision's placement
@@ -386,7 +388,7 @@ fn a_rule_asked_on_in_order_names_no_routing_value() {
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });

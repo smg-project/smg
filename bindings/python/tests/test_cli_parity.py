@@ -12,6 +12,7 @@ each listed difference still has to occur.
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,9 +59,11 @@ def test_the_executable_takes_the_stock_allocator_in_one_line():
 CLI_ONLY = {
     "--check-policy-spec": "the binary checks its policy spec file and exits; the launcher does not",
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
+    "--gateway-address": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-class-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-controller-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-endpoint-picker": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-lease-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
@@ -615,6 +618,17 @@ def test_the_launcher_grand_central_choices_are_the_cli_choices(launcher):
     assert list(launcher["--grand-central"].choices) == re.findall(
         r'"([a-z]+)"', attribute.group(1)
     )
+
+
+def test_the_launcher_tls_client_auth_choices_are_the_cli_choices(launcher):
+    attribute = re.search(
+        r"value_parser\s*=\s*\[([^\]]+)\][^\]]*\)\]\s*tls_client_auth: Option<String>,",
+        cli_source(),
+    )
+    assert attribute, "the CLI's --tls-client-auth choices are missing"
+    rust_choices = ast.literal_eval(f"[{attribute.group(1)}]")
+    assert isinstance(rust_choices, list) and all(isinstance(c, str) for c in rust_choices)
+    assert list(launcher["--tls-client-auth"].choices) == rust_choices
 
 
 def test_the_launchers_leave_policy_unset_and_describe_the_same_default(rust, launcher):

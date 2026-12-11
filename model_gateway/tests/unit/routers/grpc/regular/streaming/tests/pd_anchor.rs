@@ -320,7 +320,7 @@ fn a_pd_chat_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
         let (result, servers) = pd_result(text_frames(), PREFILL_OFFSET).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 result,
                 ChatResponseSpec::from(&chat_request()),
@@ -345,7 +345,7 @@ fn a_pd_messages_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
         let (result, servers) = pd_result(text_frames(), PREFILL_OFFSET).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_messages_streaming_response(
                 result,
                 messages_spec(false),
@@ -370,7 +370,7 @@ fn a_pd_completion_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
         let (result, servers) = pd_result(text_frames(), PREFILL_OFFSET).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_completion_streaming_response(
                 result,
                 completion_spec(json!("test")),
@@ -405,7 +405,7 @@ fn a_batched_pd_completion_stream_anchors_at_its_earliest_prefill_dispatch() {
         servers.extend(more);
         // The first pair's prefill is the earliest of the batch.
         let entered = entered_before(dispatched_at(&first));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_completion_streaming_response(
                 ExecutionResult::Batch {
                     results: vec![first, second],
@@ -444,7 +444,7 @@ fn a_pd_generate_stream_anchors_at_the_prefill_dispatch() {
     let rendered = render_after(|| async {
         let (result, servers) = pd_result(text_frames(), PREFILL_OFFSET).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_generate(
                 result,
                 generate_spec(),
@@ -471,7 +471,7 @@ fn a_batched_single_completion_stream_anchors_at_its_earliest_dispatch() {
         let (second, second_server) = scripted_stream(text_frames(), "0").await;
         let timing = pd_timing(PREFILL_OFFSET);
         let entered = entered_before(timing.prefill_start);
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_completion_streaming_response(
                 ExecutionResult::Batch {
                     results: vec![
@@ -524,7 +524,7 @@ fn a_single_chat_stream_records_its_dispatch_wait_with_its_ttft() {
     let rendered = render_after(|| async {
         let (result, servers) = single_result(text_frames()).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 result,
                 ChatResponseSpec::from(&chat_request()),
@@ -548,7 +548,7 @@ fn a_single_messages_stream_records_its_dispatch_wait_with_its_ttft() {
     let rendered = render_after(|| async {
         let (result, servers) = single_result(text_frames()).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_messages_streaming_response(
                 result,
                 messages_spec(false),
@@ -576,7 +576,7 @@ fn a_single_generate_stream_records_its_dispatch_wait_with_its_ttft() {
     let rendered = render_after(|| async {
         let (result, servers) = single_result(text_frames()).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_generate(
                 result,
                 generate_spec(),
@@ -605,7 +605,7 @@ fn a_single_generate_stream_records_its_dispatch_wait_with_its_ttft() {
 fn a_stream_outside_an_entry_stamp_records_its_ttft_and_no_dispatch_wait() {
     let rendered = render_after(|| async {
         let (result, servers) = single_result(text_frames()).await;
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 result,
                 ChatResponseSpec::from(&chat_request()),
@@ -643,7 +643,7 @@ fn the_dispatch_wait_is_read_at_the_stream_s_entry_not_where_it_is_recorded() {
     let rendered = render_after(|| async {
         let (result, servers) = single_result(text_frames()).await;
         let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(processor(false))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 result,
                 ChatResponseSpec::from(&chat_request()),
@@ -819,7 +819,7 @@ fn assert_both_waits(rendered: &str, route: &str, after_body: Duration) {
 
 /// A chat stream of `result` read to its end under the stamp `entered`.
 async fn streamed_chat(result: ExecutionResult, entered: RequestStarted) {
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_streaming_response(
             result,
             ChatResponseSpec::from(&chat_request()),

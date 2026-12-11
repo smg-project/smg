@@ -202,10 +202,19 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
         ])
     );
     // The rule of `has-room`: its two required parts, no other key, and
-    // the names it may sum.
+    // the names it may sum. The word that left the rule names no value: its
+    // schema is null alone.
     let rule = &defs["HasRoomParams"];
-    assert_eq!(rule["required"], serde_json::json!(["used", "capacity"]));
+    assert_eq!(
+        rule["required"],
+        serde_json::json!(["used", "capacity_per_worker"])
+    );
     assert_eq!(rule["additionalProperties"], false);
+    assert_eq!(rule["properties"]["capacity"]["type"], "null");
+    assert_eq!(
+        rule["properties"]["capacity_per_worker"]["$ref"],
+        "#/$defs/Capacity"
+    );
     let names = &rule["properties"]["used"]["propertyNames"]["anyOf"];
     let listed = names[0]["enum"]
         .as_array()
@@ -261,6 +270,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "signals",
         "plugins",
         "profiles",
+        "sessions",
         "admissions",
         "tenants",
         "plans",
@@ -294,6 +304,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "ScoreStage",
         "PickSpec",
         "BindingSpec",
+        "ProfileNames",
         "Match",
         "OverloadSpec",
         "SessionsSpec",
@@ -301,9 +312,10 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "NamedPlugin",
         "Admission",
         "AdmissionLoadLimit",
+        "AdmissionScheduler",
+        "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
-        "BindingAdmission",
         "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
@@ -410,6 +422,14 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let profiles = &root["properties"]["profiles"];
     assert_eq!(profiles["minProperties"], 1);
     assert_eq!(profiles["maxProperties"], u16::MAX);
+    // A map of profiles by side names one side at least, and no key but
+    // a side's name, as the validator takes it.
+    let by_side = &defs["ProfileNames"]["anyOf"][1];
+    assert_eq!(by_side["minProperties"], 1);
+    assert_eq!(
+        by_side["propertyNames"]["enum"],
+        serde_json::json!(["prefill", "decode", "encode"])
+    );
     // An admission's name and the count of admissions: a name is written
     // as a signal's.
     let admissions = &root["properties"]["admissions"];
@@ -426,11 +446,16 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(tenants["propertyNames"]["minLength"], 1);
     assert_eq!(defs["TenantSpec"].get("required"), None);
     assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
-    // The ranges of an admission's fields, of a load limit's and of a rate
-    // limit's. No field of an admission is required where it is read: the
-    // validator refuses one with a load limit that states no longest wait,
-    // no cap or no retry range, and a rate limit that states no amount.
+    // The ranges of an admission's fields, of a load limit's, of a
+    // scheduler's, of a queue's and of a rate limit's. No field of an
+    // admission, of a scheduler or of a queue is required where it is
+    // read: the validator refuses an admission with a load limit that
+    // states no scheduler, a scheduler that states no retry range, a queue
+    // that states no size or no longest wait, and a rate limit that states
+    // no amount.
     assert_eq!(defs["Admission"].get("required"), None);
+    assert_eq!(defs["AdmissionScheduler"].get("required"), None);
+    assert_eq!(defs["AdmissionQueue"].get("required"), None);
     assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
     assert_eq!(field("Admission", "load_limits")["maxItems"], 4);
     assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
@@ -446,11 +471,32 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         let word = format!("{kind}_tokens_per_minute");
         assert_eq!(field("AdmissionRateLimit", &word)["minimum"], 1, "{word}");
     }
-    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
-    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
-    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
-    assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
-    assert_eq!(field("Admission", "share")["maximum"], 1);
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["minItems"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 4);
+    // A word that left the layout names no value: its schema is null alone.
+    let left = [
+        "mode",
+        "priority",
+        "queue_size",
+        "queue_timeout_ms",
+        "retry_after_s",
+        "bands",
+    ];
+    for word in left {
+        assert_eq!(field("Admission", word)["type"], "null", "{word}");
+    }
+    assert_eq!(field("AdmissionLoadLimit", "capacity")["type"], "null");
+    // A share is a number above 0, at most 1, or the word `auto`.
+    let share = field("Admission", "share");
+    let share = share["anyOf"].as_array().expect("a share's two forms");
+    assert_eq!(share[0]["type"], "number");
+    assert_eq!(share[0]["exclusiveMinimum"], 0);
+    assert_eq!(share[0]["maximum"], 1);
+    assert_eq!(share[1]["const"], "auto");
     assert_eq!(field("AdmissionLoadLimit", "used")["minProperties"], 1);
     assert_eq!(field("AdmissionLoadLimit", "headroom")["minimum"], 0);
     assert_eq!(
@@ -459,11 +505,10 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     );
     assert_eq!(field("AdmissionLoadLimit", "reopen")["exclusiveMinimum"], 0);
     assert_eq!(field("AdmissionLoadLimit", "reopen")["maximum"], 1);
-    // A binding names an admission, or writes the block v1 reserved.
-    let forms = defs["BindingAdmission"]["anyOf"].as_array();
-    let forms = forms.expect("the two forms");
-    assert_eq!(forms[0]["type"], "string");
-    assert_eq!(forms[1]["$ref"], "#/$defs/AdmissionSpec");
+    assert_eq!(
+        field("BindingSpec", "admission")["type"],
+        serde_json::json!(["string", "null"])
+    );
 }
 
 /// A property of one of the schema's definitions.
@@ -507,7 +552,7 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{name}"
         );
     }
-    // A binding that names `routing_key` leaves the sticky header out, so
+    // A spec that names `view.routing_key` leaves the sticky header out, so
     // the same characters are taken there with none at all.
     assert_eq!(
         property(&schema, "SessionsSpec", "sticky_header")["pattern"],
@@ -544,7 +589,7 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "engines"),
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
-        ("Match", "labels"),
+        ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {

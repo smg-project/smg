@@ -77,22 +77,191 @@ use super::{
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
+    document::KeySource,
     engine::{
-        decision::Share,
+        decision::{Decision, Share},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
         in_process::{InProcess, Loaded},
         records::worker_id,
         view::{Session, WorkerId},
-        Overlap, PlaceRequest, Unplaced,
+        Overlap, PlaceRequest, SessionVerdict, Unplaced,
     },
     store::GatewayId,
 };
 #[cfg(feature = "follower")]
 use crate::{
-    engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
+    engine::{decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp},
     service::client::{wire, Link},
     worker_host::Objects,
 };
+
+/// What a placement states of one side's routing key
+/// ([`Placement::key_read`]): the kind of source the key came from, where
+/// that side's sessions rule read it as an override of the profile's own
+/// picker.
+///
+/// It is a byte with a name for each word, and no enum, as a pair keeps its
+/// decode side's verdict ([`DecodeVerdict`](crate::engine::DecodeVerdict)):
+/// every value of the byte is a word's or reads as none. It names the kind
+/// of the source alone, and no header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyRead(u8);
+
+impl KeyRead {
+    /// The side states no key: no rule read one as an override.
+    pub const NONE: Self = Self(0);
+    /// The key came from a request header.
+    pub const HEADER: Self = Self(1);
+    /// The key came from the request's own id.
+    pub const REQUEST_ID: Self = Self(2);
+
+    /// The word of a key that came from `source`.
+    #[must_use]
+    pub(crate) const fn of(source: KeySource<'_>) -> Self {
+        match source {
+            KeySource::Header(_) => Self::HEADER,
+            KeySource::Rid => Self::REQUEST_ID,
+        }
+    }
+}
+
+/// A placement's two words on its routing key in one byte, the first
+/// side's low ([`Placement::key_read`]): what the call that places a pair
+/// or an encode request states where its walk makes the placement's guard
+/// ([`Placement::taken`]). That guard keeps them in the byte it is told
+/// ([`Told`]). A request with no key states nothing: its guard is made
+/// with no word. So is the guard of a single request, which is told its
+/// key's source alone: the placement reads its word off that byte and its
+/// decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyReads(u8);
+
+impl KeyReads {
+    /// Neither side states a word.
+    pub(crate) const NONE: Self = Self(0);
+
+    /// The byte of two sides' words.
+    #[must_use]
+    pub(crate) const fn of(read: [KeyRead; 2]) -> Self {
+        let [first, decode] = read;
+        Self(first.0 | (decode.0 << 4))
+    }
+
+    /// The two sides' words.
+    #[must_use]
+    pub(crate) const fn sides(self) -> [KeyRead; 2] {
+        [KeyRead(self.0 & 0x0f), KeyRead(self.0 >> 4)]
+    }
+}
+
+/// What the call that places a request states of its leased placement in
+/// one byte, where its walk makes the placement's guard
+/// ([`Placement::taken`]), and what that guard keeps.
+///
+/// Two words are the deciding profile's own, kept beside its label
+/// ([`Loaded::told_at`]): whether the document takes an end, and whether
+/// the profile's picker picks by itself. The call joins its word on the
+/// request's routing key. For a single request that is the kind of source
+/// the key came from ([`DecisionGuard::tell_key_from`]): the placement
+/// reads it with its decision's verdict where it is asked
+/// ([`Placement::key_read`]). A call that judges its sides, a pair's or an
+/// encode request's, states both sides' words
+/// ([`DecisionGuard::set_key_read`]).
+///
+/// The sides' words lie where their own byte holds them ([`KeyReads`]),
+/// the first side's low and the decode side's high. The profile's two
+/// words lie between them, and the mark of a call's stated words
+/// ([`Self::STATED`]) above the decode side's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Told(u8);
+
+impl Told {
+    /// Both sides' words on the key ([`KeyReads`]'s own bits).
+    const SIDES: u8 = 0x33;
+    /// The document takes an end.
+    const ENDS: u8 = 0x04;
+    /// The profile's picker picks by itself: a sessions rule that read a
+    /// key stood over it as an override.
+    const PICKS: u8 = 0x08;
+    /// The sides' words are a call's own judgement, stated as they stand
+    /// ([`Self::stating`]). Unset, the first side's bits are the kind of
+    /// source a single request's key came from ([`Self::keyed`]).
+    const STATED: u8 = 0x40;
+
+    /// The word of a profile under a document that takes an end or takes
+    /// none (`ends`), whose picker picks by itself or leaves the placement
+    /// to its sessions rule (`picks`).
+    #[must_use]
+    pub(crate) const fn of(ends: bool, picks: bool) -> Self {
+        let ends = if ends { Self::ENDS } else { 0 };
+        let picks = if picks { Self::PICKS } else { 0 };
+        Self(ends | picks)
+    }
+
+    /// The word with the kind of source a single request's key came
+    /// `from`, in the first side's bits.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn keyed(self, from: KeyRead) -> Self {
+        Self(self.0 | from.0)
+    }
+
+    /// The word with both sides' words as a call that judged them states
+    /// them (`read`), in place of any stated before.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stating(self, read: KeyReads) -> Self {
+        Self((self.0 & !Self::SIDES) | read.0 | Self::STATED)
+    }
+
+    /// Both sides' words as a call stated them ([`Self::stating`]), and
+    /// none where no call did: a single request's kind is no such word.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stated(self) -> KeyReads {
+        if self.0 & Self::STATED == 0 {
+            KeyReads::NONE
+        } else {
+            KeyReads(self.0 & Self::SIDES)
+        }
+    }
+
+    /// Whether the document takes an end.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn takes_end(self) -> bool {
+        self.0 & Self::ENDS != 0
+    }
+
+    /// What a placement states of its routing key
+    /// ([`Placement::key_read`]), by the `decision` its guard holds.
+    ///
+    /// The words a call stated stand as they are. A single request states
+    /// the kind of source its call joined, where the decision carries a
+    /// verdict of the key and the profile's picker picks by itself.
+    /// Nothing replaces the decision of a single request behind its
+    /// placement, so the verdict read here is the one its walk met.
+    ///
+    /// A request with no key is answered by one test of the byte, as is
+    /// every side that states none: the decision is read for a single
+    /// request's kind alone.
+    #[inline]
+    #[must_use]
+    pub(crate) fn key_read(self, decision: &Decision) -> [KeyRead; 2] {
+        let words = self.0 & Self::SIDES;
+        if words == 0 {
+            return [KeyRead::NONE; 2];
+        }
+        if self.0 & Self::STATED != 0 {
+            return KeyReads(words).sides();
+        }
+        let pick = decision.pick();
+        let read = self.0 & Self::PICKS != 0
+            && pick.is_some_and(|pick| pick.session_verdict != SessionVerdict::None);
+        let first = if read { KeyRead(words) } else { KeyRead::NONE };
+        [first, KeyRead::NONE]
+    }
+}
 
 /// [`Placement::decode_parts`].
 #[cfg(feature = "follower")]
@@ -154,9 +323,10 @@ pub(crate) struct Unleased {
 enum Owes {
     /// The send: it is counted where it is said.
     Send,
-    /// The end alone: the send was said. No count takes an end, so nothing
-    /// is said at it, and a host is answered that an event is owed until
-    /// then, as under a lease ([`Placement::owes_events`]).
+    /// The end alone: the send was said. The end is told to the counts
+    /// where the document that counted the send states a load limit
+    /// ([`SendOwed::let_go`]), and a host is answered that an event is owed
+    /// until then, as under a lease ([`Placement::owes_events`]).
     End,
     /// Nothing: the side ended.
     Nothing,
@@ -175,7 +345,11 @@ struct SendOwed {
     /// and the rank taken of it.
     worker: WorkerId,
     dp_rank: u16,
-    stated: Unleased,
+    /// What the call that placed the request stated of the send
+    /// ([`Unleased`]): its size, and the decision's instant on its
+    /// engine's clock.
+    size: SendSize,
+    issued_micros: u64,
     /// The decision's instant on its host's clock. The send is dated the
     /// whole microseconds from here behind the issue's instant, as a
     /// lease's dispatch is
@@ -190,6 +364,12 @@ struct SendOwed {
     /// The send keeps its own: a host may write its placement's statement
     /// ([`Placement::overlap`]).
     share: Share,
+    /// What the send's word took of the document whose counts took the
+    /// send (`InForce::ends_unleased`), by which the send's end is told to
+    /// those counts ([`InProcess::sent_ended`]). Zero ahead of the send,
+    /// behind its end, and where that document states no load limit: the
+    /// placement then tells no end. Four bytes inside the 56.
+    ends: u32,
 }
 
 impl fmt::Debug for SendOwed {
@@ -205,30 +385,72 @@ impl fmt::Debug for SendOwed {
 impl SendOwed {
     /// The request went out at `now`: every count of sends in force takes
     /// the send ([`InProcess::sent`]), once. A second word says nothing, as
-    /// a lease's second dispatch says nothing.
+    /// a lease's second dispatch says nothing. The door hands the send
+    /// what its end states of the document that counts it, and the send
+    /// keeps that where it states itself ([`Self::ends`]): the door reads
+    /// the document once, and the decision carries nothing for the end.
     fn sent(&mut self, now: Instant) {
         if self.owes != Owes::Send {
             return;
         }
         self.owes = Owes::End;
         let since = micros(now.saturating_duration_since(self.decided));
-        self.door.sent(RankSend {
-            rank: (self.worker, self.dp_rank),
-            at_micros: self.stated.issued_micros + u64::from(since),
-            size: self.stated.size,
-            share: self.share,
+        let door = self.door;
+        door.sent(|ends| {
+            self.ends = ends;
+            RankSend {
+                rank: (self.worker, self.dp_rank),
+                at_micros: self.issued_micros + u64::from(since),
+                size: self.size,
+                share: self.share,
+            }
         });
     }
 
     /// The side ended with an outcome. A send never said is said first, at
     /// the end's instant, as a lease's end with no dispatch says its
     /// dispatch first ([`DecisionGuard::completed`]): a request whose send
-    /// failed was sent. `at` is asked there alone.
+    /// failed was sent. `at` is asked there alone. The send's end is then
+    /// told ([`Self::let_go`]), as the end's last step: an end that tells
+    /// none keeps no register across that call.
     fn ended(&mut self, at: impl FnOnce() -> Instant) {
         if self.owes == Owes::Send {
             self.sent(at());
         }
         self.owes = Owes::Nothing;
+        self.let_go();
+    }
+
+    /// The request ended behind its send, by its end's word or with its
+    /// placement ([`release`]): the counts are told the send's end, once
+    /// ([`Self::end_said`]). So an admission's load limit reads the send
+    /// from its dispatch to its request's end. A send that a document
+    /// with no load limit counted tells none, and a send never said ends
+    /// nothing ([`Self::ends`]). One test in line, and the word out of
+    /// line: as a call of its own the test cost a request 42
+    /// instructions, counted with Callgrind.
+    #[inline]
+    fn let_go(&mut self) {
+        if self.ends != 0 {
+            self.end_said();
+        }
+    }
+
+    /// Tells the counts the send's end ([`InProcess::sent_ended`]) and
+    /// keeps the word no longer: a second end says nothing. The end
+    /// states the send's issue, as a lease's end states its lease's.
+    #[inline(never)]
+    fn end_said(&mut self) {
+        let ends = std::mem::take(&mut self.ends);
+        self.door.sent_ended(
+            RankSend {
+                rank: (self.worker, self.dp_rank),
+                at_micros: self.issued_micros,
+                size: self.size,
+                share: self.share,
+            },
+            ends,
+        );
     }
 }
 
@@ -354,10 +576,12 @@ impl Encoders {
             door,
             worker: rank.0,
             dp_rank: rank.1,
-            stated,
+            size: stated.size,
+            issued_micros: stated.issued_micros,
             decided,
             owes: Owes::Send,
             share: Share::default(),
+            ends: 0,
         });
         Self(Some(Self::room(Box::default(), false, Some(send))))
     }
@@ -533,8 +757,13 @@ impl Drop for Encoders {
 
 /// Releases an encode request's named encoders. It stands out of line, so
 /// that the end of a placement that names none holds one test and no call.
+/// A send owed to the counts ends here where no word ended it: a placement
+/// let go behind its send is its request's end ([`SendOwed::let_go`]).
 #[inline(never)]
-fn release(named: Box<Named>) {
+fn release(mut named: Box<Named>) {
+    if let Some(Owed::Counts(send)) = named.send.as_mut() {
+        send.let_go();
+    }
     drop(named);
 }
 
@@ -676,7 +905,10 @@ pub struct Placement<'a> {
     /// next report. The send of a request that followed its key's settled
     /// pin is then not told to the session table either: where a claim
     /// took that pin's place since the follow, the worker stays out of the
-    /// key's pins. Such a placement answers that no event is owed
+    /// key's pins. A value taken out behind its send tells that send's
+    /// end where it is dropped: beside a load limit the send leaves there,
+    /// ahead of its request's end where the host drops the value sooner.
+    /// Such a placement answers that no event is owed
     /// ([`Self::owes_events`]). Where it owed its send under no lease, its
     /// id ([`Self::id`]) is then the fingerprint of the worker's address:
     /// another id where the host states ids of its own.
@@ -773,6 +1005,10 @@ impl Placement<'_> {
     /// its host read at that target's positions in its lists, `decode` for
     /// a pair. The answer is read in the room its call keeps it in: the
     /// one place it is written to from there is a lease's guard.
+    /// `states` is handed the guard a lease is held behind, where
+    /// it is made: the call that places a request states its word on the
+    /// request's routing key there ([`Self::key_read`]). A decision with
+    /// no lease is stated nothing.
     ///
     /// A lease the answer carries is held from here, under the gateway of
     /// the engine's own process, and its dispatch names `index`
@@ -812,11 +1048,13 @@ impl Placement<'_> {
         worker: Arc<dyn Worker>,
         decode: Option<Arc<dyn Worker>>,
         owes: impl FnOnce((WorkerId, u16)) -> Encoders,
+        states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     ) -> Option<Self> {
         let pick = decided.decision.pick();
         // Read here, in the call that decided: the trace's number is a
-        // position in the document that decided.
-        let profile = pick.map(|pick| engine.label_at(pick.trace.profile));
+        // position in the document that decided. The profile's word on
+        // its leases stands beside its label, and is read with it.
+        let profile = pick.map(|pick| engine.told_at(pick.trace.profile));
         let target = pick.and_then(|pick| pick.targets.as_slice().get(index).copied());
         // A pick states what its first target's worker holds: the request
         // is stated it where it goes to that worker. A single request's
@@ -846,15 +1084,25 @@ impl Placement<'_> {
         } else {
             None
         });
-        let (profile, target) = (profile?, target?);
+        let ((profile, told), target) = (profile?, target?);
         let encoders = match held.guard_mut() {
             Some(held) => {
                 // Stated here, in the call that decided: a word of the
                 // lease goes to the stages that stood at its issue,
                 // whatever document is in force when the placement is
-                // split.
-                held.set_takes_end(engine.tells_ends());
-                held.take(index)?;
+                // split. One byte holds it with the profile's word on a
+                // routing key ([`Told`]), read off the profile's row with
+                // its label.
+                held.take_as_told(told, index)?;
+                // The word on the request's routing key stands with the
+                // lease ([`Self::key_read`]): its call states it here. A
+                // single request's joins the kind of its key's source to
+                // that byte, and reads nothing of the decision. A pair's
+                // and an encode request's judge their sides by the
+                // decision the guard holds. Behind the take, which
+                // reads the guard last: a call that may write the guard
+                // ahead of it has every later read load its field again.
+                states(held);
                 Encoders::default()
             }
             // No lease: the call is asked, on this arm alone, whether the
@@ -914,8 +1162,9 @@ impl Placement<'_> {
     ) -> Option<Self> {
         let mut held = Held(held.lease().is_some().then_some(held));
         if let Some(held) = held.guard_mut() {
-            held.set_takes_end(true);
-            held.take(index)?;
+            // A controller's answer carries no word of a rule's read: the
+            // guard is told its end alone.
+            held.take_as_told(Told::of(true, false), index)?;
         }
         Some(Self {
             worker,
@@ -941,6 +1190,16 @@ impl Placement<'_> {
         if let Some(held) = self.held.guard_mut() {
             held.keep_held_blocks(blocks);
         }
+    }
+
+    /// The guard of the placement's lease, for the call that placed it:
+    /// behind its walk that call states the word of a pair's decode side
+    /// on the routing key there ([`Self::key_read`]), where the pair's
+    /// request alone says which profile ran the side. `None` for a
+    /// placement that holds no lease.
+    #[inline]
+    pub(crate) fn lease_mut(&mut self) -> Option<&mut DecisionGuard<&'static InProcess>> {
+        self.held.guard_mut()
     }
 
     /// The request's items go out to their encoders from here, ahead of
@@ -1014,6 +1273,44 @@ impl Placement<'_> {
     pub(super) fn tell(&mut self, side: Side, outcome: Option<&Outcome>) {
         if let Some(tell) = self.encoders.tell() {
             tell.ended(side, outcome);
+        }
+    }
+
+    /// The source of the routing key that each side's sessions rule read,
+    /// where the rule stands over the profile's own picker, as an override
+    /// of that picker: the request's one side or a pair's prefill first,
+    /// then a pair's decode. A side states it where its decision carries a
+    /// verdict of the key ([`SessionVerdict`], and a pair's decode side's
+    /// [`DecodeVerdict`](crate::engine::DecodeVerdict)).
+    ///
+    /// [`KeyRead::NONE`] for every other side. Under a picker that leaves
+    /// the placement to the rule there is no override, and nothing is
+    /// stated. Nothing is stated of a request with no key, of a side under
+    /// no rule or one its rule leaves out, nor of a side whose decision
+    /// was answered ahead of the rule's read: its filters kept nobody, and
+    /// the default of a pool vetoed whole placed it. Two orders read the
+    /// key and carry no verdict: a key a full session table has no room
+    /// for, and a key at its cap placed on another worker at the cap.
+    ///
+    /// The word stands with the placement's lease, so the placement is no
+    /// wider for it: a side whose rule read the key holds a lease, which
+    /// its session table takes a word of. A placement that holds no lease
+    /// states none, as a place's answer does. Nothing states one of a
+    /// controller's placement: its answer carries no word of a rule's
+    /// read. A kept placement states what its placement stated
+    /// ([`Self::kept`]).
+    ///
+    /// A pair's and an encode request's words are the ones their call
+    /// wrote where it made the placement. A single request has its word
+    /// read here, off what its guard holds: the kind of its key's source
+    /// beside its profile's word, and its decision's verdict. The call
+    /// that placed it read no verdict for the word.
+    #[must_use]
+    #[inline]
+    pub fn key_read(&self) -> [KeyRead; 2] {
+        match self.held.guard() {
+            Some(held) => held.was_told().key_read(held.decision()),
+            None => [KeyRead::NONE; 2],
         }
     }
 
@@ -1106,6 +1403,27 @@ impl Placement<'_> {
     #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn leased(&self) -> bool {
         self.held.guard().is_some()
+    }
+
+    /// The seed of the placement's request and the number of its lease,
+    /// for the engine's call that lists a placed request
+    /// (`InProcess::preemptible`): the admission step left the request
+    /// under that seed, and its listing ends at that lease's last word.
+    /// `None` for a placement that holds no lease.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn seed_and_lease(&self) -> Option<(u64, u64)> {
+        let held = self.held.guard()?;
+        let leased = held.lease()?;
+        Some((held.decision().trace().seed, leased.lease.id.0))
+    }
+
+    /// The wait of a request that its controller's answer placed, for a
+    /// host that takes it: the mark that the controller's `Preempt` takes
+    /// ([`DecisionGuard::waits_put_out`]). `None` for a placement of the
+    /// host's own engine, and for one that holds no lease.
+    #[cfg(feature = "follower")]
+    pub(crate) fn waits_put_out(&self) -> Option<Arc<Mark>> {
+        self.held.guard()?.waits_put_out()
     }
 
     /// Whether the pair's decode stands chosen, as the lease's guard says
@@ -1504,7 +1822,7 @@ impl Placement<'_> {
             self.encoders.send_said(side);
             return;
         };
-        let pair = held.target().pair.is_some();
+        let pair = held.pairs();
         match side {
             Side::Encode => {}
             Side::Decode if pair => {

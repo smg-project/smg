@@ -99,14 +99,24 @@ where
     }
 }
 
+/// The longest frame [`FrameDecoder`] reads in place. A split costs the same
+/// at any length, so it weighs most on the shortest frames: a streamed
+/// token's is about 85 bytes. From a slice, prost copies every `bytes` field
+/// out, a `Bytes` one too, which it would take from the split as shared: up
+/// to this length such a copy stays small, and a longer frame keeps the
+/// split.
+const IN_PLACE_UP_TO: usize = 1024;
+
 /// prost's decoding, read from the frame's own bytes. tonic hands a decoder
 /// a view of its receive buffer bounded to the frame, and prost reads a
 /// message through it a field at a time: every varint, string and packed id
 /// pays the view's bound check and the buffer's cursor move. The frame is
-/// one contiguous run of that buffer, so it is split off first (no copy:
-/// the split a `bytes` field of the message takes anyway) and prost reads
-/// the split, where a read moves one pointer. The message, and the status
-/// of a frame prost refuses, are the stock decoder's.
+/// one contiguous run of that buffer, so prost reads it where a read moves
+/// one pointer. A frame of up to 1 KiB is read in place, as a slice of the
+/// buffer, which is moved past it after; a longer one is split off first
+/// and prost reads the split (no copy: the split a `bytes` field of the
+/// message takes anyway). The message, and the status of a frame prost
+/// refuses, are the stock decoder's.
 #[derive(Debug, Clone, Default)]
 pub struct FrameDecoder<U> {
     _pd: PhantomData<U>,
@@ -117,8 +127,16 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
     type Error = Status;
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
-        let frame = buf.copy_to_bytes(buf.remaining());
-        U::decode(frame)
+        let len = buf.remaining();
+        let chunk = buf.chunk();
+        let decoded = if len <= IN_PLACE_UP_TO && chunk.len() == len {
+            let decoded = U::decode(chunk);
+            buf.advance(len);
+            decoded
+        } else {
+            U::decode(buf.copy_to_bytes(len))
+        };
+        decoded
             .map(Some)
             .map_err(|error| Status::internal(error.to_string()))
     }
@@ -851,6 +869,43 @@ mod tests {
         let (messages, ended) = through_both::<tokenspeed_proto::GenerateResponse>(&chunks, None);
         assert!(messages.is_empty());
         assert_eq!(ended.map(|(code, _)| code), Some(Code::OutOfRange));
+    }
+
+    /// A frame up to [`IN_PLACE_UP_TO`] bytes is read in place, and a longer
+    /// one from its split: a `bytes` field of the short frame is the
+    /// message's own, copied from the slice, while one of the long frame
+    /// shares tonic's receive buffer, as the stock decoder leaves it. No
+    /// response field is typed `Bytes` today; the tensor's payload stands
+    /// for one.
+    #[test]
+    fn a_short_frame_is_read_in_place_and_a_long_one_split_off() {
+        for (len, shared) in [(IN_PLACE_UP_TO, false), (IN_PLACE_UP_TO + 1, true)] {
+            // The payload's key and its two-byte length, then the payload.
+            let tensor = TensorData {
+                payload: Some(Payload::Inline(Bytes::from(vec![7; len - 3]))),
+                ..Default::default()
+            };
+            assert_eq!(tensor.encoded_len(), len);
+            let data = http_body::Frame::data(Bytes::from(prost_frame(&tensor)));
+            let body = http_body_util::StreamBody::new(stream::iter([Ok::<_, Status>(data)]));
+            let mut responses = pin!(tonic::Streaming::new_response(
+                FrameDecoder::<TensorData>::default(),
+                body,
+                StatusCode::OK,
+                None,
+                None,
+            ));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready(Some(Ok(decoded))) = responses.as_mut().poll_next(&mut cx) else {
+                panic!("a whole frame decodes");
+            };
+            assert_eq!(decoded, tensor);
+            let Some(Payload::Inline(payload)) = &decoded.payload else {
+                panic!("the payload is inline");
+            };
+            // The stream, and with it tonic's buffer, is still alive here.
+            assert_eq!(!payload.is_unique(), shared, "a frame of {len} bytes");
+        }
     }
 
     /// The header's compressed flag is tonic's to read, the same in front of

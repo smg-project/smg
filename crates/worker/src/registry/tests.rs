@@ -2603,6 +2603,117 @@ fn test_replace_preserves_runtime_state_and_circuit_breaker() {
     assert_eq!(current.routing_key_load(), 0);
 }
 
+/// The three probe counts of `worker`: its failures in a row, its passes in
+/// a row and its pending probes. The running state tells its passes by a
+/// step alone: the case steps them once, and counts them anew where that
+/// step was the first.
+fn probe_counts(worker: &Arc<dyn Worker>) -> (usize, usize, usize) {
+    let state = worker.runtime_state().expect("a running state");
+    let passes = state.consecutive_successes_increment() - 1;
+    if passes == 0 {
+        state.consecutive_successes_reset();
+    }
+    (
+        state.consecutive_failures(),
+        passes,
+        state.total_pending_probes(),
+    )
+}
+
+/// A ready worker registered under `registry` with one probe counted of
+/// each kind, and the worker another registration of its URL hands in.
+fn a_ready_worker_and_its_replacement(
+    registry: &WorkerRegistry,
+) -> (WorkerId, Arc<dyn Worker>, Arc<dyn Worker>) {
+    let (first, second) = replacement_pair();
+    let id = registry.register_or_replace(Arc::clone(&first));
+    first.set_status(WorkerStatus::Ready);
+    let state = first.runtime_state().expect("a running state");
+    state.consecutive_failures_increment();
+    state.consecutive_successes_increment();
+    state.total_pending_probes_increment();
+    (id, first, second)
+}
+
+/// A registration that starts anew is admitted as a new worker is. Under
+/// the worker's mutation lock the replacement's probe counts are reset and
+/// it reads `Pending`, ahead of its `Replaced` event, and no `StatusChanged`
+/// is published. The request in flight passes on, as at every replacement.
+#[test]
+fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
+    let registry = WorkerRegistry::new();
+    let (id, first, second) = a_ready_worker_and_its_replacement(&registry);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&first), None);
+    let mut events = registry.subscribe_events();
+
+    let upserted = registry.register_or_replace_starting_anew(Arc::clone(&second), false);
+
+    assert_eq!(upserted, id);
+    let current = registry.get(&id).expect("the replacement stands");
+    assert!(Arc::ptr_eq(&current, &second));
+    assert_eq!(current.status(), WorkerStatus::Pending);
+    assert_eq!(probe_counts(&current), (0, 0, 0));
+    assert_eq!(current.load(), 1, "the request in flight");
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => "registered",
+            WorkerEvent::Replaced { .. } => "replaced",
+            WorkerEvent::Removed { .. } => "removed",
+            WorkerEvent::StatusChanged { .. } => "status",
+        });
+    }
+    assert_eq!(told, ["replaced"]);
+    drop(in_flight);
+}
+
+/// A registration that starts anew leaves a removal's `Draining` mark as it
+/// stands, with the probes counted anew all the same, and clears the mark
+/// where its caller asks, as `register_or_replace_clearing_drain` does.
+#[test]
+fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
+    let asked = [
+        (false, WorkerStatus::Draining),
+        (true, WorkerStatus::Pending),
+    ];
+    for (clear_drain, reads) in asked {
+        let registry = WorkerRegistry::new();
+        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        registry
+            .transition_status(&id, WorkerStatus::Draining)
+            .expect("the mark is written");
+
+        registry.register_or_replace_starting_anew(Arc::clone(&second), clear_drain);
+
+        assert_eq!(second.status(), reads, "clear_drain {clear_drain}");
+        assert_eq!(probe_counts(&second), (0, 0, 0));
+    }
+}
+
+/// The registrations that stood before keep their answers. A create refuses
+/// a URL that is taken, and each upsert hands the replaced worker's status
+/// and probe counts on as they stand: only a registration that starts anew
+/// counts them anew.
+#[test]
+fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
+    for clearing_drain in [false, true] {
+        let registry = WorkerRegistry::new();
+        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        let created = registry.register(Arc::clone(&second));
+        assert!(created.is_none(), "a create over a taken URL");
+
+        let upserted = if clearing_drain {
+            registry.register_or_replace_clearing_drain(Arc::clone(&second))
+        } else {
+            registry.register_or_replace(Arc::clone(&second))
+        };
+
+        assert_eq!(upserted, id);
+        assert_eq!(second.status(), WorkerStatus::Ready, "{clearing_drain}");
+        assert_eq!(probe_counts(&second), (1, 1, 1), "{clearing_drain}");
+    }
+}
+
 #[test]
 fn test_builder_default_status_is_pending() {
     // Without an explicit override, health-checked workers start Pending.
@@ -4880,4 +4991,67 @@ fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
         "the returned id names the upserted worker"
     );
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+#[test]
+fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https() {
+    use crate::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+    };
+
+    let registry = WorkerRegistry::new();
+
+    // 1. https:// InferencePool worker requires process-local BackendTLSPolicy
+    //    and must be skipped on mesh import so local discovery owns it.
+    let mut https_pool = WorkerSpec::new("https://10.0.0.10:8443");
+    https_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    https_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-https-pool",
+        "https://10.0.0.10:8443",
+        true,
+        serde_json::to_vec(&https_pool).unwrap(),
+    ));
+    assert!(
+        registry.get_by_url("https://10.0.0.10:8443").is_none(),
+        "https InferencePool workers must not be imported via mesh without local policy"
+    );
+
+    // 2. Plaintext http:// InferencePool workers also require process-local
+    //    transport guards and are skipped on mesh import.
+    let mut http_pool = WorkerSpec::new("http://10.0.0.11:8000");
+    http_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-http-pool",
+        "http://10.0.0.11:8000",
+        true,
+        serde_json::to_vec(&http_pool).unwrap(),
+    ));
+    assert!(
+        registry.get_by_url("http://10.0.0.11:8000").is_none(),
+        "plaintext InferencePool workers must stay host-local and be skipped on mesh import"
+    );
+
+    // 3. Non-InferencePool https:// workers still import over mesh.
+    let manual_https = WorkerSpec::new("https://10.0.0.12:8443");
+    registry.on_remote_worker_state(&remote_state(
+        "peer-manual-https",
+        "https://10.0.0.12:8443",
+        true,
+        serde_json::to_vec(&manual_https).unwrap(),
+    ));
+    assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
 }
