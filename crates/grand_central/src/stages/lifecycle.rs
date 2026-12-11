@@ -13,77 +13,57 @@ use crate::{
 /// The lifecycle a stateful stage implements. Every hook defaults to a
 /// no-op, so a stateless stage implements nothing.
 ///
-/// A served controller tells a lease's issue, its dispatch, its completion
-/// and its release while it holds the turn of the lease's file, and the
-/// release of a decode call's issue its decision takes back right after
-/// that turn: those hooks are bounded, and call no door of the leases'
-/// store. A hook that panics at a dispatch, a completion or a release that
-/// a frame brings, at a dispatch deadline's end, or at the release of a
-/// lease its decision gives up, is held there: the lease's
-/// event stands as applied, and so does one that panics at the issue a
-/// dispatch or a decode call brings: that call still hands its host the
-/// pick on file. One that panics at another decision's issue, or at the
-/// release of a decode call's issue its decision takes back, costs that
-/// request its decision.
+/// A stage may hear a lease's dispatch and end with no issue ahead of them (in process, after a
+/// panic at the issue), or its end alone (in either host, under the untold rule below). It
+/// matches such an event by [`Lease::id`] and moves no count by an end it cannot match.
 ///
-/// The engine of a gateway's own process tells every word of a lease
-/// under a catch, the issue of a first decision among them. A hook that
-/// panics at one is held and counted, the stages behind it do not hear
-/// that word, and the request keeps its decision and its lease. A stage
-/// may so hear a lease's dispatch and its end with no issue ahead of them:
-/// it matches them by the lease's id, as below.
+/// # Invariants
+/// - Behind a controller, the four lease hooks run under the turn of the lease's file, and the
+///   release of a decode call's issue its decision takes back right after it: they are bounded.
+/// - Those hooks call no door of the leases' store.
+/// - Under [`RulePlaced::Untold`](crate::document::RulePlaced::Untold), stages in either host hear
+///   no issue or dispatch of a single request or pair side the sessions rule placed alone.
+/// - Such a request's or side's completion and release are told as any request's.
 ///
-/// Under a sessions rule that says so (`rule_placed: untold`), a stage
-/// hears neither the issue nor the dispatch of a single request the rule
-/// placed alone: a pin of the request's key followed, or the rule's own
-/// assignment. No stage placed that request, as a gateway's sticky map
-/// keeps a request it places from the gateway's policy. Its completion and
-/// its release are told as any request's, so a stage hears an end whose
-/// issue and dispatch it did not hear: a stage matches an end by the
-/// lease's id ([`Lease::id`]), and moves no count by an end it cannot
-/// match. It is so in a gateway's own process and behind a controller,
-/// which keeps the rule's word on the lease it files. A side of a pair
-/// the rule placed alone is kept from its stages in the same way, each
-/// side by its own decision, in either host: a controller's file keeps a
-/// word for each side.
+/// # Panics
+/// - Controller: a hook's panic at a frame's dispatch, completion or release, a dispatch deadline's
+///   end, or the release of a lease its decision gives up is held; the event stands as applied.
+/// - Controller: a panic at the issue a dispatch or decode call brings is held, the event stands
+///   as applied, and that call still hands its host the pick on file.
+/// - Controller: a panic at another decision's issue, or at the release of a decode call's issue
+///   its decision takes back, costs that request its decision.
+/// - In process every lease event, a first decision's issue included, is told under a catch: a
+///   panic is held and counted, and the request keeps its decision and its lease.
+/// - In process, the stages behind the one that panicked do not hear that event.
 pub trait Lifecycle: Send + Sync {
-    /// The engine issued `decision` under `lease`. Its host filed the
-    /// lease as it issued it, in process as behind a served controller:
-    /// the lease books its first target from here.
+    /// The engine issued `decision` under `lease`, which its host filed as it issued it, in
+    /// process as behind a controller: the lease books its first target from here. The lease
+    /// bears the instant its side was filed, on the clock of every `issued_micros`.
     ///
-    /// A pair's decode side whose request asked for it later is not issued
-    /// with the pair, and no call here names it then. A decode call issues
-    /// it and is told here, where the lease's generation still stands. A
-    /// side no call issued goes out as the first pick's, and its dispatch
-    /// is its issue: a store that files leases tells it here just ahead of
-    /// that dispatch's own word. The decision told then is the pair's pick
-    /// as the lease's record keeps it: every target's workers and ranks,
-    /// with no trace. The record keeps no position, and each target bears
-    /// the default one, 0, as the target of a dispatch's word does: a
-    /// stage reads the worker by its id. The lease names the target the
-    /// dispatch took.
-    ///
-    /// A lease told here bears the instant its side was filed, on the
-    /// clock of every `issued_micros`. A later decode's is the instant of
-    /// its decode call, or the instant its dispatch was told: never the
-    /// pair's first decision, and never the date a gateway gives the
-    /// dispatch. In process the host states that instant with its call.
-    /// The lease's later words keep the instant of the pair's first
-    /// decision.
+    /// # Invariants
+    /// - A pair's decode side asked for later is not issued with the pair: a decode call issues
+    ///   it, and it is told here where the lease's generation is still current.
+    /// - A decode side no call issued is issued by its dispatch, the lease naming the target it
+    ///   took: a store that files leases tells it here just before that dispatch's event.
+    /// - That decision is the pair's pick as the lease's record keeps it: every target's workers
+    ///   and ranks, no trace, each target at position 0. A stage reads the worker by its id.
+    /// - A later decode's instant is its decode call's or its dispatch's telling, never the pair's
+    ///   first decision's nor the date a gateway gives the dispatch; in process the host states it.
+    /// - A later decode's later events keep the instant of the pair's first decision.
     fn on_decision_issued(&self, _lease: &Lease, _decision: &Decision) {}
 
-    /// The host dispatched to `target` (one of the decision's targets), on
-    /// `side`, `since_decision_micros` after the decision on the host's clock
-    /// (the wire's own field): a credit dates from the dispatch, not from a
-    /// decision a queue may have held. The untaken targets are released by
-    /// the host's commit. The lease told names the target the dispatch
-    /// took: its `target_index` is that target's index in the pick, and its
-    /// [`Lease::booked`] is still the worker its issue booked. A decode
-    /// side no call issued was told issued just ahead of this word, on the
-    /// target it names ([`Self::on_decision_issued`]). That word was dated
-    /// at its telling. This one, and every later word of the lease, keeps
-    /// the decision's `issued_micros`, so `issued_micros +
-    /// since_decision_micros` still dates the dispatch.
+    /// The host dispatched to `target` (one of the decision's targets), on `side`,
+    /// `since_decision_micros` after the decision on the host's clock: a credit dates from the
+    /// dispatch, not from a decision a queue may have held. The host's commit releases the
+    /// untaken targets.
+    ///
+    /// # Invariants
+    /// - `lease.target_index` is the dispatched target's index in the pick; [`Lease::booked`] is
+    ///   still the worker its issue booked.
+    /// - This event and the lease's later ones keep the decision's `issued_micros`, so
+    ///   `issued_micros + since_decision_micros` dates the dispatch.
+    /// - A decode side no call issued was told issued just before this event, on this target,
+    ///   dated at that telling ([`Self::on_decision_issued`]).
     fn on_dispatched(
         &self,
         _lease: &Lease,
@@ -96,16 +76,11 @@ pub trait Lifecycle: Send + Sync {
     /// A dispatched side finished, whatever the status.
     fn on_completed(&self, _lease: &Lease, _outcome: &Outcome) {}
 
-    /// The host gave the lease up before its completion. The lease told
-    /// names the worker the stages last heard the side on
-    /// ([`Lease::booked`]): the one its issue booked, or behind a dispatch
-    /// the one the side went to. A stage undoes what it holds of the lease
-    /// by that worker. A stage reads no index off a release: behind a
-    /// dispatch a single's names the target its dispatch took, and a
-    /// pair's decode side is told under index 0, whichever target its
-    /// dispatch took. That side states its claim
-    /// ([`Lease::session_verdict`]) where it stands on the worker it
-    /// claimed, and none behind a dispatch on another worker.
+    /// The host gave the lease up before completion. [`Lease::booked`] is the worker the stages
+    /// last heard the side on (its issue's, or the one a dispatch sent it to): a stage undoes what
+    /// it holds of the lease by it and reads no index, as a dispatched pair's decode side is told
+    /// under index 0 whichever target it took. That side states its [`Lease::session_verdict`]
+    /// where it stands on the worker it claimed, none if dispatched to another.
     fn on_released(&self, _lease: &Lease, _reason: ReleaseReason) {}
 
     /// The host's membership changed. A host may call this under its own
@@ -121,84 +96,47 @@ pub trait Lifecycle: Send + Sync {
     /// call.
     fn on_signal(&self, _signal: &Signal<'_>) {}
 
-    /// Whether the stage keeps a number of each rank's report, which a host
-    /// tells it ([`Signal::Load`] with the report's sample instant, and with
-    /// the report's named values where the host states them). The engine
-    /// over a host's worker lists tells a report that is new before it keeps
-    /// the report's snapshot for its decisions, and its own doc names the
-    /// reports a decision can read first. `false` by default: a host tells
-    /// no report to an engine none of whose stages keeps one, and such a
-    /// stage decides the same untold. The engine lists the stage by its
-    /// answer at the engine's build: that answer is the stage's for the
-    /// engine's life, and a later engine may ask again. A host may tell
-    /// such a stage under its own locks: a stage that calls from that word a
-    /// door of the host that takes one of them waits on itself.
+    /// Whether the stage keeps a number of each rank's report, which a host tells it
+    /// ([`Signal::Load`] with the report's sample instant, and its named values where the host
+    /// states them). `false` by default, for a stage that decides the same untold: a host tells
+    /// no report to an engine none of whose stages keeps one.
+    ///
+    /// # Invariants
+    /// - The engine reads the answer at its build and holds it for its life; a later engine may
+    ///   ask again.
+    /// - The engine over a host's worker lists tells a new report before it keeps the report's
+    ///   snapshot for its decisions.
+    /// - A host may tell such a stage under its own locks: a stage that calls from that call a
+    ///   host door taking one of them waits on itself.
     fn keeps_loads(&self) -> bool {
         false
     }
 
-    /// Whether the stage decides wrong under a host that makes none of
-    /// these calls: `true` for one whose state the calls keep, as the
-    /// workers it lists or the bookings it learns from. The standalone
-    /// controller makes the membership call and tells a stage of a lease's
-    /// issue, of its dispatch, completion and release at its gateway's word,
-    /// and of its end at the dispatch deadline, where its answer does not
-    /// leave and where its gateway is let go. A host that embeds the engine
-    /// makes every call, and under a sessions rule that says so it leaves
-    /// out the two the trait's own note names. `false` by
-    /// default: a stage that takes a call to shed state early decides the
-    /// same without it.
+    /// Whether the stage decides wrong under a host that makes none of these calls: `true` for
+    /// one whose state the calls keep, as the workers it lists or the bookings it learns from.
+    /// `false` by default: a stage that takes a call to shed state early decides the same
+    /// without it. A host that embeds the engine makes every call, and under a sessions rule
+    /// that says so it leaves out the two the trait's own note names.
     fn needs_lifecycle(&self) -> bool {
         false
     }
 
-    /// The kinds of event the stage takes ([`EventSet`]). By default a
-    /// stage that says it needs the lifecycle's calls
-    /// ([`Self::needs_lifecycle`]) takes every word on a lease
-    /// ([`EventSet::LEASE`]: the issue, the dispatch, the completion and
-    /// the release), and any other stage takes none.
+    /// The kinds of event the stage takes ([`EventSet`]): by default every event on a lease
+    /// ([`EventSet::LEASE`]: issue, dispatch, completion, release) where the stage declares
+    /// [`Self::needs_lifecycle`], and none otherwise. A stage that takes an event only to drop
+    /// state early declares no need but still names the event; untold, it would keep that state.
     ///
-    /// The engine tells a stage a word on a lease only where the stage
-    /// names the word's kind here, whichever host tells the engine. It
-    /// cannot see an overridden method: it lists at its build the stages
-    /// that take each word, and a word it tells the stages walks that
-    /// list. So a stage that implements [`Self::on_decision_issued`],
-    /// [`Self::on_dispatched`], [`Self::on_completed`] or
-    /// [`Self::on_released`] and declares no need names that call's kind
-    /// here, or the engine does not tell it. A stage that declares the
-    /// need may name the kinds it takes: each kind left out is a word its
-    /// requests do not pay for. A host that decides in its own process
-    /// keeps nothing for a word nobody takes: a document none of whose
-    /// stages takes one costs a request no lease. The engine lists the
-    /// stage by its answer at the engine's build: that answer is the
-    /// stage's for the engine's life, and a stage whose answer moves
-    /// later is told by the first. A later engine may ask again, and keeps
-    /// the stage only where the stage its own build made in that place
-    /// named the same words, and answered [`Self::keeps_loads`] the
-    /// same: a stage kept is told by its first answers still.
-    ///
-    /// A change of membership and a signal are told to every stage,
-    /// whatever it answers here: no host reads those two kinds of the
-    /// answer yet. A load report is a signal apart: the engine over a
-    /// host's worker lists tells it to the stages that keep reports and to
-    /// no other ([`Self::keeps_loads`]).
-    ///
-    /// A plugin's stage answers its fallback stage's kinds, and the kinds it
-    /// forwards to its plugin. Of the stages made through one binder, the
-    /// first scorer or picker forwards every kind the plugin observes, and
-    /// the others none. A plugin's stage hands each word it is told on to
-    /// its fallback, behind its plugin's call where it makes one, whatever
-    /// the fallback names: a fallback may hear a word it does not name, and
-    /// none at which that call panics. A plugin's stage answers
-    /// [`Self::keeps_loads`] as its fallback answered where the stage was
-    /// made, and no where it has none. Where it answers yes, a load report
-    /// ([`Signal::Load`]) is its fallback's alone: it makes no plugin's
-    /// call for that one word.
-    ///
-    /// The two answers part for a stage that takes a word only to drop
-    /// state early: it decides the same without the call and declares no
-    /// need, and it still names the word. Untold, it would keep that
-    /// state.
+    /// # Invariants
+    /// - In either host the engine tells a lease event only to stages naming its kind here: one
+    ///   that implements a lease hook and declares no need names that kind, or is not told.
+    /// - Each kind left out is an event its requests do not pay for; in process, a spec none of
+    ///   whose stages takes a lease event costs a request no lease.
+    /// - The engine holds its build's answer for life; a later one keeps the stage (on its first
+    ///   answers) only where its build's stage there answered here and [`Self::keeps_loads`] alike.
+    /// - Membership changes and signals reach every stage whatever it names here; the engine
+    ///   over a host's worker lists tells a load report only to stages that keep reports.
+    /// - A plugin's stage (`plugins::shared::stages`) names its fallback's kinds and those it
+    ///   forwards; the fallback hears each event too, after any plugin call, unless it panics.
     fn hears(&self) -> EventSet {
         if self.needs_lifecycle() {
             EventSet::LEASE
@@ -207,39 +145,22 @@ pub trait Lifecycle: Send + Sync {
         }
     }
 
-    /// The part of the stage that hears for something that outlives the
-    /// stage, where the stage has one: none by default. A stage holds what
-    /// it keeps of a lease, and one a later document's build made anew
-    /// holds nothing of a lease issued before it: the engine tells it no
-    /// word of that lease. A stage that hands a lease's words on to
-    /// something its later build hands them on to as well answers here
-    /// the part that hands them on. A plugin's stage does, for its plugin.
+    /// The part of the stage that hands a lease's events on to something its later build hands
+    /// them on to as well, as a plugin's stage does for its plugin; none by default. A stage in a
+    /// profile a later spec built anew is told nothing of an earlier lease; its part is told the
+    /// later events of each lease the standing stage of its name heard issued or heard on for.
     ///
-    /// A later document's engine may build anew the profile such a stage
-    /// stood in. A stage of the same name it builds in a profile built
-    /// anew then hears on in that one's place. The engine tells the part
-    /// that stage answers here the later words of each lease the standing
-    /// stage of its name heard issued, and of each lease that stage heard
-    /// on for in the same way. It tells the part nothing of a lease issued
-    /// while no stage of that name stood. A lease's word reaches the stage
-    /// whole or its part, and never both.
-    ///
-    /// The stages are matched by name, one for one in the engine's order,
-    /// over one stage table that took no stage between the two builds:
-    /// there one name is one stage, and nothing is carried otherwise. Of
-    /// the stages of one build that hear for one thing, one answers a
-    /// part: a plugin's binder gives its lifecycle to one stage of a
-    /// build. The engine tells the part each word of a kind the stage
-    /// names ([`Self::hears`]) and asks the part nothing: a part lets a
-    /// word it does not take go by. A part takes what the stage's own
-    /// hooks would hand on and nothing else of the stage: a plugin's stage
-    /// answers no part of its fallback stage. A stage that only wraps
-    /// another, and forwards every hook to it, forwards this call too.
-    ///
-    /// A later document that builds no stage of the name ends the
-    /// hearing: what the stage heard for hears no more of the leases in
-    /// flight, though a document after it names the stage again. So what
-    /// counts by lease bounds the life of a count.
+    /// # Invariants
+    /// - Stages are matched by name, one for one in the engine's order, over one stage table
+    ///   that took no stage between the two builds; nothing is carried otherwise.
+    /// - A lease's event reaches the stage whole or its part, never both; the part is told
+    ///   nothing of a lease issued while no stage of that name stood.
+    /// - The part is told each event of a kind [`Self::hears`] names and is asked nothing: it lets
+    ///   one it does not take go by. It takes only what the stage's own hooks would hand on.
+    /// - Of a build's stages that hear for one thing, one answers a part; a plugin's stage's part
+    ///   holds nothing of its fallback, and a stage that only wraps another forwards this call.
+    /// - A later spec that builds no stage of the name ends the hearing for leases in flight,
+    ///   even if a spec after it names the stage again.
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         None
     }
