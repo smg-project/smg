@@ -179,7 +179,7 @@ const HEADERS_KEPT_INLINE: usize = 4;
 
 /// The headers [`shown`] finds, in the view's order: up to
 /// [`HEADERS_KEPT_INLINE`] kept in place, and all of them on the heap past
-/// that.
+/// that, in one allocation for up to twice as many.
 #[derive(Debug)]
 pub(super) enum ShownHeaders<'a> {
     Inline {
@@ -212,7 +212,8 @@ impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
             let len = HEADERS_KEPT_INLINE;
             return Self::Inline { len, headers };
         };
-        let mut spilled = headers.to_vec();
+        let mut spilled = Vec::with_capacity(2 * HEADERS_KEPT_INLINE);
+        spilled.extend_from_slice(&headers);
         spilled.push(past_inline);
         spilled.extend(found);
         Self::Spilled(spilled)

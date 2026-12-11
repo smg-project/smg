@@ -1,7 +1,7 @@
-//! What a request's view headers cost a decision in allocations: a request
-//! that carries one to four headers its document's view lists allocates no
-//! more than one that carries none. A separate executable, so it can declare
-//! the counting allocator it reads.
+//! What a request's view headers cost a decision in allocations, against the
+//! same decision under a view that lists no header: none for up to four
+//! listed headers, one call for five to eight. A separate executable, so it
+//! can declare the counting allocator it reads.
 
 #![cfg(feature = "in-process")]
 
@@ -22,56 +22,81 @@ static GLOBAL: Counting = Counting(System);
 
 const MODEL: &str = "m";
 
-/// The four headers the view lists, and a value of each.
-const CARRIED: [(&str, &str); 4] = [
-    ("x-tier", "gold"),
-    ("x-team", "search"),
-    ("x-region", "west"),
-    ("x-canary", "on"),
+/// The headers the view lists.
+const LISTED: [&str; 8] = [
+    "x-tier", "x-team", "x-region", "x-canary", "x-zone", "x-plan", "x-lane", "x-shard",
 ];
 
+/// Headers the view does not list, carried in place of listed ones.
+const UNLISTED: [&str; 8] = [
+    "x-other-0",
+    "x-other-1",
+    "x-other-2",
+    "x-other-3",
+    "x-other-4",
+    "x-other-5",
+    "x-other-6",
+    "x-other-7",
+];
+
+/// Allocation calls a decision makes beyond the one under a view that lists
+/// no header, by how many listed headers its request carries.
+const ADDED_BY_LISTED_COUNT: [usize; 9] = [0, 0, 0, 0, 0, 1, 1, 1, 1];
+
 /// Each decision is made whole, past a tried worker, so its request is made
-/// and the view's headers are read. Counted a request at a time, after the
-/// first ones sized the thread's scratch.
+/// and the view's headers are read. The second of two like decisions is
+/// counted: the first after a change of engine resizes the thread's scratch.
 #[test]
-fn one_to_four_view_headers_add_no_allocation_to_a_decision() {
-    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
-    document.view.headers = CARRIED.map(|(name, _)| name.to_owned()).to_vec();
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
-    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+fn listed_view_headers_add_allocations_to_a_decision_as_the_table_states() {
+    let engine_listing = |listed: &[&str]| -> &'static InProcess {
+        let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+        document.view.headers = listed.iter().map(|&name| name.to_owned()).collect();
+        let spec = AppliedSpec::validate(&document).expect("the document validates");
+        Box::leak(Box::new(InProcess::new(spec)))
+    };
+    let listing_none = engine_listing(&[]);
+    let listing_all = engine_listing(&LISTED);
     let list: Arc<[Arc<dyn Worker>]> = (0..8)
         .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
         .collect();
     let cell = ListCell::default();
     let lent = LentList::of(&list, &cell);
     let first = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-    let tried = [engine.place(&first).expect("a worker of the list").id()];
-    let allocations_of = |headers: &dyn HeaderRead| {
+    let tried = [listing_all
+        .place(&first)
+        .expect("a worker of the list")
+        .id()];
+    let allocations_of = |engine: &'static InProcess, headers: &dyn HeaderRead| {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
         request.tried = &tried;
         request.headers = headers;
-        let before = calls();
-        let mut placement = engine.place(&request).expect("a worker of the list");
-        placement.sent(Side::Single);
-        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
-        drop(placement);
-        calls() - before
+        let decide = || {
+            let before = calls();
+            let mut placement = engine.place(&request).expect("a worker of the list");
+            placement.sent(Side::Single);
+            placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+            drop(placement);
+            calls() - before
+        };
+        decide();
+        decide()
     };
-    let one = [CARRIED[0]];
-    let two = [CARRIED[0], CARRIED[1]];
-    let three = [CARRIED[0], CARRIED[1], CARRIED[2]];
-    let carried: [&dyn HeaderRead; 4] = [&one, &two, &three, &CARRIED];
+    // Eight headers each, the first `count` of them listed.
+    let carried: [[(&str, &str); 8]; 9] = std::array::from_fn(|count| {
+        std::array::from_fn(|at| (if at < count { LISTED[at] } else { UNLISTED[at] }, "v"))
+    });
     for _ in 0..64 {
-        allocations_of(&());
-        for headers in carried {
-            allocations_of(headers);
+        allocations_of(listing_none, &carried[0]);
+        for headers in &carried {
+            allocations_of(listing_all, headers);
         }
     }
     for _ in 0..256 {
-        let none = allocations_of(&());
-        for (count, headers) in (1..).zip(carried) {
-            let some = allocations_of(headers);
-            assert_eq!(some, none, "{count} listed headers against none");
+        let unlisted = allocations_of(listing_none, &carried[0]);
+        for (count, headers) in carried.iter().enumerate() {
+            let listed = allocations_of(listing_all, headers);
+            let expected = unlisted + ADDED_BY_LISTED_COUNT[count];
+            assert_eq!(listed, expected, "{count} listed headers");
         }
     }
 }

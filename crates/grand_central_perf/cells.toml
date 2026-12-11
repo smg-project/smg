@@ -145,7 +145,7 @@ counts = [40000, 80000]
 
 [[cell]]
 name = "sessions-no-key"
-part = "The document of `sessions` with a request that carries no session header: the rule places no such request, and the view finds no header to show."
+part = "The document of `sessions` with a request that carries no session header: the short path places it with no request made, so the view's headers are not read."
 program = "in_process"
 args = "--cell round_robin_sessions_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
 
