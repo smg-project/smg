@@ -10,7 +10,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
@@ -28,7 +28,8 @@ use tokio::{
 
 use crate::{
     cell::{self, Loaded, ATTEMPTS, SPEC_FILE},
-    files, http, suite,
+    files::{self, make_way},
+    http, suite,
 };
 
 /// The file that marks a run folder as one the harness made.
@@ -215,22 +216,21 @@ impl Bed {
             cell.name
         );
         own_run_folder(dir)?;
-        // Read ahead of making way: the run folder may be another path to the spec's own.
+        // Read before the copy replaces it: the run folder may be another path to the spec's own.
         let text = files::read_document(&cell.spec())
             .with_context(|| format!("the spec of {}", cell.name))?;
-        let spec = dir.join(SPEC_FILE);
-        make_way(&spec)?;
-        files::create_own_file(&spec)
-            .and_then(|mut file| file.write_all(&text))
-            .with_context(|| format!("writing {}", spec.display()))?;
+        files::publish(&dir.join(SPEC_FILE), &text)?;
+        // A start that fails early shows no log of an earlier run as its own.
+        for worker in &cell.cell.workers {
+            make_way(&dir.join(format!("worker-{}.log", worker.name)))?;
+        }
+        make_way(&dir.join("gateway.log"))?;
         let deadline = Instant::now() + START_TIMEOUT;
         let mut tries = 1;
         loop {
             match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
                 Ok(bed) => return Ok(bed),
-                Err(error) if tries < START_TRIES && format!("{error:#}").contains(PORT_TAKEN) => {
-                    tries += 1;
-                }
+                Err(error) if try_again(&error, tries, deadline) => tries += 1,
                 Err(error) => return Err(error),
             }
         }
@@ -475,6 +475,12 @@ impl Program {
     }
 }
 
+/// Whether a start that failed with `error` on its try `tries` is tried
+/// again by `deadline`: where a program found its port taken.
+fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
+    tries < START_TRIES && Instant::now() < deadline && format!("{error:#}").contains(PORT_TAKEN)
+}
+
 /// The command of the mock worker `program` for a worker of a cell, on
 /// loopback, a port and an admin port: the harness's own words, then the
 /// worker's.
@@ -506,7 +512,9 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
         )
     };
     match fs::symlink_metadata(&marker) {
-        Ok(is) if is.is_file() => return Ok(()),
+        Ok(is) if is.is_file() && files::read_document(&marker)? == RUN_MARKER_TEXT.as_bytes() => {
+            return Ok(())
+        }
         Ok(_) => return Err(refused()),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("reading {}", marker.display())),
@@ -524,22 +532,7 @@ pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
     {
         return Err(refused());
     }
-    let mut file = files::create_own_file(&marker)
-        .with_context(|| format!("creating {}", marker.display()))?;
-    file.write_all(RUN_MARKER_TEXT.as_bytes())
-        .with_context(|| format!("writing {}", marker.display()))
-}
-
-/// Removes the file an earlier run left at `path`, so that this run writes
-/// a file of its own there. A link that stands there is removed and not
-/// followed: a run writes into its run folder alone.
-pub(crate) fn make_way(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    files::publish(&marker, RUN_MARKER_TEXT.as_bytes())
 }
 
 /// The rows of a `{"workers": [...]}` answer, which the gateway's worker

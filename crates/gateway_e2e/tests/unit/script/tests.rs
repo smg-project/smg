@@ -230,10 +230,10 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
                   data: {\"error\": null, \"choices\": [{\"finish_reason\": \"stop\"}]}\n\n\
                   data: [DONE]\n\n";
     end_of(vec![client.post(hanging_up(stream))]).await.unwrap();
-    // And so is an answer of one long line that is no event. An event that
-    // long fails its request: what it states is not read.
+    // And so is an answer of one long line that is no data. Data that long
+    // fails its request: what it states is not read.
     let long = |begins: &'static str| {
-        let line = format!("{begins}{}", "x".repeat(EVENT_KEPT));
+        let line = format!("{begins}{}\n\n", "x".repeat(EVENT_KEPT + 1));
         client.post(writing(move |_| format!("HTTP/1.1 200 OK\r\n\r\n{line}")))
     };
     end_of(vec![long("{")]).await.unwrap();
@@ -469,10 +469,10 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
     until_reads(&until(5000), &mut bed, &client).await.unwrap();
 }
 
-/// A stream on a route that ends with a `data: [DONE]` line, and that ends
+/// A stream on a route that ends with a known last event, and that ends
 /// short of it, was cut: an open request with such an answer did not stand
-/// open. A stream with the line passes, and so does one on a route that
-/// has no such line.
+/// open. A stream with that event passes, and so does one on a route that
+/// has no such event.
 #[tokio::test]
 async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
     let client = http::client().unwrap();
@@ -483,7 +483,7 @@ async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
     for route in ["/v1/chat/completions", "/v1/completions", "/generate"] {
         let ended = format!("{:#}", held(format!("{token}{route}")).await.unwrap_err());
         assert_eq!(
-            ended, "`backlog`: open request 1 ended with no `data: [DONE]` line",
+            ended, "`backlog`: open request 1 ended with no `[DONE]` event",
             "{route}"
         );
     }
@@ -492,7 +492,15 @@ async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
          data: [DONE]\n\n",
     );
     held(format!("{whole}/v1/chat/completions")).await.unwrap();
-    held(format!("{token}/v1/messages")).await.unwrap();
+    let ended = format!(
+        "{:#}",
+        held(format!("{token}/v1/messages")).await.unwrap_err()
+    );
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `message_stop` event"
+    );
+    held(format!("{token}/v1/embeddings")).await.unwrap();
 }
 
 /// An open request whose error event came before the end of the open
@@ -577,4 +585,79 @@ async fn an_open_stream_is_read_by_whole_events_alone() {
     assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
     let crlf = "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\r\n\r\ndata: [DONE]\r\n\r\n";
     held(crlf, CHAT).await.unwrap();
+}
+
+/// An open stream is read as the SSE format reads it: a line ends at a
+/// CR, a LF or both, any field opens an event, and an event's data is JSON
+/// or `[DONE]`. A route with a known last event is cut short of it.
+#[tokio::test]
+async fn an_open_stream_is_read_as_the_event_stream_format_reads_it() {
+    let client = http::client().unwrap();
+    let held = |answer: String, route: &str| {
+        let url = format!("{}{route}", writing(move |_| answer.clone()));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    let head = "HTTP/1.1 200 OK\r\n\r\n";
+    let messages = "event: message_start\ndata: {\"type\": \"message_start\"}\n\n";
+    let stop = "event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n";
+    let x = |count: usize| "x".repeat(count);
+    for (body, route) in [
+        ("data: {\"id\": 1}\r\rdata: [DONE]\r\r".to_string(), CHAT),
+        (
+            "data: {\"id\": 1}\r\n\r\ndata: [DONE]\n\n".to_string(),
+            CHAT,
+        ),
+        (format!(": keep-alive\n\n{messages}{stop}"), "/v1/messages"),
+        (format!("data: \"{}\"\n\n", x(EVENT_KEPT - 2)), "/"),
+        (
+            format!("data: [\"{}\",\ndata: 1]\n\n", x(EVENT_KEPT - 7)),
+            "/",
+        ),
+    ] {
+        held(format!("{head}{body}"), route)
+            .await
+            .unwrap_or_else(|error| panic!("{body:.80?}: {error:#}"));
+    }
+    for (body, route, said) in [
+        (
+            "data: {\"id\": 1}\ndata: {\"error\": {\"type\": \"x\"}}\n\ndata: [DONE]\n\n"
+                .to_string(),
+            CHAT,
+            "an event that is no JSON",
+        ),
+        (
+            format!("{messages}event: error\n"),
+            "/v1/messages",
+            "its answer cut",
+        ),
+        (
+            format!("{messages}event: message_st"),
+            "/v1/messages",
+            "its answer cut",
+        ),
+        (
+            messages.to_string(),
+            "/v1/messages",
+            "no `message_stop` event",
+        ),
+        (
+            format!("data: \"{}\"\n\n", x(EVENT_KEPT - 1)),
+            "/",
+            "an event over 64 KiB",
+        ),
+        (
+            format!("data: [\"{}\",\ndata: 1]\n\n", x(EVENT_KEPT - 6)),
+            "/",
+            "an event over 64 KiB",
+        ),
+    ] {
+        let ended = format!(
+            "{:#}",
+            held(format!("{head}{body}"), route).await.unwrap_err()
+        );
+        assert!(
+            ended.starts_with(&format!("`backlog`: open request 1 ended with {said}")),
+            "{body:.80?}: {ended}"
+        );
+    }
 }

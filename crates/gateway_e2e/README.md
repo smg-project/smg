@@ -51,6 +51,7 @@ Those are the gateway's own key, the tenants' keys, the control plane's keys, an
 A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
+A run writes `seen.json` once its script has ended; a cell that failed before then leaves only the logs.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 On a Unix every folder and file a run makes is open to its owner alone.
 Without `--out`, on a Unix the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
@@ -129,7 +130,7 @@ So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is
 | `gateway.args` | Words added to the gateway's command line. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. |
-| `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. |
+| `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 
@@ -169,13 +170,14 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
-A stream that stops inside an event, before the blank line that ends it, is cut too.
-So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` that ends short of its `data: [DONE]` event.
+A stream is read as the event-stream format reads it: a line ends at a CR, a LF or both, and a line of no text ends an event.
+A stream that stops inside an event, after any field of it, is cut too.
+So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of its `data: [DONE]` event, and one on `/v1/messages` short of `message_stop`.
+So does one whose stream holds an event whose data is no JSON, other than `[DONE]`.
 So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
 Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `error`.
-An event of more than 64 KiB fails its request too: the harness keeps no more of one.
-A line that is no event is read past.
+An event whose data is over 64 KiB fails its request too: the harness keeps no more of one.
 A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.

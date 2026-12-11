@@ -4,8 +4,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -69,6 +69,32 @@ pub(crate) fn create_own_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     options.mode(0o600);
     options.open(path)
+}
+
+/// Writes `text` into a new file at `path`, open to its owner alone. It
+/// takes the place of what stands there, a link included, only once the
+/// whole text is written.
+pub(crate) fn publish(path: &Path, text: &[u8]) -> Result<()> {
+    let name = path.file_name().map(|name| name.to_string_lossy());
+    let name = name.with_context(|| format!("{} names no file", path.display()))?;
+    let partial = path.with_file_name(format!(".{name}.partial"));
+    make_way(&partial)?;
+    create_own_file(&partial)
+        .and_then(|mut file| file.write_all(text))
+        .and_then(|()| fs::rename(&partial, path))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Removes the file an earlier run left at `path`, so that this run writes
+/// a file of its own there. A link that stands there is removed and not
+/// followed: a run writes into its run folder alone.
+pub(crate) fn make_way(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The builder of folders open to their owner alone.

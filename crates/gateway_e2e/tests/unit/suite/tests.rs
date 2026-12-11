@@ -505,9 +505,7 @@ async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
 }
 
 /// What a run saw is written into a file of its own: a link that stands
-/// where the file goes, made after the run made way for the file, is not
-/// followed. Once way is made again, as each run of the cell does first,
-/// the file is written.
+/// where the file goes takes no write, and the file takes its place.
 #[cfg(unix)]
 #[test]
 fn what_a_run_saw_is_written_through_no_link() {
@@ -518,13 +516,10 @@ fn what_a_run_saw_is_written_through_no_link() {
     fs::create_dir(&dir).unwrap();
     fs::write(&kept, "kept").unwrap();
     symlink(&kept, dir.join(SEEN_FILE)).unwrap();
-    let failed = format!("{:#}", write_seen(&dir, &Seen::default()).unwrap_err());
-    assert!(failed.starts_with("creating "), "{failed}");
-    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
     for _ in 0..2 {
-        bed::make_way(&dir.join(SEEN_FILE)).unwrap();
         write_seen(&dir, &Seen::default()).unwrap();
         assert!(!dir.join(SEEN_FILE).is_symlink());
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
     }
 }
 
@@ -541,4 +536,16 @@ fn what_a_run_saw_is_open_to_its_owner_alone() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Any number of jobs runs: more than there are cells runs them all at once.
+#[tokio::test]
+async fn a_run_of_more_jobs_than_a_semaphore_holds_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let mut settings = stand_ins(root.path().join("out"));
+    settings.jobs = usize::MAX;
+    let outcomes = run(vec![only], &[], settings).await.unwrap();
+    assert_eq!(outcomes.len(), 1);
 }

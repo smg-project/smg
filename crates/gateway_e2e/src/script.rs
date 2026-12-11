@@ -40,20 +40,28 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long the workers may take to count the open requests of a step. A
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How a line of a streamed answer begins that holds an event's data.
-const EVENT: &[u8] = b"data:";
-/// The most of one event of an open request's answer that is kept. An
-/// event of a stream the harness asks for is far shorter.
+/// The most of one event's data that is kept. An event of a stream the
+/// harness asks for is far shorter.
 const EVENT_KEPT: usize = 64 * 1024;
 const EVENT_OVER: &str = "an event over 64 KiB";
+/// The most of a field's name that is kept: enough to tell `data` apart.
+const FIELD_KEPT: usize = 5;
 /// The most of an open request's whole JSON answer that is read. A whole
 /// answer holds every choice at once, so it may be far longer than an event.
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 /// The finish reasons of a choice that say its generation failed: the
 /// engines' own words, which the gateway passes on to its callers.
 const FAILED_REASONS: [&str; 3] = ["abort", "error", "failed"];
-/// The routes whose stream ends with a `data: [DONE]` line, or was cut.
-const ENDS_WITH_DONE: [&str; 3] = [CHAT, "/v1/completions", "/generate"];
+/// The routes whose stream ends with a known last event, or was cut: its
+/// data is `[DONE]`, or its JSON is of that type.
+const LAST_EVENTS: [(&str, &str); 4] = [
+    (CHAT, DONE),
+    ("/v1/completions", DONE),
+    ("/generate", DONE),
+    ("/v1/messages", "message_stop"),
+];
+/// The data of the last event of an OpenAI stream.
+const DONE: &str = "[DONE]";
 /// How long the open requests may end by themselves before they are ended.
 const END_GRACE: Duration = Duration::from_millis(250);
 
@@ -199,8 +207,9 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 /// event at a time, so that a streamed answer is not cut at its first
 /// bytes. The request ends with the cell at the latest. One that ends by
 /// itself with no answer, with a status that is no success, with its answer
-/// cut, inside an event too, or with an event that states an error or is
-/// longer than is kept, is an error that names it: a request that was
+/// cut, inside an event or short of its route's last event, or with an
+/// event that is no JSON, states an error or is longer than is kept, is an
+/// error that names it: a request that was
 /// refused or that failed did not stand open, and no entry reads its
 /// answer. An answer whose body is JSON is one whole answer, not a stream:
 /// it is read up to `ANSWER_KEPT` bytes and held to the same error fields
@@ -211,7 +220,9 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
     let status = response.status();
     ensure!(status.is_success(), ended(&format!("status {status}")));
     let cut = || ended("its answer cut");
-    let done_due = ENDS_WITH_DONE.contains(&response.url().path());
+    let path = response.url().path();
+    let last = LAST_EVENTS.iter().find(|(route, _)| *route == path);
+    let last = last.map(|(_, last)| *last);
     if is_json(&response) {
         let mut body = Vec::new();
         while let Some(part) = response.chunk().await.with_context(cut)? {
@@ -226,76 +237,128 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
         ensure!(!fails(&answer), ended("an error answer"));
         return Ok(());
     }
-    let (mut events, mut done) = (Events::default(), false);
+    let (mut events, mut reached) = (Events::default(), false);
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
             let whole = events.read(byte).map_err(|how| anyhow!(ended(how)))?;
-            if let Some(data) = whole {
-                ensure!(!states_error(&data), ended("an error event"));
-                done |= data.trim_ascii() == b"[DONE]";
+            let Some(data) = whole else { continue };
+            let data = data.trim_ascii();
+            if data == DONE.as_bytes() {
+                reached |= last == Some(DONE);
+                continue;
             }
+            let event: Value = serde_json::from_slice(data)
+                .map_err(|_| anyhow!(ended("an event that is no JSON")))?;
+            ensure!(!fails(&event), ended("an error event"));
+            reached |= last.is_some_and(|last| event["type"] == last);
         }
     }
     ensure!(!events.begun(), cut());
-    ensure!(!done_due || done, ended("no `data: [DONE]` line"));
+    if let Some(last) = last {
+        ensure!(reached, ended(&format!("no `{last}` event")));
+    }
     Ok(())
 }
 
-/// The events of a streamed answer. An event is whole at the blank line
-/// that ends it; its data is its `data:` lines, joined by line breaks.
+/// The events of a streamed answer, read as the event-stream format reads
+/// them: a line ends at a CR, a LF or both, a line of no text ends an
+/// event, and an event's data is its `data` fields' values joined by line
+/// breaks. Of a field other than `data` only the first bytes of its name
+/// are kept, and of the data `EVENT_KEPT` bytes.
 #[derive(Debug, Default)]
 struct Events {
-    line: Vec<u8>,
+    /// The name of the line's field, until its colon.
+    field: Vec<u8>,
+    line: Line,
+    /// Whether the event being read holds a field.
+    begun: bool,
     data: Option<Vec<u8>>,
+    /// Whether the byte before ended a line at a CR: a LF after it ends none.
+    after_cr: bool,
+}
+
+/// Where the line being read is.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Line {
+    /// No byte of it yet.
+    #[default]
+    Empty,
+    Name,
+    /// The colon was read: a space ahead of the value is dropped.
+    Colon,
+    Value,
 }
 
 impl Events {
     /// Reads one byte: the data of the event it makes whole, if any.
     fn read(&mut self, byte: u8) -> Result<Option<Vec<u8>>, &'static str> {
-        if byte != b'\n' {
-            if self.line.len() < EVENT.len() || self.line.starts_with(EVENT) {
-                if self.line.len() >= EVENT_KEPT {
-                    return Err(EVENT_OVER);
+        let after_cr = std::mem::take(&mut self.after_cr);
+        match byte {
+            b'\n' if after_cr => return Ok(None),
+            b'\r' | b'\n' => {
+                self.after_cr = byte == b'\r';
+                return self.end_line();
+            }
+            _ => {}
+        }
+        match self.line {
+            Line::Empty | Line::Name if byte == b':' => {
+                self.line = Line::Colon;
+                if self.field == b"data" {
+                    self.open_data()?;
                 }
-                self.line.push(byte);
             }
-            return Ok(None);
-        }
-        let line = std::mem::take(&mut self.line);
-        let line = line.strip_suffix(b"\r").unwrap_or(&line);
-        if line.is_empty() {
-            return Ok(self.data.take());
-        }
-        if let Some(value) = line.strip_prefix(EVENT) {
-            let value = value.strip_prefix(b" ").unwrap_or(value);
-            let joined = self.data.is_some();
-            let data = self.data.get_or_insert_with(Vec::new);
-            if joined {
-                data.push(b'\n');
+            Line::Empty | Line::Name => {
+                self.line = Line::Name;
+                if self.field.len() < FIELD_KEPT {
+                    self.field.push(byte);
+                }
             }
-            if data.len() + value.len() > EVENT_KEPT {
-                return Err(EVENT_OVER);
+            Line::Colon if byte == b' ' => self.line = Line::Value,
+            Line::Colon | Line::Value => {
+                self.line = Line::Value;
+                if self.field == b"data" {
+                    let data = self.data.get_or_insert_with(Vec::new);
+                    if data.len() >= EVENT_KEPT {
+                        return Err(EVENT_OVER);
+                    }
+                    data.push(byte);
+                }
             }
-            data.extend_from_slice(value);
         }
         Ok(None)
     }
 
+    /// Ends a line: a field's line opens an event, a line of no text ends
+    /// one, and a comment, whose name is empty, does neither.
+    fn end_line(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.line == Line::Name && self.field == b"data" {
+            self.open_data()?;
+        }
+        let line = std::mem::take(&mut self.line);
+        let field = std::mem::take(&mut self.field);
+        if line == Line::Empty {
+            self.begun = false;
+            return Ok(self.data.take());
+        }
+        self.begun |= !field.is_empty();
+        Ok(None)
+    }
+
+    /// Opens a `data` field's value: one more line of the event's data.
+    fn open_data(&mut self) -> Result<(), &'static str> {
+        match &mut self.data {
+            Some(data) if data.len() >= EVENT_KEPT => return Err(EVENT_OVER),
+            Some(data) => data.push(b'\n'),
+            None => self.data = Some(Vec::new()),
+        }
+        Ok(())
+    }
+
     /// Whether an event has begun and not ended.
     fn begun(&self) -> bool {
-        let head = &self.line[..self.line.len().min(EVENT.len())];
-        self.data.is_some() || (!head.is_empty() && EVENT.starts_with(head))
+        self.begun || !self.field.is_empty()
     }
-}
-
-/// Whether an event's data states an error: its JSON is of the type
-/// `error`, holds an `error` that is not null, or holds a choice whose
-/// finish reason says it failed. The gateway ends the stream of a worker
-/// that failed with an event of the second kind and a whole end, under a
-/// status of success. A worker that ends a choice on an error of its
-/// generation says so in the third.
-fn states_error(data: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(data).is_ok_and(|event| fails(&event))
 }
 
 /// Whether an event, or a whole answer, states an error: it is of the type
@@ -593,19 +656,21 @@ async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()
     let want = &until.gateway_reads;
     let worker = bed.worker(&want.worker)?.clone();
     let mut last = None;
+    let within = Duration::from_millis(until.within_ms);
+    let deadline = Instant::now() + within;
     // The step's time bounds every read and every pause: a report read
     // after it does not end the wait.
     let reads = async {
         loop {
             last = bed.load_read(client, &worker).await?;
-            if last.is_some_and(|load| holds(want, load)) {
+            if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
             sleep(POLL).await;
         }
     };
-    match timeout(Duration::from_millis(until.within_ms), reads).await {
+    match timeout(within, reads).await {
         Ok(read) => read,
         Err(_) => {
             let last = last.map_or_else(

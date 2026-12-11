@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs,
     hash::Hash,
-    io::{self, ErrorKind::NotFound, Write},
+    io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -383,7 +383,7 @@ pub async fn run(
     unshared(&made)?;
     let client = http::client()?;
     let settings = Arc::new(settings);
-    let slots = Arc::new(Semaphore::new(settings.jobs.max(1)));
+    let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
     let mut running = JoinSet::new();
     for (index, cell) in cells.into_iter().enumerate() {
         let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
@@ -437,7 +437,7 @@ async fn findings(
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::own_run_folder(dir)?;
-    bed::make_way(&dir.join(SEEN_FILE))?;
+    files::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
     let findings = seen.and_then(|seen| {
@@ -454,12 +454,7 @@ async fn findings(
 fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
-    // Made new, so that a link that stands there is not followed.
-    let mut handle =
-        files::create_own_file(&file).with_context(|| format!("creating {}", file.display()))?;
-    handle
-        .write_all(text.as_bytes())
-        .with_context(|| format!("writing {}", file.display()))
+    files::publish(&file, text.as_bytes())
 }
 
 #[cfg(test)]

@@ -93,9 +93,12 @@ pub enum Step {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepFile {
-    send: Option<SendStep>,
-    wait: Option<Wait>,
-    until: Option<Until>,
+    #[serde(default, deserialize_with = "kind_written")]
+    send: Option<Option<SendStep>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    wait: Option<Option<Wait>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    until: Option<Option<Until>>,
 }
 
 impl TryFrom<StepFile> for Step {
@@ -104,22 +107,29 @@ impl TryFrom<StepFile> for Step {
     fn try_from(file: StepFile) -> Result<Self, String> {
         let StepFile { send, wait, until } = file;
         let kinds = [
-            send.map(Step::Send),
-            wait.map(Step::Wait),
-            until.map(Step::Until),
+            send.map(|kind| kind.map(Step::Send)),
+            wait.map(|kind| kind.map(Step::Wait)),
+            until.map(|kind| kind.map(Step::Until)),
         ];
         only_one(kinds, "a step is one of `send`, `wait` and `until`")
     }
 }
 
 /// The one kind a map of kinds holds, or `refusal` where it holds none or
-/// several.
-fn only_one<T, const N: usize>(kinds: [Option<T>; N], refusal: &str) -> Result<T, String> {
+/// several, a kind written as null among them.
+fn only_one<T, const N: usize>(kinds: [Option<Option<T>>; N], refusal: &str) -> Result<T, String> {
     let mut written = kinds.into_iter().flatten();
     match (written.next(), written.next()) {
-        (Some(kind), None) => Ok(kind),
+        (Some(Some(kind)), None) => Ok(kind),
         _ => Err(refusal.to_string()),
     }
+}
+
+/// A field of a map of kinds that is written, null included.
+fn kind_written<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(field).map(Some)
 }
 
 /// Requests of the harness.
@@ -217,9 +227,12 @@ pub enum Expectation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExpectationFile {
-    answers: Option<Answers>,
-    received: Option<BTreeMap<String, Bound>>,
-    metric: Option<Metric>,
+    #[serde(default, deserialize_with = "kind_written")]
+    answers: Option<Option<Answers>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    received: Option<Option<BTreeMap<String, Bound>>>,
+    #[serde(default, deserialize_with = "kind_written")]
+    metric: Option<Option<Metric>>,
 }
 
 impl TryFrom<ExpectationFile> for Expectation {
@@ -232,9 +245,9 @@ impl TryFrom<ExpectationFile> for Expectation {
             metric,
         } = file;
         let kinds = [
-            answers.map(Expectation::Answers),
-            received.map(Expectation::Received),
-            metric.map(Expectation::Metric),
+            answers.map(|kind| kind.map(Expectation::Answers)),
+            received.map(|kind| kind.map(Expectation::Received)),
+            metric.map(|kind| kind.map(Expectation::Metric)),
         ];
         only_one(
             kinds,
@@ -590,12 +603,15 @@ impl Cell {
                 "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
             );
             ensure!(workers.insert(name), "two workers are named `{name}`");
-            const WORKER_OWN: [&str; 4] =
-                ["--host", "--http-base-port", "--http-count", "--admin-port"];
-            ensure!(
-                !worker.args.iter().any(|word| WORKER_OWN.contains(&word.as_str())),
-                "the worker `{name}` names in its `args` one of {WORKER_OWN:?}, which the harness sets"
-            );
+            // The worker's address, ports and listeners are the harness's:
+            // every flag that moves or opens one ends in one of these.
+            let listener = |word: &&String| {
+                word.starts_with("--")
+                    && (*word == "--host" || word.ends_with("-port") || word.ends_with("-count"))
+            };
+            if let Some(word) = worker.args.iter().find(listener) {
+                bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
+            }
         }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");

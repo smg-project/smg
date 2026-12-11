@@ -832,3 +832,47 @@ async fn what_a_run_writes_is_open_to_its_owner_alone() {
         assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
     }
 }
+
+/// A marker that is not the whole text a run writes is no marker: an
+/// earlier run that failed while writing it did not make the folder its
+/// own.
+#[test]
+fn a_marker_that_is_not_whole_makes_no_run_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cut");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(RUN_MARKER), &RUN_MARKER_TEXT[..4]).unwrap();
+    fs::write(dir.join(SPEC_FILE), "the user's own\n").unwrap();
+    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert_eq!(refused, not_made_by_a_run(&dir));
+}
+
+/// A run's start removes every log an earlier run of the cell left, so a
+/// start that fails before the gateway shows no older gateway log.
+#[tokio::test]
+async fn a_start_removes_the_logs_an_earlier_run_left() {
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    fs::write(dir.join("gateway.log"), "an earlier run\n").unwrap();
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!dir.join("gateway.log").exists());
+}
+
+/// A start whose time is up tries no more, whatever its failure says.
+#[test]
+fn a_start_is_tried_again_for_a_taken_port_while_its_time_lasts() {
+    let taken = anyhow!("worker-a found a port taken ({PORT_TAKEN})");
+    let later = Instant::now() + START_TIMEOUT;
+    assert!(try_again(&taken, 1, later));
+    assert!(!try_again(&taken, START_TRIES, later));
+    assert!(!try_again(&anyhow!("worker-a ended"), 1, later));
+    assert!(!try_again(&taken, 1, Instant::now()));
+}

@@ -748,7 +748,7 @@ fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
             &format!("args: [--engine, realistic, {flag}, \"2\"]"),
         ));
         assert!(
-            refused.contains("the worker `busy` names in its `args` one of"),
+            refused.contains("the worker `busy` names in its `args`"),
             "{flag}: {refused}"
         );
     }
@@ -765,4 +765,42 @@ fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     fs::write(root.path().join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
     let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
     assert!(refused.contains("over 131072 bytes"), "{refused}");
+}
+
+/// A worker's `args` may not open a listener of its own or move one: its
+/// address, ports and listeners are the harness's.
+#[test]
+fn a_workers_args_that_open_or_move_a_listener_are_refused() {
+    for flag in [
+        "--grpc-count",
+        "--grpc-base-port",
+        "--zmq-count",
+        "--kv-events-zmq-base-port",
+        "--bootstrap-base-port",
+    ] {
+        let refused = refusal(&edited(
+            "args: [--engine, realistic]",
+            &format!("args: [--engine, realistic, {flag}, \"2\"]"),
+        ));
+        assert!(
+            refused.contains("the worker `busy` names in its `args`"),
+            "{flag}: {refused}"
+        );
+    }
+}
+
+/// A step or an expectation that names a second kind as null is refused:
+/// the file would read as one of the two kinds alone.
+#[test]
+fn a_second_kind_written_as_null_is_refused() {
+    let refused = refusal(&edited(
+        "  - wait: { ms: 5 }",
+        "  - { wait: { ms: 5 }, send: null }",
+    ));
+    assert!(refused.contains("a step is one of"), "{refused}");
+    let refused = refusal(&edited(
+        "  - received: { idle: 20 }",
+        "  - { received: { idle: 20 }, metric: null }",
+    ));
+    assert!(refused.contains("an expectation is one of"), "{refused}");
 }
