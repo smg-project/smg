@@ -29,7 +29,8 @@
 //! own registration.
 //!
 //! The standby listens at a second loopback address, which a Linux host
-//! answers with no alias made: the binary is Linux's. The pair's replication
+//! answers with no alias made. A host that does not answer it skips each
+//! case ([`loopback_alias`]). The pair's replication
 //! port is one of the pairs' own numbers ([`pair::ports`]): the leader's
 //! own bind takes it, where nothing holds it on the standby's address
 //! ([`pair::free`]).
@@ -39,7 +40,6 @@
 //! take are synced writes, and a sync that the host's disk holds counts on
 //! the election's clock: these cases hold what crosses a take, not a
 //! disk's speed.
-#![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -51,6 +51,8 @@
 )]
 #[path = "../common/engines.rs"]
 mod engines;
+#[path = "../common/loopback_alias.rs"]
+mod loopback_alias;
 #[expect(dead_code, reason = "this binary reads no resident size")]
 #[path = "../common/net.rs"]
 mod net;
@@ -476,6 +478,12 @@ const CASE: Duration = Duration::from_secs(180);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_killed_leaders_standby_answers_each_routing_key_on_its_worker",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -835,6 +843,12 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 /// the new document as the next generation, though its file never moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_that_starts_over_another_document_follows_its_leader() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_replica_that_starts_over_another_document_follows_its_leader",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -949,6 +963,12 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
 /// replicates no change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_promoted_standby_whose_file_lags_keeps_the_document_it_followed",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -1043,6 +1063,12 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
 /// first replica while it leads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -1150,6 +1176,12 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
 /// the second one starts, so the second finds the lease held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -1339,6 +1371,12 @@ bindings:
 /// case does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
@@ -1580,6 +1618,12 @@ async fn sent_to(link: &Link, id: String, key: u64) -> Result<u64, String> {
 /// the request in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead() {
+    if !loopback_alias::answers_or_skip(
+        STANDBY,
+        "a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead",
+    ) {
+        return;
+    }
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
         let folder = replicas::lease_dir();
