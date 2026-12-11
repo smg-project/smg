@@ -1511,7 +1511,10 @@ mod under_a_share_of_auto {
         app_context::AppContext,
         config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
         mesh::discovery::MeshDiscoveryConfig,
-        server::{stages_beside_a_mesh, start_discovery, watch_handed, ServerConfig},
+        server::{
+            gateway_count::CountSource, stages_of_the_count, start_discovery, watch_handed,
+            ServerConfig,
+        },
     };
 
     /// A ready gateway, its engine, and the probe state; the registry is held here.
@@ -1549,7 +1552,9 @@ mod under_a_share_of_auto {
     /// One admission with one rate limit, its `share` written as `share` or left out.
     fn sharing(config: &RouterConfig, number: u64, share: Option<&str>) -> AppliedSpec {
         let document = sharing_document(number, share);
-        let spec = config.hosted_policy(&document, &config.stage_table(None));
+        let server = ServerConfig::minimal(config.clone());
+        let stages = config.stage_table(stages_of_the_count(&server, None));
+        let spec = config.hosted_policy(&document, &stages);
         spec.expect("the gateway's table takes the spec")
     }
 
@@ -1648,7 +1653,7 @@ mod under_a_share_of_auto {
     }
 
     #[test]
-    fn a_gateway_with_a_mesh_promises_its_engine_a_count() {
+    fn a_gateway_with_a_mesh_or_a_selecting_watch_promises_its_engine_a_count() {
         let config = regular_config();
         let address: SocketAddr = "127.0.0.1:39528".parse().expect("an address");
         let mesh = smg_mesh::MeshServerConfig {
@@ -1658,12 +1663,23 @@ mod under_a_share_of_auto {
             init_peers: Vec::new(),
             mtls_config: None,
         };
-        for (mesh, waits) in [(Some(mesh), true), (None, false)] {
+        let selecting = MeshDiscoveryConfig {
+            router_selector: [("role".to_owned(), "router".to_owned())].into(),
+            ..MeshDiscoveryConfig::default()
+        };
+        let cases = [
+            (Some(mesh), None, true),
+            (None, Some(selecting), true),
+            (None, Some(MeshDiscoveryConfig::default()), false),
+            (None, None, false),
+        ];
+        for (mesh, watch, waits) in cases {
             let server = ServerConfig {
                 mesh_server_config: mesh,
+                mesh_discovery_config: watch,
                 ..ServerConfig::minimal(config.clone())
             };
-            let stages = config.stage_table(stages_beside_a_mesh(&server, None));
+            let stages = config.stage_table(stages_of_the_count(&server, None));
             let document = sharing_document(1, Some(r#""auto""#));
             let spec = config.hosted_policy(&document, &stages).expect("a spec");
             assert_eq!(InProcess::new(spec).awaits_hosts(), waits);
@@ -1707,7 +1723,9 @@ mod under_a_share_of_auto {
         let named = Some(("g1".to_owned(), started));
         let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
         let mesh = Some(mesh_of(&restarted));
-        let tasks = start_discovery(None, None, &context, mesh, named, Some(39527)).await;
+        let mesh_count = CountSource::Mesh;
+        let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), mesh_count);
+        let tasks = tasks.await;
         assert_eq!(tasks.0.len(), 1, "the mesh's count");
         assert_eq!(hosts_shown(engine), "smg_policy_hosts 0");
         gossip.send(()).expect("the task waits for gossip");
@@ -1715,34 +1733,32 @@ mod under_a_share_of_auto {
         assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
     }
 
-    /// Ends early where client settings can be inferred (a runner inside a cluster).
+    /// Only the source the start chose counts: here no watch is named, so
+    /// nothing tells the engine a count.
     #[tokio::test(start_paused = true)]
-    async fn beside_a_watch_of_router_pods_the_mesh_tells_its_engine_no_count() {
-        if kube::Config::infer().await.is_ok() {
-            return;
-        }
-        let mut config = counting();
+    async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
+        let mut config = discovering(&[]);
         config.health_check.disable_health_check = true;
         let spec = sharing(&config, 1, None);
         let context = AppContext::from_config(config, 30, None, None).await;
         let context = Arc::new(context.expect("a context"));
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         context.policy_registry.set_engine(engine);
-        let peers = [
-            ("g0", "10.1.0.1:7000"),
-            ("g2", "10.1.0.2:7000"),
-            ("g3", "10.1.0.3:7000"),
-        ];
-        for mesh in [mesh_of(&[]), mesh_of(&peers)] {
+        let peers = [("g0", "10.1.0.1:7000"), ("g2", "10.1.0.2:7000")];
+        for source in [
+            CountSource::Pods,
+            CountSource::Controller,
+            CountSource::Alone,
+        ] {
             let (gossip, started) = oneshot::channel();
             let named = Some(("g0".to_owned(), started));
-            let own = context.router_config.router_watch();
-            let mesh = Some(mesh);
-            let tasks = start_discovery(None, own, &context, mesh, named, Some(39527)).await;
+            let mesh = Some(mesh_of(&peers));
+            let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), source);
+            let tasks = tasks.await;
+            assert!(tasks.0.is_empty(), "{source:?}: no task");
             let _ = gossip.send(());
             tokio::time::sleep(Duration::from_secs(10)).await;
-            assert_eq!(hosts_shown(engine), "smg_policy_hosts 0");
-            assert!(tasks.0.is_empty(), "no task: the watch fails to start");
+            assert_eq!(hosts_shown(engine), "smg_policy_hosts 0", "{source:?}");
         }
     }
 
@@ -1756,7 +1772,9 @@ mod under_a_share_of_auto {
         let context = Arc::new(context.expect("a context"));
         assert!(context.policy_registry.engine().is_none(), "classic");
         let mesh: smg_mesh::ClusterState = Arc::default();
-        let tasks = start_discovery(None, None, &context, Some(mesh), None, Some(39527)).await;
+        let alone = CountSource::Alone;
+        let tasks = start_discovery(None, None, &context, Some(mesh), None, Some(39527), alone);
+        let tasks = tasks.await;
         assert!(tasks.0.is_empty(), "no task");
         for line in ["Router discovery", "router discovery"] {
             assert!(!logs_contain(line), "no line of the watch");
@@ -1764,7 +1782,7 @@ mod under_a_share_of_auto {
 
         let named = context.router_config.router_watch();
         assert!(named.is_some(), "the router settings name the watch");
-        let tasks = start_discovery(None, named, &context, None, None, None).await;
+        let tasks = start_discovery(None, named, &context, None, None, None, alone).await;
         assert!(tasks.0.is_empty(), "no task");
         assert!(logs_contain("Skipping router discovery"));
     }
@@ -1785,7 +1803,8 @@ mod under_a_share_of_auto {
         context.policy_registry.set_engine(engine);
         let mesh: smg_mesh::ClusterState = Arc::default();
         let live = Some(Arc::clone(&mesh));
-        let tasks = start_discovery(None, None, &context, live, None, Some(39527)).await;
+        let pods = CountSource::Pods;
+        let tasks = start_discovery(None, None, &context, live, None, Some(39527), pods).await;
         assert!(tasks.0.is_empty(), "no client's settings: no watch runs");
         assert!(logs_contain(
             "Failed to start router discovery for the count of gateways"

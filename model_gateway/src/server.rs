@@ -128,7 +128,7 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        gateway_count::{count_by_mesh, GatewayCount},
+        gateway_count::{count_by_mesh, count_source, CountSource, GatewayCount},
         health::{
             liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
             ProbeState,
@@ -1211,6 +1211,20 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Who states this gateway's count of gateways ([`count_source`]).
+    pub(crate) fn count_source(&self) -> CountSource {
+        let controller = self.router_config.grand_central_address.is_some();
+        let mesh = self.mesh_server_config.is_some();
+        count_source(controller, self.count_watch().as_ref(), mesh)
+    }
+
+    /// The watch of router pods this gateway would start ([`watch_handed`]).
+    fn count_watch(&self) -> Option<MeshDiscoveryConfig> {
+        let told = self.router_config.router_watch();
+        let handed = watch_handed(self.mesh_discovery_config.clone(), told, None);
+        handed.map(|(watch, _)| watch)
+    }
+
     /// A server with the listener `router_config` names and nothing else: no
     /// log file, no discovery, no mesh, no metrics endpoint, no control-plane
     /// authentication, no secret source, the CLI's default shutdown grace. A
@@ -2236,8 +2250,8 @@ pub(crate) async fn start_observability_guarded(
 /// [`DiscoveryTasks`] so shutdown cancels it. A discovery that fails to start
 /// is logged and the gateway goes on without it.
 ///
-/// Where the engine runs, one source feeds its count of gateways
-/// ([`GatewayCount`]): the watch of router pods where one starts, else the mesh
+/// Where the engine runs, the task of `source` alone feeds its count of
+/// gateways ([`GatewayCount`]): the watch of router pods, or the mesh
 /// (`mesh_name` in it). Settings that name no router selector fall back to the
 /// router settings' watch, which writes no member of a caller's mesh
 /// ([`watch_handed`]).
@@ -2248,6 +2262,7 @@ async fn start_discovery(
     mesh_cluster_state: Option<ClusterState>,
     mesh_name: Option<(String, oneshot::Receiver<()>)>,
     mesh_port: Option<u16>,
+    source: CountSource,
 ) -> DiscoveryTasks {
     let mut discovery_tasks = DiscoveryTasks::default();
 
@@ -2270,9 +2285,8 @@ async fn start_discovery(
     let engine = app_context.policy_registry.engine();
     let watch = engine.and_then(|_| app_context.router_config.router_watch());
     let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state.clone());
-    // A watch with a selector starts wherever an engine runs, and alone feeds its count.
-    let pods_count = handed.as_ref().is_some_and(|(watch, _)| watch.is_enabled());
-    let mesh = mesh_cluster_state.zip(mesh_name).filter(|_| !pods_count);
+    let mesh = mesh_cluster_state.zip(mesh_name);
+    let mesh = mesh.filter(|_| source == CountSource::Mesh);
     if let Some(((state, (name, gossip_started)), engine)) = mesh.zip(engine) {
         let count = GatewayCount::new("the mesh", move |hosts| engine.set_hosts(hosts));
         let handle = count_by_mesh(count, state, name, gossip_started);
@@ -2280,7 +2294,8 @@ async fn start_discovery(
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
     if let Some((mesh_discovery_config, mesh_cluster_state)) = handed {
-        let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
+        let pods = engine.filter(|_| source == CountSource::Pods);
+        let hosts = pods.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
             let count = GatewayCount::new("Kubernetes", move |hosts| engine.set_hosts(hosts));
             Box::new(move |hosts| count.counted(hosts))
         });
@@ -2803,19 +2818,16 @@ async fn build_app_context(
             config.webrtc_bind_addr,
             config.webrtc_stun_server.clone(),
             extensions.connector,
-            stages_beside_a_mesh(config, extensions.policy_stages),
+            stages_of_the_count(config, extensions.policy_stages),
         )
         .await?,
     ))
 }
 
 /// The host's table, promising the engine a count of gateways
-/// ([`StageRegistry::stating_hosts`]) where the gateway runs a mesh.
-fn stages_beside_a_mesh(
-    config: &ServerConfig,
-    own: Option<StageRegistry>,
-) -> Option<StageRegistry> {
-    if config.mesh_server_config.is_none() {
+/// ([`StageRegistry::stating_hosts`]) where the gateway counts them itself.
+fn stages_of_the_count(config: &ServerConfig, own: Option<StageRegistry>) -> Option<StageRegistry> {
+    if !config.count_source().is_own() {
         return own;
     }
     Some(own.unwrap_or_else(StageRegistry::builtin).stating_hosts())
@@ -2833,7 +2845,7 @@ pub(crate) fn policy_spec_checked(
 ) -> Result<(), String> {
     let (policy, _) = AppContextBuilder::spec_checked(
         &config.router_config,
-        stages_beside_a_mesh(config, extensions.policy_stages),
+        stages_of_the_count(config, extensions.policy_stages),
     )?;
     if let Some((_, spec)) = &policy {
         smg_grand_central::engine::InProcess::warn_of_start(spec);
@@ -2877,23 +2889,27 @@ fn start_line_engine(config: &RouterConfig) -> Option<String> {
 }
 
 /// The refusal of what stands beside a controller's address and writes the
-/// worker registry too: the discovery's runtime settings, or the mesh. It
-/// reads as the validator's refusals of the address do: the field, its
-/// value and the reason, which names the flags to remove. `None` for a
-/// gateway under no controller, and for one that brings neither.
+/// worker registry or the count of gateways too: the discovery's runtime
+/// settings, the mesh, or a watch of router pods. It reads as the
+/// validator's refusals of the address do: the field, its value and the
+/// reason, which names the flags to remove. `None` for a gateway under no
+/// controller, and for one that brings none of them.
 fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
     let address = config.router_config.grand_central_address.as_ref()?;
-    let flags = if config.service_discovery_config.is_some() {
-        "--service-discovery and --discovery-provider"
+    let workers = "the controller supplies the workers: remove";
+    let reason = if config.service_discovery_config.is_some() {
+        format!("{workers} --service-discovery and --discovery-provider")
     } else if config.mesh_server_config.is_some() {
-        "--enable-mesh"
+        format!("{workers} --enable-mesh")
+    } else if count_source(false, config.count_watch().as_ref(), false).is_own() {
+        "the controller counts the gateways: remove --router-selector".to_owned()
     } else {
         return None;
     };
     Some(ConfigError::invalid_value(
         "grand_central_address",
         address,
-        format!("the controller supplies the workers: remove {flags}"),
+        reason,
     ))
 }
 
@@ -2961,6 +2977,7 @@ async fn startup_with_inner(
     if let Some(refused) = beside_a_controller(&config) {
         return Err(refused.into());
     }
+    let count_source = config.count_source();
     // The mesh listener's port against the others: the mesh configuration is
     // not part of `RouterConfig`, so the validator cannot see it, and this is
     // the one place the CLI, the Python binding and a library caller all pass.
@@ -3412,6 +3429,7 @@ async fn startup_with_inner(
                 .as_ref()
                 .map(|handler| (handler.self_name.clone(), gossip_started)),
             mesh_port,
+            count_source,
         )
         .await,
     );

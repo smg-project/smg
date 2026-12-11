@@ -129,3 +129,26 @@ async fn the_mesh_task_waits_from_the_start_of_gossip_and_follows_each_round() {
     assert_eq!(*told.lock(), [1, 2]);
     task.abort();
 }
+
+#[test]
+fn one_source_states_the_count_and_a_controller_comes_first() {
+    let selecting = MeshDiscoveryConfig {
+        router_selector: [("role".to_owned(), "router".to_owned())].into(),
+        ..MeshDiscoveryConfig::default()
+    };
+    let unselected = MeshDiscoveryConfig::default();
+    let cases = [
+        (true, Some(&selecting), true, CountSource::Controller),
+        (true, None, false, CountSource::Controller),
+        (false, Some(&selecting), true, CountSource::Pods),
+        (false, Some(&selecting), false, CountSource::Pods),
+        (false, Some(&unselected), true, CountSource::Mesh),
+        (false, None, true, CountSource::Mesh),
+        (false, Some(&unselected), false, CountSource::Alone),
+        (false, None, false, CountSource::Alone),
+    ];
+    for (controller, watch, mesh, source) in cases {
+        let chosen = count_source(controller, watch, mesh);
+        assert_eq!(chosen, source, "{controller} {watch:?} {mesh}");
+    }
+}

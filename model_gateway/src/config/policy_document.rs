@@ -446,10 +446,6 @@ impl RouterConfig {
     /// print reads. The routing settings are asked over the same table, so
     /// the planner and the check read the same words. The test harness
     /// makes the table a test lends here too, under the default settings.
-    ///
-    /// The table promises the engine a count of hosts
-    /// ([`StageRegistry::stating_hosts`]) where the router settings name a
-    /// watch of router pods (`router_watch`); a start with a mesh adds it.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -462,11 +458,6 @@ impl RouterConfig {
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
         let stages = stages.stating_priorities();
-        let stages = if self.router_watch().is_some() {
-            stages.stating_hosts()
-        } else {
-            stages
-        };
         let stages = if scheduler.is_none() {
             stages.holding_requests()
         } else {

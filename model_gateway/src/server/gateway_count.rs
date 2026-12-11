@@ -6,6 +6,8 @@ use smg_mesh::{gossip::NodeStatus, ClusterState};
 use tokio::{sync::oneshot, task, time};
 use tracing::info;
 
+use crate::mesh::discovery::MeshDiscoveryConfig;
+
 /// The mesh crate's gossip round.
 const MESH_READ_PERIOD: Duration = Duration::from_secs(1);
 
@@ -13,6 +15,44 @@ const MESH_READ_PERIOD: Duration = Duration::from_secs(1);
 /// it answers 1: a round and a dial's connect timeout, so the first probe of a
 /// join peer ends inside it; a join peer under dial backoff can miss it.
 const LONE_MESH_WAIT: Duration = Duration::from_secs(6);
+
+/// Who states this gateway's count of gateways to its engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CountSource {
+    /// The controller at the gateway's address, for the specs it pushes.
+    Controller,
+    /// The watch of router pods: the Ready pods under its selector.
+    Pods,
+    /// The mesh: its live members, one per address.
+    Mesh,
+    /// No one: the gateway is one host alone.
+    Alone,
+}
+
+impl CountSource {
+    /// Whether the gateway itself counts: by its watch or by its mesh.
+    pub(crate) fn is_own(self) -> bool {
+        matches!(self, Self::Pods | Self::Mesh)
+    }
+}
+
+/// The one source of the count, from whether a controller's address is set,
+/// the watch of router pods the gateway would run, and whether a mesh runs.
+pub(crate) fn count_source(
+    controller: bool,
+    watch: Option<&MeshDiscoveryConfig>,
+    mesh: bool,
+) -> CountSource {
+    if controller {
+        CountSource::Controller
+    } else if watch.is_some_and(MeshDiscoveryConfig::is_enabled) {
+        CountSource::Pods
+    } else if mesh {
+        CountSource::Mesh
+    } else {
+        CountSource::Alone
+    }
+}
 
 /// Tells the engine each new count of one source, `by`; none before its first.
 pub(crate) struct GatewayCount {

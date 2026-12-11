@@ -389,7 +389,7 @@ Gateways that must decide as one run in remote mode, where one controller decide
 A gateway counts the Ready gateway pods, not terminating, that its `--router-selector` finds on Kubernetes, its own where its pod matches.
 Without a selector it counts its mesh's live members once per address, itself among them.
 
-A gateway with no such watch states no count, even where its peers are given by address.
+A gateway with neither a router selector nor a mesh states no count.
 It is then one gateway alone: it takes the whole, and it says so in one line when it starts.
 Its operator writes a number where several such gateways run.
 
