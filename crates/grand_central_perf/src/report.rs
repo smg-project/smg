@@ -260,8 +260,8 @@ pub fn gate_page(results: &Results, gates: Option<&Path>) -> Result<(String, i32
     Ok((gate::markdown(results, &rows), code))
 }
 
-/// The columns of the summary: a gated metric each, by its key and its heading. A run
-/// counts instructions by one counter at most, so it has one of the first two.
+/// The first columns of the summary: a gated metric each, by its key and its heading. A
+/// run counts instructions by one counter at most, so it has one of the first two.
 const SUMMED: [(&str, &str); 4] = [
     (
         "user_instructions_per_decision",
@@ -299,24 +299,36 @@ fn standing(verdict: &str) -> (Standing, &'static str) {
     }
 }
 
-/// The summary of a run's verdicts: a row a cell at a pool size, a column a gated
-/// metric of [`SUMMED`], each entry the base's middle, the head's and the change. The
-/// rows over a gate stand first, then the rows that moved, in `order` each; the rows
-/// within every gate fold under them.
+/// The summary's column of a metric: [`SUMMED`]'s in its order, then any other metric a
+/// gate judges, under its table's title. A metric of neither has none.
+fn column(metric: &str, gated: bool) -> Option<(usize, String)> {
+    if let Some(at) = SUMMED.iter().position(|(key, _)| *key == metric) {
+        return Some((at, SUMMED[at].1.to_string()));
+    }
+    let named = METRICS.iter().find(|known| known.key == metric);
+    let title = named.map_or(metric, |known| known.title);
+    gated.then(|| (SUMMED.len(), title.to_string()))
+}
+
+/// The summary of a run's verdicts: a row a cell at a pool size, a column a metric of
+/// [`SUMMED`] or one a gate judges, each entry the base's middle, the head's and the
+/// change. The rows over a gate stand first, then the rows that moved, in `order` each;
+/// the rows within every gate fold under them.
 pub fn summary(order: &[&str], rows: &[Row]) -> String {
     let by_id: BTreeMap<&str, &Row> = rows
         .iter()
         .map(|row| (row.bench_id.as_str(), row))
         .collect();
     let mut sizes: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-    let mut columns = BTreeSet::new();
-    for id in by_id.keys() {
+    // (place, metric) -> heading
+    let mut columns: BTreeMap<(usize, &str), String> = BTreeMap::new();
+    for (id, row) in &by_id {
         let Some((cell, size, metric)) = parts(id) else {
             continue;
         };
-        if let Some(column) = SUMMED.iter().position(|(key, _)| *key == metric) {
+        if let Some((at, heading)) = column(metric, row.gate.is_some()) {
             sizes.entry(cell).or_default().insert(size);
-            columns.insert(column);
+            columns.insert((at, metric), heading);
         }
     }
     let first = order
@@ -329,7 +341,7 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
         for size in &sizes[cell] {
             let mut stands = Standing::Within;
             let mut entries = Vec::new();
-            for (key, _) in columns.iter().map(|column| SUMMED[*column]) {
+            for &(_, key) in columns.keys() {
                 let Some(row) = by_id.get(format!("{cell}/{size}/{key}").as_str()) else {
                     entries.push("-".to_string());
                     continue;
@@ -361,8 +373,7 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
     lines.sort_by_key(|(stands, _)| *stands);
     let headings: Vec<String> = columns
         .iter()
-        .map(|column| {
-            let (key, heading) = SUMMED[*column];
+        .map(|(&(_, key), heading)| {
             let gate = rows
                 .iter()
                 .find(|row| parts(&row.bench_id).is_some_and(|(_, _, m)| m == key));
@@ -427,6 +438,32 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
     page.join("\n") + "\n"
 }
 
+/// The metrics whose rows hold fewer runs a side than the run's repeats, in a sentence:
+/// the gate's page says its medians are of every repeat.
+fn fewer_runs(results: &Results, rows: &[Row]) -> String {
+    let mut fewer: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in rows {
+        let runs = row.base.len().max(row.pr.len());
+        let short = 0 < runs && runs < results.repeats;
+        if let Some((_, _, metric)) = parts(&row.bench_id).filter(|_| short) {
+            let most = fewer.entry(metric).or_default();
+            *most = (*most).max(runs);
+        }
+    }
+    if fewer.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = fewer
+        .iter()
+        .map(|(metric, runs)| format!("{metric} {runs}"))
+        .collect();
+    format!(
+        "\nFewer runs a side than the {} repeats: {}. Their medians and spreads are of those runs, and one run has no spread.\n",
+        results.repeats,
+        named.join(", ")
+    )
+}
+
 /// The pages of a run, and its exit code by their verdicts.
 pub struct Pages {
     pub summary: String,
@@ -472,7 +509,7 @@ pub fn pages(
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
         numbers: numbers(results, order) + &turned,
-        gate: gate + &turned,
+        gate: gate + &fewer_runs(results, &rows) + &turned,
         bars,
         code: gate_code.max(bars_code),
     })

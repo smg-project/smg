@@ -46,6 +46,11 @@ on:
       # under tests/.
       - 'crates/grand_central/tests/common/counting_alloc.rs'
       - 'crates/grand_central/tests/common/spans.rs'
+      # The engine's KV index, and the gate's verdict rule.
+      - 'crates/kv_index/Cargo.toml'
+      - 'crates/kv_index/src/**'
+      - 'crates/gateway_perf/Cargo.toml'
+      - 'crates/gateway_perf/src/**'
       - 'crates/grand_central_perf/**'
       - '!crates/grand_central_perf/tests/**'
       - '!**/*.md'
@@ -185,8 +190,11 @@ jobs:
             exit 2
           fi
 
+      # A failed measuring job replaces the last push's tables with the failure, so no old
+      # numbers stand as this commit's. A failed build runs no step here: the last comment,
+      # which names its commit, stays.
       - name: Comment the summary on the pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && hashFiles('grand-central-perf/summary.md') != ''
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         continue-on-error: true
         uses: actions/github-script@v9
         with:
@@ -195,12 +203,19 @@ jobs:
             const marker = '<!-- benchmark-grand-central-perf -->';
             const read = (name) => fs.existsSync(`grand-central-perf/${name}`) ? fs.readFileSync(`grand-central-perf/${name}`, 'utf8') : '';
             const rc = '${{ steps.measure.outputs.gate_rc }}';
+            const sha = context.payload.pull_request.head.sha;
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const head = `${marker}\n## Grand Central perf (advisory)\n\nBase: ${{ steps.base.outputs.desc }}; head: this pull request; instructions counted once a side under valgrind, the rest medians of 3 interleaved repeats a side; the gate's exit code was ${rc} (advisory, never fails the job). [Run](${run})\n\n${read('summary.md')}`;
-            // A comment holds 65,536 characters: the full tables go in where they fit, and
-            // the verdict of every id stays in the run's summary and its artifact.
-            const numbers = `\n<details><summary>every metric, cell by cell</summary>\n\n${read('numbers.md')}\n</details>\n`;
-            const body = head.length + numbers.length < 60000 ? head + numbers : head;
+            const title = `${marker}\n## Grand Central perf (advisory)\n\n`;
+            let body;
+            if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
+              body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit. Read grand-central-perf.log in the [Run](${run})'s artifact.\n`;
+            } else {
+              const head = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind, the rest medians of 3 interleaved repeats a side; the gate's exit code was ${rc} (advisory, never fails the job). [Run](${run})\n\n${read('summary.md')}`;
+              // A comment holds 65,536 characters: the full tables go in where they fit, and
+              // the verdict of every id stays in the run's summary and its artifact.
+              const numbers = `\n<details><summary>every metric, cell by cell</summary>\n\n${read('numbers.md')}\n</details>\n`;
+              body = head.length + numbers.length < 60000 ? head + numbers : head;
+            }
             const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: context.issue.number, per_page: 100 });
             const mine = comments.find(c => c.user && c.user.type === 'Bot' && c.body && c.body.startsWith(marker));
             if (mine) {

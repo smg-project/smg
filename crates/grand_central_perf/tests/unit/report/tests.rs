@@ -314,3 +314,50 @@ fn a_summary_with_every_row_within_its_gates_has_only_the_folded_table() {
         .contains("<details><summary>1 within every gate</summary>"));
     assert!(pages.summary.contains("Setup: a setup."));
 }
+
+/// A row stands by every gated metric: one a gate of a user's judges has a column too.
+#[test]
+fn a_row_over_a_gated_metric_beyond_the_first_columns_stands_over_its_gate() {
+    let results = results(
+        &[(
+            "turn/8/allocation_calls_added_per_decision",
+            &[1.0, 1.0, 1.0],
+        )],
+        &[(
+            "turn/8/allocation_calls_added_per_decision",
+            &[2.0, 2.0, 2.0],
+        )],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let gates = dir.path().join("gates.toml");
+    let more = "[[gate]]\npattern = \"/allocation_calls_added_per_decision$\"\nthreshold = 0.01\n";
+    fs::write(&gates, format!("{GATES}\n{more}")).unwrap();
+    let rows = verdicts(&results, Some(&gates)).unwrap();
+    let page = summary(&["turn"], &rows);
+    assert!(
+        page.starts_with("### Grand Central perf: 1 of 1 over their gate"),
+        "{page}"
+    );
+    let heading = "| allocation calls a part adds to its control's decision, gate 1 % |";
+    assert!(page.contains(heading), "{page}");
+    assert!(page.contains("| **turn** | 8 | 1.00 -> 2.00 (+1.00) **over its gate** |"));
+}
+
+/// Instructions counted in the first repeat alone: the gate's page says its medians are
+/// of every repeat, so it names the metrics that hold fewer.
+#[test]
+fn the_gate_page_names_the_metrics_of_fewer_runs_than_the_repeats() {
+    let results = results(
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[3000.0]),
+            ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+        ],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[3000.0]),
+            ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+        ],
+    );
+    let pages = pages(&results, &["plain"], &[], None, None).unwrap();
+    let said = "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision 1.";
+    assert!(pages.gate.contains(said), "{}", pages.gate);
+}
