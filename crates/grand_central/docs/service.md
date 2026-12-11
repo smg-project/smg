@@ -607,7 +607,8 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A model's size of record is the widest that its workers' stored blocks stated, kept until the last of its workers leaves.
   Until a first block is stored, it is the widest size that a worker registered with.
-  So the warning names a size that some worker of the model stated, not one that every worker stores by.
+
+- So the warning names a size that some worker of the model stated, not one that every worker stores by.
 
 - The check reads the spec whole.
   Where any profile reads blocks, a model whose own binding reads none is warned too.
