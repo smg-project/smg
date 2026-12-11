@@ -50,31 +50,78 @@ fi
 # Thousands of mock ports + gateway connections need plenty of file descriptors.
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
-# Ask the given ids to stop (TERM), wait up to 5 s, then KILL what is left.
+# True while $1 is a child this shell has not reaped. Once reaped, its id can
+# go to another process, which a check by id alone (kill -0) cannot tell apart.
+is_running() {
+  local pid
+  for pid in $(jobs -rp); do
+    if [[ "$pid" == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Ask the given children to stop (TERM), wait up to 5 s, then KILL what is left.
 stop_pids() {
   local pid live="" left=""
   for pid in "$@"; do
-    if [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null; then live="$live $pid"; fi
+    if is_running "$pid"; then kill -TERM "$pid" 2>/dev/null || true; live="$live $pid"; fi
   done
   for _ in $(seq 1 25); do
     left=""
     for pid in $live; do
-      if kill -0 "$pid" 2>/dev/null; then left="$left $pid"; fi
+      if is_running "$pid"; then left="$left $pid"; fi
     done
     live="$left"
     if [[ -z "$live" ]]; then break; fi
     sleep 0.2
   done
-  for pid in $live; do kill -KILL "$pid" 2>/dev/null || true; done
+  for pid in $live; do
+    if is_running "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
   return 0
 }
 
-GW_PID=""; MOCK_PID=""
+# A listener already on one of these ports would answer in place of this run's.
+refuse_busy_ports() {
+  local port
+  for port in "$@"; do
+    if : 2>/dev/null 3<>"/dev/tcp/127.0.0.1/$port"; then
+      echo "port $port is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+      exit 1
+    fi
+  done
+}
+
+require_running() {
+  local pid="$1" log="$2"
+  if ! is_running "$pid"; then
+    echo "a process this run started has exited; see $log" >&2
+    exit 1
+  fi
+}
+
+wait_for_gateway() {
+  local log="$1" ready=""
+  for _ in $(seq 1 60); do
+    if curl -sf "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
+    require_running "$GW_PID" "$log"
+    if [[ -n "$ready" ]]; then return 0; fi
+    sleep 1
+  done
+  echo "the gateway did not answer /health in 60 s; see $log" >&2
+  exit 1
+}
+
+GW_PID=""; MOCK_PID=""; LOAD_PID=""
 cleanup() {
-  stop_pids "$MOCK_PID" "$GW_PID"
+  # A second signal must not cut the teardown short.
+  trap '' INT TERM HUP
+  stop_pids "$LOAD_PID" "$MOCK_PID" "$GW_PID"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Pin the target dir so `cargo build` and binary resolution always agree. The
 # environment may otherwise redirect the target dir to a hash that is not stable
@@ -102,12 +149,16 @@ echo "==> logs: $LOGDIR/{mock,gateway}.log"
 
 # ---- start mock workers (one process, many ports) ----
 echo "==> starting mock workers: $HTTP http, $GRPC grpc"
+refuse_busy_ports "$GW_PORT"
+[[ "$HTTP" -gt 0 ]] && refuse_busy_ports $(seq "$HTTP_BASE" $((HTTP_BASE + HTTP - 1)))
+[[ "$GRPC" -gt 0 ]] && refuse_busy_ports $(seq "$GRPC_BASE" $((GRPC_BASE + GRPC - 1)))
 MOCK_ARGS=(--model "$MODEL" --gen-ms "$GEN_MS")
 [[ "$HTTP" -gt 0 ]] && MOCK_ARGS+=(--http-base-port "$HTTP_BASE" --http-count "$HTTP")
 [[ "$GRPC" -gt 0 ]] && MOCK_ARGS+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$GRPC")
 "$MOCK" "${MOCK_ARGS[@]}" >"$LOGDIR/mock.log" 2>&1 &
 MOCK_PID=$!
 sleep 2
+require_running "$MOCK_PID" "$LOGDIR/mock.log"
 
 # ---- start gateway in IGW mode ----
 echo "==> starting gateway on :$GW_PORT (policy=$POLICY, IGW)"
@@ -119,10 +170,7 @@ GW_ARGS=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$POLICY")
 GW_PID=$!
 
 echo "==> waiting for gateway /health"
-for _ in $(seq 1 60); do
-  curl -sf "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1 && break
-  sleep 1
-done
+wait_for_gateway "$LOGDIR/gateway.log"
 
 # ---- register workers via REST, in parallel ----
 # Health disabled so workers are instantly Ready/routable — isolates routing
