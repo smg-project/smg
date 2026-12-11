@@ -38,7 +38,7 @@ pub(crate) use crate::service::protocol::frame_ranges::{
 };
 use crate::{
     document::{
-        operator::{Document, NeedsRow, Status},
+        operator::{Document, NeedsRow, Status, Stored},
         spec::AppliedSpec,
     },
     engine::{
@@ -1105,6 +1105,26 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         applied_unix_micros: unix_micros(document.applied),
         mode: mode_of(document.audit).into(),
         acks: Vec::new(),
+    }
+}
+
+/// A generation on file as the spec read call answers it. One this build
+/// does not read is answered as stored: no digest, and no mode.
+pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
+    match stored {
+        Stored::Read(document) => spec_document(document),
+        Stored::Unread {
+            generation,
+            document,
+            format,
+            applied,
+        } => proto::PolicySpecDocument {
+            generation,
+            document,
+            format: format.as_str().to_owned(),
+            applied_unix_micros: unix_micros(applied),
+            ..proto::PolicySpecDocument::default()
+        },
     }
 }
 
