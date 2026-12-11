@@ -1,78 +1,27 @@
 //! The decision guard: a decision as its host holds it, from the answer to
 //! the end of the request.
 //!
-//! A host asks its door for a decision ([`DecisionGuard::decide`]) or, with the
-//! `follower` feature, awaits one over a link (`DecisionGuard::asked`). It
-//! keeps the handle while it commits a target, sends the request and reads its
-//! end. Each report goes through the door ([`DecisionEngine::say`]) or onto
-//! the link's session. The thread that says it is never held for a decision.
-//! Whoever applies a report tells the engine that issued the lease.
+//! A host gets a handle from its door ([`DecisionGuard::decide`]) or, with the `follower`
+//! feature, over a link (`DecisionGuard::asked`). Reports go through the door
+//! ([`DecisionEngine::say`]) or onto the link's session; the thread that says one is never held
+//! for a decision.
 //!
-//! **Once.** A lease is reported once on every path. A handle knows what
-//! it still owes its lease: a dispatch, a completion, or nothing. A report
-//! that is not owed says nothing, and a handle dropped with a report owed
-//! says it.
+//! - A lease is reported once on every path: a report not owed says nothing, and a handle
+//!   dropped with a report owed says it, at the instant it reads from the clock.
+//! - Before a dispatch a lease ends by a release under the host's reason (a host whose client
+//!   left says [`ReleaseReason::ClientGone`] before it lets the handle go); a drop says
+//!   [`ReleaseReason::Abandoned`]. After a dispatch a release, a client that leaves and a drop
+//!   with no outcome are each a completion of class [`TransportClass::Cancelled`].
+//! - A lease books one target of its pick; a dispatch that names another moves the booking
+//!   ([`DecisionGuard::take`]). A target passed over holds nothing and needs no report.
+//! - A pair's prefill and decode share a lease id and are reported each. While both are issued
+//!   and owe a dispatch, a release or a drop gives both up in one release.
 //!
-//! **Before a dispatch** a lease ends by a release, under its host's
-//! reason: the commit refused every target
-//! ([`ReleaseReason::CommitFailed`]), or the client went away
-//! ([`ReleaseReason::ClientGone`]). A handle dropped there knows no
-//! reason: a client left, a timeout fired or an error path returned
-//! early. It gives the lease up as abandoned
-//! ([`ReleaseReason::Abandoned`]), the word for a lease that ends before
-//! a dispatch with no cause given. The handle says that word for one
-//! cause it knows too: a decode call's pick held past its side's dispatch
-//! deadline, which its controller ends under the same word. A host that
-//! knows its client left says so before it lets the handle go.
-//!
-//! **After a dispatch** a lease lives until its completion. A client that
-//! leaves then is a completion of class cancelled
-//! ([`TransportClass::Cancelled`]), and so are a release said then and a
-//! handle dropped with no outcome.
-//!
-//! **The instants.** A dispatch, a completion and a release each take the
-//! instant their host read, and a span is counted between two of them.
-//! Reports over a link carry spans, and the controller records when it
-//! reads them. A handle dropped with a report owed reads the clock for it.
-//! A host can supply its own instant by reporting before drop.
-//!
-//! **The targets not taken.** A pick's lease books one of its targets,
-//! and a dispatch that names another moves the booking there
-//! ([`DecisionGuard::take`]). A target the host passes over holds nothing on
-//! file: its release is the commit itself, and no report.
-//!
-//! A decision that picks no worker has no lease, and its handle owes
-//! nothing.
-//!
-//! **A pair.** A pair's prefill and decode share a lease id, and the
-//! handle reports each side. Before a dispatch, [`DecisionGuard::take`] takes a
-//! target for both sides. After the prefill's dispatch,
-//! [`DecisionGuard::take_decode`] can take another decode of that prefill.
-//! [`DecisionGuard::dispatched`] says the prefill's dispatch, and
-//! [`DecisionGuard::dispatched_decode`] the decode's. A completion names the
-//! side that ended. A release or a drop gives up both sides in one word
-//! while both are issued and still owe dispatch. A dispatched side
-//! completes as cancelled, and an issued side is released by name.
-//! [`DecisionGuard::released_decode`] gives up the decode alone.
-//!
-//! When the request sets [`Constraints::decode_later`](crate::engine::view::Constraints::decode_later),
-//! its first pick names the decode targets and books the prefill alone.
-//! After reporting the prefill dispatch and before reporting its end,
-//! the host can call [`DecisionGuard::decide_decode`] for a fresh pick or send
-//! a decode from the first pick. A decode still chosen leaves with its prefill.
-//! That holds for a handle over a door in process. A handle asked over a link
-//! states the field in its frame over a session of protocol 2 or later
-//! (`DecisionGuard::asked`), as the placing call's own frame does
-//! (`InProcess::place_asked`): the controller issues the prefill alone, and
-//! the decode is booked at its send. Over a session welcomed on a version
-//! the hello did not offer the frame states none, and the controller issues
-//! both sides at the first ask.
-//! A decode is asked again over a link by a call that waits: the placing
-//! call's two halves (`Placement::decode_asked`, then `decode_placed`), and
-//! the handle's own for a host that asked it by itself
-//! (`DecisionGuard::asked_decode`). [`DecisionGuard::decide_decode`] is the
-//! engine's own call, and answers a handle over a link that the side was
-//! not chosen.
+//! Under [`Constraints::decode_later`](crate::engine::view::Constraints::decode_later) the first
+//! pick books the prefill alone and the decode stands chosen: after the prefill's dispatch the
+//! host may pick it again ([`DecisionGuard::decide_decode`]) or send the first pick's decode, and
+//! a decode still chosen ends with its prefill. Over a link the frame states it only on a session
+//! welcomed on protocol 2 or a later version the hello offered (`DecisionGuard::asked`).
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -143,10 +92,8 @@ impl Stated {
 enum Arm<D> {
     /// The engine of this process, and the gateway the decision was made for.
     Engine { door: D, gateway: GatewayId },
-    /// A controller, over the host's link. The link rides behind a
-    /// pointer, with what a decode call over it keeps: a host embeds the
-    /// handle in each request's context, and a handle of its door is the
-    /// size it has in a build with no link.
+    /// A controller, over the host's link. Boxed: a host embeds the handle in each request's
+    /// context, and a handle of its door keeps the size it has in a build with no link.
     #[cfg(feature = "follower")]
     Link(Box<Linked<D>>),
 }
@@ -156,24 +103,14 @@ enum Arm<D> {
 #[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
-    /// The amount that a rate limit under `count-only` had no room for at
-    /// the controller that decided the request, by the number that the
-    /// link's answer stated for it (`Decision.would_refuse`). It is kept
-    /// as told, and read where the handle's holder asks
-    /// ([`DecisionGuard::would_refuse`]): an answer that states none pays
-    /// no reading of it. Zero where the answer stated none.
+    /// The answer's `Decision.would_refuse`, kept as stated and read only on ask
+    /// ([`DecisionGuard::would_refuse`]). Zero where the answer stated none.
     would_refuse: i32,
-    /// The engine of the host that placed the request by the link's answer
-    /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
-    /// call's decode call. None for a handle its host asked by itself,
-    /// which states its own request ([`DecisionGuard::asked_decode`]).
+    /// The engine of the host that placed the request by this answer; it makes the placing call's
+    /// decode request ([`DecisionGuard::hosted_by`]). None for a handle its host asked by itself.
     host: Option<D>,
-    /// A decode call took the decode side out of its chosen state
-    /// ([`DecisionGuard::decode_call`]): the call is out, its answer was
-    /// dropped unplaced, or its second half gave the side up
-    /// ([`DecisionGuard::decode_answered`]). The side stands chosen for
-    /// nobody, its prefill's last word takes it as it takes a chosen one,
-    /// and its send ends it with no word.
+    /// A decode call took the side out of its chosen state ([`DecisionGuard::decode_call`]): it is
+    /// out, its answer was dropped unplaced, or it gave the side up. Its send ends it with no word.
     out: bool,
 }
 
@@ -187,12 +124,8 @@ enum Owed {
     Later {
         lease: LeaseId,
         decided: Instant,
-        /// The leading blocks of the request's prompt that a prefill of
-        /// the pair held, as the call that placed the pair counted them
-        /// for the request's estimated uncached tokens
-        /// ([`DecisionGuard::keep_held_blocks`]): the decode call that
-        /// decides this side states them. `0` where no call stated one.
-        /// The variant had the room: a handle is no larger for it.
+        /// The prompt's leading blocks a prefill held when the pair was placed, which the decode
+        /// call states ([`DecisionGuard::keep_held_blocks`]). `0` where no call stated one.
         #[cfg(feature = "in-process")]
         held_blocks: u16,
     },
@@ -252,24 +185,15 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// The index to name at dispatch: the first until the host takes
     /// another. After the prefill dispatch it can move for the decode.
     index: u8,
-    /// The first decision stated the later decode: its decode side stood
-    /// chosen. A decode that owes a dispatch or an end was then picked by
-    /// a decode call, and was issued with its prefill otherwise.
+    /// The first decision stated the later decode. A decode that owes a dispatch or an end was then
+    /// picked by a decode call; otherwise it was issued with its prefill.
     later: bool,
-    /// What the call that placed the request stated of its placement
-    /// where it made this guard, in one byte ([`Told`]). One word is
-    /// whether the document the decision was made under takes an end, for
-    /// a stage, a rate limit of tokens or a load limit's count of sends
-    /// ([`Self::take_as_told`]). The rest is what the decision's placement
-    /// states of its request's routing key: a single request's source
-    /// ([`Self::tell_key_from`]), or both sides' words as a call that
-    /// judged them stated them ([`Self::set_key_read`]). Nothing where no
-    /// call stated it.
+    /// What the placing call stated of its placement ([`Told`]): whether the decision's document
+    /// takes an end ([`Self::take_as_told`]), and the routing key's words. Nothing where none.
     #[cfg(feature = "in-process")]
     told: Told,
-    /// The three sizes the decode side's words state: the lease's own, and
-    /// a decode call's from the call that picks the side. Nothing reads a
-    /// single's.
+    /// The three sizes the decode side's words state: the lease's own, and a decode call's from
+    /// the call that picks the side. Nothing reads a single's.
     stated: Stated,
     /// The target at that index.
     target: Target,
@@ -504,23 +428,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if self.decided.lease.is_none() {
             return refused(DecodeRefused::NoLease);
         }
-        // The handle's own word comes first: it is the note of the pair
-        // where its engine keeps no file of leases, so it answers all that
-        // a file answers of a decode call, in the file's order. A single's
-        // lease has no decode side. A pair whose two sides are owed
-        // nothing has left the file. A decode side owed nothing beside a
-        // prefill still owed has ended, or was given up while it stood
-        // chosen: that one was owed no report, so a file still holds it
-        // chosen and would issue it, a booking nobody reports again. A
-        // decode that owes a dispatch or an end does not stand chosen: a
-        // decode call picked it already, or it was issued with its
-        // prefill. A decode that stands chosen is decided once its prefill
-        // is held: dispatched, and not ended. A file also counts a side's
-        // issues and refuses a call past the count's end. A handle holds
-        // one issue of a side at a time: a placement's call that takes no
-        // decode releases the side it issued before the handle asks again
-        // ([`Self::decode_placed_under`]). It leaves that count to the
-        // file.
+        // Answers as a file of leases would, in its order, but for its count of issues. A decode
+        // owed nothing beside a prefill still owed ended, or was given up while chosen with no
+        // report owed: a file still holds that one chosen and would issue a booking nobody reports.
         match (self.decided.pair(), self.owed, self.decode) {
             (false, ..) => return refused(DecodeRefused::NotChosen),
             (true, Owed::Nothing, Owed::Nothing | Owed::Later { .. }) => {
@@ -581,40 +491,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok(Some(answer.decision))
     }
 
-    /// [`Self::decide_decode_under`] for a placement, which takes a decode
-    /// itself and answers its host a shed by name
-    /// ([`Placement::decode_again`](super::Placement::decode_again)).
+    /// [`Self::decide_decode_under`] for a placement, which takes a decode itself and answers its
+    /// host a shed by name ([`Placement::decode_again`](super::Placement::decode_again)). `decide`
+    /// is the door's decode call as the placement asks it.
     ///
-    /// `decide` is the door's decode call as the placement asks it: under
-    /// the document in force ([`Decides::decide_decode_under`]), or under
-    /// the one held for the profile its pair named. `sendable` is asked of
-    /// the targets of the call's pick, best first,
-    /// and the first it admits is taken ([`Self::take_decode`]): the
-    /// answer is then `None`. Otherwise the answer is the decision the
-    /// call made, and the handle stands as it stood before the call, on
-    /// the first decision's target with its decode chosen and booked by
-    /// no stage, so its host may ask again. That decision is the door's own
-    /// shed or queue, or a pick none of whose targets `sendable` admits:
-    /// the side such a pick issued is released by name
-    /// ([`ReleaseReason::CommitFailed`]).
-    ///
-    /// What stands again is the handle's own note of the pair. The engine
-    /// of a gateway's own process keeps no other, and a placement is held
-    /// by no other door: a door that keeps a file of leases answers a
-    /// second ask by its file.
-    ///
-    /// What `sendable` asks can panic, a route's own rule among it. The
-    /// side the call issued is then released by the same name, the handle
-    /// stands as it stood before the call, and the panic goes on to the
-    /// caller: a walk leaves no lease behind, and its host may still send
-    /// the first decision's decode or ask again.
-    ///
-    /// `stands_again` is told the handle as it stands again, behind the
-    /// release and its restore, on both of those roads: a door that keeps
-    /// a word of a decode that stands chosen puts it back there, as the
-    /// engine of a gateway's own process books the pair's part on its
-    /// admission's load limits again. A call that takes its decode, and one its
-    /// door sheds or queues, tell it nothing.
+    /// `sendable` is asked of the pick's targets, best first, and the first it admits is taken
+    /// ([`Self::take_decode`]): the answer is `None`. Otherwise the answer is the call's decision
+    /// (the door's shed or queue, or a pick not taken), and the handle stands as before the call,
+    /// its decode chosen, so its host may ask again. A pick not taken, also where `sendable`
+    /// panics, has the side it issued released as [`ReleaseReason::CommitFailed`], and
+    /// `stands_again` is then passed the restored handle; the panic goes on to the caller. A
+    /// taken pick, a shed and a queue do not call `stands_again`.
     ///
     /// # Errors
     ///
@@ -669,13 +556,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// pick, from the side's dispatch, from the end of its prefill, and
     /// for every other handle.
     ///
-    /// A handle over a link answers the same of a decode its controller
-    /// issued the prefill alone for, behind the placing call's frame or the
-    /// handle's own ask (`DecisionGuard::asked`): nothing is booked for that
-    /// decode until its send. A decode call may pick it again over the
-    /// link: the placing call's, or the handle's own
-    /// (`DecisionGuard::asked_decode`). `false` is answered between such a
-    /// call's frame and its answer.
+    /// Over a link the same holds where the controller issued the prefill alone
+    /// (`DecisionGuard::asked`), and a decode call over the link may pick it again
+    /// (`DecisionGuard::asked_decode`); `false` between such a call's frame and its answer.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         // A side a decode call over a link took out is nobody's to ask.
@@ -934,26 +817,18 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
-    /// The host sent the request to the target it took, at `now`: the
-    /// lease is dispatched on that target, and no dispatch deadline ends
-    /// it from here. A dispatch said after that deadline already ended
-    /// the lease is counted where its controller's file still remembers
-    /// the lease: for 120 seconds behind that end, and for the last 4,096
-    /// such ends of the file. The file then holds the lease again, and
-    /// the request is booked until its end. Past either bound the
-    /// dispatch meets no lease: the request runs unbooked, and its host
-    /// is told nothing. Said once: a second call says nothing.
-    /// For a pair this says the prefill's dispatch. A decode side issued
-    /// with that prefill stands on a controller's file from here while the
-    /// prefill runs, and has the deadline's span from the prefill's end.
+    /// The host sent the request to the target it took, at `now`: the lease is dispatched there,
+    /// and no dispatch deadline ends it from here. Said once: a second call says nothing. For a
+    /// pair this is the prefill's dispatch; a decode issued with it has the deadline's span from
+    /// the prefill's end.
     ///
-    /// An encode request placed by its controller's answer, where the
-    /// placement names an encoder, has the encode side's dispatch said by
-    /// that call (`Asked::place`, under the feature `follower`). A
-    /// controller that hears it inside the lease's deadline keeps the
-    /// pair's lease from there until this word, however long the encode
-    /// runs. The deadline runs as for any lease where the placement names
-    /// no encoder, and where that word reaches the controller behind it.
+    /// A dispatch said after the deadline ended the lease books it again only while its
+    /// controller's file remembers that end (120 seconds, and among its last 4,096 such ends);
+    /// past either bound the request runs unbooked and its host is told nothing.
+    ///
+    /// Where an encode request's placement names an encoder, the encode side's dispatch is said
+    /// first (`Asked::place`); a controller that hears it inside the deadline keeps the pair's
+    /// lease until this call, however long the encode runs.
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
@@ -962,12 +837,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// once, for a pair's decode side alone. A chosen side books its
     /// decode at this dispatch.
     pub fn dispatched_decode(&mut self, now: Instant) {
-        // A side a decode call took out is nobody's to book: a word of it
-        // now would name a target of a pick its host has not read, or meet
-        // a side its controller has ended. Its send ends it here with no
-        // word, as a chosen side's send ends its standing chosen: a
-        // prefill's end behind this send is said when it comes, and a
-        // second half that comes behind it finds the decode sent.
+        // A side a decode call took out is nobody's to book: a word now could name a target of a
+        // pick its host has not read, or meet a side its controller ended. Its send ends it with
+        // no word, and a second half that comes behind it finds the decode sent.
         #[cfg(feature = "follower")]
         if self.out() {
             self.set_out(false);
@@ -1006,11 +878,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.say(lease, Side::Encode, Said::Dispatched(dispatch, now), now);
     }
 
-    /// Says a dispatch and keeps the worker it named for a cancelled end.
-    /// It stands in line in its two callers: a host says a dispatch once
-    /// a request. The mark takes the compiler's size bound off. Under a
-    /// hint the body left the line where a caller grew, and every request
-    /// with a lease paid a call and a copy of the owed word each way.
+    /// Says a dispatch and keeps the worker it named for a cancelled end. Always inlined: under a
+    /// hint the body left the line where a caller grew, and every leased request paid a call.
     #[inline(always)]
     fn dispatch(&self, owed: Owed, worker: WorkerId, now: Instant) -> Owed {
         let Owed::Dispatch {
@@ -1204,100 +1073,27 @@ impl KeptAsk {
 
 #[cfg(feature = "follower")]
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
-    /// One decision of the controller behind `link` for `request`, asked at
-    /// `now` and held. The one call of a handle that waits.
+    /// One decision of the controller behind `link` for `request`, asked at `now` and held. The
+    /// controller has `budget_micros` to decide, the link waits up to `budget` ([`Link::ask`]), and
+    /// the handle's spans count from `now`. A target names worker and rank, not candidate position.
     ///
-    /// The request's `budget_micros` gives the controller time to decide.
-    /// The link waits up to `budget` for the answer ([`Link::ask`]). The
-    /// handle counts time to dispatch and the lease's span from `now`.
-    /// A linked target names its worker and rank. Its position in the
-    /// controller's candidate slice stays with the controller.
-    ///
-    /// A request that states a later decode
-    /// ([`Constraints::decode_later`](crate::engine::view::Constraints::decode_later))
-    /// states it in its frame (`DecideRequest.decode_later`) over a session
-    /// whose welcome chose protocol 2, or a later version the link's hello
-    /// offered. The controller then issues the prefill's lease alone. The
-    /// handle's decode stands chosen ([`Self::decode_chosen`]), its send
-    /// books it ([`Self::dispatched_decode`]), and a decode never sent
-    /// leaves with its prefill under no word. Over a session welcomed on a
-    /// version the hello did not offer the frame states none, and a
-    /// controller that predates the word reads none: either issues both
-    /// sides, and the handle holds them as issued.
-    /// [`Self::decode_chosen`] tells the two answers apart, and not which
-    /// of the two causes brought the second. The link tests no word of a
-    /// later decode under the lock its frame is queued under, since the
-    /// answer is read for either shape.
-    ///
-    /// The word is the host's own to state. A single request that states
-    /// it is held as a single. An encode request that states it is
-    /// declined under `decode-later` where its decode is held to images or
-    /// a part of its demand is left to its encoders ([`Self::asked_encode`]),
-    /// as the door in process declines it: its host asks it again with no
-    /// such word. A handle asks its decode again over its link by
-    /// [`Self::asked_decode`]: [`Self::decide_decode`] is the engine's own
-    /// call.
+    /// A [later decode](crate::engine::view::Constraints::decode_later) crosses only on a session
+    /// welcomed on protocol 2 or a later version the hello offered; a controller that reads it
+    /// issues the prefill alone and the decode stands chosen ([`Self::asked_decode`]), else both
+    /// sides are issued. A single that states it is held as a single. Ring positions cross as a
+    /// routing value's own place (`wire::request`), so a host that makes its request itself asks
+    /// [`Engine::states_key_place`](crate::engine::Engine::states_key_place) first. Places, stalled
+    /// and held rows and the ring do not cross; `wire::emptied_by` names a shed.
     ///
     /// # Errors
     ///
-    /// [`DecisionUnavailable`] if the link has no answer or the handle cannot
-    /// read it. The link releases the leases of an unread answer as late
-    /// decisions.
-    ///
-    /// A request whose `budget_micros` is 0 is answered
-    /// [`DecisionUnavailable::Late`] before anything is sent. Over a link that
-    /// budget says the request's time is spent, and the controller would
-    /// answer busy at its receipt. A request built for the door in process
-    /// carries that budget unless its host states one.
-    ///
-    /// A request that states a hard demand states it in its frame
-    /// (`DecideRequest.demands`), and the controller keeps the workers that
-    /// meet it. Each side of a pair is held to its role's part of the
-    /// demand. Where an encode request carries items, its encoders are held
-    /// to its runtime and its media's parts, and its pair to every part but
-    /// the media's. With no item its pair is held as a pair's own. A request
-    /// that names its worker is counted over the workers that meet it. That
-    /// takes a session whose welcome chose protocol 2, or a later version
-    /// the link's hello offered.
-    ///
-    /// A request that states a demand over a session welcomed on a version
-    /// the hello did not offer is answered [`DecisionUnavailable::Unsent`]
-    /// with [`Error::OutOfRange`] before anything is sent, and its host
-    /// decides it itself. Its controller may read no demand, and would then
-    /// pick among workers the demand rules out.
-    ///
-    /// A shed keeps the stage of the demand that left nobody
-    /// (`Shed::emptied_by`), as the door in process names it. It keeps
-    /// six names of the engine's own too. Two are of a request no binding
-    /// takes (`binding`) and of one whose named worker cannot take it
-    /// (`target-worker`). Two are of an encode request whose later decode
-    /// is declined (`decode-later`) and of a request shed at an
-    /// admission's cap (`admission`). The last two are of a request that
-    /// names a profile its binding cannot take (`profile-override`) and of
-    /// one that a limit of its admission refuses (`admission-limit`).
-    ///
-    /// Any other stage of a controller's shed
-    /// reads `controller`. So do the encode pass's own stages, which name the
-    /// shed of an encode request whose demand no encoder meets. `wires`
-    /// and `vision` also name the controller's own shed of a gateway's
-    /// reach and of an encode request's media, as they do in process.
-    ///
-    /// A request's places and its stalled and held rows are positions of
-    /// its host's own list. They cross with no request, with a demand or
-    /// without one (`Constraints::places`).
-    ///
-    /// Where the request stands on the ring its host lent does cross
-    /// ([`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions)),
-    /// its first 64 places. The frame's list is a routing value's own
-    /// place by the wire contract's recipe, and the controller walks its
-    /// own lay of that ring from the first. A host that makes its request
-    /// itself states there no place of another recipe, a head's or its own
-    /// ring's: it asks its document first
-    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)),
-    /// as the one call does. The ring itself crosses in no frame.
-    ///
-    /// Where the link's session changes under an ask, the link refuses the
-    /// frame itself, by the frame's field `demands`.
+    /// - [`DecisionUnavailable`] if the link has no answer or the handle cannot read it; the link
+    ///   releases an unread answer's leases as late decisions.
+    /// - [`DecisionUnavailable::Late`], nothing sent, for a `budget_micros` of 0, which a request
+    ///   built for the door in process carries unless its host states one.
+    /// - [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`], nothing sent and its host to
+    ///   decide it, for a hard demand over a session not on protocol 2 or a later offered version.
+    /// - Where the session changes under the ask, the link refuses the frame by its `demands`.
     pub async fn asked(
         link: &Link,
         request: &Request<'_>,
@@ -1307,56 +1103,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::asked_naming(link, request, None, now, budget).await
     }
 
-    /// [`Self::asked`] for a request that may name its worker. `named` is
-    /// what the spec's target source answered for the request
-    /// ([`KeySources::target`](crate::document::KeySources::target)), which
-    /// its host reads once, where it derives the request's keys: the
-    /// number, `Some(None)` for a text that is no number, and `None` for a
-    /// request that names no worker, which is asked as [`Self::asked`]
-    /// asks it.
+    /// [`Self::asked`] for a request that may name its worker. `named` is what the spec's target
+    /// source answered ([`KeySources::target`](crate::document::KeySources::target)): the number,
+    /// `Some(None)` for a text that is no number, and `None` for none, asked as [`Self::asked`].
     ///
-    /// The frame states the number (`DecideRequest.named_worker`). It
-    /// holds a pair on each side whose profile is the plain hash ring, and
-    /// a frame of one list where the profile that decides it is: under any
-    /// other profile the controller decides the frame as one that states
-    /// no number. The
-    /// controller counts it over its own list, from 0 and in that list's
-    /// order, among the workers this gateway can be sent to: by its reach
-    /// and wires, its standing vetoes, and each worker's own test of being
-    /// available. The decision is held to the worker the number reaches,
-    /// and the answer names that worker or sheds the request with no
-    /// endpoint. The frame names `target-worker` for that shed, and this
-    /// handle keeps the name, as the door in process names it: a host
-    /// answers a shed under it as a decline ([`Self::asked`]).
-    /// Where this gateway can be sent to no worker of the list, the request
-    /// is decided as one that names no worker, with neither its session
-    /// key nor its client's key, and the answer is that decision's. A
-    /// controller older than the field reads none, and places the request
-    /// by the rest of its document.
-    ///
-    /// A pair's frame states the one number for its two sides. The
-    /// controller counts it as this process's one call counts a pair's
-    /// ([`InProcess::place`](crate::engine::InProcess::place)),
-    /// by those tests of its own, on each side whose profile is the plain
-    /// hash ring: the prefills this gateway can be sent to that pair with a
-    /// decode it can be sent to, those with such a decode among their first
-    /// partners alone where there is one, then the partners so counted of
-    /// the prefill reached. The decision is held to the two workers, or to
-    /// the prefill alone where the decode's side does not read the number.
-    /// Where the decode's side alone is that ring, the decision counts the
-    /// number among the partners of the prefill it picks. A number that
-    /// reaches no worker on a side sheds the pair with no endpoint, and so
-    /// does a named worker that cannot take the request after all. Where
-    /// no prefill is counted, or none opens the pair, the pair is decided
-    /// as one that names no worker, and keeps its keys. Where every decode
-    /// is over its thresholds and the binding steers such a pool, the
-    /// decode goes by load and its number is not read. An encode request
-    /// states its number by [`Self::asked_encode_naming`].
-    ///
-    /// The host's own rule for a worker is not asked there, and the
-    /// controller's list need not stand in the order of the host's own. A
-    /// host that decides by itself for lack of an answer counts over its
-    /// own list, by its own rule.
+    /// The frame states the number (`DecideRequest.named_worker`), read on each side whose profile
+    /// is the plain hash ring. The controller counts it from 0 over its own list, among the workers
+    /// this gateway can be sent to, and holds the decision to the worker it reaches or sheds with
+    /// no endpoint under `target-worker`, which this handle keeps and a host answers as a decline.
+    /// A single the gateway can send to no worker of the list is decided as naming none, without
+    /// its session or client key. A pair's number follows the controller's `decide_named_pair`.
+    /// An older controller reads none. The controller's list order and tests apply, not the host's.
     ///
     /// # Errors
     ///
@@ -1374,38 +1131,25 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::answered(link, (asked, left_out), now, budget, |_, _| Ok(())).await
     }
 
-    /// [`Self::asked`] for an encode request, its pair's one request: the
-    /// frame states its `items`, and `placed` takes each item's encoder
-    /// from the answer, in the keys' order. The two are the arguments the
-    /// engine's entry takes in process
-    /// ([`InProcess::decide_encode_at`](crate::engine::InProcess::decide_encode_at)),
-    /// and the handle is a pair's: no lease is an encoder's.
+    /// [`Self::asked`] for an encode request, its pair's one request, at the prefill phase: the
+    /// frame states its `items`, and `placed` takes each item's encoder from the answer in the
+    /// keys' order, as [`InProcess::decide_encode_at`](crate::engine::InProcess::decide_encode_at)
+    /// takes them. No lease is an encoder's. `placed` is emptied at each ask and stays empty unless
+    /// a pick is read ([`EncodePlaced::encoders`]).
     ///
-    /// `request` is at the prefill phase, as that entry asks. `placed` is
-    /// emptied at each ask and stays empty unless a pick is read. A linked
-    /// encoder names its worker and its rank
-    /// ([`EncodePlaced::encoders`]).
-    ///
-    /// A ring lent for the items ([`EncodeItems::ring`]) does not cross.
-    /// The controller places a key that carries its text on its own lay
-    /// of that ring, by the wire contract's recipe, where its encode
-    /// profile places a value by its own text. It places every other key
-    /// by the ring its own stage keeps.
-    ///
-    /// A request that states a later decode states it as [`Self::asked`]
-    /// does. Its controller declines it under `decode-later` where its
-    /// decode is held to the ones that take images, or where it leaves a
-    /// part of its hard demand to its encoders: a decode asked again takes
-    /// no items. The handle keeps that name, and holds no lease.
+    /// A lent ring ([`EncodeItems::ring`]) does not cross: where the encode profile places a value
+    /// by its text, the controller places a key that carries it on its own lay of that ring, and
+    /// every other key by its own stage's ring. A later decode is declined under `decode-later`
+    /// where the decode is held to image-taking workers or leaves part of its hard demand to its
+    /// encoders (a decode asked again takes no items); the handle keeps that name, with no lease.
     ///
     /// # Errors
     ///
-    /// As [`Self::asked`]. A request of another phase is answered
-    /// [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`] before
-    /// anything is sent, as the door in process refuses a side sent on
-    /// its own. An answer whose encoders are not one where it says so,
-    /// else one a key or one a chunk of keys, or that names a pair on an
-    /// encoder, is one the handle cannot read.
+    /// - Those of [`Self::asked`].
+    /// - [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`], nothing sent, for a request of
+    ///   another phase, as the door in process refuses a side sent on its own.
+    /// - An unreadable answer: its encoders are not one where it says so, else one a key or one a
+    ///   chunk of keys, or it names a pair on an encoder.
     pub async fn asked_encode(
         link: &Link,
         request: &Request<'_>,
@@ -1417,45 +1161,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::asked_encode_naming(link, request, items, None, placed, now, budget).await
     }
 
-    /// [`Self::asked_encode`] for an encode request that may name its
-    /// worker. `named` is what the spec's target source answered for the
-    /// request, as [`Self::asked_naming`] takes it. A request that
-    /// names none is asked as [`Self::asked_encode`] asks it.
+    /// [`Self::asked_encode`] for an encode request that may name its worker: `named` as
+    /// [`Self::asked_naming`] takes it, and `None` asked as [`Self::asked_encode`] asks it.
     ///
-    /// The frame states the one number for its pair
-    /// (`DecideRequest.named_worker`). The controller counts it as it
-    /// counts a pair's, over the pair's two lists as this gateway may take
-    /// them: no encoder takes a number. A request with no item, whose
-    /// decode is held to no images, is decided as a pair that names that
-    /// worker, where a side of its binding reads the number. For any other
-    /// the decision is held to the two workers the number reaches, or to
-    /// the prefill alone where the decode's side does not read it, and each
-    /// item's encoder is placed beside them. A number that reaches no
-    /// worker on a side sheds the request with no endpoint.
-    /// So does a held decision that finds no endpoint for its pair: the
-    /// request goes to the worker it names or to none. What that decision
-    /// answers for the request's encoders stands as it is, and so does a
-    /// gap it names over the lists whole.
-    ///
-    /// Where the decode's side alone reads the number, a request with an
-    /// item, or one whose decode is held to images, goes to the decode at
-    /// its number, behind the prefill its profile picks: its decision
-    /// counts the number among the decodes its encode pass admits. A
-    /// number that reaches none of them sheds the request so too, for the
-    /// decode's side. Under a binding that lists labels it goes on
-    /// counting those decodes, whatever their labels, and takes the one it
-    /// reaches only where that decode carries them. This process's one
-    /// call answers each the same way where its host states no rule of its
-    /// route
-    /// ([`InProcess::place`](crate::engine::InProcess::place)). A
-    /// controller older than this read places the request by the rest of
-    /// its document, and its session tells no difference: both speak one
-    /// protocol version.
-    ///
-    /// A shed for the worker the request names keeps the name
-    /// `target-worker` here, with no side, as a pair's does
-    /// ([`Self::asked_naming`]): the answer's message has no field for the
-    /// side of a pair.
+    /// The frame states one number for the pair (`DecideRequest.named_worker`); no encoder takes a
+    /// number. The controller counts it as a pair's, over the two lists this gateway may take,
+    /// holds the decision to the workers it reaches (or the prefill alone where the decode's side
+    /// does not read it) and places each item's encoder beside them; the cases are the
+    /// controller's `decide_named_pair`. A number that reaches no worker on a side, or a held
+    /// decision with no endpoint for its pair, sheds the request under `target-worker` with no
+    /// side: the answer has no field for it. A controller older than this read places the request
+    /// by the rest of its document, over the same protocol version.
     ///
     /// # Errors
     ///
@@ -1484,56 +1200,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::answered(link, (asked, left_out), now, budget, beside).await
     }
 
-    /// Asks the controller for the decode side of the pair's lease, over
-    /// the link the handle was asked over: the decode call of a handle its
-    /// host asked by itself ([`Self::asked`]), where a handle of the door
-    /// in process has [`Self::decide_decode`]. The call is in turn while
-    /// the prefill is dispatched and held and the decode stands chosen
-    /// ([`Self::decode_chosen`]). `request` states the request again, and
-    /// the link waits up to `budget` for the answer.
+    /// The decode call over the link for a handle its host asked by itself ([`Self::asked`]), in
+    /// turn while the prefill is dispatched and held and the decode stands chosen. The frame states
+    /// `request` under the lease (`DecideRequest.decode_of`); the link waits up to `budget`.
     ///
-    /// The frame is the one [`Self::asked`] writes of `request`, under the
-    /// lease the call names (`DecideRequest.decode_of`) and with no word of
-    /// a later decode. The controller reads it at the decode phase, behind
-    /// the pair's held prefill, and a pick issues the side. The frame
-    /// states no item and names no worker. A decode stands chosen over a
-    /// session of protocol 2 or later alone, which is the session that
-    /// takes the lease's word.
-    ///
-    /// - `Some(target)`: the call picked, and the handle is on the first of
-    ///   the pick's targets that names the prefill it holds. The handle's
-    ///   decision ([`Self::decision`]) is the call's, and
-    ///   [`Self::take_decode`] takes another of its targets. The lease's
-    ///   `due` ([`Self::lease`]) is the call's deadline, and the decode's
-    ///   dispatch still says its span since the first decision.
-    /// - `None`, and the decode stands chosen again: no issue stands. The
-    ///   frame did not leave, or the controller refused the call, shed it
-    ///   or queued it. No frame leaves under a `budget` of zero, which
-    ///   could read no answer, or while no session stands. None leaves
-    ///   for a request [`Self::asked`] refuses before it sends, as one
-    ///   whose own budget is 0: a call that states it again sends nothing
-    ///   either. The first answer's decode is sent, and its send books it.
-    ///   The host may ask again first.
-    /// - `None`, and the decode stands chosen no more: the side is given
-    ///   up. The answer was lost or its session ended under the call, the
-    ///   pick was held past its dispatch deadline at the clock's read
-    ///   behind the wait, or none of its targets names the held prefill.
-    ///   What the call issued is released by name. The first answer's
-    ///   decode is sent with no word said of it, and no call asks the side
-    ///   again.
-    ///
-    /// Between the frame and its answer the side stands chosen for nobody.
-    /// A call dropped at its wait leaves the side given up, as a lost
-    /// answer does: a pick may stand that the host never read, and the
-    /// prefill's last word takes the side with it.
+    /// - `Some(target)`: the handle is on the pick's first target that names its prefill, with the
+    ///   call's decision and lease `due`; the dispatch still counts from the first decision.
+    /// - `None`, decode still chosen: nothing was issued (no frame left under a zero `budget`, no
+    ///   session or a refused request, or the controller refused, shed or queued it).
+    /// - `None`, decode given up: the answer was lost, its pick was past the dispatch deadline or
+    ///   named no target of the prefill (released by name), or the call was dropped at its wait.
+    ///   The first answer's decode is then sent with no word, and no call asks the side again.
     ///
     /// # Errors
     ///
-    /// The name a call out of turn is refused by, with nothing sent: the
-    /// names of [`Self::decide_decode`]. A handle of the door in process
-    /// has no call over a link ([`DecodeRefused::NotChosen`]). A call
-    /// behind one that gave the side up is refused as one past a lease's
-    /// count ([`DecodeRefused::DecodeStands`]).
+    /// - Out of turn, nothing sent: the names of [`Self::decide_decode`].
+    /// - [`DecodeRefused::NotChosen`] for a handle of the door in process.
+    /// - [`DecodeRefused::DecodeStands`] behind a call that gave the side up.
     pub async fn asked_decode(
         &mut self,
         request: &Request<'_>,
@@ -1541,12 +1224,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Option<Target>, DecodeRefused> {
         let (link, lease) = self.decode_out()?;
-        // A frame that is not written did not leave: the wait is zero, no
-        // session stands, or the handle sends nobody the request. A wait
-        // of zero reads no answer, and the link reads a session that is
-        // gone as one that ended under the call: a frame sent under either
-        // could only give the side up. Both are read here first, as the
-        // placing call's first half reads them.
+        // Not sent where `asked` would refuse it or it could only give the side up: a zero wait
+        // reads no answer, and the link reads a gone session as one that ended under the call. As
+        // the placing call's first half does, read here first; the decode stands chosen again.
         let unsent = budget.is_zero() || !link.stands() || Self::sendable(&link, request).is_err();
         let answer = if unsent {
             DecodeAnswer::Kept(None)
@@ -1594,13 +1274,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[cold]
     #[inline(never)]
     fn demands_sendable(link: &Link) -> Result<(), DecisionUnavailable> {
-        // A controller older than protocol 2 reads no demand, and a welcome
-        // on a version the hello did not offer says nothing of it. One on
-        // protocol 2 holds a demand on every frame, or ends the stream by
-        // the field's name where its build reads none on that frame. So no
-        // demand is dropped on the way, but one: a build older than the
-        // realtime demand reads none of it, and its asker checks the
-        // worker it is answered (`Demands::realtime`).
+        // Before protocol 2, or on a version the hello did not offer, no demand is read; on 2 one
+        // holds on every frame or ends the stream by the field's name. A build older than the
+        // realtime demand drops only that one; its asker checks the worker (`Demands::realtime`).
         if !reads_demands(link.welcome().protocol) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
                 "constraints.demands",
@@ -1813,51 +1489,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Ok((link, lease))
     }
 
-    /// The second half of a decode call over the handle's link: `answer`
-    /// read into the handle, under the order a call is held to, which is
-    /// read again here ([`Self::decode_turn`]).
+    /// The second half of a decode call over the handle's link: reads `answer` into the handle,
+    /// with the call's turn read again ([`Self::decode_turn`]); `true` where a decode was taken.
+    /// `gave_up` is written only at the two give-backs below, never out of turn.
     ///
-    /// - A frame that did not leave, a refusal and a decision that picked
-    ///   nobody left no issue: the decode stands chosen again on both
-    ///   ends, and its send books it.
-    /// - A pick: `sendable` is asked of its targets that name the prefill
-    ///   the handle holds, best first, and the first it admits is taken.
-    ///   The handle is then on that decode, and the answer is `true`.
-    ///   Where none is admitted, the side the call issued is released by
-    ///   name, which ends it in the controller's file: the side is given
-    ///   up, and a send of the first decision's decode says nothing.
-    /// - A pick held past its side's dispatch deadline at `now` is not
-    ///   taken, whatever its targets hold: its controller ends such a
-    ///   side, and a send said from here would meet none. The side the
-    ///   call issued is released by name, as abandoned, and is given up
-    ///   the same way. The deadline is the one the client keeps
-    ///   ([`Leased::due`](crate::engine::Leased::due)): the span the
-    ///   answer states, counted from the instant the call's frame was
-    ///   written. Its test stands ahead of the targets' walk. A refusal
-    ///   and an answer that was lost hold no lease and pass the test by.
-    /// - No answer read for a frame that left, or for one whose session
-    ///   ended under the call: an issue may stand under a pick the host
-    ///   never read, and a send would name a target of it. The side is
-    ///   given up with no word.
-    ///
-    /// A side given up stays out of its chosen state, as it stood between
-    /// the halves: no call asks it again, and its prefill's last word
-    /// takes it. Its send says nothing and ends it
-    /// ([`Self::dispatched_decode`]). So a prefill's end said ahead of
-    /// that send waits for it, as it waits for a chosen decode's, and one
-    /// said behind it is said when it comes.
-    ///
-    /// What `sendable` asks can panic. The side the call issued is then
-    /// released by the same name, the side stands given up, and the panic
-    /// goes on to the caller.
-    ///
-    /// **Why, for the host.** Where a pick is given back in the call's
-    /// turn, why is written to `gave_up`, the slot its caller lends:
-    /// [`GivenUp::PastDeadline`] past the deadline, and
-    /// [`GivenUp::NoTargetHeld`] where none of its targets is admitted.
-    /// It is written at those two give-backs and at no other place. A
-    /// call out of turn writes none, though what its answer issued is
-    /// given back, and neither does an answer kept or an answer lost.
+    /// - [`DecodeAnswer::Kept`]: the decode stands chosen again, and its send books it.
+    ///   [`DecodeAnswer::Lost`]: the side is given up with no word (a pick never read may stand).
+    /// - A pick whose [`Leased::due`](crate::engine::Leased::due) is at or before `now` is released
+    ///   as abandoned and given up ([`GivenUp::PastDeadline`]), whatever its targets hold.
+    /// - Else the first of its targets naming the held prefill that `sendable` admits is taken;
+    ///   with none, or where `sendable` panics (the panic goes on), it is released as a failed
+    ///   commit and given up ([`GivenUp::NoTargetHeld`]). A side given up is not asked again.
     ///
     /// # Errors
     ///
@@ -2016,10 +1658,8 @@ impl<D: Deref<Target: DecisionEngine>> fmt::Debug for DecisionGuard<D> {
     }
 }
 
-// The engine over worker lists stands under the feature `in-process`: the
-// cases that hold a guard over it need the feature, and so does every
-// fixture they share. The feature's gate is an attribute of its own: the
-// lints read a module of cases by its plain `cfg(test)`.
+// The cases and their fixtures need the feature `in-process`. Its gate is an attribute of its
+// own: the lints read a module of cases by its plain `cfg(test)`.
 #[cfg(test)]
 #[cfg(feature = "in-process")]
 #[path = "../../tests/unit/tracking/decision_guard/tests/mod.rs"]
