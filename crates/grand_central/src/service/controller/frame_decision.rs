@@ -353,7 +353,8 @@ fn decide_at(
     } = buffers;
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of any list read ([`taken_of_members`]).
+    // Read once, behind the world and ahead of the lists the decision takes from: the order
+    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
     let leaving = objects.leaving().then_some((store, world));
     let generation = generation_of(objects, model);
     let (decision, said) = match generation.as_ref() {
@@ -676,7 +677,7 @@ fn taken_of<'a>(
 /// - Under the world of such a write (a removal, a key's next life, a cut laid whole) or a later
 ///   one, no answer names a worker whose row it took out: each named worker comes off a taking.
 /// - The order holds that: the holder counts the write, the store publishes, the object ends, the
-///   count is let go; a decider loads its world, reads the count, then its lists and workers.
+///   count is let go; a decider loads its world, reads the count, then the lists it decides over.
 /// - A decider under the published world that reads no count read behind the object's end: the
 ///   registry made the worker not ready there. One that reads a count holds the worker back here.
 /// - A decision under an older world takes the worker under that world's vetoes; until the end,
@@ -867,16 +868,16 @@ pub(crate) fn decide_pair(
 }
 
 /// The decision of an encode request's frame as [`decide_pair`] takes it: the pair and each item's
-/// encoder, over the registry's three lists with the holder's encode columns
-/// ([`Objects::encode_columns`]), by the entry a gateway's own engine runs under its leasing one
-/// ([`Loaded::decide_encode_without_lease`]), which also holds the hard demands. The items' places
-/// stay in `buffers` for [`FrameBuffers::answered`]; the sides' shadows go as a pair's.
-///
-/// The answers come in a pair's order, a request with a key taking its encoders' list, by their own
-/// reach, wires and vetoes, as a third; only then is the engine asked. A model with no encoder is
-/// the engine's to answer, under the encode side's name; a request with no key reads no encoder's
-/// reach. Each of the three profiles may ask for the apply a pair's frame asks. A frame whose
-/// request names its worker goes to [`decide_named_pair`].
+/// encoder over the registry's three lists, by the entry a gateway's own engine runs under its
+/// leasing one ([`Loaded::decide_encode_without_lease`]), placing the items for
+/// [`FrameBuffers::answered`]. With items, that entry holds the encoders and the sides to their
+/// parts of the hard demands ([`beside_pair`](crate::engine::Demands::beside_pair),
+/// [`beside_encoders`](crate::engine::Demands::beside_encoders)). The answers come in a pair's
+/// order, a request with a key taking its encoders' list, by their own reach, wires and vetoes, as
+/// a third; only then is the engine asked. A model with no encoder is the engine's to answer, under
+/// the encode side's name; a request with no key reads no encoder's reach. Each of the three
+/// profiles may ask for the apply a pair's frame asks, and the sides' shadows go as a pair's. A
+/// frame that names its worker goes to [`decide_named_pair`].
 ///
 /// # Errors
 ///
@@ -973,7 +974,8 @@ fn decide_sides(
     let keyed = items.is_some_and(|items| !items.keys.is_empty());
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of any list read ([`taken_of_members`]).
+    // Read once, behind the world and ahead of the lists the decision takes from: the order
+    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
     let leaving = objects.leaving().then_some((store, world));
     let generation = generation_of(objects, model);
     // The room for what each side's shadow says behind a pair's first
@@ -1198,7 +1200,7 @@ fn decide_sides(
 /// - Read on the prefill's side, a number that reaches no worker on a side sheds the pair under
 ///   `target-worker` ahead of admission; the side stays here (the answer has no field for it).
 /// - Where a side reads the number, an encode frame the encode pass is not laid for goes as its
-///   pair by the pair's entry, free of the three lists' declines; for others it names no encoder.
+///   pair, by the pair's entry with no three-list decline; for others the number names no encoder.
 /// - A host's own process with no route rule answers each case the same, but books a named decode
 ///   at once: here a `decode_later` frame's decode is filed chosen ([`issue_pair`]).
 ///
@@ -1944,7 +1946,8 @@ pub(crate) fn decide_decode(
         ..Target::default()
     };
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    // Read once, behind the world and ahead of any list read ([`taken_of_members`]).
+    // Read once, behind the world and ahead of the lists the decision takes from: the order
+    // [`taken_of_members`] holds. A named profile's read in [`named_front`] decides nothing.
     let leaving = objects.leaving().then_some((store, world));
     let generation = generation_of(objects, model);
     // The decodes as the decision reads them: the list their role lends,
