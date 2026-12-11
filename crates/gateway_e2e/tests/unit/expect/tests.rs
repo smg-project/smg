@@ -336,7 +336,15 @@ fn answers_in_turn_repeat_one_round_of_workers() {
             "`burst`: the workers did not serve in turn from answer {answer}"
         )]
     };
-    assert_eq!(served(&[a, a, b, b, c, c]), broken(4));
+    // `a` serves twice before `b` and `c` have served once.
+    assert_eq!(served(&[a, a, b, b, c, c]), broken(2));
     assert_eq!(served(&[a, b, c, a, c, b]), broken(5));
     assert_eq!(served(&[a, b, None, a, b, None]), broken(3));
+    assert_eq!(served(&[a, a, None]), broken(2));
+    // Fewer answers than workers, or a worker of the cell that serves
+    // none, is a round of the workers that served: their counts pin which.
+    assert!(served(&[a, b]).is_empty());
+    assert!(served(&[a, b, a, b]).is_empty());
+    assert!(served(&[a, a, a]).is_empty());
+    assert!(served(&[]).is_empty());
 }

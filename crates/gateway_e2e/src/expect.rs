@@ -4,7 +4,7 @@
 //! names the send or the worker, what was expected and what was seen. A cell
 //! passes when its run gives no finding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     cell::{Answers, Bound, Expectation, HeaderRule, Metric, Statuses},
@@ -110,18 +110,25 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
     }
 }
 
-/// The first answer, counted from 1, that breaks the round: the workers
-/// of the answers, as many as there are, each once and then again in that
-/// order. An answer that names no worker breaks it.
+/// The first answer, counted from 1, that breaks the turns. In turn means:
+/// in request order, each worker that serves serves once before any serves
+/// twice, and each later round repeats the first round's order. An answer
+/// that names no worker breaks it.
 fn out_of_turn(got: &[Answer]) -> Option<usize> {
     let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
-    if let Some(unnamed) = workers.iter().position(Option::is_none) {
-        return Some(unnamed + 1);
-    }
     let round = tally(workers.iter().copied()).len();
-    (round..workers.len())
-        .find(|&at| workers[at] != workers[at - round])
-        .map(|at| at + 1)
+    let mut served = BTreeSet::new();
+    for (at, worker) in workers.iter().enumerate() {
+        let breaks = match worker {
+            None => true,
+            Some(_) if at < round => !served.insert(*worker),
+            Some(_) => *worker != workers[at - round],
+        };
+        if breaks {
+            return Some(at + 1);
+        }
+    }
+    None
 }
 
 /// One finding for a rule that some answers of a send break: how many break
