@@ -712,8 +712,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The watch reads a changed identity after two matching looks, one second apart.
 
-- A controller that leads alone is woken by the file system's change notices, and looks every 30 seconds besides.
-  Under a shared lease, and where the file's directory cannot be watched, it looks every second.
+- A controller is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease it also looks when it starts to lead.
+  Where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
@@ -976,6 +977,9 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older.
   An explicit generation keeps a stale number from taking over.
+
+- A standby sees a file change when the file system tells it, and otherwise at its 30-second look.
+  A change that the file system does not tell, replaced within that time, is one the standby never saw run.
 
 - A controller that holds no spec decides nothing.
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.

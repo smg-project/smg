@@ -1336,12 +1336,12 @@ impl Controller {
             Ok(())
         });
         if let Some(file) = spec_file {
-            let file_stop = stop.subscribe();
+            let (file_stop, led) = (stop.subscribe(), shared.role.clone());
             // A replica that follows applies its leader's generations from
             // the log: its own watch asks the door, and looks at the file
             // while its source writes there.
             tasks.spawn(async move {
-                file.run(file_stop)
+                file.run_with_role(file_stop, led)
                     .await
                     .map_err(|join| Error::Task(join.to_string()))
             });
