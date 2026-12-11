@@ -18,7 +18,7 @@ None of it is built, so this page still states the step as main has it.
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec alone. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
-| The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
+| The same section, on its answers | A full queue and a wait that ran out answer 429 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
 | The same section, row 40 | A limit `by: admission` goes with the word `by`. A limit that writes `shared: true` caps all tenants together. |
@@ -1585,7 +1585,7 @@ The gateway's own queues answer 503 at a timeout, so this is a decision.
 A scheduler may state how its refusal is answered, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
 The engine hands the block to the request's host with the refusal of a full queue.
 It hands it with the ticket of a held request too, for the refusal that the wait may end in.
-A scheduler that writes none hands 503 and no header.
+A scheduler that writes none hands 429 and no header.
 A request that a queue with `can_preempt` puts out reads no block, and neither does one that is shed behind a close.
 The host reads the block with `PlaceRequest::refusal_block`, and says `answering_refusal_blocks` on its catalog.
 The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block, and its answer stays the 429 above.

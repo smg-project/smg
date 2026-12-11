@@ -48,7 +48,7 @@ A request passes four steps, and each step can end it:
     |
  3. scheduler ....... every worker is at a limit ...... waits, if its priority has a queue
     |                 the queue is full, or the wait
-    |                 ran out ......................... refused, 503
+    |                 ran out ......................... refused, 429
  4. profile
       filter ........ every worker is overloaded ...... refused, 503, or sent anyway
       score
@@ -133,8 +133,8 @@ The same request can end in other ways:
 |---|---|---|
 | No binding takes the request. | The gateway refuses the request. | 501, as on main. |
 | The tenant has already sent 60 requests this minute. | The rate limit refuses the request. | 429, with `Retry-After`. |
-| The queue already holds 100 requests. | The scheduler refuses the request. | 503, with `Retry-After`. |
-| The request has waited 30 seconds. | The scheduler gives the request up. | 503, with `Retry-After`. |
+| The queue already holds 100 requests. | The scheduler refuses the request. | 429, with `Retry-After`. |
+| The request has waited 30 seconds. | The scheduler gives the request up. | 429, with `Retry-After`. |
 | The request's header states priority 100, and both workers are overloaded. | No queue takes priority 100, so the request never waits. The filter removes no worker, and the request is sent anyway. | The worker's answer. |
 | The same, under `refuse_when_all_overloaded: true`. | The filter refuses the request. | 503, with `Retry-After`. |
 
@@ -713,7 +713,7 @@ The scheduler's own keys:
 | `retry_after_s` | The range of a refusal's retry hint, in seconds: `min` and `max`. | Required |
 | `size` | The most requests held over all queues. | The sum of the queues' sizes |
 | `queues` | The queues: 1 to 8, where main takes 1 to 4. | Required |
-| `refusal` | The status and the headers of a queue's refusal: [The refusal](#the-refusal). | Status 503 |
+| `refusal` | The status and the headers of a queue's refusal: [The refusal](#the-refusal). | Status 429 |
 
 The keys of one queue:
 
@@ -842,11 +842,11 @@ Three places refuse a request, and each may write this block:
 | Place | It refuses when | Default status |
 |---|---|---|
 | A rate limit | The request is over a budget. | 429 |
-| The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 503, where main answers 429 |
+| The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 429 |
 | The filter `has-capacity` | Every worker is overloaded, under `refuse_when_all_overloaded: true`. | 503 |
 
-A rate limit's refusal says that the caller sent too much.
-The other two say that the workers cannot take the request now.
+A rate limit's refusal and the scheduler's say that the request met a limit: the caller sent too much, or marked the request as one that may wait.
+The filter's says that the workers cannot take the request now.
 
 The block has two keys: `status`, and `headers`, which are added to the answer.
 A header's value is written text: none is computed from a budget.
@@ -1107,7 +1107,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
 | A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
-| A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. A queue's default is 503. |
+| A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
 | Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | Workers under their cap come first, and the profile's scorers and picker choose among them. |

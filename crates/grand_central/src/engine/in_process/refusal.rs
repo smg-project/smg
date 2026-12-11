@@ -45,7 +45,7 @@ use crate::{
 /// What a host answers a request with where a place of the spec in force
 /// refuses it: the status and the headers of that place's `refusal` block.
 /// The status is the place's own where the block states none: 429 for a
-/// rate limit, and 503 for a scheduler. The retry hint is no part of it:
+/// rate limit and for a scheduler. The retry hint is no part of it:
 /// the refusal itself states that.
 ///
 /// A host reads it off the request ([`PlaceRequest::refusal_block`]). The

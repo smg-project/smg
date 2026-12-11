@@ -1738,7 +1738,7 @@
       "type": "object",
       "properties": {
         "status": {
-          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit, and\n503 for a scheduler.",
+          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit and\nfor a scheduler.",
           "type": [
             "integer",
             "null"
@@ -1849,7 +1849,7 @@
           "maxItems": 4
         },
         "refusal": {
-          "description": "How a request is answered that a full queue refuses, or that waited\nits queue's `timeout_ms`: the status, 503 where none is written,\nand the headers added to the answer.",
+          "description": "How a request is answered that a full queue refuses, or that waited\nits queue's `timeout_ms`: the status, 429 where none is written,\nand the headers added to the answer.",
           "$ref": "#/$defs/RefusalSpec"
         }
       },
