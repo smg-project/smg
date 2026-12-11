@@ -21,17 +21,17 @@ use crate::engine::{
     view::{Candidate, Constraints, RequestFacts},
 };
 
-/// How long a prefill list's pairs are decided whole behind a draw its
-/// host's admission refused ([`PoolRecords::pair_drawn_now`]): a tenth of
-/// a second of the decision clock, in microseconds. Two reasons set it.
-/// It is long enough that a host which refuses every draw pays the
-/// draw's wasted road ten times a second a list at most. It is short
-/// enough that a host which stops refusing has its pairs asked by their
-/// draws again within a tenth of a second.
+/// How long a prefill list's pairs are decided whole behind draws that
+/// gave up past a place its host's admission refused
+/// ([`PoolRecords::pair_drawn_now`]): a tenth of a second of the decision
+/// clock, in microseconds. It is long enough that a host which refuses
+/// every draw pays the draw's wasted road ten times a second a list at
+/// most. It is short enough that a host which stops refusing has its pairs
+/// asked by their draws again within a tenth of a second.
 ///
 /// It bounds the roads a second, and not one decision's cost: a list
-/// decided under ten times a second pays the road at each decision its
-/// host refuses.
+/// decided under ten times a second pays the road at each decision whose
+/// draws give up.
 const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 
 /// The workers of one side of a pair whose records are written as its
@@ -52,8 +52,8 @@ impl PoolRecords {
     /// ([`Self::decide_pair_drawn`]). The engine's own word comes first,
     /// of the kind of decision, the lists' sizes, the request and the
     /// lists' classes ([`Engine::pairs_drawn_over`]). The prefill list's
-    /// stands behind it: no draw over the list was refused by its host's
-    /// admission within the last window
+    /// stands behind it: no draws over the list gave up behind its host's
+    /// refusal within the last window
     /// ([`NO_DRAW_BEHIND_A_REFUSAL_MICROS`]). It is one load and one
     /// compare with the request's own instant, which its decision
     /// stamped already: no clock is read. A decision told no is the whole
@@ -97,10 +97,10 @@ impl PoolRecords {
     /// row of the other is the word's, asked ahead of this road
     /// ([`Self::pair_drawn_now`]): the classes are not asked here again.
     /// `false` leaves the decision to the whole pass, which writes every
-    /// record itself. A drawn place its host refuses ends the draws and
-    /// is written on the prefill list's records: the list's pairs are
-    /// told no ahead of this road for one window
-    /// ([`Self::pair_drawn_now`]).
+    /// record itself. A pick of two draws again past a drawn place its
+    /// host refuses. Draws that give up behind such a place are written on
+    /// the prefill list's records: the list's pairs are told no ahead of
+    /// this road for one window ([`Self::pair_drawn_now`]).
     ///
     /// The decision is written into `room`, which the caller lends, and is
     /// read there behind a `true` alone ([`Engine::decide_pair_drawn`]).
@@ -192,8 +192,8 @@ impl PoolRecords {
         // The host's admission is asked behind the engine's own question and
         // the lists', so that a pair no draw is asked of pays none of it,
         // and of a place only where a draw writes that place's record: a
-        // record's stamp asks, once a place. A place the host refuses leaves
-        // its side's draw no pick. The classes were asked ahead of this
+        // record's stamp asks, once a place. A place the host refuses is
+        // never its side's pick. The classes were asked ahead of this
         // road, by the word, and are not asked again.
         let refused = Cell::new(false);
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
@@ -228,10 +228,10 @@ impl PoolRecords {
         );
         prefills.paid(&prefill_singly);
         decodes.paid(&decode_singly);
-        // The refusal is written on the prefill list, the one write of that
-        // word: for one window behind this request's instant the list's
-        // pairs are told no ahead of this road, and are the whole pass's.
-        if refused.get() {
+        // Draws that gave up behind a refusal are written on the prefill
+        // list, the one write of that word: for one window behind this
+        // request's instant the list's pairs are the whole pass's.
+        if refused.get() && !decided {
             let until = facts
                 .now_micros
                 .saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);

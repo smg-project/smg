@@ -1692,3 +1692,155 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         assert_eq!(written, 16, "{preset}: the refused list's window stands");
     }
 }
+
+/// An admission whose prefill at every eighth place has no capacity, if
+/// `prefills` says so, and whose decode at every eighth place has no room.
+/// It counts the places it refuses.
+#[derive(Debug, Default)]
+struct EveryEighthFull {
+    prefills: bool,
+    refusals: AtomicU32,
+}
+
+impl EveryEighthFull {
+    fn open(&self, place: usize) -> bool {
+        let open = !place.is_multiple_of(8);
+        if !open {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        open
+    }
+}
+
+impl PairAdmission for EveryEighthFull {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        !self.prefills || self.open(prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.open(decode)
+    }
+}
+
+/// A pick of two draws again past a full decode, so no decision is the whole pass's.
+#[test]
+fn a_pick_of_two_pair_draws_past_a_full_decode() {
+    const PLACES: usize = 64;
+    let host = drawing_over(PLACES);
+    let full = EveryEighthFull::default();
+    for seed in 0..256 {
+        let (written, decision) = written_by(&host, &full, seed);
+        let (_, decode) = host.picked(&decision);
+        assert!(
+            !decode.is_multiple_of(8),
+            "seed {seed}: a full decode picked"
+        );
+        let whole_pass = 2 * PLACES as u32;
+        assert!(
+            written < whole_pass,
+            "seed {seed}: {written} records written"
+        );
+    }
+    assert!(
+        full.refusals.load(Ordering::Relaxed) > 0,
+        "no draw met a full decode"
+    );
+}
+
+/// The pick-of-two pair the cases below decide, over `places` a side.
+fn drawing_over(places: usize) -> Host {
+    let host = Host::under(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        places,
+        places,
+    );
+    stamped_at(&host, Instant::now(), 0);
+    assert!(host.decide(&OPEN, 0, None).pick().is_some());
+    host
+}
+
+/// Past full places each decision is its draws', and a side's picks spread level over its open places.
+#[test]
+fn a_pick_of_two_pair_past_full_places_spreads_its_picks_level_over_the_open_ones() {
+    const PLACES: usize = 16;
+    const SEEDS: u64 = 14_000;
+    let host = drawing_over(PLACES);
+    let full = EveryEighthFull {
+        prefills: true,
+        ..EveryEighthFull::default()
+    };
+    let mut picks = [[0_u32; PLACES]; 2];
+    for seed in 0..SEEDS {
+        let (written, decision) = written_by(&host, &full, seed);
+        assert!(
+            written < 2 * PLACES as u32,
+            "seed {seed}: {written} records written"
+        );
+        let (prefill, decode) = host.picked(&decision);
+        picks[0][prefill] += 1;
+        picks[1][decode] += 1;
+    }
+    // Fourteen open places a side: a thousand picks each, within 15 %.
+    for (side, picks) in picks.iter().enumerate() {
+        for (place, &picked) in picks.iter().enumerate() {
+            let case = format!("side {side}: place {place} picked {picked} of {SEEDS}");
+            if place.is_multiple_of(8) {
+                assert_eq!(picked, 0, "{case}");
+            } else {
+                assert!((850..=1_150).contains(&picked), "{case}");
+            }
+        }
+    }
+}
+
+/// Two drawn decodes that tie are ordered by no value the draws past a full place read.
+#[test]
+fn a_tie_behind_a_full_place_goes_to_either_decode_alike() {
+    const PLACES: usize = 64;
+    const SEEDS: u64 = 32_000;
+    let host = drawing_over(PLACES);
+    let low_half_full = Gates(|_| true, |decode| decode >= PLACES / 2);
+    let start = Instant::now();
+    // A tie bit read from a draw's own values favours even places in the
+    // lower open quarter and odd places in the upper one.
+    let mut favoured = 0_u64;
+    for seed in 0..SEEDS {
+        stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+        let (_, decode) = host.picked(&host.decide(&low_half_full, seed, None));
+        favoured += u64::from((decode < PLACES * 3 / 4) == decode.is_multiple_of(2));
+    }
+    let share = favoured as f64 / SEEDS as f64;
+    assert!((share - 0.5).abs() < 0.008, "share {share:.4}");
+}
+
+/// With every prefill full the draws give up, and the pair is shed by the whole pass as before.
+#[test]
+fn a_pick_of_two_pair_with_every_prefill_full_is_shed_by_the_whole_pass() {
+    const PLACES: usize = 16;
+    let host = drawing_over(PLACES);
+    let every_place: Vec<u32> = (0..PLACES as u32).collect();
+    let none_open = Gates(|_| false, |_| true);
+    let start = Instant::now();
+    for seed in 1..32 {
+        stamped_at(&host, start, seed * WINDOW_MICROS);
+        let decision = host.decide(&none_open, seed, None);
+        assert!(prefills_full(&decision), "seed {seed}: {decision:?}");
+        let apart = seed ^ REFUSED_DRAW_STREAM;
+        let cx = Constraints::default();
+        let places = [Some(&every_place[..]), None];
+        let whole = host.decide_vetoed(&none_open, (apart, None), cx, places, UNMASKED);
+        let whole = format!("{:?}", traced_by(whole, seed));
+        assert_eq!(format!("{decision:?}"), whole, "seed {seed}");
+    }
+}
+
+/// From sixteen places, draws that give up behind a full place still send the list's next pairs to the whole pass.
+#[test]
+fn a_give_up_over_sixteen_places_opens_the_window() {
+    const PLACES: usize = 16;
+    let host = drawing_over(PLACES);
+    let (_, shed) = written_by(&host, &Gates(|_| false, |_| true), 1);
+    assert!(prefills_full(&shed), "{shed:?}");
+    let (written, _) = written_by(&host, &OPEN, 2);
+    assert_eq!(written, 2 * PLACES as u32, "inside the window");
+}
