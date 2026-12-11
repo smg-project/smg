@@ -3,7 +3,12 @@
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
-use axum::{body::Body, extract::Request, http::HeaderMap, response::Response};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
+    response::Response,
+};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
@@ -23,7 +28,7 @@ use openai_protocol::{
     transcription::{AudioFile, TranscriptionRequest},
 };
 
-use crate::middleware::TenantRequestMeta;
+use crate::middleware::{TenantRequestMeta, SHED_RETRY_AFTER_SECS};
 
 pub mod common;
 pub use smg_external_router::error;
@@ -46,16 +51,29 @@ pub(crate) const PD_PREFILL_QUEUE_TIMEOUT: &str = "pd_prefill_queue_timeout";
 
 /// The client answer when the Prefill admission queue has no room.
 pub(crate) fn prefill_queue_full() -> Response {
-    error::too_many_requests(PD_PREFILL_QUEUE_FULL, "Prefill admission queue is full")
+    with_shed_retry_after(error::too_many_requests(
+        PD_PREFILL_QUEUE_FULL,
+        "Prefill admission queue is full",
+    ))
 }
 
 /// The client answer when a queued request waited out its Prefill admission
 /// timeout.
 pub(crate) fn prefill_queue_timeout() -> Response {
-    error::too_many_requests(
+    with_shed_retry_after(error::too_many_requests(
         PD_PREFILL_QUEUE_TIMEOUT,
         "Timed out waiting for Prefill admission",
-    )
+    ))
+}
+
+/// A queue refusal asks the client to back off as long as the gateway's
+/// admission and selection queues do, not to retry at once into the same
+/// queue.
+fn with_shed_retry_after(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(SHED_RETRY_AFTER_SECS));
+    response
 }
 
 /// Core trait for all router implementations
@@ -371,3 +389,7 @@ pub trait RouterTrait: Send + Sync + Debug {
 #[cfg(test)]
 #[path = "../../tests/unit/routers/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/prefill_queue_answers.rs"]
+mod prefill_queue_answers;
