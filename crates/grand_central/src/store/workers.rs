@@ -137,8 +137,8 @@ pub enum HttpVersion {
 pub struct WorkerFacts {
     /// The registration key: the URL a gateway dials, unique per row.
     pub key: String,
-    /// The engine the row belongs to, equal for the ranks of one data-parallel engine (the
-    /// subscription is per engine, the rows per rank) and equal to `key` for a single-rank worker.
+    /// The row's engine: equal for the ranks of one data-parallel engine (one
+    /// subscription, a row per rank) and `key` itself for a single-rank worker.
     pub engine: String,
     /// The store's number for this life of the key; a same-key upsert with
     /// another incarnation is a replacement.
@@ -151,18 +151,18 @@ pub struct WorkerFacts {
     pub models: Vec<String>,
     pub dp_rank: u16,
     pub dp_size: u16,
-    /// The registration's labels over those discovered from the engine. A worker host's door and a
-    /// controller's registration call keep the `kv_engine_id` label a registration in place omits.
+    /// Registration labels over discovered ones. A worker host's door and a
+    /// controller's registration call keep a `kv_engine_id` in-place ones omit.
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
-    /// What the worker offers a prefill-decode partner, if the handshake learned any; a host derives
-    /// pair classes from it ([`pairing`](super::pairing)) but the prepared-input contract from the worker object.
+    /// The worker's prefill-decode offer, if the handshake learned one; pair
+    /// classes derive from it but for [`PairingDescriptor::prepared_input`].
     pub pairing: Option<Arc<PairingDescriptor>>,
-    /// The worker's end of the encode handoff as its registration states it (the default states
-    /// none); a host derives encode classes from it ([`EncodeClasses`](crate::engine::EncodeClasses)).
+    /// The worker's end of the encode handoff; a host derives encode classes
+    /// from it ([`EncodeClasses`](crate::engine::EncodeClasses)).
     pub encode: EncodeOffer,
-    /// The worker takes images, as registered; a vision request takes no other worker, but a worker
-    /// host lends a decode of a named runtime not held to this bit as one that does (`lends_images`).
+    /// The worker takes images, as registered. A vision request takes no other
+    /// worker but a decode a worker host lends as one (`lends_images`).
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.
@@ -174,17 +174,17 @@ pub struct WorkerFacts {
     pub signals: Signals,
     pub health: HealthPolicy,
     pub overload: Overload,
-    /// The seconds a removal waits behind a drain, where the row states a window. A found worker
-    /// states the default only where its standing row does, so never at a replacement by id.
+    /// Seconds a removal waits behind a drain, if stated; a found worker states
+    /// the default only as its standing row does: never at a replacement by id.
     pub drain_settle_secs: Option<u32>,
-    /// The worker's facts for hard demands beside vision, in its host's numbers. With none stated it meets
-    /// no demand that reads them but a runtime demand at a controller, which reads the row by a number of its own ([`DemandFacts::runtime`]).
+    /// The worker's facts for hard demands beside vision, in its host's
+    /// numbers; [`DemandFacts`] says what the default meets.
     pub demand_facts: DemandFacts,
-    /// The HTTP version the worker answered on a clear-text URL, where the registration that wrote
-    /// the row probed (a controller's own does); none on another wire or under `https://`.
+    /// The HTTP version a clear-text URL answered, if the writing registration
+    /// probed (a controller's does); none on another wire or under `https://`.
     pub http_version: HttpVersion,
-    /// On a row a gateway follows, the number its controller gives the row's runtime over its
-    /// transport (`told_rows::followed_row`); `0` on every other row, a controller's own included.
+    /// On a row a gateway follows, the number its controller gives the row's
+    /// runtime over its transport (`told_rows::followed_row`); `0` elsewhere.
     pub wire_number: u32,
 }
 
@@ -298,16 +298,16 @@ pub enum WorkerFactsChange {
 impl WorkerFacts {
     /// How these facts change a standing registration under the same key.
     ///
-    /// The facts carry the standing row's incarnation (the write that asks copies it first) and
-    /// are compared whole, so facts that state another number are never `Unmoved`.
+    /// The facts carry the standing row's incarnation (the asking write copies
+    /// it first) and are compared whole: another number is never `Unmoved`.
     ///
-    /// `Another` where they register another worker (`same_worker`): its role, wires or models
-    /// moved. The store publishes at that write, so a decision that starts once the write is
-    /// answered reads none of the old life's facts; one that loaded its publication before still
-    /// decides over the old life.
+    /// `Another` where they register another worker (`same_worker`): its role,
+    /// wires or models moved. The store publishes at that write: a decision
+    /// that starts once the write is answered reads none of the old life's
+    /// facts; one that loaded its publication before still decides over it.
     ///
-    /// Every other fact changes `InPlace`, vision and hard-demand facts included: the worker keeps
-    /// its id, and with it the work that runs on it, its health and a gateway's veto.
+    /// Any other change is `InPlace`, vision and hard-demand facts included:
+    /// the worker keeps its id, running work, health and a gateway's veto.
     pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
         if self == standing {
             WorkerFactsChange::Unmoved
@@ -337,7 +337,8 @@ pub enum Registrant {
     /// A control call. Any caller of the control scope changes the row.
     #[default]
     Control,
-    /// A provider that finds workers by itself; every copy of the row shares one copy of its key.
+    /// A provider that finds workers by itself; every copy of the row shares
+    /// one copy of its key.
     Provider(Arc<ProviderKey>),
 }
 
@@ -444,8 +445,8 @@ pub struct WorkerRow {
     pub id: WorkerId,
     pub facts: WorkerFacts,
     pub status: WorkerStatus,
-    /// Moves on every write of the row's facts (a refresh, a patch), never on a status change; a
-    /// racing write names it as a guard, and the view's lists reuse a member's reading until it moves.
+    /// Moves on each facts write, never on a status change; a racing write
+    /// guards on it; the view's lists reuse a member's reading until it moves.
     pub revision: u64,
     /// When the row was created on the host's clock.
     pub admitted_at: Instant,

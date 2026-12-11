@@ -72,8 +72,8 @@ pub(super) struct Blocks {
     /// Held by a claim from its block's byte to the count's step, and by a
     /// rise: one claim at a time, and none beside a rise.
     claims: Mutex<()>,
-    /// Whether the store's term is past 31 bits: set by a rise under `claims`,
-    /// never cleared; then no block is claimed and no term leads the blocks anew.
+    /// Set by a rise under `claims` once the store's term is past 31 bits,
+    /// never cleared; then no block is claimed and no term leads blocks anew.
     past: AtomicBool,
 }
 
