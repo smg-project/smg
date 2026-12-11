@@ -1,0 +1,30 @@
+shows: Under a least-cost profile the gateway sends each request to the worker whose weighted sum of reported values is the least, where round robin would take the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `a` costs 900: no queue, and 900 permille of its cache in use.
+  # `b` costs 500: four queued at 100 each, and 100 permille in use.
+  # A scorer that read the queue alone would pick `a`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.9 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, token_usage: 0.1 } }
+  - until:
+      gateway_reads: { worker: a, running: 1, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 1, waiting: 4 }
+  - send: { as: burst, count: 10 }
+
+expect:
+  # Round robin would send five of the ten to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 10 }
+  - received: { a: 0, b: 10 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

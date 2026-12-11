@@ -1,0 +1,12 @@
+# One binding takes every request, and its profile picks the worker whose
+# report counts the fewest context tokens held by its requests.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - resident-work: { request_tokens: 0 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

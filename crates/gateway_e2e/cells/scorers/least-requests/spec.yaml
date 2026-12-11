@@ -1,0 +1,11 @@
+# One binding takes every request, and its profile picks the worker with
+# the fewest requests in flight through the gateway.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

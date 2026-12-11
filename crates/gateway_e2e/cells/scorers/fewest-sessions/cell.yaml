@@ -1,0 +1,38 @@
+shows: Under a fewest-sessions profile the gateway sends each request to the worker that holds no session in flight, where round robin would take the workers in turn.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 6,000 passes: the session `talk-1` stays in flight on the worker that
+  # takes this request for the cell's whole length. Either worker may.
+  - send:
+      as: long
+      open: true
+      headers: { x-smg-routing-key: talk-1 }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, with no key, sent one after the other: each finds one
+  # session on the worker that took `long`, and none on the other.
+  - send:
+      as: short
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Round robin would send three of the six to each worker.
+  - answers:
+      of: short
+      status: 200
+      one_worker: true
+  # Each worker received one request at least, so the six went to the
+  # worker that did not take `long`.
+  - received: { a: { min: 1, max: 6 }, b: { min: 1, max: 6 } }
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 7

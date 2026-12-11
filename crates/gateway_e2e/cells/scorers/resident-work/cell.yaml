@@ -1,0 +1,31 @@
+shows: Under a resident-work profile the gateway sends each request to the worker whose running requests hold fewer context tokens, where round robin would take the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Both state four running requests and no queue: only the tokens those
+  # requests hold tell the workers apart.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_resident_tokens: 1000 } }
+  - until:
+      gateway_reads: { worker: a, running: 4, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 4, waiting: 0 }
+  # Each send no report shows yet adds at most 1,024 tokens to `b`: ten of
+  # them stay far under the 100,000 of `a`.
+  - send: { as: burst, count: 10 }
+
+expect:
+  # Round robin would send five of the ten to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 10 }
+  - received: { a: 0, b: 10 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

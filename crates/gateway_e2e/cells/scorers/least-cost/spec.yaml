@@ -1,0 +1,15 @@
+# One binding takes every request, and its profile picks the worker of the
+# least cost: 100 for each queued request, and 1 for each permille of the
+# KV cache in use.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 100, load.kv_usage_permille: 1 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
