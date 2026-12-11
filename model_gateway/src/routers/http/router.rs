@@ -3796,13 +3796,17 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    if !waited {
+                    use placement::{SingleMiss, Unnamed::Typed};
+                    let typed = matches!(selected, Err(SingleMiss::Unnamed(Typed(..))));
+                    if !waited && !typed {
                         break selected;
                     }
-                    // A request that waited is judged here where it misses,
-                    // as the typed route judges one. The refusal names the
-                    // model it was placed under: no body is read. The buffered
-                    // path would ask under a new hold, for a second whole wait.
+                    // A request that waited, and one the engine refused by
+                    // its typed word, is judged here where it misses, as the
+                    // typed route judges one. The refusal names the model it
+                    // was placed under: no body is read. The buffered path
+                    // would ask under a new hold, for a second whole wait,
+                    // and decide a refused request a second time.
                     let site = "Router::route_streaming_request";
                     match self.selected_or_refusal(site, served, served, scope, selected) {
                         Ok(placed) => break Ok(placed),
@@ -3822,8 +3826,8 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
-        // A miss of a request that did not wait is answered on the buffered
-        // path, which asks the placement again and judges what it says of it.
+        // Any other miss is answered on the buffered path, which asks the
+        // placement again and judges what it says of it.
         let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);

@@ -36,6 +36,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use axum::http::header::CONTENT_LENGTH;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smg_grand_central::{
@@ -241,6 +242,82 @@ async fn a_held_chat_passes_where_the_whole_answer_ahead_of_it_ends() {
 #[tokio::test]
 async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
+}
+
+/// A chat whose body streams unread, as a router with no retries takes it.
+fn streamed_chat() -> Request {
+    let body = serde_json::to_vec(&asking("hello", false)).expect("a chat's bytes");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len());
+    request.body(Body::from(body)).expect("a request")
+}
+
+/// What `router`'s engine counted of the admission's refusals at its cap,
+/// and of its sheds under the admission's name.
+fn refusals(router: &Router) -> (u64, u64) {
+    let engine = router.policy_registry.engine().expect("an engine");
+    let mut full = 0;
+    engine.admission_counts(|count| {
+        if count.result == AdmissionResult::Full {
+            full += count.count;
+        }
+    });
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let row = r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} "#;
+    let shed = page.lines().find_map(|line| line.strip_prefix(row));
+    (
+        full,
+        shed.map_or(0, |count| count.parse().expect("a count")),
+    )
+}
+
+/// With retries off a chat streams unread. One that finds the admission's
+/// one ticket taken is refused on that path: the engine decides it once,
+/// and counts it once as `full` and once as a shed.
+#[tokio::test]
+async fn a_streamed_chat_a_full_hold_refuses_is_decided_and_counted_once() {
+    let (url, taken, let_go) = holding_worker().await;
+    let workers = vec![plain_worker(&url)];
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    router.retry_config.max_retries = 1;
+    holding_on(&router, 60_000).await;
+    let at_worker = || taken.load(Ordering::SeqCst) == 1;
+    let ahead = async {
+        let answer = chat(&router, false).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    };
+    let held = async {
+        until("the first chat at its worker", at_worker).await;
+        let answer = chat(&router, false).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    };
+    let refused = async {
+        until("the second chat's ticket", || counted(&router) == (1, 1)).await;
+        let streamed =
+            router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
+        // A request the streamed path hands back is read and asked again,
+        // as the server does with it.
+        let (answer, handed_back) = match streamed.await {
+            Ok(answer) => (answer, false),
+            Err(_) => (chat(&router, false).await, true),
+        };
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        let code = extract_error_code_from_response(&answer);
+        assert_eq!(code, placement::HOLD_FULL_CODE);
+        assert_eq!(refusals(&router), (1, 1), "one refused chat");
+        assert!(!handed_back, "the engine is asked once");
+        let_go.notify_one();
+        until("the held chat at its worker", || {
+            taken.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        let_go.notify_one();
+    };
+    tokio::join!(ahead, held, refused);
 }
 
 /// The tokens this router's engine sizes `request` at where no worker
