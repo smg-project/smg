@@ -547,6 +547,43 @@ fn a_give_up_that_pushes_meet_is_asked_until_it_is_taken() {
     assert_eq!(asks.load(Ordering::Relaxed), 3, "asked a third time");
 }
 
+/// A put-back's filing that pushes meet asks again under the document in
+/// force until one ask is taken. Two pushes land between the filing's read
+/// of the document and the file's lock: the third ask files the ticket, and
+/// the wait ends with it, not with the refusal.
+#[test]
+fn a_put_back_that_two_pushes_meet_is_filed_at_the_third_ask() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
+    let engine = engine_of_two(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let (first, first_wait) = place(-100);
+    let (second, second_wait) = place(-100);
+    let second_wait = second_wait.expect("a band under the queue is listed");
+    let (arrival, _) = place(-5);
+    assert!(matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))));
+
+    let push = move |number| {
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        let next = putting_out(holding(stock("round_robin"), number, load_limits, 4));
+        engine.apply(validated(&next)).expect("a number above the standing one");
+    };
+    at_the_file(move || {
+        push(2);
+        at_the_file(move || push(3));
+    });
+    let Some(Unplaced::Held(back)) = put_out(&second_wait) else {
+        panic!("put back across two pushes, and not refused");
+    };
+    assert_eq!(engine.in_force().spec.generation(), 3, "both pushes landed");
+    assert!(engine.tickets.waiter(back.id).is_some(), "its ticket is on file");
+    drop((first, first_wait, second, second_wait));
+}
+
 /// A put-back whose ticket is filed where a room stands owed takes that
 /// room in the same call. The arrival that put the request out gives its
 /// ticket up, and the request's host ends the placement before it asks its
