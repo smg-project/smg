@@ -238,19 +238,28 @@ impl SpillPoolContext<'_> {
 struct FreshRankLoad {
     running_reqs: u64,
     waiting_reqs: u64,
-    /// Queued token-work summed per fresh rank (using each rank's
-    /// `num_waiting_uncached_tokens` when positive, else
-    /// `num_waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`).
-    queued_tokens: u64,
+    waiting_uncached_tokens: u64,
     all_fresh: bool,
     oldest_fresh_sampled_at: Instant,
     newest_fresh_sampled_at: Instant,
+}
+
+/// Number of DP ranks a worker object represents: its registered `dp_size`
+/// when unranked (aggregated multi-rank worker), else 1.
+#[inline]
+fn expected_dp_ranks(worker: &dyn Worker) -> usize {
+    let spec = &worker.metadata().spec;
+    match (spec.dp_rank, spec.dp_size) {
+        (None, Some(width)) => width.max(1),
+        _ => 1,
+    }
 }
 
 /// Aggregate request and waiting-queue counts over DP-rank entries sampled
 /// within `max_age` of `now`; `None` when every contributing rank is stale.
 fn fresh_rank_load(
     report: &WorkerLoadResponse,
+    expected_ranks: usize,
     now: Instant,
     fallback: Instant,
     max_age: Duration,
@@ -259,8 +268,8 @@ fn fresh_rank_load(
         return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
             running_reqs: 0,
             waiting_reqs: 0,
-            queued_tokens: 0,
-            all_fresh: report.dp_rank_count == 0,
+            waiting_uncached_tokens: 0,
+            all_fresh: report.dp_rank_count == 0 && expected_ranks <= 1,
             oldest_fresh_sampled_at: fallback,
             newest_fresh_sampled_at: fallback,
         });
@@ -268,24 +277,20 @@ fn fresh_rank_load(
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let mut queued_tokens = 0u64;
+    let mut waiting_uncached_tokens = 0u64;
     let mut oldest: Option<Instant> = None;
     let mut newest: Option<Instant> = None;
     for rank in &report.loads {
         let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
         if now.saturating_duration_since(at) <= max_age {
             fresh_count += 1;
-            let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
-            let rank_tokens = u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
             running_reqs = running_reqs
                 .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-            waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
-            let rank_queued = if rank_tokens > 0 {
-                rank_tokens
-            } else {
-                rank_waiting.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
-            };
-            queued_tokens = queued_tokens.saturating_add(rank_queued);
+            waiting_reqs = waiting_reqs
+                .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
+            waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
+                u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
+            );
             oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
             newest = Some(newest.map_or(at, |prev| prev.max(at)));
         }
@@ -295,8 +300,10 @@ fn fresh_rank_load(
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
-        queued_tokens,
-        all_fresh: fresh_count == report.loads.len() && report.lists_every_rank(),
+        waiting_uncached_tokens,
+        all_fresh: fresh_count == report.loads.len()
+            && report.lists_every_rank()
+            && report.loads.len() >= expected_ranks,
         oldest_fresh_sampled_at,
         newest_fresh_sampled_at,
     })
@@ -395,18 +402,25 @@ fn unreflected_fresh_credit(
 }
 
 /// Fresh DP-rank load summary and unreflected post-sample credit `(tokens, reqs)`
-/// for `url` within [`SPILL_REPORT_MAX_AGE`] of `now`; `None` when absent or
+/// for `worker` within [`SPILL_REPORT_MAX_AGE`] of `now`; `None` when absent or
 /// when every contributing rank is stale.
 #[inline]
 fn fresh_rank_credit_for(
     loads: Option<&LoadSnapshot>,
-    url: &str,
+    worker: &dyn Worker,
     now: Option<Instant>,
     tally: Option<&TallyReadGuard<'_>>,
 ) -> Option<(FreshRankLoad, u64, usize)> {
     let now = now?;
+    let url = worker.url();
     let (report, sampled_at) = loads?.report(url)?;
-    let fresh = fresh_rank_load(report, now, sampled_at, SPILL_REPORT_MAX_AGE)?;
+    let fresh = fresh_rank_load(
+        report,
+        expected_dp_ranks(worker),
+        now,
+        sampled_at,
+        SPILL_REPORT_MAX_AGE,
+    )?;
     let (since_tokens, since_reqs) = tally.map_or((0, 0), |t| {
         unreflected_fresh_credit(report, now, sampled_at, SPILL_REPORT_MAX_AGE, fresh, |at| {
             t.outstanding_credit_after(url, at)
@@ -441,11 +455,23 @@ fn effective_load(
     }
 }
 
-/// Queued token-work stated by fresh DP ranks (computed per rank inside
-/// [`fresh_rank_load`]).
+/// Queued token-work stated by fresh DP ranks: uses the worker's summed
+/// `waiting_uncached_tokens` whenever positive (matching
+/// `LeastLoadPolicy::queued_tokens`, so a rank that explicitly measured 0
+/// uncached tokens alongside another token-reporting rank is not inflated),
+/// falling back to `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only
+/// backends.
 #[inline]
 fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
-    fresh.map_or(0, |fresh| fresh.queued_tokens)
+    let Some(fresh) = fresh else {
+        return 0;
+    };
+    if fresh.waiting_uncached_tokens > 0 {
+        return fresh.waiting_uncached_tokens;
+    }
+    fresh
+        .waiting_reqs
+        .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
 }
 
 /// Estimated waiting backlog in tokens for a fully-fresh reporting worker's
@@ -1855,7 +1881,7 @@ impl CacheAwarePolicy {
                     healthy_indices.push(idx);
                     local_sum += state.load;
                     if let Some((fresh, since_tokens, since_reqs)) =
-                        fresh_rank_credit_for(loads_ref, worker.url(), now, tally.as_ref())
+                        fresh_rank_credit_for(loads_ref, worker.as_ref(), now, tally.as_ref())
                             .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
@@ -1993,7 +2019,7 @@ impl CacheAwarePolicy {
                     sampled += 1;
                     local_sum += state.load;
                     if let Some((fresh, since_tokens, since_reqs)) =
-                        fresh_rank_credit_for(loads_ref, workers[idx].url(), now, tally.as_ref())
+                        fresh_rank_credit_for(loads_ref, workers[idx].as_ref(), now, tally.as_ref())
                             .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
@@ -2416,7 +2442,7 @@ impl CacheAwarePolicy {
         spill: SpillPoolContext<'_>,
         tally: Option<&TallyReadGuard<'_>>,
     ) -> (Option<FreshRankLoad>, usize) {
-        match fresh_rank_credit_for(spill.loads, worker.url(), spill.now, tally) {
+        match fresh_rank_credit_for(spill.loads, worker, spill.now, tally) {
             Some((fresh, _, since_reqs)) => (Some(fresh), since_reqs),
             None => (None, 0),
         }

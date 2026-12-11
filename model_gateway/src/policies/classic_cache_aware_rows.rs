@@ -1289,8 +1289,9 @@ fn rows() -> Vec<Row> {
         deeper,
     ));
     // A booking takes no decay: the worker booked the whole prompt leads
-    // a hundred request's sizes behind, over three blocks the index holds
-    // for a worker with an empty queue.
+    // eight request's sizes behind (staying under the 1,024-token queue spill
+    // floor), over three blocks the index holds for a worker with an empty
+    // queue.
     rows.push(sequence_row(
         "events-inside-an-accounting-time-a-booking-takes-no-decay",
         Events,
@@ -1306,7 +1307,7 @@ fn rows() -> Vec<Row> {
             Step::Reports(vec![
                 Some(usage(100)),
                 Some(Report {
-                    waiting_tokens: 1_024,
+                    waiting_tokens: 512,
                     ..usage(100)
                 }),
                 Some(usage(100)),

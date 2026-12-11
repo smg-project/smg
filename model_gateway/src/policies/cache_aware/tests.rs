@@ -7810,7 +7810,7 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         ..Default::default()
     };
     feed.publish(&HashMap::from([
-        (workers[0].url().to_string(), full_holder),
+        (workers[0].url().to_string(), full_holder.clone()),
         (workers[1].url().to_string(), partial_peer),
     ]));
 
@@ -7818,5 +7818,112 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         policy.select_worker(&workers, &info),
         Some(0),
         "a partial DP report omitting ranks must not set pool min_backlog to 0"
+    );
+
+    // Part B: Even when a pushed snapshot sets `dp_rank_count == 2` matching its
+    // two listed rows, a worker registered with `dp_size == Some(4)` (unranked)
+    // is still incomplete and must not enter pool baselines.
+    let peer_four_ranks: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p1-dp4:8000")
+            .worker_type(WorkerType::Prefill)
+            .zmq_engine_group(4)
+            .build(),
+    );
+    let dp4_workers: Vec<Arc<dyn Worker>> = vec![
+        worker_of("http://p0:8000", WorkerType::Prefill),
+        peer_four_ranks,
+    ];
+    let dp4_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    dp4_policy.init_workers(&dp4_workers);
+    let dp4_feed = TestFeed::attached_to(|rx| dp4_policy.set_load_receiver(rx));
+    dp4_workers[1].increment_load();
+    assert_eq!(dp4_policy.select_worker(&dp4_workers, &info), Some(0));
+    dp4_workers[1].decrement_load();
+    let pushed_two_of_four = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    dp4_feed.publish(&HashMap::from([
+        (dp4_workers[0].url().to_string(), full_holder),
+        (dp4_workers[1].url().to_string(), pushed_two_of_four),
+    ]));
+    assert_eq!(
+        dp4_policy.select_worker(&dp4_workers, &info),
+        Some(0),
+        "a pushed 2-row snapshot for a registered dp_size=4 worker must not lower min_backlog"
+    );
+}
+
+#[test]
+fn measured_zero_queued_tokens_on_one_rank_is_not_inflated_by_reqs_fallback() {
+    // Rank 0 reports 1 waiting request with 0 measured uncached tokens alongside
+    // rank 1 reporting 1 uncached token. Worker-level fallback must read 1
+    // queued token (not 1,025) so a 512-token cache hit stays on the holder.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    let now = Instant::now();
+    let holder_report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 1,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut idle_peer = backend_queue_load(0, 0, 0);
+    idle_peer.sampled_at = Some(now);
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), holder_report),
+        (workers[1].url().to_string(), idle_peer),
+    ]));
+
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "a measured 0 uncached tokens on rank 0 plus 1 token on rank 1 must not spill a 512-token hit"
     );
 }
