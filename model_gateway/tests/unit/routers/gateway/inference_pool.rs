@@ -216,21 +216,27 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
 }
 
 /// A model-less `/generate` in a pool takes the one model that pool serves; a
-/// pool serving none is unavailable, and its refusal names no model of another pool.
+/// pool with no worker is unavailable, and its refusal names no model of another pool.
 #[tokio::test]
 async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
     let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
     // (extra worker: its model and its pool, the pool asked, status, answer)
     let rows = [
         (
-            Some(("outside-model", None)),
+            Some((Some("outside-model"), None)),
             "pool-http",
             StatusCode::OK,
             "http/llama-3",
         ),
         (
-            Some(("second-model", Some("ml/pool-http"))),
+            Some((Some("second-model"), Some("ml/pool-http"))),
             "pool-http",
+            StatusCode::BAD_REQUEST,
+            "missing_model",
+        ),
+        (
+            Some((None, Some("ml/pool-untagged"))),
+            "pool-untagged",
             StatusCode::BAD_REQUEST,
             "missing_model",
         ),
@@ -252,9 +258,11 @@ async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
             .unwrap();
         if let Some((model, extra_pool)) = extra {
             let mut extra = BasicWorkerBuilder::new("http://10.0.0.2:8000")
-                .model(ModelCard::new(model))
                 .connection_mode(ConnectionMode::Http)
                 .status(WorkerStatus::Ready);
+            if let Some(model) = model {
+                extra = extra.model(ModelCard::new(model));
+            }
             if let Some(extra_pool) = extra_pool {
                 extra = extra
                     .label(INFERENCE_POOL_LABEL, extra_pool)

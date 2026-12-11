@@ -60,6 +60,7 @@ use crate::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
             pair_index::PdWire,
+            placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -715,9 +716,9 @@ impl Gateway {
 
     /// The model a model-less `/generate` goes to: the one the workers in
     /// reach serve, those of `scope` where the request has one, else every
-    /// worker. An untagged worker serves no model. A pool serving none is
-    /// `503 inference_pool_unavailable`; otherwise none or several is
-    /// `400 missing_model`.
+    /// worker. An untagged worker serves no model. No worker in reach is a
+    /// 503, as the router answers; workers serving none or several models
+    /// are `400 missing_model`.
     fn model_for_model_less_generate(
         &self,
         scope: Option<&InferencePoolScope>,
@@ -727,6 +728,7 @@ impl Gateway {
         let mut take = |model: &str| {
             model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
         };
+        let mut pool_reached = false;
         let at_most_one = match scope {
             // Of the index's keys only the wildcard is no model.
             None => {
@@ -743,6 +745,7 @@ impl Gateway {
                 .iter()
                 .filter(|worker| scope.accepts(worker.as_ref()))
                 .all(|worker| {
+                    pool_reached = true;
                     let mut has_card = false;
                     let second = worker.any_model(&mut |card| {
                         has_card = true;
@@ -753,8 +756,11 @@ impl Gateway {
         };
         match (at_most_one, sole, scope) {
             (true, Some(model), _) => Ok(model),
-            (true, None, Some(scope)) => Err(pool_unavailable(format!(
-                "InferencePool {scope} serves no model"
+            (_, None, None) if self.worker_registry.is_empty() => {
+                Err(placement::no_available_workers("No workers are available"))
+            }
+            (_, None, Some(scope)) if !pool_reached => Err(pool_unavailable(format!(
+                "InferencePool {scope} has no worker"
             ))),
             _ => Err(route_error::bad_request(
                 "missing_model",
@@ -2867,16 +2873,16 @@ mod tests {
         }
     }
 
-    /// Under IGW a model-less `/generate` takes the sole model, else `missing_model`.
-    /// `None` is an untagged worker, which serves no model.
+    /// Under IGW a model-less `/generate` takes the sole model; with no worker it
+    /// is `no_available_workers`, else `missing_model`. `None` is an untagged worker.
     #[tokio::test]
     async fn igw_generate_without_a_model_takes_the_one_model_served() {
         let cases: [(&[Option<&str>], &str, StatusCode, &str); 7] = [
             (
                 &[],
                 UNKNOWN_MODEL_ID,
-                StatusCode::BAD_REQUEST,
-                "missing_model",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_workers",
             ),
             (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
             (&[Some("m")], " ", StatusCode::OK, "m/-"),
