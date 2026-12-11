@@ -253,6 +253,19 @@ impl<'a> PlacementInputs<'a> {
             ..inputs
         }
     }
+
+    /// These inputs at the ask ahead of those runs ([`Asking::ask_pair`]):
+    /// what the ask misses is kept for them.
+    pub(crate) fn at_ask<'b>(self, runs: &'b Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            missed: Some(&runs.missed),
+            ..inputs
+        }
+    }
 }
 
 /// The pool a placement draws from, before the availability filter.
@@ -3226,7 +3239,10 @@ impl Asking {
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
-    /// by name ([`select_pair`]). A route reads who decides its pair first
+    /// by name ([`select_pair`]). The request's runs keep that nobody was
+    /// asked ([`PlacementInputs::at_ask`]): a selection that reads the index
+    /// again and finds a pair places it under `not-asked`. A route reads who
+    /// decides its pair first
     /// ([`OwnPlacer::decider`]) and calls this in the asked arm alone. So a
     /// pair that no controller is asked for reads the registry's engine
     /// once there, and the controller's cell under an engine alone.
@@ -3260,6 +3276,9 @@ impl Asking {
         encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ) -> Option<AskPair<'_>> {
         if !pairs.can_pair() {
+            if let Some(missed) = inputs.missed {
+                let _ = missed.set(ByHost::NotAsked);
+            }
             return None;
         }
         let (engine, under) = (self.engine, &*self.under);
@@ -3917,21 +3936,21 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         |request| {
             // Who answers: the crate's one placing call, by the controller's
             // answer where the route holds one, on the gateway's own objects
-            // of its workers. Why an answer was given up is let go: no series
-            // and no log line reads it. A request that holds none is placed
-            // by the gateway's own engine, under the profile it names
-            // ([`place_named`]). A ticket of the admission step is left for
-            // the route's hold. Under its handler's watch the request may be
-            // put out whole ([`consenting`]), by a call that takes its words
-            // by value.
+            // of its workers. Why an answer was given up is kept for the runs
+            // after this one, which are counted under it. A request that
+            // holds none is placed by the gateway's own engine, under the
+            // profile it names ([`place_named`]). A ticket of the admission
+            // step is left for the route's hold. Under its handler's watch
+            // the request may be put out whole ([`consenting`]), by a call
+            // that takes its words by value.
             request.without_controller = carried;
             let request = &*request;
             let answered = consenting(engine, move || match answer {
                 Some(asked) => {
                     let (placed, given_up) = engine.place_by(request, Some(*asked.0));
-                    if let Some(given_up) = given_up {
-                        let _ = missed.set(given_up.into());
-                    }
+                    // The answer is spent here. A later run places the
+                    // request alone: its pick did not hold a prefill slot.
+                    let _ = missed.set(given_up.map_or(ByHost::NoTargetHeld, ByHost::from));
                     placed
                 }
                 None => place_named(engine, request, headers),

@@ -122,9 +122,10 @@ pub struct PrefillAhead {
     /// What the prefill's answer owes its send ([`Placed::unsent`]).
     /// `None` of an answer the classic policies gave.
     unsent: Option<Unsent>,
-    /// The count the prefill owes its send where the gateway placed the
-    /// pair in its controller's stead ([`CountAtSend`]): beside `unsent`,
-    /// so a classic answer that owes it reads as classic.
+    /// The count the request owes where the gateway placed the pair in its
+    /// controller's stead ([`CountAtSend`]), for the first of its legs that
+    /// goes out: beside `unsent`, so a classic answer that owes it reads as
+    /// classic.
     count: CountAtSend,
 }
 
@@ -135,16 +136,31 @@ impl PrefillAhead {
     /// left. For an answer of Grand Central the engine hears the
     /// dispatch, the load's guard keeps the engine's side to the load's
     /// release, and from here on it counts the worker under the routing
-    /// value the engine names ([`Unsent::sent`]).
+    /// value the engine names ([`Unsent::sent`]). The count the request
+    /// owes comes beside the load, for the prefill's send to make.
     #[inline]
-    pub(crate) fn sent(mut self) -> PrefillLoadGuard {
-        self.count.count();
+    pub(crate) fn sent(mut self) -> (PrefillLoadGuard, CountAtSend) {
         // The engine's arm alone writes the load again: the load of a
         // classic answer goes on as it stands.
         if let Some(unsent) = self.unsent {
             self.load = self.load.sent_by(unsent);
         }
-        self.load
+        (self.load, self.count)
+    }
+
+    /// The count, taken out for a leg that goes out ahead of the prefill,
+    /// or in its stead: the request's encoders, or a decode sent with no
+    /// prefill.
+    #[inline]
+    pub(crate) fn take_count(&mut self) -> CountAtSend {
+        std::mem::take(&mut self.count)
+    }
+
+    /// A share of the count, for legs that go out beside the prefill: the
+    /// first of them or of the prefill to go out makes it.
+    #[inline]
+    pub(crate) fn share_count(&mut self) -> CountAtSend {
+        self.count.share()
     }
 
     /// Asks `refusal` ahead of this load's send, where that send says

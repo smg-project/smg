@@ -1136,10 +1136,15 @@ mod in_process {
         let owed = placement.without_controller();
         assert!(owed.is_some(), "the placement owes its count");
         let worker = Arc::clone(&placement.worker);
-        // From the answer's parts to its guard, both let go.
+        // From the answer's parts to its guard and its count, all let go.
         let sent = |key: Option<&str>, owed| {
             let made = || Placed::by_engine(Arc::clone(&worker), None, key).counting(owed);
-            allocations_during(|| drop(made().guard(None))).1
+            let send = || {
+                let answer = made();
+                answer.take_count().count();
+                drop(answer.guard(None));
+            };
+            allocations_during(send).1
         };
         let rows = || {
             [

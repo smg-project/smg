@@ -124,6 +124,7 @@ pub async fn handle_realtime_ws(
             realtime_registry.clone(),
             session_id.clone(),
             cancel_token,
+            || worker.on_send(),
         )
         .await
         {

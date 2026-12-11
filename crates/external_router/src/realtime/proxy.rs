@@ -32,6 +32,7 @@ struct EventTypeOnly<'a> {
 }
 
 /// Run a bidirectional WebSocket proxy between a client and upstream.
+/// `on_send` is called on the line that dials the upstream.
 ///
 /// Returns when either side closes or an error occurs.
 pub async fn run_ws_proxy(
@@ -41,6 +42,7 @@ pub async fn run_ws_proxy(
     registry: Arc<RealtimeRegistry>,
     session_id: String,
     cancel_token: CancellationToken,
+    on_send: impl FnOnce(),
 ) -> anyhow::Result<()> {
     // Connect to upstream WebSocket with auth.
     // Let tungstenite auto-add WebSocket handshake headers (Connection, Upgrade,
@@ -59,6 +61,7 @@ pub async fn run_ws_proxy(
     // process-level CryptoProvider being installed.
     let connector = get_tls_connector();
 
+    on_send();
     let (upstream_ws, _response) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)),

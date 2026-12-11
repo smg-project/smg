@@ -746,7 +746,8 @@ pub mod bench_support {
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         // The decode's guard as a pair route makes it: ahead of the decode's
         // send, and sent behind the prefill.
         let decode_guard = decode.ahead(key);
@@ -941,7 +942,8 @@ pub mod bench_support {
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         let decode_guard = decode.ahead(key);
         let decode_guard = decode.sent(decode_guard);
         black_box((&prefill, &decode_guard));

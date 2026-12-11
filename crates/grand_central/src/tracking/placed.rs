@@ -521,10 +521,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.send(guard, keeping_end),
             #[cfg(feature = "follower")]
-            Self::Count(owed) => {
-                owed.on_send();
-                guard
-            }
+            Self::Count(_) => guard,
         }
     }
 
@@ -544,8 +541,24 @@ impl Kept {
         )
     }
 
+    /// The count the answer owes.
+    fn owed(&self) -> &Owed {
+        match self {
+            Self::Engine(engine) => &engine.owed,
+            #[cfg(feature = "follower")]
+            Self::Count(owed) => owed,
+        }
+    }
+
     /// The engine's part, for a reader that asks nothing of an answer
     /// that owes a count alone.
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "an answer owes a count alone under `follower`"
+        )
+    )]
     fn engine(&self) -> Option<&ByEngine> {
         match self {
             Self::Engine(engine) => Some(engine),
@@ -556,82 +569,134 @@ impl Kept {
 }
 
 /// The count an answer owes where its host placed the request in its
-/// controller's stead ([`Placed::counting`]): made by the first send of
-/// the answer, once. An answer that owes none pays one test of the option.
+/// controller's stead ([`Placed::counting`]), until a send takes it
+/// ([`Placed::take_count`]). An answer that owes none pays one test of the
+/// option.
 #[cfg(feature = "follower")]
 #[derive(Debug, Default)]
-struct Owed(Option<OwedOnce>);
+struct Owed(Option<Once>);
 
 /// [`Owed`] with no count to make: a host that runs under no controller.
 #[cfg(not(feature = "follower"))]
 #[derive(Debug, Default)]
-struct Owed;
+struct Owed(());
 
-/// A count owed, and whether a send made it.
+/// A count owed, and whether a taker took it.
 #[cfg(feature = "follower")]
 #[derive(Debug)]
-struct OwedOnce {
+struct Once {
     count: WithoutController,
-    made: AtomicBool,
+    taken: AtomicBool,
+}
+
+#[cfg(feature = "follower")]
+impl Once {
+    fn of(count: WithoutController) -> Self {
+        Self {
+            count,
+            taken: AtomicBool::new(false),
+        }
+    }
+
+    /// The count, for the first taker alone.
+    fn take(&self) -> Option<WithoutController> {
+        (!self.taken.swap(true, Ordering::Relaxed)).then_some(self.count)
+    }
 }
 
 impl Owed {
     #[cfg(feature = "follower")]
     fn of(count: WithoutController) -> Self {
-        Self(Some(OwedOnce {
-            count,
-            made: AtomicBool::new(false),
-        }))
+        Self(Some(Once::of(count)))
     }
 
-    /// The answer's request is sent: the first send makes the count.
+    /// The count, for the first send that asks.
+    #[cfg(feature = "follower")]
     #[inline]
-    fn on_send(&self) {
+    fn take(&self) -> CountAtSend {
+        CountAtSend(self.0.as_ref().and_then(Once::take).map(Owing::Alone))
+    }
+
+    #[cfg(not(feature = "follower"))]
+    #[expect(clippy::unused_self, reason = "the same call as under `follower`")]
+    #[inline]
+    fn take(&self) -> CountAtSend {
+        CountAtSend::default()
+    }
+}
+
+/// The count a request owes where its host placed it in its controller's
+/// stead, carried to the request's send. The function that hands a leg of
+/// the request to its transport calls [`Self::count`] at that line. A path
+/// that returns ahead of every send drops the value, and nothing is
+/// counted; a send that then fails to connect is counted. Empty for every
+/// other request.
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+pub struct CountAtSend(Option<Owing>);
+
+/// [`CountAtSend`] with no count to make: a host that runs under no
+/// controller.
+#[cfg(not(feature = "follower"))]
+#[derive(Debug, Default)]
+pub struct CountAtSend(());
+
+/// Who takes an owed count: one leg, or the first of several.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+enum Owing {
+    Alone(WithoutController),
+    Shared(Arc<Once>),
+}
+
+impl CountAtSend {
+    /// A leg of the request is handed to its transport. The only place the
+    /// count is made: once per request, by the first leg that calls this.
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(clippy::unused_self, reason = "no count is made without `follower`")
+    )]
+    #[inline]
+    pub fn count(self) {
         #[cfg(feature = "follower")]
-        if let Some(owed) = &self.0 {
-            if !owed.made.swap(true, Ordering::Relaxed) {
-                owed.count.count();
+        {
+            let count = match self.0 {
+                Some(Owing::Alone(count)) => Some(count),
+                Some(Owing::Shared(once)) => once.take(),
+                None => None,
+            };
+            if let Some(count) = count {
+                count.count();
             }
         }
     }
 
-    /// The count, taken out for a pair's prefill load ([`Placed::unsent`]).
-    fn take(&mut self) -> CountAtSend {
-        #[cfg(feature = "follower")]
-        {
-            let owed = self
-                .0
-                .take()
-                .filter(|owed| !owed.made.load(Ordering::Relaxed));
-            CountAtSend(owed.map(|owed| owed.count))
-        }
-        #[cfg(not(feature = "follower"))]
-        CountAtSend
+    /// This count, for `legs` legs that go out apart, such as a batch's
+    /// sub-requests: the first of them to call [`Self::count`] makes it. An
+    /// empty count allocates nothing.
+    #[cfg(feature = "follower")]
+    pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
+        let shared = self.0.map(|owing| match owing {
+            Owing::Alone(count) => Arc::new(Once::of(count)),
+            Owing::Shared(once) => once,
+        });
+        (0..legs).map(move |_| Self(shared.clone().map(Owing::Shared)))
     }
-}
 
-/// The count a pair's prefill owes its send, where its host placed the
-/// pair in its controller's stead: handed on beside the prefill's load
-/// ([`Placed::unsent`]) and made where the prefill goes out
-/// ([`Self::count`]). Empty for every other pair, and dropped uncounted
-/// where the prefill never goes out.
-#[cfg(feature = "follower")]
-#[derive(Debug, Default)]
-pub struct CountAtSend(Option<WithoutController>);
+    /// A share of this count, for a leg that goes out beside the legs this
+    /// value goes on to: the first of them to call [`Self::count`] makes it.
+    #[must_use]
+    pub fn share(&mut self) -> Self {
+        let mut shares = std::mem::take(self).legs(2);
+        *self = shares.next().unwrap_or_default();
+        shares.next().unwrap_or_default()
+    }
 
-/// [`CountAtSend`] with no count to make: a host under no controller.
-#[cfg(not(feature = "follower"))]
-#[derive(Debug, Default)]
-pub struct CountAtSend;
-
-impl CountAtSend {
-    /// The prefill went out: the count is made, once.
-    #[inline]
-    pub fn count(self) {
-        #[cfg(feature = "follower")]
-        if let Some(count) = self.0 {
-            count.count();
-        }
+    /// [`Self::legs`] of an empty count.
+    #[cfg(not(feature = "follower"))]
+    #[expect(clippy::unused_self, reason = "the same call as under `follower`")]
+    pub fn legs(self, legs: usize) -> impl Iterator<Item = Self> + Send {
+        (0..legs).map(|_| Self::default())
     }
 }
 
@@ -664,7 +729,7 @@ struct ByEngine {
     /// keeps what the first one kept.
     stated: Stated,
     /// The count owed where the host placed the request in its
-    /// controller's stead ([`Placed::counting`]), made by the first send.
+    /// controller's stead ([`Placed::counting`]), until its send takes it.
     owed: Owed,
 }
 
@@ -847,9 +912,9 @@ impl Placed {
     }
 
     /// This answer, owing the count of a placement its host made in its
-    /// controller's stead ([`Placement::without_controller`]): the first
-    /// guard sent makes it, once. An answer dropped unsent counts nothing.
-    /// `None` leaves the answer as it stands.
+    /// controller's stead ([`Placement::without_controller`]): its
+    /// request's send makes it ([`Self::take_count`]). An answer dropped
+    /// unsent counts nothing. `None` leaves the answer as it stands.
     #[cfg(feature = "follower")]
     #[must_use]
     pub fn counting(mut self, owed: Option<WithoutController>) -> Self {
@@ -863,6 +928,17 @@ impl Placed {
             Some(Kept::Count(kept)) => *kept = owed,
         }
         self
+    }
+
+    /// The count this answer owes, for the line that hands its request to
+    /// the transport ([`CountAtSend::count`]). The first call takes it; a
+    /// later one finds it empty.
+    #[inline]
+    pub fn take_count(&self) -> CountAtSend {
+        match self.engine.as_deref() {
+            Some(kept) => kept.owed().take(),
+            None => CountAtSend::default(),
+        }
     }
 
     /// The placed worker's shared handle: the one call that hands it. A
@@ -1109,20 +1185,18 @@ impl Placed {
     /// This answer's worker, and what the answer still owes its send
     /// ([`Unsent`]): for a pair's prefill, whose load is made ahead of its
     /// send as a plain guard under the route's key, and whose handle goes
-    /// on behind that load. A move, with no test of the answer: a classic
+    /// on behind that load, with the count the answer owes. A classic
     /// answer owes nothing.
     #[inline]
     pub fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>, CountAtSend) {
-        let Some(mut kept) = self.engine else {
+        let Some(kept) = self.engine else {
             return (self.worker, None, CountAtSend::default());
         };
-        match &mut *kept {
-            Kept::Engine(engine) => {
-                let count = engine.owed.take();
-                (self.worker, Some(Unsent(kept)), count)
-            }
+        let count = kept.owed().take();
+        match *kept {
+            Kept::Engine(_) => (self.worker, Some(Unsent(kept)), count),
             #[cfg(feature = "follower")]
-            Kept::Count(owed) => (self.worker, None, owed.take()),
+            Kept::Count(_) => (self.worker, None, count),
         }
     }
 
@@ -1189,12 +1263,11 @@ impl ByEngine {
         self.named.key().or(key)
     }
 
-    /// The first guard sent takes the engine's side of the request, tells
-    /// the engine the dispatch and makes the count the answer owes. With
+    /// The first guard sent takes the engine's side of the request and tells
+    /// the engine the dispatch. With
     /// `keeping_end` the answer keeps a handle on that side's end, for its
     /// own report.
     fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        self.owed.on_send();
         match self.side.lock().take() {
             Some(mut side) => {
                 side.sent();

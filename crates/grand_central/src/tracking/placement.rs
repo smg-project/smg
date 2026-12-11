@@ -282,8 +282,8 @@ pub(crate) type DecodeParts<'p> = (
 /// item: a placement of such a request allocates nothing for it.
 ///
 /// The same pointer holds two things more, which are no encoder: what a
-/// placement the host's own engine made under a controller tells that
-/// controller (`Asked::place`), and the send a placement owes its engine's
+/// placement the host's own engine made under a controller owes, its count
+/// and its tell to that controller (`Asked::place`), and the send a placement owes its engine's
 /// counts of sends under no lease ([`InProcess::place`]), or its session
 /// table where the request followed its key's pin. A placement is no
 /// wider for either, and the encoders read as they do without them: none
@@ -295,16 +295,16 @@ pub struct Encoders(Option<Box<Named>>);
 /// encode request's placement names of its encoders, and the send a
 /// placement owes under no lease ([`Owed`]). A placement that owes
 /// its send allocates this room and no other, as a lease's guard is one
-/// room. The tell of a placement its controller did not place
-/// (`Placement::tells`, under the feature `follower`) rides the pointer
-/// too, in a room of its own.
+/// room. What a placement its controller did not place owes
+/// ([`HostPlaced`], under the feature `follower`) rides the pointer too, in
+/// a room of its own.
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
     send: Option<Owed>,
     #[cfg(feature = "follower")]
-    tell: Option<Box<Tell>>,
+    host_placed: Option<Box<HostPlaced>>,
 }
 
 /// What the call that placed a request states of a send its placement owes
@@ -550,14 +550,20 @@ impl Encoders {
             one,
             send,
             #[cfg(feature = "follower")]
-            tell: None,
+            host_placed: None,
         })
     }
 
-    /// No encoder behind the pointer, and nothing that rides it yet.
+    /// What the placement owes where the host's own engine made it in its
+    /// controller's stead. A placement that names no encoder and owes no
+    /// send allocates the room, and the encoders one names stay as named.
+    /// What it owes takes a room of its own behind it.
     #[cfg(feature = "follower")]
-    fn bare() -> Box<Named> {
-        Self::room(Box::default(), false, None)
+    fn host_placed(&mut self) -> &mut HostPlaced {
+        let named = self
+            .0
+            .get_or_insert_with(|| Self::room(Box::default(), false, None));
+        named.host_placed.get_or_insert_with(Box::default)
     }
 
     /// No encoder, and one send owed under no lease, behind the pointer:
@@ -621,7 +627,7 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     fn rides(&self) -> bool {
-        let rides = |named: &Named| named.send.is_some() || named.tell.is_some();
+        let rides = |named: &Named| named.send.is_some() || named.tell().is_some();
         self.0.as_deref().is_some_and(rides)
     }
 
@@ -661,7 +667,7 @@ impl Encoders {
             return;
         };
         #[cfg(feature = "follower")]
-        if let Some(tell) = named.tell.as_deref_mut() {
+        if let Some(tell) = named.tell_mut() {
             tell.ended(side, told);
         }
         #[cfg(not(feature = "follower"))]
@@ -692,7 +698,7 @@ impl Encoders {
                 false
             };
             #[cfg(feature = "follower")]
-            let owes = owes || named.tell.as_deref().is_some_and(Tell::owes);
+            let owes = owes || named.tell().is_some_and(Tell::owes);
             owes
         })
     }
@@ -716,7 +722,7 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     fn tell(&mut self) -> Option<&mut Tell> {
-        self.0.as_deref_mut()?.tell.as_deref_mut()
+        self.0.as_deref_mut()?.tell_mut()
     }
 
     /// Whether a side's end is still to tell: a row its tell has not taken
@@ -724,7 +730,7 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     pub(super) fn owes_tell(&self) -> bool {
-        let tell = self.0.as_deref().and_then(|named| named.tell.as_deref());
+        let tell = self.0.as_deref().and_then(Named::tell);
         tell.is_some_and(Tell::owes)
     }
 
@@ -810,6 +816,27 @@ impl Drop for Held {
 #[inline(never)]
 fn let_go(guard: Box<DecisionGuard<&'static InProcess>>) {
     drop(guard);
+}
+
+/// What a placement the host's own engine made in its controller's stead
+/// owes: its count, made where its request is sent, and the tell of its
+/// sides' ends where the controller holds rows of its workers.
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+struct HostPlaced {
+    count: Option<WithoutController>,
+    tell: Option<Tell>,
+}
+
+#[cfg(feature = "follower")]
+impl Named {
+    fn tell(&self) -> Option<&Tell> {
+        self.host_placed.as_deref()?.tell.as_ref()
+    }
+
+    fn tell_mut(&mut self) -> Option<&mut Tell> {
+        self.host_placed.as_deref_mut()?.tell.as_mut()
+    }
 }
 
 /// The tell of a placement the host's own engine made under a controller:
@@ -899,11 +926,12 @@ pub struct Placement<'a> {
     /// share until the request ends.
     ///
     /// Its host leaves the value in place. Beside the encoders it carries
-    /// two things the placement owes: what it tells its controller
-    /// (`Asked::place`), and the send a placement owes under no lease
-    /// ([`Self::sent`]). A host that takes the value out takes both with
-    /// it, and one line of `std::mem::take` does that. The placement then
-    /// tells its controller nothing, and its send is not counted: the
+    /// two things the placement owes: what it owes where its controller
+    /// did not place it, its tell and its count (`Asked::place`), and the
+    /// send a placement owes under no lease ([`Self::sent`]). A host that
+    /// takes the value out takes both with it, and one line of
+    /// `std::mem::take` does that. The placement then tells its controller
+    /// nothing, owes no count, and its send is not counted: the
     /// count of sends reads its worker one send short until that worker's
     /// next report. The send of a request that followed its key's settled
     /// pin is then not told to the session table either: where a claim
@@ -976,11 +1004,6 @@ pub struct Placement<'a> {
     /// table), and a pair's too where its request states a later decode.
     /// It holds no guard for an answer of which nothing is owed.
     pub(super) held: Held,
-    /// The count owed where its host placed the request in its
-    /// controller's stead, made once where the request is sent
-    /// ([`Self::without_controller`]). `None` for every other placement.
-    #[cfg(feature = "follower")]
-    pub(crate) without_controller: Option<WithoutController>,
 }
 
 impl Placement<'_> {
@@ -1003,8 +1026,6 @@ impl Placement<'_> {
             overlap: Overlap::NONE,
             named: None,
             held: Held(None),
-            #[cfg(feature = "follower")]
-            without_controller: None,
         }
     }
 
@@ -1138,8 +1159,6 @@ impl Placement<'_> {
             overlap,
             named: None,
             held,
-            #[cfg(feature = "follower")]
-            without_controller: None,
         })
     }
 
@@ -1188,7 +1207,6 @@ impl Placement<'_> {
             overlap: Overlap::NONE,
             named: None,
             held,
-            without_controller: None,
         })
     }
 
@@ -1256,11 +1274,7 @@ impl Placement<'_> {
             rows,
             pair: self.decode.is_some(),
         };
-        // Behind the encoders' pointer: a placement that names no encoder
-        // and owes no send allocates the room, and the encoders one names
-        // stay as named. The tell takes a room of its own behind it.
-        let named = self.encoders.0.get_or_insert_with(Encoders::bare);
-        named.tell = Some(Box::new(tell));
+        self.encoders.host_placed().tell = Some(tell);
     }
 
     /// The controller's row of the decode a call took again, for the
@@ -1343,8 +1357,6 @@ impl Placement<'_> {
             overlap: self.overlap,
             named: self.named,
             held: self.held,
-            #[cfg(feature = "follower")]
-            without_controller: self.without_controller,
         }
     }
 
@@ -1357,7 +1369,13 @@ impl Placement<'_> {
     #[must_use]
     #[inline]
     pub fn without_controller(&self) -> Option<WithoutController> {
-        self.without_controller
+        self.encoders.0.as_deref()?.host_placed.as_deref()?.count
+    }
+
+    /// Makes this placement owe `count` ([`Self::without_controller`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn owes_count(&mut self, count: WithoutController) {
+        self.encoders.host_placed().count = Some(count);
     }
 
     /// The id of the worker the request goes to, for the workers a next

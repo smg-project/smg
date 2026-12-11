@@ -284,7 +284,7 @@ fn silent(peer: &mut Peer) -> bool {
 fn sent(placement: Placement<'_>) -> Placement<'_> {
     let owed = placement.without_controller();
     let answer = Placed::from(Arc::clone(&placement.worker)).counting(owed);
-    drop(answer.guard(None));
+    answer.take_count().count();
     placement
 }
 

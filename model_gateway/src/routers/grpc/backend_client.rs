@@ -53,22 +53,25 @@ use smg_worker::{
 use tokio::sync::OnceCell;
 
 use crate::{
-    routers::grpc::{
-        client::{
-            GenerateRequestBuildOptions, GrpcClient, HealthCheckResponse, TokenSpeedMmBuilder,
-            TokenSpeedPlainBuilder, VllmMmBuilder, VllmPlainBuilder,
+    routers::{
+        common::placement::CountAtSend,
+        grpc::{
+            client::{
+                GenerateRequestBuildOptions, GrpcClient, HealthCheckResponse, TokenSpeedMmBuilder,
+                TokenSpeedPlainBuilder, VllmMmBuilder, VllmPlainBuilder,
+            },
+            common::stages::helpers,
+            proto_wrapper::{
+                finish_tokenspeed_request, finish_vllm_request, ProtoEmbedComplete,
+                ProtoEmbedRequest, ProtoGenerateRequest, ProtoStream,
+            },
+            utils::tonic_ext::TonicStatusExt,
+            zmq_client::{
+                self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
+                SglangProfileStart, ZmqDialect, ZmqEngineClient,
+            },
+            MultimodalData,
         },
-        common::stages::helpers,
-        proto_wrapper::{
-            finish_tokenspeed_request, finish_vllm_request, ProtoEmbedComplete, ProtoEmbedRequest,
-            ProtoGenerateRequest, ProtoStream,
-        },
-        utils::tonic_ext::TonicStatusExt,
-        zmq_client::{
-            self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
-            SglangProfileStart, ZmqDialect, ZmqEngineClient,
-        },
-        MultimodalData,
     },
     workflow::steps::classify::CLASSIFY_PROBE_TIMEOUT_SECS,
 };
@@ -247,16 +250,24 @@ impl BackendClient {
         &mut self,
         req: ProtoGenerateRequest,
     ) -> Result<ProtoStream, tonic::Status> {
-        self.generate_with_cache_session(req, None).await
+        self.generate_with_cache_session(req, None, CountAtSend::default())
+            .await
     }
 
+    /// [`Self::generate`] under a request's cache-session headers. `count`
+    /// is made on the line that hands the request to its transport: a leg's
+    /// caller hands its count here and makes none itself.
     pub(crate) async fn generate_with_cache_session(
         &mut self,
         req: ProtoGenerateRequest,
         session_headers: Option<&CacheSessionHeaders<'_>>,
+        count: CountAtSend,
     ) -> Result<ProtoStream, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.generate(req).await,
+            Self::Grpc(client) => {
+                count.count();
+                client.generate(req).await
+            }
             // The ZMQ submit future is boxed so that its state (the per-dialect
             // encode dispatch, the trace headers, the sub-stream set-up) does not
             // size this future, and with it every request's: an async block's
@@ -264,14 +275,22 @@ impl BackendClient {
             // backends, which never take this arm, were paying one jemalloc size
             // class (10,240 -> 12,288 B per request) for the ZMQ arm's growth.
             Self::Zmq(client) => Ok(ProtoStream::Zmq(
-                Box::pin(zmq_client::generate(client, req, session_headers)).await?,
+                Box::pin(zmq_client::generate(client, req, session_headers, count)).await?,
             )),
         }
     }
 
-    pub async fn embed(&self, req: ProtoEmbedRequest) -> Result<ProtoEmbedComplete, tonic::Status> {
+    /// `count` is made as [`Self::generate_with_cache_session`] makes it.
+    pub async fn embed(
+        &self,
+        req: ProtoEmbedRequest,
+        count: CountAtSend,
+    ) -> Result<ProtoEmbedComplete, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.embed(req).await,
+            Self::Grpc(client) => {
+                count.count();
+                client.embed(req).await
+            }
             Self::Zmq(_) => Err(tonic::Status::unimplemented(
                 "ZMQ backend does not support embedding yet",
             )),
@@ -1021,6 +1040,7 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     worker: &dyn Worker,
     rendezvous: &EncodeRendezvous,
     request: tokenspeed_encoder::EncodeRequest,
+    mut count: CountAtSend,
 ) -> Result<(), String> {
     // A failure's text is the dispatch's error line: it names the worker by
     // its masked address.
@@ -1032,8 +1052,9 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     let BackendClient::Zmq(client) = client.as_ref() else {
         return Err(format!("encode worker {shown} is not a direct-ZMQ worker"));
     };
+    let at_send = &mut || std::mem::take(&mut count).count();
     client
-        .encode_tokenspeed(request, rendezvous)
+        .encode_tokenspeed_at_send(request, rendezvous, at_send)
         .await
         .map_err(|status| format!("encode request to {shown} failed: {}", status.message()))
 }
@@ -1044,11 +1065,13 @@ pub(crate) async fn send_tokenspeed_encode_frame(
 pub(crate) async fn send_tokenspeed_encode_rpc(
     endpoint: String,
     request: tokenspeed_encoder::EncodeRequest,
+    count: CountAtSend,
 ) -> Result<(), String> {
     // The endpoint is the worker's registered address. A failure's text is
     // the dispatch's error line: it names the address masked, rendered only
     // when a send fails.
     let shown = || Endpoint::redacted_url(&endpoint);
+    count.count();
     let client = TokenSpeedEncoderClient::connect_cached(&endpoint)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
@@ -1096,6 +1119,7 @@ pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
+    count: CountAtSend,
 ) -> Result<(), EncodeDispatchFailure> {
     let backend = get_backend_client(worker)
         .await
@@ -1108,6 +1132,7 @@ pub(crate) async fn send_sglang_encode_rpc(
             "encoder requires SGLang gRPC".into(),
         ));
     };
+    count.count();
     client
         .encode_native(request, timeout)
         .await

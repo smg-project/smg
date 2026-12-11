@@ -1750,9 +1750,10 @@ impl WorkerSelectionStage {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
         let decider = self.pair_decider();
+        let mut ran = placement::Runs::default();
         let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs, wire, stated) {
+            match self.ask_pd_pair(asking, model_id, inputs.at_ask(&ran), wire, stated) {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
@@ -1767,7 +1768,7 @@ impl WorkerSelectionStage {
         // gave one. A pair that waits for a slot is the gateway's own: every
         // later pass runs the selection as it stood, and says that it asks
         // the engine again.
-        let (mut held, mut ran) = (asked, placement::Runs::default());
+        let mut held = asked;
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1908,29 +1909,25 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
+        // A selection made again behind a wait for a slot says so.
+        let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
+                let asked = inputs.at_ask(&ran);
                 let ask = if encode_item_hashes.is_empty() {
-                    self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                    let stated = stated().stated;
+                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated)
                 } else {
-                    self.ask_encode(
-                        asking,
-                        model_id,
-                        inputs,
-                        encode_item_hashes,
-                        demand,
-                        stated(),
-                    )
+                    let items = encode_item_hashes;
+                    self.ask_encode(asking, model_id, asked, items, demand, stated())
                 };
                 if let Some(ask) = ask {
                     answer = Some(ask.await);
                 }
             }
         }
-        // A selection made again behind a wait for a slot says so.
-        let mut ran = placement::Runs::default();
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -5294,6 +5291,7 @@ mod encode_callers;
 
 #[cfg(test)]
 mod tests {
+    mod counted_at_send;
     mod hints;
     mod lora;
     mod partition;
@@ -5310,11 +5308,10 @@ mod tests {
     use openai_protocol::{
         generate::GenerateRequest, model_card::ModelCard, worker::HealthCheckConfig,
     };
-    use smg_grand_central::service::worker_follower::LinkKeeper;
     use smg_grpc_client::vllm_proto as vllm;
     use smg_worker::{
         identity::basic::{ConnectionMode, WorkerLoadGuard, MOONCAKE_CONNECTOR, NIXL_CONNECTOR},
-        test_support::{no_health_check, RefusedAddress},
+        test_support::no_health_check,
     };
 
     use super::*;
@@ -12847,187 +12844,6 @@ mod tests {
             let placed = [encoders[0].worker.url(), prefill.url(), decode.url()];
             assert_eq!(placed, [url(9590), url(9593), url(9594)], "engine {engine}");
         }
-    }
-
-    /// The same request under a controller that gave no answer counts
-    /// once under `no-session` ([`doubted_pair_stage`]). The first ask,
-    /// which takes the answer, places nobody; the ask under the classic
-    /// lines' filter places the request and carries the first one's reason.
-    #[tokio::test]
-    async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() {
-        let model = "epd-two-runtimes-unanswered";
-        let stage = doubted_pair_stage(model, true, true);
-        let (keeper, _unserved) = under_no_session(&stage);
-        let placed = asked_and_placed(&stage, model).await;
-        let (_, prefill, _, _) = placed.unwrap_or_else(|_| panic!("the second ask places it"));
-        let _sent = prefill.guard(None);
-        let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 1";
-        let page = page_of(&stage);
-        assert!(page.lines().any(|line| line == row), "{page}");
-        keeper.stop().await;
-    }
-
-    /// An encode request that no encoder of the engine's spec takes is
-    /// refused, and counts nothing: both asks for its items miss, and the
-    /// pair the classic lines then select alone is let go unsent.
-    #[tokio::test]
-    async fn a_refused_encode_request_counts_nothing_under_no_session() {
-        let model = "epd-no-encoder-kept";
-        let fleet = [
-            (9720, WorkerType::Encode, "ECCPUConnector", "one", true),
-            (9721, WorkerType::Prefill, "ECCPUConnector", "one", true),
-            (9722, WorkerType::Decode, "ECCPUConnector", "one", true),
-        ];
-        let stage = WorkerSelectionStage::new(
-            hints_fleet(model, &fleet),
-            Arc::new(policies_keeping_no_encoder()),
-            WorkerSelectionMode::EncodePrefillDecode,
-            None,
-        );
-        let (keeper, _unserved) = under_no_session(&stage);
-        let refused = asked_and_placed(&stage, model).await;
-        assert!(refused.is_err(), "no encoder takes the item");
-        let page = page_of(&stage);
-        assert!(
-            !page.contains("smg_policy_placed_without_controller_total"),
-            "{page}"
-        );
-        keeper.stop().await;
-    }
-
-    /// A single request its gateway placed in its controller's stead
-    /// counts where its guard is made: an answer dropped unsent counts
-    /// nothing, and one that is sent counts once.
-    #[tokio::test]
-    async fn a_single_requests_answer_dropped_unsent_counts_nothing() {
-        use smg_grand_central::document::{AppliedSpec, PolicySpec};
-
-        use crate::routers::common::placement::tests::engine_on;
-
-        let (stage, policies) = stage_and_policies("test-model", 1);
-        let document = PolicySpec::preset("round_robin").expect("a stock preset");
-        engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
-        let (keeper, _unserved) = under_no_session(&stage);
-        drop(single_placed(&stage).await);
-        let family = "smg_policy_placed_without_controller_total";
-        let page = page_of(&stage);
-        assert!(!page.contains(family), "{page}");
-        let sent = single_placed(&stage).await;
-        drop((sent.guard(None), sent.guard(None)));
-        let row = format!("{family}{{reason=\"no-session\"}} 1");
-        let page = page_of(&stage);
-        assert!(page.lines().any(|line| line == row), "{page}");
-        keeper.stop().await;
-    }
-
-    /// One generate request through the stage: the worker it selects.
-    async fn single_placed(stage: &WorkerSelectionStage) -> Placed {
-        let mut ctx = prepared_ctx(Arc::clone(&stage.worker_registry), None);
-        stage.execute(&mut ctx).await.expect("a worker");
-        match ctx.state.workers.take() {
-            Some(WorkerSelection::Single { worker }) => worker,
-            _ => panic!("a single selection"),
-        }
-    }
-
-    /// The stage's gateway under a controller whose address nothing
-    /// listens at: each ask comes back with no session.
-    fn under_no_session(stage: &WorkerSelectionStage) -> (LinkKeeper, RefusedAddress) {
-        use smg_grand_central::{
-            service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
-            worker_host::Objects,
-        };
-
-        let unserved = RefusedAddress::reserve();
-        let address = unserved.addr().to_string();
-        let settings = WorkerFollowerSettings::of(address, None, "gateway".to_owned());
-        let objects = Arc::new(Objects::new(Arc::clone(&stage.worker_registry)));
-        let store = Arc::new(MemoryStore::new());
-        let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
-        stage
-            .policy_registry
-            .set_controller(keeper.under_controller(objects));
-        (keeper, unserved)
-    }
-
-    /// One image's encode request, asked of the stage's controller and
-    /// placed by what the ask holds.
-    async fn asked_and_placed(
-        stage: &WorkerSelectionStage,
-        model: &str,
-    ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
-        let policies = &stage.policy_registry;
-        let decider = placement::OwnPlacer(policies.engine()).decider(policies);
-        let placement::Decider::Controller(asking) = &decider else {
-            panic!("the gateway is under a controller");
-        };
-        let (items, demand) = ([vec![1]], image_for_a_seeing_decode());
-        let inputs = PlacementInputs::default();
-        let ask = stage.ask_encode(asking, model, inputs, &items, demand, pictured(1));
-        let answer = ask.expect("the request is asked").await;
-        stage.placed_encode_prefill_decode_workers(
-            model,
-            inputs,
-            &items,
-            demand,
-            None,
-            || pictured(1),
-            Some(answer),
-        )
-    }
-
-    /// The page of the stage's engine.
-    fn page_of(stage: &WorkerSelectionStage) -> String {
-        let mut page = String::new();
-        let engine = stage.policy_registry.engine().expect("an engine");
-        engine.render_series(&mut page);
-        page
-    }
-
-    /// The registry of a gateway whose engine's encode profile keeps no
-    /// encoder: a filter of a host's own build keeps nobody.
-    fn policies_keeping_no_encoder() -> PolicyRegistry {
-        use smg_grand_central::{
-            document::{AppliedSpec, PolicySpec},
-            engine::{Candidate, Constraints, Filter, RequestFacts},
-            stages::StageRegistry,
-        };
-
-        use crate::{
-            config::types::RoutingKeyOverrideConfig, routers::common::placement::tests::engine_on,
-        };
-
-        /// A filter that keeps nobody.
-        #[derive(Debug)]
-        struct KeepsNone;
-
-        impl Filter for KeepsNone {
-            fn name(&self) -> &'static str {
-                "keeps_none"
-            }
-
-            fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
-                false
-            }
-        }
-
-        let mut stages = StageRegistry::builtin();
-        let added = stages.filter("keeps_none", || Box::new(KeepsNone));
-        assert!(added.is_ok(), "the name is free");
-        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-        let mut document = document.expect("the three sides' presets");
-        let encode = document.profiles.get_mut("encode");
-        encode
-            .expect("the encode side's profile")
-            .filter
-            .push("keeps_none".into());
-        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-        let policies = PolicyRegistry::for_engine(
-            PolicyConfig::RoundRobin,
-            RoutingKeyOverrideConfig::default(),
-        );
-        engine_on(&policies, spec.expect("the stages hold the filter"));
-        policies
     }
 
     /// Where the second pair's decode stands and its prefill is doubted,

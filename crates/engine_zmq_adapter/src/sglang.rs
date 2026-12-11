@@ -2277,6 +2277,28 @@ mod tests {
         }
     }
 
+    /// A caller told of its sends hears of none for a request refused here.
+    #[tokio::test]
+    async fn a_caller_is_told_of_a_sent_request_and_of_no_refused_one() {
+        let (client, _engine, _dir) = connected_pair(RuntimeType::Sglang).await;
+        let request = |selected| sglang_proto::GenerateRequest {
+            request_id: "r".into(),
+            tokenized: Some(sglang_proto::TokenizedInput {
+                input_ids: vec![1, 2],
+                original_text: String::new(),
+            }),
+            token_ids_logprob: selected,
+            ..Default::default()
+        };
+        let mut sends = 0;
+        let mut told = || sends += 1;
+        let refused = client.generate_sglang_at_send(request(vec![5]), &mut told);
+        assert!(refused.await.is_err(), "the merged path refuses it");
+        let sent = client.generate_sglang_at_send(request(vec![]), &mut told);
+        assert!(sent.await.is_ok(), "the request goes out");
+        assert_eq!(sends, 1, "the refused request handed the engine no frame");
+    }
+
     /// End-to-end over ipc:// for an SGLang backend: the adapter frames the
     /// scheduler's own `TokenizedGenerateReqInput`, and maps slim batches
     /// back to vLLM-proto responses, matched stop included.

@@ -725,11 +725,18 @@ The engine writes it with the admissions' families, under any spec.
 
 A gateway under a controller counts each request that its own engine placed in the controller's stead.
 
-- `smg_policy_placed_without_controller_total{reason}` counts such a request once, when the gateway sends it to its worker, and a pair once, when its prefill is sent.
-  A selection that is never sent counts nothing, so a refused, queued or dropped selection adds nothing.
+- `smg_policy_placed_without_controller_total{reason}` counts each attempt of such a request once, when the attempt's first leg goes out to a worker.
+  An attempt none of whose legs goes out counts nothing, so a refused, queued or dropped selection adds nothing.
+
+- A leg is the request itself, or for a pair its encoders, its prefill or its decode.
+  A leg goes out when the gateway hands it to the transport, so a send that then fails to connect still counts.
+
+- A fan-out that sends no prefill counts at its decode.
+  A batch counts at its first sub-request that is sent past its own refusals.
 
 - The reason is why the controller's answer did not place the request.
   A later selection of the same request, such as the one at the head of the prefill queue, carries the first one's reason.
+  Behind a pick that lost its prefill slot, that reason is `no-target-held`.
 
 - `reason` has nine values:
 

@@ -182,6 +182,7 @@ impl WebRtcBridge {
     /// Create both peer connections, perform SDP exchange with upstream, and
     /// return `(bridge, client_sdp_answer)`. A client offer that names no
     /// `sha-256` fingerprint fails ahead of all of it.
+    /// `on_send` is called on the line that sends the offer upstream.
     ///
     /// The caller should then register the call, spawn `bridge.run()`, and
     /// return the SDP answer to the client.
@@ -199,6 +200,7 @@ impl WebRtcBridge {
         bind_addr: IpAddr,
         stun_server: Option<SocketAddr>,
         model: &str,
+        on_send: impl FnOnce(),
     ) -> Result<(Self, String), BridgeSetupError> {
         // The client's certificate is checked by a sha-256 digest alone, as
         // the upstream's is: an offer that names none fails ahead of any
@@ -276,6 +278,7 @@ impl WebRtcBridge {
             .ok_or_else(|| anyhow::anyhow!("SDP apply produced no offer"))?;
 
         // -- 3. Send offer to OpenAI, get answer ----------------------------
+        on_send();
         let upstream_answer = send_sdp_to_upstream(
             http_client,
             upstream_url,

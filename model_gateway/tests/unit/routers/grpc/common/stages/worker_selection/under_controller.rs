@@ -2233,7 +2233,8 @@ async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestCon
 /// request's guards, a single request's or the decode's. What it answers
 /// holds those sends.
 fn say_sent(ctx: &mut RequestContext) -> (Option<PrefillLoadGuard>, LoadGuards) {
-    let prefill = ctx.state.pd_prefill_guard.take().map(PrefillAhead::sent);
+    let ahead = ctx.state.pd_prefill_guard.take();
+    let prefill = ahead.map(|ahead| ahead.sent().0);
     let workers = ctx.state.workers.as_ref().expect("the stage placed it");
     (prefill, LoadGuards::new(workers, None))
 }

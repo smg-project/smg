@@ -461,6 +461,7 @@ async fn setup_and_spawn_bridge(
         bind_addr,
         stun_server,
         model,
+        || worker.on_send(),
     )
     .await
     {

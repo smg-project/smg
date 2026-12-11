@@ -48,14 +48,23 @@ impl SpecApplies {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ByHost {
+    /// The host asks no controller about such a request: `not-asked`.
     NotAsked,
+    /// The link held no session when the request was asked: `no-session`.
     NoSession,
+    /// No answer came within the wait: `late`.
     Late,
+    /// The controller answered `Busy` and left the request to the host: `busy`.
     Busy,
+    /// The link had no credit for the ask: `no-credit`.
     NoCredit,
+    /// An ask under the same request id was still out: `in-flight`.
     InFlight,
+    /// The ask's send failed: `unsent`.
     Unsent,
+    /// The answer came past its dispatch deadline: `past-deadline`.
     PastDeadline,
+    /// The host could send to none of the answer's workers: `no-target-held`.
     NoTargetHeld,
 }
 
@@ -127,8 +136,8 @@ pub(super) struct PlacedByHost {
 
 /// The count a placement its host made in its controller's stead owes:
 /// made once, where the placement's request is sent
-/// ([`Placed::guard`](crate::tracking::Placed::guard)). A placement dropped
-/// unsent counts nothing.
+/// ([`CountAtSend::count`](crate::tracking::CountAtSend::count)). A
+/// placement dropped unsent counts nothing.
 #[cfg(feature = "follower")]
 #[derive(Clone, Copy, Debug)]
 pub struct WithoutController(&'static AtomicU64);
@@ -190,7 +199,7 @@ impl InProcess {
     ) -> Result<Placement<'a>, Unplaced> {
         if let Ok(placement) = &mut answer {
             let count = self.placed_by_host.of(why);
-            placement.without_controller = Some(WithoutController(count));
+            placement.owes_count(WithoutController(count));
         }
         answer
     }
