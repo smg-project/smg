@@ -907,13 +907,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
 
 - A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file.
+  Its take then reads no file, and it reads no difference from its leader.
 
 - The base is the file with its bindings as written.
   A file of one profile is the base with its one binding written out, and with none.
-
-- A standby says nothing of its file while an audit stands, as at any time.
-  No status line, count or readiness word reads it.
 
 - A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
 
@@ -975,6 +972,17 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - A standby follows the leader's spec if replication is configured and working.
 
 - It validates its own file at startup, and watches without applying it while following.
+
+- While its standby is synced it runs the leader's generation, and compares its file with it.
+  It compares at each file change, entered generation, start of its sync, and end of a restore's loss (below).
+  A difference warns once per generation, and again at the first sync after a lead.
+
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
+  A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
+  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
+  Following a newer leader's place ends nothing.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.

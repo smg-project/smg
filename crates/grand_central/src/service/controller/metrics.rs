@@ -98,6 +98,10 @@ pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// kept. A document that is the standing one counts as neither. Rendered
 /// with [`SPEC_GENERATION`].
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
+/// `1` while this replica's standby is synced, no restore that stated no generation
+/// stands, and its spec file would not stand as the generation it runs: another
+/// digest, or another `generation` line.
+pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
@@ -240,6 +244,7 @@ struct SpecSeries {
     generation: Gauge,
     applied: Counter,
     rejected: Counter,
+    file_differs: Gauge,
 }
 
 /// What the load monitor's polls did, how often an overload verdict of a
@@ -591,6 +596,11 @@ impl Metrics {
                 None,
                 "Policy spec documents a source handed over, by result (applied, rejected)".into(),
             );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_FILE_DIFFERS),
+                None,
+                "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
+            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -603,6 +613,9 @@ impl Metrics {
                     .register_gauge(&Key::from_name(SPEC_GENERATION), &metadata),
                 applied: result("applied"),
                 rejected: result("rejected"),
+                file_differs: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
                 generations,
             }
         });
@@ -641,6 +654,8 @@ impl Metrics {
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
+            let differs = spec.generations.file_differs(sample.synced);
+            spec.file_differs.set(if differs { 1.0 } else { 0.0 });
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);

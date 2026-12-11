@@ -334,6 +334,8 @@ pub struct Log {
     /// The highest count of moves told: `told` is owed a telling while
     /// `moves` is past it, and is told under no lock.
     told_at: AtomicU64,
+    /// The highest term the store's own take started here ([`Journal::led`]).
+    led: AtomicU64,
 }
 
 // The layout the log's doc states: the lock is the first field, and on a
@@ -344,7 +346,7 @@ const _: () = {
     assert!(
         size_of::<Log>()
             == size_of::<Mutex<Ring>>()
-                + 3 * size_of::<AtomicU64>()
+                + 4 * size_of::<AtomicU64>()
                 + size_of::<usize>()
                 + size_of::<Option<Box<dyn Fn() + Send + Sync>>>()
     );
@@ -385,6 +387,7 @@ impl Log {
             told: None,
             moves: AtomicU64::new(0),
             told_at: AtomicU64::new(0),
+            led: AtomicU64::new(0),
         }
     }
 
@@ -1013,6 +1016,7 @@ impl Journal for Log {
             return;
         }
         self.term.store(term, Ordering::Relaxed);
+        self.led.store(term, Ordering::Relaxed);
         // The store took a lease: it applies no more of another leader's
         // events, and the term starts with a position of its own.
         ring.adopting = None;
@@ -1034,6 +1038,10 @@ impl Journal for Log {
 
     fn followed(&self) -> Option<u64> {
         Log::followed(self)
+    }
+
+    fn led(&self) -> Option<u64> {
+        Some(self.led.load(Ordering::Relaxed))
     }
 
     fn released(&self) {

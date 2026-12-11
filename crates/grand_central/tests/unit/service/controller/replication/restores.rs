@@ -464,6 +464,10 @@ impl Journal for AtTheCut {
         self.log.followed()
     }
 
+    fn led(&self) -> Option<u64> {
+        self.log.led()
+    }
+
     fn released(&self) {
         self.log.released();
     }

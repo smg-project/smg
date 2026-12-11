@@ -1122,7 +1122,7 @@ fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
                     Ok(false)
                 }
             },
-            |passed| found(if passed.is_some() { "pass" } else { "no pass" }, None),
+            |passed| found(if passed.is_ok() { "pass" } else { "no pass" }, None),
             |number, digest| found("standing", Some((number, digest))),
         )
     };
