@@ -372,6 +372,10 @@ enum Look {
     /// The file was read and its document handed to the door, with this
     /// outcome.
     Read(Result<ApplyOutcome, SpecRejected>),
+    /// The file stands and a leader's read of it failed: an error of the
+    /// read, and no state of the file. The state stays unread, and the
+    /// look after reads it again. The error is told once.
+    Unread(SpecRejected),
 }
 
 /// The file source: the path, and where its watch stands.
@@ -401,6 +405,10 @@ pub(crate) struct SpecFile {
     moved: Option<Seen>,
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
+    /// The error of a leader's read that failed on the state in `moved`,
+    /// as it was told: the same error at the look after is told no second
+    /// time.
+    unread: Option<String>,
 }
 
 impl SpecFile {
@@ -456,6 +464,7 @@ impl SpecFile {
             shown: false,
             moved: None,
             unsettled: 0,
+            unread: None,
         }
     }
 
@@ -494,6 +503,7 @@ impl SpecFile {
                     shown: false,
                     moved: None,
                     unsettled: 0,
+                    unread: None,
                 });
             }
         }
@@ -534,10 +544,12 @@ impl SpecFile {
         if now == self.read && !again {
             self.moved = None;
             self.unsettled = 0;
+            self.unread = None;
             return Look::Same;
         }
         if self.moved.as_ref() != Some(&now) {
             self.moved = Some(now);
+            self.unread = None;
             return self.settling(lead.is_some());
         }
         let document = match &now {
@@ -551,13 +563,31 @@ impl SpecFile {
                     // It moved under the read: what the read gave, bytes or
                     // an error, is no state of the file.
                     self.moved = Some(after);
+                    self.unread = None;
                     return self.settling(lead.is_some());
                 }
                 document
             }
         };
+        // A leader's read that failed on a file that stands, as where the
+        // process has no descriptor left to open it: an error of the read,
+        // and no state of the file. The state stays unread and stays in
+        // `moved`, so the look after reads it again, and the error is told
+        // once. A file over the bound is a state: its size says so.
+        if lead.is_some() {
+            if let (Seen::File(_), Err(SpecRejected::Unreadable(error))) = (&now, &document) {
+                self.unsettled = 0;
+                let failed = SpecRejected::Unreadable(error.clone());
+                if self.unread.as_ref() == Some(error) {
+                    return Look::Unread(failed);
+                }
+                self.unread = Some(error.clone());
+                return Look::Unread(self.door.reject(failed));
+            }
+        }
         self.moved = None;
         self.unsettled = 0;
+        self.unread = None;
         if lead.is_none() {
             // A replica that follows: the door is shown what the file
             // holds and applies nothing, and nothing is said of a file the

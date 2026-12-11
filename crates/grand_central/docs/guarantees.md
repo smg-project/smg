@@ -719,6 +719,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
 
+- A read that fails on a file that stands, as where the process has no file descriptor left, is no state of the file.
+  A leader logs and counts it once, and reads the file again each second until a read works.
+
 - Unchanged specs count as neither apply nor rejection.
 
 - A fast same-size edit can escape detection if the file identity does not move.
