@@ -630,51 +630,49 @@ impl<G: Generation> LoadState<G> {
     }
 }
 
-/// Whether `new` only added or refreshed already-idle DP ranks (`running == 0`,
-/// `waiting == 0`, `waiting_uncached_tokens == 0`) while at least one other
-/// rank kept its previous timestamp — an idle-rank heartbeat that cannot
-/// reflect dispatches sent to an older rank and should therefore preserve the
-/// previous `local_at_sample` baseline.
+/// Whether `new` only added, dropped, or refreshed already-idle DP ranks
+/// (`running == 0`, `waiting == 0`, `waiting_uncached_tokens == 0`) while
+/// every previously busy rank stayed present and at least one rank kept its
+/// prior per-rank timestamp — an idle-rank update that cannot reflect
+/// dispatches sent to an older rank and should preserve `local_at_sample`.
 fn idle_rank_heartbeat_only(old: &WorkerLoadResponse, new: &WorkerLoadResponse) -> bool {
-    if new.loads.len() <= 1
-        || new.loads.len() < old.loads.len()
-        || !new.ranks_are_dp_ranks()
-        || !old.ranks_are_dp_ranks()
-        || !old
-            .loads
-            .iter()
-            .all(|or| new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
-    {
+    if new.loads.is_empty() || !new.ranks_are_dp_ranks() || !old.ranks_are_dp_ranks() {
         return false;
+    }
+    let is_busy = |r: &crate::worker::SchedulerLoadSnapshot| {
+        r.num_running_reqs > 0 || r.num_waiting_reqs > 0 || r.num_waiting_uncached_tokens > 0
+    };
+    let mut dropped_idle = false;
+    for or in &old.loads {
+        if !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank) {
+            if is_busy(or) {
+                return false;
+            }
+            dropped_idle = true;
+        }
     }
     let mut refreshed_any = false;
     let mut kept_older = false;
     for nr in &new.loads {
-        let nr_busy = nr.num_running_reqs > 0
-            || nr.num_waiting_reqs > 0
-            || nr.num_waiting_uncached_tokens > 0;
         match old.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
             Some(or) if nr.sampled_at.is_some() && nr.sampled_at == or.sampled_at => {
                 kept_older = true;
             }
             Some(or) => {
-                let or_busy = or.num_running_reqs > 0
-                    || or.num_waiting_reqs > 0
-                    || or.num_waiting_uncached_tokens > 0;
-                if nr_busy || or_busy {
+                if is_busy(nr) || is_busy(or) {
                     return false;
                 }
                 refreshed_any = true;
             }
             None => {
-                if nr_busy {
+                if is_busy(nr) {
                     return false;
                 }
                 refreshed_any = true;
             }
         }
     }
-    refreshed_any && kept_older
+    (refreshed_any || dropped_idle) && kept_older
 }
 
 #[cfg(test)]
@@ -1087,6 +1085,35 @@ mod tests {
             state.snapshot().report_for_worker(&worker).map(|r| r.2),
             Some(Some(0)),
             "an idle-only sibling heartbeat must preserve the previous local_at_sample baseline"
+        );
+
+        // Replacing an idle sibling ([0 busy, 1 idle] -> [0 busy, 2 idle])
+        // while busy rank 0 keeps its timestamp must also preserve the baseline.
+        let t1b = t1 + std::time::Duration::from_millis(50);
+        let replaced_idle_sibling = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t1b),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 10,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t1b),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), replaced_idle_sibling)]);
+        assert_eq!(
+            state.snapshot().report_for_worker(&worker).map(|r| r.2),
+            Some(Some(0)),
+            "replacing an idle sibling rank while a busy rank keeps its sample must preserve local_at_sample"
         );
 
         // Once rank 0 publishes a fresh sample, local_at_sample updates to 10.
