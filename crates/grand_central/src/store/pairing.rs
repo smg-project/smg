@@ -1,47 +1,27 @@
-//! The pair classes (design 4.1 and 5.3): which decodes a prefill may hand
-//! its KV blocks to, derived by whoever holds the worker objects of a
-//! model's two lists, and read by every pair decision as a class on its
-//! rows and a table of classes.
+//! The pair classes: which decodes a prefill may hand its KV blocks to. Whoever holds the worker
+//! objects of a model's two lists derives them ([`PairClasses::derive`]); the store derives none.
+//! A pair decision reads them as a class on each row and a table of classes ([`PairTable`]).
 //!
-//! One invariant: **a worker has one class, and which classes pair is a
-//! table of classes.** Two prefills that may pair with the same decodes
-//! share one class, and so do two decodes that may pair with the same
-//! prefills, whatever else tells them apart. A worker stands once in its
-//! pool: a decode that reports no transport pairs, leniently, with prefills
-//! of two transports, and is still one row of one class, which both
-//! prefill classes list ([`PairTable`]). The table names classes, never
-//! rows, so it grows with the classes that differ and a pool never does.
+//! A worker has one class. Workers of a side that pair with the same partners, and first with the
+//! same of them, share a class whatever else tells them apart: a decode that reports no transport
+//! and pairs, leniently, with prefills of two transports is one row of one class, which both
+//! prefill classes list. The table names classes, never rows, so it grows with the classes that
+//! differ and not with the pool.
 //!
-//! What a pair is compared on is the rule of [`mismatch`] under one of
-//! three modes ([`Pairing`]): a runtime, an operator's protocol, a KV
-//! transport, four KV layout facts and an engine version, each a fact its
-//! worker reports or leaves unknown. The mode judges the KV handoff alone.
-//! A prepared-input contract is no part of what a mode judges: two workers
-//! pair only where both state the same contract or neither states one, in
-//! every mode.
-//! What a wire cannot carry at all is that wire's fact and no mode switches
-//! it off ([`runtime_specific`]): where a pair's requests are built for one
-//! runtime, two known runtimes never pair.
+//! A pair is judged by [`mismatch`] under a [`Pairing`] mode, which judges the KV handoff alone
+//! (runtime, protocol, transport, four layout facts, version). Prepared-input contracts are
+//! compared in every mode. Where a pair's requests are built for one runtime
+//! ([`runtime_specific`]), two different known runtimes never pair, and no mode switches that off.
 //!
-//! On such a wire a pair one of whose workers names no runtime goes behind
-//! every other pair. The classes state it beside their table, as the
-//! decode classes each prefill class is paired with first
-//! ([`FirstPartners`]): its partners in every other pair. A pair decision
-//! then makes a pair with a worker of unknown runtime only while no first
-//! pair is open. One table holds the pairs of both sides of the wire's
-//! fact, so a pair of the plain side is a first pair too: that order
-//! stands inside the runtime-specific side, and none between the two. Two
-//! workers share a class where they pair alike and pair first alike.
+//! On such a wire a pair one of whose workers names no runtime goes behind every other pair: a
+//! pair decision makes it only while no first pair is open ([`FirstPartners`]). One table holds
+//! both sides of the wire's fact, so a pair of the plain side is a first pair too: the order holds
+//! inside the runtime-specific side, and none between the two.
 //!
-//! The derivation ([`PairClasses::derive`]) is a function of the membership
-//! and the mode and of nothing else. It numbers each side's classes in the
-//! order that side's workers are given, so two holders that give one
-//! membership in one order number its classes alike. The store derives
-//! none.
-//!
-//! Every value here is opaque text: a runtime, a transport and a layout
-//! fact are compared for equality and never interpreted. Deriving a
-//! descriptor from what an engine reports is the registration handshake's.
+//! The derivation depends on the membership and the mode alone. It numbers each side's classes
+//! in the order that side's workers are given, so two holders that give one membership in one
+//! order number its classes alike. Every value is opaque text, compared for equality and never
+//! interpreted.
 
 use std::{
     collections::hash_map::Entry,
@@ -64,9 +44,8 @@ use crate::{
 #[path = "../../tests/unit/store/pairing/tests.rs"]
 mod tests;
 
-/// The KV layout facts a descriptor may report, in the order they are
-/// compared: the short name a pairing key spells, then the name a mismatch
-/// reports.
+/// The KV layout facts a descriptor may report, in the order compared: the short name a pairing
+/// key spells, then the name a mismatch reports.
 pub const LAYOUT_FACTS: [(&str, &str); 4] = [
     ("dtype", "kv_cache_dtype"),
     ("page", "page_size"),
@@ -74,12 +53,10 @@ pub const LAYOUT_FACTS: [(&str, &str); 4] = [
     ("model", "model_dtype"),
 ];
 
-/// What one prefill or decode worker offers a rendezvous partner, beside
-/// its runtime (the row's engine kind). A field left `None` is one the
-/// worker does not report. A blank value is no report either, and the rule
-/// never meets one: the store's door hands it a normalized descriptor
-/// ([`PairingDescriptor::normalize`]), as the gateway's own derive drops a
-/// blank label where it makes a worker's descriptor.
+/// What one prefill or decode worker offers a rendezvous partner, beside its runtime (the row's
+/// engine kind). A field left `None` is one the worker does not report. A blank value is no
+/// report either, and the rule never meets one: the store's door hands it a normalized
+/// descriptor ([`PairingDescriptor::normalize`]).
 ///
 /// The record gains fields: code outside this crate starts from the default
 /// and assigns what it knows, and a pattern of it ends with `..`.
@@ -89,19 +66,8 @@ pub struct PairingDescriptor {
     /// The protocol an operator set. Two workers that both set one are
     /// compared on it whole.
     pub protocol: Option<String>,
-    /// The prepared-input contract the worker states: a worker that hands a
-    /// partner a request's prepared inputs, or takes them from one, names
-    /// the contract it does so by. Two workers pair only where both state
-    /// the same contract or neither states one, in every mode.
-    ///
-    /// `None` states no contract, and the rule reads a worker that has
-    /// none. The rule reads this field of the descriptor a member hands
-    /// it. A host that keeps worker objects hands it the contract of the
-    /// worker object alone, whatever a row's descriptor states here, and
-    /// its mapping of a worker's descriptor states none. A host that
-    /// derives its pair classes itself states here the contract it reads
-    /// of its worker: of a worker object, through the worker crate's
-    /// reader of it.
+    /// The prepared-input contract, if any; a deriving host sets it from its worker, not the row.
+    /// In every mode, workers pair only where both state the same one or neither does.
     pub prepared_input: Option<String>,
     /// The KV transport.
     pub transport: Option<String>,
@@ -333,24 +299,17 @@ fn runtimes(prefill: &Member<'_>, decode: &Member<'_>) -> Agreement {
     Agreement::of(prefill.known_runtime(), decode.known_runtime())
 }
 
-/// The first component `prefill` and `decode` cannot pair on under `mode`,
-/// if any: their prepared-input contracts first, then the KV handoff as the
-/// mode judges it.
-///
-/// A prepared-input contract is judged in every mode, off too: a worker
-/// that states one pairs with a worker that states the same one and with no
-/// other, and a worker that states none pairs with a worker that states
-/// none.
-///
-/// Runtime, transport and each KV layout fact are hard facts: a known
-/// difference refuses the pair in every mode but off, a fact one side
-/// reports and the other does not only under strict, and a layout fact
-/// neither side reports is not compared. Two protocols set by operators are
-/// compared whole and settle the pair when equal; one set on one side alone
-/// cannot be checked against reported facts, so strict refuses it and
-/// lenient falls through to the facts. The version is a soft fact: workers
-/// report it unevenly and a rolling upgrade mixes versions, so it counts
-/// under strict alone, and only when both sides report one.
+/// The first component `prefill` and `decode` cannot pair on under `mode`, if any, in this order:
+/// 1. prepared-input contracts, in every mode (off too): the same one on both, or none on both;
+/// 2. under off, nothing more;
+/// 3. the runtime, a hard fact: a known difference refuses, and a runtime unknown on either side
+///    refuses under strict only;
+/// 4. protocols set by operators, compared whole: equal settles the pair, different refuses;
+///    one set on one side alone is refused under strict, and lenient goes on to the facts;
+/// 5. the transport as the runtime, then each KV layout fact: a known difference refuses, one
+///    side's report alone refuses under strict only, and a fact neither reports is not compared;
+/// 6. the version, under strict alone and only where both report one: workers report it
+///    unevenly and a rolling upgrade mixes versions.
 pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Option<Mismatch> {
     let (mine, theirs) = (prefill.descriptor, decode.descriptor);
     if mine.prepared_input != theirs.prepared_input {
@@ -492,45 +451,30 @@ pub struct PairClasses {
 }
 
 impl PairClasses {
-    /// Derive the pair classes of one model's `prefills` and `decodes`
-    /// under `mode`.
+    /// Derive the pair classes of one model's `prefills` and `decodes` under `mode`.
     ///
-    /// A prefill pairs with every decode on its side of
-    /// [`runtime_specific`] that [`wire_mismatch`] does not refuse. It
-    /// pairs first with each of them but one that leaves the pair's
-    /// runtime unknown on the runtime-specific side: there a first pair's
-    /// two workers name one runtime. The prefills that pair with the same
-    /// decodes, and first with the same of them, are one prefill class, and
-    /// the decodes that pair so with the same prefills are one decode class:
-    /// workers of two descriptors that pair alike share a class. Each
-    /// side's classes are numbered from `1` in the order their first worker
-    /// is given, and a worker that pairs with nobody is class `0` and takes
-    /// no number. The table lists, for each prefill class, the decode
-    /// classes it pairs with: every decode class is named by some list, so
-    /// the table numbers densely, as the engine asks of a host
-    /// ([`PairTable::new`]). The first partners list, for each prefill
-    /// class, the decode classes it pairs with first: whole classes of its
-    /// own list ([`FirstPartners::within`]). None is kept where every pair
-    /// goes first and where none does: no pair then goes ahead of another.
+    /// A prefill pairs with every decode on its side of [`runtime_specific`] that
+    /// [`wire_mismatch`] does not refuse, and first with each of them but one that leaves the
+    /// pair's runtime unknown on the runtime-specific side. Workers of a side that pair, and pair
+    /// first, with the same partners are one class. Each side's classes are numbered from `1` in
+    /// the order their first worker is given; a worker that pairs with nobody is class `0`. The
+    /// table lists, for each prefill class, the decode classes it pairs with, and every decode
+    /// class is named by some list, as [`PairTable::new`] asks. The first partners list the
+    /// decode classes each prefill class pairs with first, whole classes of its own list
+    /// ([`FirstPartners::within`]); none is kept where every pair goes first or none does.
     pub fn derive(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Self {
         Derivation::default().whole(prefills, decodes, mode)
     }
 
-    /// The classes as an engine over worker lists reads them
-    /// ([`PartnerClasses`]): each worker's class by its place in the
-    /// caller's list, with this derivation's table and its first partners,
-    /// which they take.
+    /// The classes as an engine over worker lists reads them ([`PartnerClasses`]): each worker's
+    /// class by its place in the caller's list, with this derivation's table and first partners.
     ///
-    /// `prefills` and `decodes` say, for each place of the caller's two
-    /// lists in order, whether the worker there was among the members
-    /// derived. The members derived stand in the lists' order, so each
-    /// takes its class as derived. A worker that was not among them takes
-    /// class `0`, which pairs with nobody. A debug build holds the caller
-    /// to its word on both ends: a member was derived for every place it
-    /// says so of, and it says so of a place for every member derived. A
-    /// release build answers a broken word and faults nothing: a place
-    /// given with no member derived takes class `0`, and a member derived
-    /// with no place given is passed over.
+    /// `prefills` and `decodes` say, for each place of the caller's two lists in order, whether
+    /// the worker there was among the members derived. The members derived stand in the lists'
+    /// order, so each takes its class as derived; any other place takes class `0`, which pairs
+    /// with nobody. A debug build asserts that the places marked and the members derived are
+    /// equal in number. A release build faults nothing: a marked place with no member left takes
+    /// class `0`, and a member left with no marked place is passed over.
     #[must_use]
     pub fn by_place(
         self,
@@ -681,9 +625,7 @@ fn numbered(
 /// One distinct offer of a pool as a derivation keeps it.
 #[derive(Clone, Copy)]
 struct Slot {
-    /// Where the offer's first worker stands in its pool. That worker's
-    /// facts spell the offer, and the offers are numbered as their first
-    /// workers come.
+    /// Where the offer's first worker stands in its pool; that worker's facts spell the offer.
     first: usize,
 }
 
@@ -817,10 +759,9 @@ impl Derivation {
             verdicts,
             work,
         } = self;
-        // One row a prefill offer: the decode offers it pairs with, each
-        // beside whether the pair goes first. A side's offers stand in the
-        // order their first workers come, and the classes are numbered in
-        // it. One prefill class a distinct row.
+        // One row a prefill offer: the decode offers it pairs with, each beside whether the pair
+        // goes first. Offers stand, and classes are numbered, in the order their first workers
+        // come. One prefill class a distinct row.
         let rows = &mut work.rows;
         rows.resize_with(prefill.slots.len(), Vec::new);
         for (row, verdicts) in rows.iter_mut().zip(&*verdicts) {
@@ -833,10 +774,9 @@ impl Derivation {
         }
         let numbering = &mut work.numbering;
         numbered(rows, numbering, &mut work.row_class, &mut work.row_firsts);
-        // One column a decode offer: the prefill classes it pairs with,
-        // ascending as the classes are walked, each beside whether it
-        // pairs with the offer first. One decode class a distinct column:
-        // the offers a class takes first stand apart from its others.
+        // One column a decode offer: the prefill classes it pairs with, ascending, each beside
+        // whether it pairs with the offer first. One decode class a distinct column: the offers
+        // a class takes first stand apart from its others.
         let columns = &mut work.columns;
         columns.resize_with(decode.slots.len(), Vec::new);
         for (class, &first) in (1u32..).zip(&work.row_firsts) {
@@ -905,21 +845,11 @@ impl Derivation {
 enum Verdict {
     /// The two pair, and no pair goes ahead of theirs: a first pair.
     Pairs,
-    /// The two pair on the runtime-specific side, and one of them names no
-    /// runtime: such a pair goes behind every first pair.
-    ///
-    /// The verdict marks the pair that goes behind and not the one that
-    /// goes ahead, because one table holds both sides of the wire's fact
-    /// and a pair decision makes every pair that is not first only while
-    /// no first pair is open. A pair of the plain side, which builds no
-    /// request for a runtime, is so a first pair, as a pair on one known
-    /// runtime is: a gateway that speaks both wires is held to neither,
-    /// and a model none of whose workers leaves its runtime unknown keeps
-    /// no first partner at all.
+    /// The two pair on the runtime-specific side and one names no runtime: the pair goes behind
+    /// every first pair. A pair of the plain side is a first pair (module docs).
     Behind,
-    /// The two make no pair: they stand on two sides of the wire's fact,
-    /// where no pair is drawn and nothing is compared, or the rule refuses
-    /// them on one side of it ([`wire_mismatch`]).
+    /// No pair: the two stand on two sides of the wire's fact, where nothing is compared, or
+    /// [`wire_mismatch`] refuses them on one side of it.
     Apart,
 }
 
