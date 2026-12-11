@@ -206,10 +206,10 @@ enum OldLife {
 struct Held {
     /// A row's object id in the registry and its [`Laid`], by row id. It
     /// shares one remainder and one object with `rows` ([`Self::replace`]
-    /// writes both), so a reader of either one takes one lookup. A whole
-    /// row (`Objects::row`), a status copy and a standby's kept instant go
-    /// by object id, in two lookups. Hashed as the store's row table is: a
-    /// lease's booking reads it ([`Objects::count_of`]).
+    /// writes both), so a reader by row id finds either in one lookup. A
+    /// whole row (`Objects::row`), a status copy and a standby's kept
+    /// instant go by object id, in two lookups. Hashed as the store's row
+    /// table is: a lease's booking reads it ([`Objects::count_of`]).
     /// An entry may stand alone ([`Objects::put_alone`]).
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
@@ -452,12 +452,13 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 /// door's turn or a document door's lock, and no lock of the store is held
 /// over a write of the registry.
 ///
-/// The holder's entries sit behind a leaf lock: held only to read or write
-/// the entries, under the turn, under an object's mutation lock, or under a
-/// turn of the leases' files where the store asks one entry. Every write of
-/// it is made under the turn. Under it only the KV tables' own lock or the
-/// sent-prompt trees' own lock is taken, each the last: the tables never
-/// call the holder, and the trees queue an address and walk no tree there.
+/// The holder's entries sit behind a lock under which no lock of that
+/// order is taken: held only to read or write the entries, under the turn,
+/// under an object's mutation lock, or under a turn of the leases' files
+/// where the store asks one entry. Every write of it is made under the
+/// turn. Under it only the KV tables' own lock or the sent-prompt trees'
+/// own lock is taken, each a leaf: the tables never call the holder, and
+/// the trees queue an address and walk no tree there.
 ///
 /// # A host's write calls
 ///
@@ -561,7 +562,7 @@ pub struct Objects<G> {
     /// door's read, a first copy and the overload switch. Its place in the
     /// lock order: [`Objects`].
     turn: Mutex<()>,
-    /// The entries, behind the leaf lock of the order on [`Objects`]; the
+    /// The entries, behind their lock in the order on [`Objects`]; the
     /// store asks one entry under a turn of the leases' files
     /// ([`Self::lists_rank`], [`Self::count_of`]).
     held: RwLock<Held>,
