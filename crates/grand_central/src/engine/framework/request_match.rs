@@ -1238,9 +1238,9 @@ impl Engine {
     /// its prompt went. The answer is the word of the request's rows
     /// ([`Self::resolves_to_holders`]): zero where it is named none, and
     /// where no binding takes the request.
-    ///
-    /// A host asks it of a request whose list keeps [`Self::BY_REQUEST`],
-    /// ahead of the lookup that names holders.
+    /// A host asks it of a request whose list keeps [`Self::SECOND_BY_REQUEST`]
+    /// or [`Self::SHADOW_BY_REQUEST`], and the lookup that names holders asks
+    /// it for a caller that brings its whole decision.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(
@@ -1309,8 +1309,8 @@ impl Engine {
     pub(crate) const SECOND_BY_REQUEST: (u32, super::ShadowRows) =
         (u32::MAX - 1, super::ShadowRows::Unnamed);
 
-    /// The same for a canary and a single's shadow ([`Self::decide_keeping_by_request`]),
-    /// one under [`Self::SECOND_BY_REQUEST`]: one test tells the three from a position.
+    /// The word of a list one of whose model's bindings names a single's shadow, one under
+    /// [`Self::SECOND_BY_REQUEST`]: one test tells the three ([`Self::decide_keeping_by_request`]).
     #[cfg(feature = "in-process")]
     pub(crate) const SHADOW_BY_REQUEST: (u32, super::ShadowRows) =
         (u32::MAX - 2, super::ShadowRows::Unnamed);
