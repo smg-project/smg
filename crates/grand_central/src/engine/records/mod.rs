@@ -73,7 +73,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_report::oldest_sample, load_row, signal_values, ReportSignals, SignalCells,
+        SignalColumn,
+    },
     policies::round_robin::RoundRobin,
 };
 
@@ -706,9 +709,9 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// converted at its oldest rank's sample ([`load_row`], [`oldest_sample`]),
+/// and that instant on `clock`. One conversion for a list's record and for
+/// the report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -716,6 +719,7 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
+    let sampled_at = oldest_sample(report, sampled_at);
     // The conversion is asked the age of a report at its own sample.
     let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
     (row, clock.micros(sampled_at))

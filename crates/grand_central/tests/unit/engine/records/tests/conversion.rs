@@ -1,7 +1,10 @@
 //! The conversion of a list's reports under a snapshot: the decision that
 //! converts, what a decision beside it reads, and the look-ups draws pay.
 
+use smg_worker::worker::SchedulerLoadSnapshot;
+
 use super::*;
+use crate::engine::view::LoadReportCutoff;
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -491,4 +494,35 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 0, "62 counted");
     let _ = drawn(&spec, &clock, &pool, &workers, &loads, 32);
     assert_eq!(pool.conversions(), 1);
+}
+
+/// Past the age bound a decision reads no load of a silent rank's worker.
+#[test]
+fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let silent = Instant::now();
+    let pushed = silent + Duration::from_secs(20);
+    let mut report = one_rank_load(1, 0.1, 1_000.0);
+    let base = report.loads[0].clone();
+    let rank = |sampled_at| SchedulerLoadSnapshot {
+        sampled_at: Some(sampled_at),
+        ..base.clone()
+    };
+    report.loads = vec![rank(pushed), rank(silent)];
+    report.sampled_at = Some(pushed);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+    let live = Live::at(spec.engine(), &clock, pushed, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    let load = written[0].load.expect("a report");
+    assert_eq!(load.report_age_ms, 20_000);
+    let cutoff = LoadReportCutoff::new(clock.micros(pushed), 15_000);
+    assert!(
+        cutoff.load(&written[0]).is_none(),
+        "stale by its silent rank"
+    );
 }

@@ -39,6 +39,7 @@ mod charged;
 mod follows;
 mod limited;
 mod measure;
+mod ranks;
 mod reserved;
 mod shared;
 mod signals;

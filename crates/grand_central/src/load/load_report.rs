@@ -95,6 +95,15 @@ pub fn load_row(
     }
 }
 
+/// The instant a report's row is as old as: its oldest entry's sample, an
+/// entry that states none being as old as the report. The report's own
+/// instant (`sampled_at`) still tells a new report from an old one.
+pub(crate) fn oldest_sample(report: &WorkerLoadResponse, sampled_at: Instant) -> Instant {
+    let entries = report.loads.iter();
+    let each = entries.map(|rank| rank.sampled_at.unwrap_or(sampled_at));
+    each.min().unwrap_or(sampled_at)
+}
+
 /// A summed engine count as the row's field: negative reads as none, and a
 /// sum past the field as the most it states.
 fn narrow(count: impl Into<i128>) -> u32 {

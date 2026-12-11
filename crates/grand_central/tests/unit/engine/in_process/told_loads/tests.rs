@@ -14,11 +14,12 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_worker::{
+    common_proto::EngineLoad,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     load::state::{one_rank_load, LoadSnapshot},
     model_card::ModelCard,
     registry::{event::WorkerEvent, WorkerId as ObjectId},
-    test_support::{no_health_check, ready_worker, WorkerRegistry},
+    test_support::{no_health_check, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
     worker::{
         NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec, WorkerStatus, WorkerType,
     },
@@ -1077,6 +1078,51 @@ async fn a_report_past_what_one_sum_holds_is_told_as_the_rows_most() {
     );
     assert_eq!(engine.upkeep_faults(), 0, "no conversion panics");
     assert!(!task.is_finished(), "the task goes on");
+    task.abort();
+}
+
+/// Each push of rank 0 is told as a new report, dated by silent rank 1.
+#[tokio::test(start_paused = true)]
+async fn each_push_of_one_rank_is_told_at_the_silent_ranks_sample() {
+    let (engine, heard) = keeping("least_load", false);
+    let worker = wide(0, 2);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("a free address");
+    let readers = Arc::new(LoadReaders::Aware);
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        readers,
+        1,
+        false,
+        false,
+    ));
+    engine.set_registry(registry as Arc<dyn Members>);
+    let published = monitor.subscribe();
+    engine.set_loads(monitor.subscribe());
+    let task = running(&engine).await;
+    let waiting = |waiting_requests| EngineLoad {
+        waiting_requests,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 1, &waiting(1), sample(0));
+    for queued in 1..4 {
+        let at = sample(1_000 * u64::from(queued));
+        monitor.apply_pushed_load(&worker, 0, &waiting(queued), at);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        let snapshot = Arc::clone(&published.borrow());
+        let (report, _) = snapshot.report(&url(0)).expect("the pushed report");
+        let silent = report.loads[1].sampled_at.expect("rank 1's sample");
+        let told = told_since(&heard);
+        let words: Vec<_> = told
+            .iter()
+            .map(|word| (word.row.queued, word.sampled_at_micros))
+            .collect();
+        let silent = engine.clock().micros(silent);
+        assert_eq!(words, [(queued + 1, silent)], "push {queued}");
+    }
     task.abort();
 }
 

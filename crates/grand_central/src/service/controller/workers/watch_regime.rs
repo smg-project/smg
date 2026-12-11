@@ -56,7 +56,7 @@ use crate::{
         records,
         view::{LoadRow, SignalSource},
     },
-    load::load_row,
+    load::{load_report::oldest_sample, load_row},
     service::proto::{self, OverloadRegime},
     store::GatewayId,
     worker_host::{Members, Objects},
@@ -289,6 +289,7 @@ pub(crate) fn read(
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
+                let sampled_at = oldest_sample(report, sampled_at);
                 let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
                 let age = now.saturating_duration_since(sampled_at).as_millis();
                 (row, u32::try_from(age).unwrap_or(u32::MAX))

@@ -267,7 +267,7 @@ use crate::{
         records,
         view::{Health, Session, SignalSource, WorkerId},
     },
-    load::load_row,
+    load::{load_report::oldest_sample, load_row},
     plugins::{grpc::view, shared::Shown},
     service::proto::{self, snapshot_request::Slice},
     store::{memory::SideOnFile, GatewayId, MemoryStore},
@@ -1090,7 +1090,8 @@ fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
 /// The sample of the loads slice for the worker `id`. It is the report of
 /// its `object` as a decision's record states it ([`load_row`], under the
 /// role the object's registration states): the report's ranks summed, aged
-/// at `now`. `None` where the load monitor holds no report of the worker.
+/// at `now` from the oldest rank's sample ([`oldest_sample`]). `None` where
+/// the load monitor holds no report of the worker.
 fn load_sample(
     id: WorkerId,
     object: &dyn Worker,
@@ -1099,6 +1100,7 @@ fn load_sample(
 ) -> Option<proto::LoadSample> {
     let (report, sampled_at) = loads.report_or_kept(object.url())?;
     let role = records::stated_role(&object.metadata().spec);
+    let sampled_at = oldest_sample(report, sampled_at);
     let load = load_row(report, role, now, sampled_at, SignalSource::Poll);
     Some(proto::LoadSample {
         worker_id: id.0,
