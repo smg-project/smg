@@ -19,9 +19,9 @@ use crate::service::{
     },
 };
 
-/// The end of an older build's stream: a name, and no take it left.
+/// The end of an older build's stream: a name, and no `TakeLeft`.
 fn named_by_older(ended: &Status, successor: &str) -> Status {
-    names_successor(ended, successor.to_owned(), &Take::default(), 0)
+    names_successor(ended, successor.to_owned(), None)
 }
 
 /// Another holder serves the address the lease named under term 4, and
@@ -46,7 +46,7 @@ async fn a_stream_is_followed_under_the_term_its_frames_state_not_the_one_dialed
         ..proto::ReplicationBatch::default()
     };
     let left = Status::aborted("this replica no longer leads term 5");
-    let end = names_successor(&left, "standby-0".to_owned(), &served, 5);
+    let end = names_successor(&left, "standby-0".to_owned(), Some((&served, 5)));
     let applied = AtomicBool::new(false);
     let script = async {
         let mut opened = bed.opened().await;
@@ -169,7 +169,7 @@ async fn waives(namer: Namer, when: When, held: Held) -> bool {
             let left = Status::aborted("this replica no longer leads term 1");
             (
                 frame,
-                names_successor(&left, "standby-1".to_owned(), &named, 1),
+                names_successor(&left, "standby-1".to_owned(), Some((&named, 1))),
             )
         }
         Namer::Older => {

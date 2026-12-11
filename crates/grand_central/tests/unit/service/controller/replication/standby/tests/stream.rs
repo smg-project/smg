@@ -923,38 +923,72 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
     }
 }
 
+/// A stream that ends on a frame that did not land ends the sync: an event
+/// past a gap, and each value this build cannot read that a frame reaches.
 #[tokio::test]
-async fn a_standby_whose_event_did_not_land_reads_not_synced() {
-    let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let leader = led();
-    let now = Instant::now();
-    follow(&standby.follower, &leader.1, now);
-    let place = standby.follower.place();
-    // The leader's event after the next: past a gap, it does not land.
-    leader.0.upsert(facts("http://b:8000", 1));
-    leader.0.upsert(facts("http://c:8000", 1));
-    let past = entries(&leader.1, place).pop().expect("the leader wrote");
-    standing.send_replace(bed.holds("leader-1", 1));
-    let named = standby.shared.leader_elsewhere();
-    let applied = AtomicBool::new(false);
-    let mut turns = standby.lag.lag().turns();
-    let held = || standby.shared.sync(Instant::now()).is_some();
-    let script = async {
-        let mut opened = bed.opened().await;
-        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        // A heartbeat that states no head: the standby reads synced.
-        let _ = turns.borrow_and_update();
-        opened.says(proto::ReplicationBatch::default()).await;
-        let turned = timeout(FIVE, turns.changed()).await;
-        assert!(matches!(turned, Ok(Ok(()))), "the heartbeat's turn");
-        assert!(held(), "at the heartbeat");
-        opened.says(batch(&past)).await;
-        opened
-    };
-    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-    assert_eq!(ended.next, Next::Join);
-    assert!(!held(), "the sync outlived an event that did not land");
+async fn a_stream_that_ends_on_a_frame_that_did_not_land_ends_the_sync() {
+    for case in [
+        "past a gap",
+        "unread event",
+        "events beside the word",
+        "part beside the word",
+        "no part behind the word",
+    ] {
+        let mut bed = Bed::new().await;
+        let (_elector, standing, standby) = standing_by(&bed, FIVE);
+        let leader = led();
+        let now = Instant::now();
+        follow(&standby.follower, &leader.1, now);
+        let place = standby.follower.place();
+        // The leader's event after the next: past a gap, it does not land.
+        leader.0.upsert(facts("http://b:8000", 1));
+        leader.0.upsert(facts("http://c:8000", 1));
+        let past = batch(&entries(&leader.1, place).pop().expect("the leader wrote"));
+        let (refused, next) = match case {
+            "past a gap" => (vec![past], Next::Join),
+            "unread event" => {
+                let event = proto::ReplicationBatch {
+                    events: vec![proto::ReplicationEvent::default()],
+                    ..heartbeat(place)
+                };
+                (vec![event], Next::Wait)
+            }
+            "events beside the word" => (vec![worded(&past)], Next::Wait),
+            "part beside the word" => {
+                let part = proto::ReplicationBatch {
+                    snapshot: Some(proto::ReplicationSnapshot::default()),
+                    ..resync()
+                };
+                (vec![part], Next::Wait)
+            }
+            _ => (vec![resync(), heartbeat(place)], Next::Wait),
+        };
+        standing.send_replace(bed.holds("leader-1", 1));
+        let named = standby.shared.leader_elsewhere();
+        let applied = AtomicBool::new(false);
+        let mut turns = standby.lag.lag().turns();
+        let held = || standby.shared.sync(Instant::now()).is_some();
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            // A heartbeat that states no head: the standby reads synced.
+            let _ = turns.borrow_and_update();
+            opened.says(proto::ReplicationBatch::default()).await;
+            let turned = timeout(FIVE, turns.changed()).await;
+            assert!(matches!(turned, Ok(Ok(()))), "the heartbeat's turn");
+            assert!(held(), "at the heartbeat");
+            for frame in refused {
+                opened.says(frame).await;
+            }
+            opened
+        };
+        let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
+        assert_eq!(ended.next, next, "{case}");
+        assert!(
+            !held(),
+            "the sync outlived a frame that did not land: {case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1351,7 +1385,7 @@ async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_i
     // The leader ends the stream behind its release's write, with the
     // name: the election is told.
     let left = Status::aborted("this replica no longer leads term 1");
-    let end = names_successor(&left, "standby-0".to_owned(), &Take::default(), 0);
+    let end = names_successor(&left, "standby-0".to_owned(), None);
     opened.refuses(end).await;
     assert_eq!(opened.frame().await, None, "the leader's end is read");
     assert_eq!(said.names(), [true]);

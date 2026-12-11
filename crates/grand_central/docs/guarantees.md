@@ -342,7 +342,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The leader can release a stalled restore after 60 seconds.
 
 - An unsynced standby takes the lease two renew periods later than a synced one would, 2 seconds at the default timings.
-  So a synced standby that looks at the lease each renew period takes it first, when the leader goes silent and when it releases the lease.
+  So a synced standby that looks at the lease each renew period takes it first, when the leader goes silent or releases with no successor named.
 
 - A standby's kept frame counts only for the take it came from, matched by holder and acquire stamp.
   The one rule decides taking the lease first, serving reads and readiness.

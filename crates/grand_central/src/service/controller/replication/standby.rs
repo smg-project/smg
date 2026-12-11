@@ -592,7 +592,8 @@ impl LagWriter {
 
     /// Forgets the last frame at the head, and tells a turn where there was
     /// one: the first frame of another take does ([`Self::follow_take`]),
-    /// and an event of the leader's that did not land ([`Standby::lost`]).
+    /// an event of the leader's that did not land ([`Standby::lost`]), and a
+    /// value of its stream this build cannot read ([`Standby::unread`]).
     ///
     /// The instant it takes is kept for [`Lag::heard`], and written there
     /// first: a reader between the two writes finds it in one word or the
@@ -1081,10 +1082,11 @@ impl Standby {
     /// An event that does not land, refused by the standby's log or its
     /// tables, ends the stream, and the next one asks to be restored
     /// ([`Standby::lost`]). A value this build cannot read ends the stream
-    /// for a wait and raises no ask of its own. `applied` is set once a
-    /// frame of the stream landed: the loop reads it where it leaves the
-    /// stream itself. A leader that opens no stream, or sends no frame,
-    /// within the quiet bound is left and asked again.
+    /// for a wait, and the sync ([`Standby::unread`]), and raises no ask of
+    /// its own. `applied` is set once a frame of the stream landed: the
+    /// loop reads it where it leaves the stream itself. A leader that opens
+    /// no stream, or sends no frame, within the quiet bound is left and
+    /// asked again.
     ///
     /// A leader that left for a named successor says the name where it
     /// ends a stream that stood. The election is told whether the name is
@@ -1166,10 +1168,10 @@ impl Standby {
                 // would stage the one or apply the other: the wire's guards
                 // alone.
                 if batch.snapshot.is_some() {
-                    return Ended::waits(landed, unread(PART_BESIDE_THE_WORD));
+                    return self.unread(PART_BESIDE_THE_WORD, landed);
                 }
                 if !batch.events.is_empty() {
-                    return Ended::waits(landed, unread(EVENTS_BESIDE_THE_WORD));
+                    return self.unread(EVENTS_BESIDE_THE_WORD, landed);
                 }
                 // A second word starts its staging over.
                 staged = Some(Staged::default());
@@ -1179,14 +1181,14 @@ impl Standby {
                 let (cut, generation) = match staging.take(&batch, now) {
                     Ok(Some(whole)) => whole,
                     Ok(None) => continue,
-                    Err(refused) => return Ended::waits(landed, unread(refused)),
+                    Err(refused) => return self.unread(refused, landed),
                 };
                 staged = None;
                 let (at, rows) = (cut.at, cut.rows.len());
                 match self.follower.restore(cut, generation.as_ref()) {
                     Ok(true) => {}
                     Ok(false) => return Ended::unfollowed(at, landed),
-                    Err(refused) => return Ended::waits(landed, unread(refused)),
+                    Err(refused) => return self.unread(refused, landed),
                 }
                 info!(
                     controller_id = %self.shared.controller_id,
@@ -1215,7 +1217,7 @@ impl Standby {
                         }
                         return self.lost(leader, at, landed || partly);
                     }
-                    Err(Halt::Unread(refused)) => return Ended::waits(landed, unread(refused)),
+                    Err(Halt::Unread(refused)) => return self.unread(refused, landed),
                 }
                 if !landed {
                     let place = self.follower.place();
@@ -1284,15 +1286,18 @@ impl Standby {
             why: None,
         }
     }
-}
 
-/// A value of the leader's stream this build cannot read, as a streak's
-/// reason.
-fn unread(refused: Refused) -> String {
-    format!(
-        "the leader's {} is {}: this build does not follow that leader",
-        refused.path, refused.why
-    )
+    /// A value of the leader's stream this build cannot read ends the
+    /// stream for a wait, and the sync with it: the standby holds less than
+    /// the leader sent, whatever its last frame said.
+    fn unread(&self, refused: Refused, landed: bool) -> Ended {
+        self.lag.forget();
+        let why = format!(
+            "the leader's {} is {}: this build does not follow that leader",
+            refused.path, refused.why
+        );
+        Ended::waits(landed, why)
+    }
 }
 
 #[cfg(test)]

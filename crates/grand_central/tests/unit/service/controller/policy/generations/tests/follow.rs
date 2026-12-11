@@ -644,6 +644,8 @@ async fn a_sync_the_leases_take_starts_compares_the_file() {
     lag.follow_take(&take);
     door.streams_under(9);
     lag.applied(Instant::now());
+    // The comparison task runs to its wait before the take is told.
+    tokio::task::yield_now().await;
     assert_eq!(said(), 0);
     door.lag.tell(Some(&take));
     for _ in 0..100 {

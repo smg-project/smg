@@ -1070,7 +1070,7 @@ impl Elector {
             renewed_at_micros: next_wall_micros(mine.renewed_at_micros),
             ..mine.clone()
         };
-        let written = match self.backend.write(Some(&mine), &released) {
+        let written = match self.write(Some(&mine), &released) {
             Ok(written) => written,
             Err(err) => {
                 // A renewal attempt that may have landed stays the record to
@@ -1194,11 +1194,11 @@ impl Elector {
         let gone = self
             .gone(self.observed.as_ref().map(|seen| &seen.record))
             .is_some();
-        let (Some(_), Some(observation)) = (above, self.observed.as_mut()) else {
+        let (Some(_), Some(observation)) = (above, self.observed.as_ref()) else {
             return Ok(false);
         };
         let term = self.highest_term;
-        let seen = &observation.record;
+        let seen = observation.record.clone();
         if gone || !seen.is_released() || seen.term == 0 || seen.term >= term {
             return Ok(false);
         }
@@ -1207,13 +1207,30 @@ impl Elector {
             renewed_at_micros: next_wall_micros(seen.renewed_at_micros),
             ..seen.clone()
         };
-        if self.backend.write(Some(seen), &raised)? == ConditionalWriteOutcome::Done {
+        if self.write(Some(&seen), &raised)? == ConditionalWriteOutcome::Done {
             // The record's wait, where it says one, is timed from this
             // sight of it, as every candidate times it from its own.
-            observation.since = observation.since.max(now);
-            observation.record = raised;
+            if let Some(observation) = self.observed.as_mut() {
+                observation.since = observation.since.max(now);
+                observation.record = raised;
+            }
         }
         Ok(false)
+    }
+
+    /// Writes `next` over `current`, the one door of this run's writes.
+    /// Its stamps count toward the highest first, landed or not, so a
+    /// take's stamp stays above every stamp this run wrote.
+    fn write(
+        &mut self,
+        current: Option<&LeaseRecord>,
+        next: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        self.highest_stamp = self
+            .highest_stamp
+            .max(next.acquired_at_micros)
+            .max(next.renewed_at_micros);
+        self.backend.write(current, next)
     }
 
     /// A step of a holder that was told to leave and whose release has not
@@ -1354,7 +1371,7 @@ impl Elector {
             renewed_at_micros: next_wall_micros(mine.renewed_at_micros),
             ..mine.clone()
         };
-        let written = match self.backend.write(Some(&mine), &renewed) {
+        let written = match self.write(Some(&mine), &renewed) {
             Ok(written) => written,
             Err(err) => {
                 self.attempted = Some(renewed);
@@ -1622,7 +1639,6 @@ impl Elector {
             return Err(ElectError::Term(term));
         }
         let wall = next_wall_micros(self.highest_stamp);
-        self.highest_stamp = wall;
         let record = LeaseRecord {
             holder: self.identity.clone(),
             term,
@@ -1645,7 +1661,7 @@ impl Elector {
             self.waits = absent && !self.alone;
             self.took_unsynced = unsynced;
         }
-        let written = match self.backend.write(current.as_ref(), &record) {
+        let written = match self.write(current.as_ref(), &record) {
             Ok(written) => written,
             Err(err) => {
                 self.attempted = Some(record);

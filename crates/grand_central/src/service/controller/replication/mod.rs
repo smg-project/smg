@@ -1200,7 +1200,8 @@ impl Feed {
                 None => self.idle_until(now + RECHECK),
                 Some(successor) if successor.is_empty() => Step::Close(status),
                 Some(successor) => {
-                    Step::Close(names_successor(&status, successor, &self.take, self.term))
+                    let left = Some((&self.take, self.term));
+                    Step::Close(names_successor(&status, successor, left))
                 }
             };
         }

@@ -1079,31 +1079,30 @@ pub(crate) fn not_leader(code: Code, message: impl Into<String>, leader_address:
 }
 
 /// `ended`, the end of a standby's stream at its leader's leave, with the
-/// successor that leave was asked for and the take `left` under `term` that
-/// it left. It keeps the code and the message, and holds a `NotLeader`
-/// whose `successor_id` is the name, and a `TakeLeft`. It names no leader:
-/// until a replica takes the lease, none leads. No other status names a
-/// successor.
+/// successor that leave was asked for and `left`, the take it left and its
+/// term. It keeps the code and the message, and holds a `NotLeader` whose
+/// `successor_id` is the name, and a `TakeLeft` where `left` is given: a
+/// leader of an older build gives none. It names no leader: until a
+/// replica takes the lease, none leads. No other status names a successor.
 pub(crate) fn names_successor(
     ended: &Status,
     successor_id: String,
-    left: &Take,
-    term: u64,
+    left: Option<(&Take, u64)>,
 ) -> Status {
     let named = proto::NotLeader {
         leader_address: String::new(),
         successor_id,
     };
-    let left = proto::TakeLeft {
-        holder: left.holder.clone(),
-        acquired_at_micros: left.stamp,
+    let left = left.map(|(take, term)| proto::TakeLeft {
+        holder: take.holder.clone(),
+        acquired_at_micros: take.stamp,
         term,
-    };
+    });
     detailed(
         ended.code(),
         ended.message().to_owned(),
         &named,
-        Some(&left),
+        left.as_ref(),
     )
 }
 
@@ -1142,20 +1141,23 @@ pub(crate) fn successor(ended: &Status) -> Option<String> {
 
 /// The successor `ended` names ([`successor`]), and the take that the
 /// leader left with its term ([`names_successor`]): none from a leader of
-/// an older build, which sends no `TakeLeft`.
+/// an older build, which sends no `TakeLeft`. A `TakeLeft` that does not
+/// decode, or lacks its holder, stamp or term, binds the name to nothing:
+/// `None`, as no name.
 pub(crate) fn nomination(ended: &Status) -> Option<(String, Option<(Take, u64)>)> {
     let successor = successor(ended)?;
-    let left = detail(ended, TAKE_LEFT)
-        .and_then(|left| proto::TakeLeft::decode(left.as_slice()).ok())
-        .filter(|left| !left.holder.is_empty())
-        .map(|left| {
-            let take = Take {
-                holder: left.holder,
-                stamp: left.acquired_at_micros,
-            };
-            (take, left.term)
-        });
-    Some((successor, left))
+    let Some(left) = detail(ended, TAKE_LEFT) else {
+        return Some((successor, None));
+    };
+    let left = proto::TakeLeft::decode(left.as_slice()).ok()?;
+    if left.holder.is_empty() || left.acquired_at_micros == 0 || left.term == 0 {
+        return None;
+    }
+    let take = Take {
+        holder: left.holder,
+        stamp: left.acquired_at_micros,
+    };
+    Some((successor, Some((take, left.term))))
 }
 
 /// The bytes of the detail of type `url` in `ended`'s details.

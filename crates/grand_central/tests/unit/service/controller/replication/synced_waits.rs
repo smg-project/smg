@@ -1,6 +1,7 @@
 //! The wait of a `StepDown` for a synced standby, and a stream's end behind a leave that names one.
 
 use super::*;
+use crate::service::controller::service::nomination;
 
 /// A wait no case of these runs out by itself.
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
@@ -206,13 +207,15 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
 }
 
 /// Behind a leave to a named successor a stream's end waits for the
-/// election's answer, and then names the successor: the release is written
-/// by then, or its write failed. Every stream of the term says the same
-/// name, under the code and the words of any stream's end at a leave.
+/// election's answer, and then names the successor with the take it left:
+/// the release is written by then, or its write failed. Every stream of
+/// the term says the same name, under the code and the words of any
+/// stream's end at a leave.
 #[test]
 fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_successor() {
     let leader = Leader::leading();
     leader.writes(1);
+    let take = leader.elector.observed().expect("the take").take();
     let replication = leader.replication();
     let mut named = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let mut other = joined(
@@ -239,7 +242,8 @@ fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_succ
             status.message(),
             format!("this replica no longer leads term {}", leader.term)
         );
-        assert_eq!(successor(&status).as_deref(), Some(STANDBY));
+        let left = Some((take.clone(), leader.term));
+        assert_eq!(nomination(&status), Some((STANDBY.to_owned(), left)));
     }
 }
 
