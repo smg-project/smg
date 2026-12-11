@@ -2357,8 +2357,9 @@ impl Tickets {
         // say `fifo` and may not evict reads one byte here and nothing more.
         //
         // The file is held from a later spec's store to its push (`Self::pushing`), so no
-        // request of that spec files here ahead of the push.
-        if entries.files_apart() {
+        // request of that spec files here ahead of the push. A put-back runs none of them: it
+        // joins no line, is filed by no size, runs no pass and puts nobody out.
+        if entries.files_apart() && !back {
             if entries.puts_out() {
                 let filed = (id, band, wait);
                 return self.sought_behind(locked, asked, room, rooms.number(), now, filed);

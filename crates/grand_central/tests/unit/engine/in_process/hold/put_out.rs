@@ -238,9 +238,8 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
 fn engine_over(under: &Value) -> &'static InProcess {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
-    let right = json!({ "min": -10, "max": -1 });
     let queues = json!([
-        { "priority": right, "size": 4, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true },
         under,
     ]);
     hosted(&queued(document, queues))
@@ -319,7 +318,7 @@ async fn a_put_back_waits_what_its_first_ticket_left_it() {
 #[test]
 fn a_put_back_is_filed_where_its_queue_is_full() {
     let under = json!({
-        "priority": { "max": -11 },
+        "priority": -11,
         "size": 1,
         "timeout_ms": 1000,
         "preemptible": "before_first_byte",
@@ -717,9 +716,9 @@ async fn a_bands_pass_follows_a_put_backs_turn_in_the_same_call() {
     let ids = [7_u32; 150];
     let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
     let queues = json!([
-        { "priority": { "min": -10, "max": -1 }, "size": 4, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true },
         {
-            "priority": { "max": -11 },
+            "priority": -11,
             "size": 4,
             "timeout_ms": 5000,
             "starvation_threshold_ms": 4999,
@@ -849,15 +848,14 @@ fn a_request_of_a_queue_that_says_never_is_handed_no_wait() {
     for never in [json!({}), json!({ "preemptible": "never" })] {
         let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
         let document = holding(stock("round_robin"), 1, load_limits, 4);
-        let mut middle =
-            json!({ "priority": { "min": -50, "max": -11 }, "size": 4, "timeout_ms": 1000 });
+        let mut middle = json!({ "priority": -11, "size": 4, "timeout_ms": 1000 });
         if let Some(word) = never.get("preemptible") {
             middle["preemptible"] = word.clone();
         }
         let queues = json!([
-            { "priority": { "min": -10, "max": -1 }, "size": 4, "timeout_ms": 1000, "can_preempt": true },
+            { "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true },
             middle,
-            { "priority": { "max": -51 }, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+            { "priority": -51, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
         ]);
         let engine = hosted(&queued(document, queues));
         let members = PublishedList::new(pool(2));
@@ -898,8 +896,8 @@ fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let queues = json!([
-        { "priority": { "min": -10, "max": -1 }, "size": 4, "timeout_ms": 1000 },
-        { "priority": { "max": -11 }, "size": 4, "timeout_ms": 1000, "preemptible": "always" },
+        { "priority": -1, "size": 4, "timeout_ms": 1000 },
+        { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "always" },
     ]);
     let unreached = queued(document.clone(), queues);
     let mut started = None;
@@ -2325,7 +2323,7 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 1000 },
         { "priority": -5, "size": 4, "timeout_ms": 1000, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 1000 },
+        { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
     ]);
     let engine = hosted(&queued(document, queues));
     let members = PublishedList::new(pool(2));

@@ -467,8 +467,7 @@ fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
 /// out. Any other value is no document.
 #[test]
 fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
-    let range = json!({ "min": -50, "max": 100 });
-    let unsaid = queues(json!([queue(range.clone())]));
+    let unsaid = queues(json!([queue(100)]));
     assert_eq!(listed(&unsaid)[0].preemptible, QueuePreemptible::Never);
     let words = [
         ("never", QueuePreemptible::Never),
@@ -477,7 +476,7 @@ fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
     ];
     for (said, read) in words {
         let word = json!({ "preemptible": said });
-        let document = queues(json!([queue_with(range.clone(), word)]));
+        let document = queues(json!([queue_with(100, word)]));
         assert!(document.validate().is_ok(), "{said}");
         assert_eq!(listed(&document)[0].preemptible, read, "{said}");
         let back = written(&document)[0].get("preemptible").cloned();
@@ -486,7 +485,7 @@ fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
     }
     for unknown in [json!("before-first-byte"), json!("sometimes"), json!(true)] {
         let word = json!({ "preemptible": unknown });
-        let queue = queue_with(range.clone(), word);
+        let queue = queue_with(100, word);
         let written = json!({
             "apiVersion": "smg.policy/v1",
             "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
