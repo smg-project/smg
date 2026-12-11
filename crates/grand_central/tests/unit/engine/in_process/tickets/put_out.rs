@@ -250,11 +250,8 @@ fn a_kept_ticket_reads_the_later_documents_word_at_the_apply() {
     assert!(turns(&last).is_empty(), "the later document says no");
 }
 
-/// An arrival whose look comes behind a later document's push asks nobody.
-/// The entries lent to it are the earlier document's, and the push may
-/// have filed the tickets under other queues: a range of those entries
-/// would miss a starved ticket. An arrival that a later document lends
-/// ahead of its own push asks nobody either.
+/// An arrival lent another document than the file stands under asks no
+/// starved ticket: the push may have moved the tickets to other queues.
 #[test]
 fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
     let before = full(BandEntries::NONE);
@@ -266,7 +263,6 @@ fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
     assert!(seekers(&before).is_empty(), "a push came between");
     assert!(seekers(&after).is_empty());
 
-    // Ahead of its own document's push: the file stands under `after`.
     let last = full(BandEntries::NONE).later().later();
     let ahead = sought(&tickets, &asked(-10, 2), &last, now);
     assert!(seekers(&last).is_empty(), "its document is not in force");

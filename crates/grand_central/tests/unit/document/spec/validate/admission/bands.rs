@@ -1,8 +1,6 @@
 //! The cases of a scheduler's `queues`: what a queue states, each of its
-//! words at an edge of its range, the bands that a queue's priority gives
-//! it, and the refusals of a list that states a priority twice, leaves one
-//! out beside another queue, holds more than eight queues or none, or sums
-//! over a cap that no host keeps.
+//! words at an edge of its range, the bands a queue's priority gives it,
+//! and the refusals of a bad list of queues or a cap no host keeps.
 
 use serde_json::json;
 
@@ -35,7 +33,6 @@ fn queue_with(priority: i32, words: Value) -> Value {
     queue
 }
 
-/// A queue that states no priority and holds one ticket for a second.
 fn queue_of_every_priority() -> Value {
     json!({ "size": 1, "timeout_ms": 1000 })
 }
@@ -112,11 +109,8 @@ fn a_ninth_queue_and_a_list_of_none_are_refused() {
     assert!(queues(json!(eight)).validate().is_ok());
 }
 
-/// A queue holds its own priority and every number under it, down to the
-/// next queue: a number that is no queue's own goes to the queue above it.
-/// The lowest queue holds every number under its own, the list's order
-/// says nothing, and a queue that states no priority holds every band. No
-/// band stands between two queues, whatever their priorities.
+/// A queue holds its priority and every number under it, down to the next
+/// queue, in any list order; one that states none holds every band.
 #[test]
 fn a_queue_holds_its_priority_and_every_number_under_it_down_to_the_next_queue() {
     for two in [json!([queue(100), queue(0)]), json!([queue(0), queue(100)])] {
@@ -132,7 +126,6 @@ fn a_queue_holds_its_priority_and_every_number_under_it_down_to_the_next_queue()
     }
     let every = listed(&queues(json!([queue_of_every_priority()])));
     assert_eq!(bands_of(&every, &every[0]), (i32::MIN, i32::MAX));
-    // The two ends of the numbers a priority may be.
     let ends = queues(json!([queue(i32::MAX), queue(i32::MIN)]));
     assert!(ends.validate().is_ok());
     let held = listed(&ends);
@@ -153,9 +146,8 @@ fn a_priority_that_two_queues_state_is_refused_at_the_later_queue() {
     assert!(apart.validate().is_ok());
 }
 
-/// A queue that states no priority takes every priority, so no other
-/// queue stands beside it: it is refused at the word, ahead of a queue
-/// that states one and behind it. Alone it is taken.
+/// A queue that states no priority is refused beside another queue, and
+/// taken alone.
 #[test]
 fn a_queue_that_states_no_priority_is_its_schedulers_one_queue() {
     let every = queue_of_every_priority();
@@ -170,8 +162,7 @@ fn a_queue_that_states_no_priority_is_its_schedulers_one_queue() {
     assert!(queues(json!([every])).validate().is_ok());
 }
 
-/// A queue's priority is one whole number. A range of priorities, as a
-/// match writes one, is the reader's refusal, which names the one value.
+/// A range of priorities is the reader's refusal, which names one value.
 #[test]
 fn a_range_of_priorities_is_the_readers_refusal() {
     for range in [json!({ "max": -1 }), json!({ "min": 0, "max": 9 })] {
@@ -396,8 +387,7 @@ fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
     // A scheduler's one queue holds its lowest band.
     let alone = queue_with(100, right(true));
     assert_eq!(refused_field(&queues(json!([alone]))), bad(path, "true"));
-    // The lower of two queues does too: every number under its own is its
-    // own.
+    // The lower of two queues does too.
     let lower = queues(json!([queue_with(0, right(true)), queue(100)]));
     assert_eq!(refused_field(&lower), bad(path, "true"));
     // Over another queue's band the word is taken, and written back.

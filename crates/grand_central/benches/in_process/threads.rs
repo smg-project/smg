@@ -219,8 +219,7 @@ struct Mixed<'h> {
     /// priorities they state among (`--queues`): no prompt and 0 where the
     /// run states none of them, and every request is the plain one.
     among: (&'static [admitted::Cut], (u64, u64)),
-    /// The prompt, the tenant and the priority that this turn's request
-    /// states.
+    /// The prompt, tenant and priority of this turn's request.
     stated: (Option<&'static admitted::Cut>, u64, i32),
     waits: Runtime,
     /// Whether the caller reads the clock around each call of the engine.
@@ -330,12 +329,8 @@ impl<'h> Mixed<'h> {
     /// the caller's own, and the caller gives that one up, as a host does
     /// whose client left. Where the caller's own ticket has its turn by
     /// then, the second request may be placed: it ends at once.
-    ///
-    /// The second request states the lowest of the run's priorities
-    /// (`--queues`): it stands behind every ticket that waits, in whatever
-    /// queue. One of a higher queue would pass the tickets of the lower
-    /// ones and be placed: no ticket would leave, no order would be woken,
-    /// and those tickets would wait their longest.
+    /// The second states the lowest priority (`--queues`), so it passes
+    /// no waiting ticket.
     fn wake(&mut self) {
         let host = self.host;
         let read = self.read();

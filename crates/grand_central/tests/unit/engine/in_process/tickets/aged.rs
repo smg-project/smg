@@ -286,13 +286,8 @@ fn the_room_a_ticket_leaves_goes_to_a_starved_ticket_first() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// An entry's first ticket is its earliest, whatever number its request
-/// states: the number picks the queue and plays no part inside it. So the
-/// ticket that is asked its age is the earliest one of the entry's bands,
-/// of the lowest band too, and a later ticket of the entry's highest band
-/// stands behind it. The first goes ahead of a higher queue once it has
-/// waited the threshold. The one behind it is the entry's first then, and
-/// under the threshold: the room goes by the order, to the higher queue.
+/// Only an entry's earliest ticket, of any band, is asked its age: it
+/// goes ahead of a higher queue once starved, and the next one does not.
 #[test]
 fn an_entrys_first_ticket_is_its_earliest_whatever_band_its_request_states() {
     let spec = ageing(&[entry((-100, -90), 500)]);
@@ -312,8 +307,6 @@ fn an_entrys_first_ticket_is_its_earliest_whatever_band_its_request_states() {
     assert_eq!(stands(&tickets, later), None, "behind it in its queue");
     assert_eq!(stands(&tickets, high), None, "the higher queue waits");
 
-    // The later ticket is the entry's first now, and under the threshold:
-    // the room goes by the order, to the higher queue.
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, high), Some(Wait::Now), "nobody is starved");

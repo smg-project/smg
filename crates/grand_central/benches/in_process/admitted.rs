@@ -168,19 +168,9 @@
 //! caller in it. An order that the validator refuses stops the run in the
 //! validator's words.
 //!
-//! `--queues N`: the scheduler of a run whose admission holds its
-//! requests' band lists `N` queues, 8 at the most. Over the queues that
-//! the run's other words write stand as many more as make `N`, a priority
-//! each, and no queue stands under the requests' own: theirs is the list's
-//! lowest, so a request's number finds its queue behind them all. One
-//! caller's run sends the queues more no request. Each has a cap of one
-//! ticket, so it gives an entry, and ages where the run's own queue ages.
-//! The count beside the same run without the switch is what the other
-//! queues cost a request. Under `enforced-queue` and `enforced-mix` each
-//! turn's request states one of the `N` priorities, by its seed. Every
-//! queue then holds the run's tickets and ages at 400 milliseconds, under
-//! its wait: the queue of the higher priority goes first, and a ticket of
-//! a lower one once it is starved.
+//! `--queues N`: the scheduler lists `N` queues, 8 at the most, the extra
+//! ones over the requests' own. Under `enforced-queue` and `enforced-mix`
+//! each turn's request states one of the `N` priorities, by its seed.
 //!
 //! `--sizes K`: the plain prompt is cut into `K` equal parts, and each
 //! request of a run of `enforced-queue` states its first part, its first
@@ -456,9 +446,7 @@ fn standing(run: &Run) -> usize {
 /// one caller's ticket or every caller's (`enforced-queue`), and beside no
 /// `--bands`: the order's entry is the one entry of the requests' band. A
 /// run of `enforced-reach` names one: that entry holds the tickets that
-/// stand. A run lists more queues (`--queues`) where its admission holds
-/// its requests' band: they stand over the queue of its requests. A run of
-/// `enforced-queue` alone states sizes for its prompts
+/// stand. A run of `enforced-queue` alone states sizes for its prompts
 /// (`--sizes`): no more of them than the plain prompt has tokens. Its room
 /// then counts the largest prompt, and a caller holds the mean one: the
 /// room stays under what the callers hold. And it reserves no room
@@ -842,11 +830,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // Under `--put-out` the queue of the requests' band says
         // `can_preempt`: the bench's `waited` file writes it.
         own.extend(super::waited::queue(run, waiting).map(|words| (0, words)));
-        // The callers of a queue under `--queues` state their priorities
-        // among all its queues (the bench's `threads` file). Each queue
-        // then holds the run's tickets and ages under its wait, so a
-        // ticket of a lower queue is not shed behind the higher ones: the
-        // requests' own queue too, where the run's other words name none.
+        // Under `--queues` every queue holds the run's tickets and ages.
         let spread = format!(r#""size":{waiting},"timeout_ms":1000,"starvation_threshold_ms":400"#);
         if run.queues != 0 && run.ticketed.by_many() && own.is_empty() {
             own.push((0, spread.clone()));
@@ -855,11 +839,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // The scheduler's queues, from the lowest band: each band that has
         // a queue of its own, and one queue a stretch of the held bands
         // between them, with the cap and the wait of every band that no
-        // queue of its own names. A queue states the last band it holds:
-        // it holds every band under that one, down to the next queue.
-        // Under `--queues` no stretch stands under the lowest queue of its
-        // own, which then holds every band under it: the queue of the
-        // run's requests is the list's lowest.
+        // queue of its own names.
         let stretch =
             |last: i32| format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000}}"#);
         let mut queues = Vec::new();
@@ -875,11 +855,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if least.is_none_or(|least| least <= most) {
             queues.push(stretch(most));
         }
-        // `--queues N`: the queues that make the list `N` long stand over
-        // the highest one above, a priority each. One caller's run sends
-        // them no request: a cap of one ticket gives each an entry of its
-        // own, and each ages where the run's own queue ages, so a turn
-        // asks the first ticket of each.
+        // `--queues N`: the extra queues, a cap of one ticket each.
         assert!(
             run.queues == 0 || queues.len() <= run.queues,
             "--queues: no fewer than the queues that the run's other words write"
@@ -1120,9 +1096,7 @@ pub(super) fn cuts(run: &Run) -> &'static [Cut] {
 /// the turn's `seed`: `None` is the plain prompt. Where it states tenants,
 /// one of `tenants` by the seed's lower half, as a run under a limit by
 /// tenant names them: 0 is no tenant. So a ticket's size says nothing of
-/// its tenant. Where the run lists `queues` queues (`--queues`), one of
-/// their priorities, from 0 up, by the seed's third quarter: 0 where it
-/// lists none, the band of every other request of the bench.
+/// its tenant, and under `--queues` one of the priorities from 0 up.
 pub(super) fn stated(
     cuts: &'static [Cut],
     (tenants, queues): (u64, u64),

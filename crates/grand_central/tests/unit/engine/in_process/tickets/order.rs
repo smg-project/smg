@@ -439,11 +439,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     assert_eq!(spec.pool().looks.get(), 0);
 }
 
-/// A pass reads the tickets of its queue whatever bands their requests
-/// state: a request's number picks its queue and plays no part inside it.
-/// Here one entry holds ten bands. The first request states the highest
-/// of them and does not fit. The second states the lowest and fits, so
-/// its ticket takes the turn.
+/// A pass reads its queue's tickets whatever bands their requests state.
 #[test]
 fn a_pass_reads_its_queues_tickets_of_every_band() {
     let spec = fitting(&[((-100, -91), true)]);

@@ -1457,9 +1457,7 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
         { "used": { "sent.tokens": 1 }, "capacity_per_worker": 50, "reopen": 0.25 },
     ]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
-    // Three queues: the bands from -4 to -1, under them the bands from -10
-    // to -5, which may put a placed request of a lower band out, and every
-    // band under those.
+    // Three queues: -4 to -1, -10 to -5 (which may put out), and the rest.
     let queues = json!([
         { "priority": -1, "size": 4, "timeout_ms": 1000 },
         { "priority": -5, "size": 4, "timeout_ms": 1000, "can_preempt": true },

@@ -697,6 +697,9 @@ A queue states what the scheduler keeps for the priorities it holds:
   The lowest queue holds every number below its own, and no queue holds a number above the highest queue's priority.
   A request whose band no queue takes is never held.
 
+- A request above the highest queue is placed at once, even at a full load limit, and takes no ticket.
+  A rate limit still counts it, and may refuse it with 429.
+
 - To hold only the bands under 0, as the old layout did by default, write `priority: -1` on the queue.
   A queue with no `priority` holds band 0 and every band above it too.
 

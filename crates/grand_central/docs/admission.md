@@ -751,7 +751,7 @@ It stays with the admission of its name, as a profile keeps its stages by its na
 | What the later spec does | What a waiting ticket does |
 |---|---|
 | It keeps the name, which still holds the ticket's band under `enforce`. Its load limits may change. | It keeps its place. The later load limits decide its turn. |
-| It changes a queue's `timeout_ms` or `size`, the scheduler's `size` or `retry_after_s`, or the list `queues`. | It keeps its wait, and no cap puts a ticket out. A refusal draws from the later range. It stands in its band's later queue, by its arrival. Under `tenant-fair` its tenant keeps its place among the turns. A tenant of two queues that join keeps the earlier of its two places, and stands behind its last turn in either. |
+| It changes a queue's `timeout_ms` or `size`, the scheduler's `size` or `retry_after_s`, or the list `queues`. | It keeps its wait, and no cap puts a ticket out. A refusal draws from the later range. It stands in its band's later queue, by its arrival. Under `tenant-fair` its tenant keeps its place among the turns, and a tenant of two queues that join keeps the earlier of its two places. A push may shift a tenant's turn by one round. |
 | It holds the band no more: by its changed queues or by `count-only`. | Its turn comes at once. So a push that ends a hold releases what it held. |
 | The name leaves, or no binding names it for the ticket's model. | Its turn comes at once. The later spec decides the request and does not hold it again. |
 

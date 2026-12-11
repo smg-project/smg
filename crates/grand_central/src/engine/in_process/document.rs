@@ -1722,18 +1722,10 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             Self::hear_no_report(engine);
         }
-        // The file of tickets is held from the store to the push below
-        // ([`Tickets::pushing`]). A ticket stands under its queue's
-        // priority, by the document the file stands under: a request that
+        // The file of tickets is held from the store to the push: a ticket
         // filed under this document's queues ahead of the push would stand
-        // beside tickets of the standing document's queues, and a queue's
-        // size and its order would read them wrong. A request that takes
-        // the file's lock between the two waits for the push.
-        //
-        // This document's rooms hear first that tickets wait
-        // ([`Pushing::tells`]): a request that fits a room which hears of
-        // none takes no lock, and would pass those tickets between the
-        // store and the push.
+        // beside the old queues' tickets. Its rooms hear first that tickets
+        // wait, so no request passes them ([`Pushing::tells`]).
         let push = self.tickets.pushing();
         push.tells(&*next);
         self.document.store(next);

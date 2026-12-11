@@ -30,8 +30,7 @@ fn packing_over(lowest: i32) -> Spec {
     packing_queues(&[(lowest, BAND)])
 }
 
-/// [`packing`] with an entry for each range of `ranges`: each is a queue
-/// of its own that ages at half a second and says `best-fit`.
+/// [`packing`] with one aging `best-fit` queue for each range of `ranges`.
 fn packing_queues(ranges: &[(i32, i32)]) -> Spec {
     let entry = |&bands: &(i32, i32)| BandTerms {
         bands,
@@ -244,8 +243,6 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let all = filed(&tickets, &spec, now, [8; 32]);
-    // A band that no entry names stands in a queue of its own, under the
-    // cases' queue.
     let lower = Asked {
         part: Part {
             tokens: 16,
@@ -269,11 +266,8 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
     assert_eq!(spec.pool().booked.get(), 24);
 }
 
-/// One fill reads the tickets of its queue whatever bands their requests
-/// state: a request's number picks its queue and plays no part inside it.
-/// Here one queue holds bands -200 to -100. The first two requests state
-/// -100. The third states -200 and fills the room, so its ticket takes
-/// the turn while the first two wait.
+/// One fill reads its queue's tickets whatever bands their requests state:
+/// a later ticket of a lower band that fills the room takes the turn.
 #[test]
 fn a_fill_reads_its_queues_tickets_of_every_band() {
     let spec = packing_over(BAND - 100);

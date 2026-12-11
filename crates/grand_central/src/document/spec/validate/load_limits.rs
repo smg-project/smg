@@ -298,12 +298,9 @@ pub(super) fn admitted_of(
 /// range of bands the admission holds, and the hold's words at `share`.
 ///
 /// The held range runs from the least band there is to the highest queue's
-/// own priority: a queue holds its priority and every number under it,
-/// down to the next queue ([`bands_of`]), so the queues' bands make one
-/// range. The engine is told each queue's own priority too, of a queue
-/// that gives no entry as of any other ([`BandEntries::over`]): the file
-/// of tickets keeps a ticket under its queue's. The cap over all queues is
-/// the scheduler's own, or the sum of the queues' sizes, which the shape's
+/// own priority ([`bands_of`]). The engine is told each queue's own
+/// priority too ([`BandEntries::over`]). The cap over all queues is the
+/// scheduler's own, or the sum of the queues' sizes, which the shape's
 /// check holds to the cap's kind of number.
 ///
 /// The hold keeps one size and one wait of its own, which a held band

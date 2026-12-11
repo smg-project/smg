@@ -89,26 +89,19 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
 }
 
 thread_local! {
-    /// What a case runs where a request of this thread comes to the file's
-    /// lock, once: its word that the request stands there, while another
-    /// thread holds that lock.
+    /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// Runs the case's step, where one is set, and takes it away.
-///
-/// [`Tickets::admit`] calls it under the test gate, ahead of the file's
-/// lock. A case learns by this call alone that a request went the file's
-/// road and stands at the lock: a request that waits there says nothing
-/// else until it is answered.
+/// Runs and takes away the case's step: [`Tickets::admit`] calls it ahead
+/// of the file's lock.
 pub(super) fn run_at_the_file() {
     if let Some(step) = AT_THE_FILE.with(RefCell::take) {
         step();
     }
 }
 
-/// Runs `step` where the next request that this thread asks comes to the
-/// file's lock, once. A thread that ends with the step not run drops it.
+/// Runs `step` once, where this thread's next request reaches the file's lock.
 pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
     AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
@@ -280,11 +273,7 @@ impl Room for Pool {
         self.terms
     }
 
-    /// The room's queues are its table's, which a case tells of no whole
-    /// list: each entry that a case states is one, of its range's last
-    /// band, and every other band is a plain queue of its own. So a case's
-    /// tickets of two bands that no entry names stand in two queues, the
-    /// higher band's first.
+    /// Each stated entry is a queue, and every other band a queue of its own.
     fn entries(&self) -> &BandEntries {
         &self.entries
     }

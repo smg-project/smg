@@ -1,6 +1,5 @@
 //! The cases of what the engine is given of a scheduler: the held range,
-//! each queue's own priority, the hold's own size and wait, and which queue
-//! is an entry of the hold.
+//! each queue's priority, the hold's size and wait, and its entries.
 
 use serde_json::{json, Value};
 
@@ -40,11 +39,8 @@ fn hold(queue_timeout_ms: u32, queue_size: u16, entries: BandEntries) -> Hold {
     }
 }
 
-/// A scheduler of one queue that states its priority, its size and its
-/// wait alone is a hold with no entry: the hold's own size and wait. So a
-/// ticket of its bands reads no entry. The queue holds its priority and
-/// every number under it, and the engine is told its priority. A cap
-/// written at the queue's size says the same.
+/// A scheduler of one queue that states its priority, size and wait alone
+/// is a hold with no entry. A cap written at the queue's size says the same.
 #[test]
 fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
     let queue = json!({ "priority": -1, "size": 8, "timeout_ms": 1000 });
@@ -75,8 +71,6 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
         hold_of(&scheduler(written), 1.0).1
     };
     let every = (i32::MIN, i32::MAX);
-    // The engine is told the one queue's priority beside its entry: such a
-    // queue states none here, so it is the highest number there is.
     let one = |entry: BandTerms| BandEntries::of([entry]).over([every.1]);
 
     let under = of(json!(8), json!({ "size": 4, "timeout_ms": 500 }));
@@ -99,11 +93,8 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     assert_eq!(of(json!(8), fits), hold(1000, 8, one(first_fit)));
 }
 
-/// A queue that says the hold's own two words gives no entry beside a
-/// queue that gives one, and the engine is told both queues' priorities.
-/// The upper queue holds the numbers down to the lower queue's priority,
-/// the lower queue every number under its own, and the held range runs to
-/// the upper queue's priority.
+/// A queue that says the hold's own two words gives no entry beside one
+/// that does, and the held range runs to the upper queue's priority.
 #[test]
 fn a_queue_beside_an_entry_reads_the_holds_own_words() {
     let written = json!({
@@ -180,10 +171,8 @@ fn the_cap_is_the_sum_of_the_sizes_where_none_is_written() {
     assert_eq!(built, counted);
 }
 
-/// A table that is told of no whole list knows its entries' queues and no
-/// other: an entry's band is its queue's, by the entry's last band, and any
-/// other band is a queue of its own. Told of its scheduler's whole list,
-/// the same table finds a number's queue among the queues' priorities.
+/// A table told of no whole list knows only its entries' queues; told of
+/// the whole list, it finds a number's queue among the queues' priorities.
 #[test]
 fn a_table_told_of_no_whole_list_keeps_an_unnamed_band_as_a_queue_of_its_own() {
     let entries = BandEntries::of([entry((-10, -1), 4, 500)]);
@@ -205,12 +194,8 @@ fn a_table_told_of_no_whole_list_keeps_an_unnamed_band_as_a_queue_of_its_own() {
     );
 }
 
-/// The engine finds a number's queue by the queues' own priorities: the
-/// lowest queue whose priority stands at or over the number. Queues at 100
-/// and at 0 take 100 and 50 in the upper one, and 0 and -100 in the lower
-/// one. A number over the highest queue is held by none: the held range
-/// ends at that queue's priority. The list's order says nothing, and a
-/// queue that gives no entry is a queue as any other.
+/// A number's queue is the lowest whose priority is at or over it, in any
+/// list order. A number over the highest queue is held by none.
 #[test]
 fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     let upper = json!({ "priority": 100, "size": 8, "timeout_ms": 1000 });
@@ -233,7 +218,6 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
         assert_eq!(queue_of(-100), 0);
         assert_eq!(queue_of(i32::MIN), 0);
     }
-    // One queue that states no priority takes every number.
     let every = json!({
         "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 5 },
@@ -245,8 +229,7 @@ fn a_number_goes_to_the_lowest_queue_at_or_over_it() {
     assert_eq!(built.entries.queue_of(i32::MAX), i32::MAX);
 }
 
-/// A scheduler of eight queues is held whole: each queue's priority is
-/// kept, and each number finds its own queue.
+/// A scheduler of eight queues is held whole.
 #[test]
 fn eight_queues_are_held_whole() {
     let tops = [70, 60, 50, 40, 30, 20, 10, 0];

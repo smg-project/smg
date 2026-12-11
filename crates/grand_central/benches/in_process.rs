@@ -2404,9 +2404,7 @@ struct Run {
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
-    /// How many queues the scheduler of a run that times a ticket lists
-    /// (`--queues`): 0 leaves the list to the run's other words. The
-    /// bench's `admitted` file reads it.
+    /// How many queues a ticket run's scheduler lists (`--queues`), or 0.
     queues: usize,
     /// Whether that other model's own list of the run's workers is asked
     /// once ahead of the run, so the workers stand in the admission's pool
@@ -2653,9 +2651,7 @@ fn run() -> Run {
                 run.put_out = stated as u8;
             }
             "--queues" => {
-                // Here, where the count is read: a scheduler lists eight
-                // queues at the most, and the run's document writes one
-                // string a queue ahead of the validator's own refusal.
+                // Eight at the most, checked ahead of the validator.
                 let queues = number();
                 assert!((1..=8).contains(&queues), "--queues: 1 to 8");
                 run.queues = queues as usize;

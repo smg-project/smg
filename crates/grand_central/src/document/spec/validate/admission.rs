@@ -103,13 +103,10 @@ const SCHEDULER_WITH_NO_LOAD_LIMIT: &str =
 /// What a scheduler's list of queues is held to.
 const QUEUES_LISTED: &str = "a list of 1 to 8 queues: this build holds eight at the most";
 
-/// What a queue's priority is held to: no earlier queue of the scheduler
-/// states the same value. Two queues of one priority would both be the
-/// queue of that number.
+/// What a queue's priority is held to: no earlier queue states it.
 const SHARED_PRIORITY: &str = "a priority that no earlier queue states";
 
-/// What a queue that states no priority is held to: it takes every
-/// priority, so no other queue stands beside it.
+/// What a queue of no priority is held to: it stands alone.
 const NO_PRIORITY_BESIDE_A_QUEUE: &str =
     "a priority: a queue that states none takes every priority, and is its scheduler's one queue";
 
@@ -538,12 +535,9 @@ fn check_hold(
     check_queues(scheduler, &at)
 }
 
-/// The bands that `queue` holds among `queues`, both inclusive: the one
-/// statement of the rule by which a number finds its queue. A queue holds
-/// its own priority and every number under it, down to the next queue: a
-/// number that is no queue's own goes to the queue above it. So the lowest
-/// queue holds every number under its own, and a queue that states no
-/// `priority` holds every band.
+/// The bands that `queue` holds among `queues`, both inclusive: its own
+/// priority and every number under it, down to the next queue. A queue of
+/// no `priority` holds every band.
 pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i32, i32) {
     let Some(own) = queue.priority else {
         return (i32::MIN, i32::MAX);

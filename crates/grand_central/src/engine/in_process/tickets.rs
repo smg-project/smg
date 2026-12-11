@@ -853,13 +853,9 @@ struct Ticket {
     admission: Arc<str>,
     model: Arc<str>,
     /// The band it is filed under: its queue's own priority, by the
-    /// document that filed it or that was applied last
-    /// ([`BandEntries::queue_of`]). Its key bears it, and its room is
-    /// asked by it.
+    /// document applied last. Its key bears it.
     band: i32,
-    /// The band its request stated ([`Asked::band`]): its end is counted
-    /// by it, a list of placed requests takes it by it, and a later
-    /// document finds its queue by it.
+    /// The band its request stated ([`Asked::band`]): what is counted by.
     stated: i32,
     part: Part,
     pools: u8,
@@ -1298,10 +1294,6 @@ impl File {
         if ticket.stands != Stands::Waiting {
             return None;
         }
-        // The entries are those of the document that filed the ticket. A
-        // push since may have moved the file's tickets to other queues,
-        // and a document ahead of its own push has moved none yet: under
-        // either the entries' ranges are not the file's keys.
         if ticket.under != self.under {
             return None;
         }
@@ -1319,8 +1311,6 @@ impl File {
             let starved = Starved::of((highest, now, threshold));
             first.is_some_and(|first| starved.at(first.issued))
         });
-        // The room puts a request out for the arrival by the band its
-        // request stated: what the room counts by.
         (!starved).then_some((ticket.part, ticket.pools, ticket.stated))
     }
 
@@ -1946,21 +1936,14 @@ pub(crate) struct Tickets {
     pub(super) tries: Tries,
 }
 
-/// The hold of a file's lock under which a later document is put in force
-/// ([`Tickets::pushing`]): the document's store and its push stand under
-/// one hold.
+/// The hold of the file's lock from a later spec's store to its push ([`Tickets::pushing`]).
 #[derive(Debug)]
 pub(crate) struct Pushing<'a>(MutexGuard<'a, File>);
 
 impl Pushing<'_> {
-    /// Tells the rooms of `rooms`, the later document's, that a ticket
-    /// waits: each room that holds the request of a waiting ticket
-    /// ([`Room::waits`]). The engine says it ahead of that document's
-    /// store. A later document's room hears of no waiting ticket until
-    /// its push, and a request that fits such a room takes no lock of the
-    /// file: it would pass the tickets that wait. Told first, that request
-    /// goes the file's road, waits for the push, and is judged behind the
-    /// turns the push gives.
+    /// Tells each room of the later spec that holds a waiting ticket's request that a ticket
+    /// waits ([`Room::waits`]), ahead of its store: a request that fits such a room then waits
+    /// for the push and passes no waiting ticket.
     pub(crate) fn tells(&self, rooms: &impl Rooms) {
         for ticket in self.0.tickets.values() {
             if ticket.stands != Stands::Waiting {
@@ -1973,8 +1956,8 @@ impl Pushing<'_> {
         }
     }
 
-    /// The later document is stored: the push ([`Tickets::applied`]), under
-    /// the hold taken ahead of that store. The lock is let go behind it.
+    /// The later spec is stored: the push ([`Tickets::applied`]), under the hold taken ahead
+    /// of the store. The lock is released after it.
     pub(crate) fn applied(mut self, rooms: &impl Rooms, now: Instant) {
         Tickets::applied(&mut self.0, rooms, now);
     }
@@ -2646,7 +2629,7 @@ impl Tickets {
         for held in file.held.values_mut() {
             held.waiting = 0;
             for order in held.orders.values_mut() {
-                order.keep_waiting(tickets, &Some);
+                order.keep_waiting(tickets);
             }
         }
         first.then_some(ended)
@@ -2679,14 +2662,6 @@ impl Tickets {
     /// whose end was counted, keep their state. `file` is held by the caller ([`Self::pushing`]).
     fn applied(file: &mut File, rooms: &impl Rooms, now: Instant) {
         file.under = file.under.max(rooms.number());
-        // Ahead of any move the rings drop the tickets that wait no more:
-        // a ticket that moves into a ring reads its tenant's place there,
-        // and a line of such tickets alone holds none.
-        for held in file.held.values_mut() {
-            for order in held.orders.values_mut() {
-                order.keep_lined();
-            }
-        }
         for (&id, ticket) in &mut file.tickets {
             if ticket.stands == Stands::Closed {
                 continue;
@@ -2722,22 +2697,9 @@ impl Tickets {
             }
         }
         let tickets = &file.tickets;
-        for (admission, held) in &mut file.held {
-            for (model, order) in &mut held.orders {
-                // The queues of the document in force, as the room of the
-                // order's first ticket that waits still states them: the
-                // entries are its admission's, whatever the room. The
-                // rings' kept turns go with their queues by them. An order
-                // of which no ticket waits moves no queue.
-                let mut records = order.range(..).filter_map(|(_, id)| tickets.get(id));
-                let first = records.find(|ticket| ticket.stands == Stands::Waiting);
-                let room = first.and_then(|first| rooms.room(admission, model, first.pools));
-                let queue_of = |band: i32| match &room {
-                    Some(room) => room.holds(band).then(|| room.entries().queue_of(band)),
-                    None => Some(band),
-                };
-                let left = order.keep_waiting(tickets, &queue_of);
-                let left = u32::try_from(left).unwrap_or(u32::MAX);
+        for held in file.held.values_mut() {
+            for order in held.orders.values_mut() {
+                let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
                 held.waiting = held.waiting.saturating_sub(left);
             }
         }

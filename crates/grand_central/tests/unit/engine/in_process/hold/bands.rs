@@ -84,18 +84,9 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
     drop(fitted);
 }
 
-/// A later document's store and its push to the file of tickets stand
-/// under one hold of the file's lock: no request files under the later
-/// document's queues ahead of the push that moves the standing tickets
-/// under them. Here a queue of one ticket holds a ticket, and the later
-/// document gives that queue another priority. A request of the queue
-/// that arrives behind the store, while the call that puts the document
-/// in force still runs, waits for the push. It finds the standing ticket
-/// in its queue then, and is shed at the queue's size.
-///
-/// The two requests that fill the load limit are sent: the later
-/// document's load limits count their sends, so the load limit stands
-/// full under it too, and the standing ticket waits through the push.
+/// A later document's store and its push stand under one hold of the
+/// file's lock: a request behind the store waits for the push, finds the
+/// moved ticket in its queue, and is shed at the queue's size.
 #[test]
 fn a_request_behind_the_store_of_a_later_document_waits_for_its_push() {
     // Two workers of one send each: the load limit's ceiling is two.
@@ -137,17 +128,9 @@ fn a_request_behind_the_store_of_a_later_document_waits_for_its_push() {
     drop(sent);
 }
 
-/// A request that arrives behind a later document's store passes no
-/// ticket that waits. That document's load limits book nothing at its
-/// store, so the request would fit there, and a request that fits a room
-/// which hears of no waiting ticket takes no lock. The engine tells the
-/// later document's rooms that tickets wait ahead of its store: the
-/// request goes the file's road and waits for the push, which gives the
-/// standing ticket its turn first. Here that turn takes the one place, and
-/// the request takes a ticket behind it.
+/// A request behind a later document's store passes no waiting ticket.
 #[test]
 fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
-    // One worker of one send: the load limit's ceiling is one.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let of = |number: u64, own: i32| {
         let queues = json!([{ "priority": own, "size": 3, "timeout_ms": 1000 }]);
@@ -160,8 +143,6 @@ fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
         let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
         engine.place(&request)
     };
-    // Booked on the standing document's load limits and not sent: the
-    // later document's count nothing of it.
     let first = place(None).expect("room");
     let waits = place(None).map(drop);
     let Err(Unplaced::Held(standing)) = waits else {
@@ -177,14 +158,9 @@ fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
     drop((first, turned));
 }
 
-/// Puts `later` in force on `engine`, and answers what `ask` answered: a
-/// request that a second thread places behind the document's store, while
-/// the call that puts the document in force still runs. The request must
-/// wait for that call's push at the file's lock, which that call holds.
-/// The thread says so where its request comes to the lock, and the step
-/// behind the store waits for that word: a request that is answered with
-/// no lock taken ends its thread with the word unsaid, and the case
-/// fails. The thread is joined behind the call.
+/// Puts `later` in force on `engine` and answers what `ask` answered on a
+/// second thread behind the store. The case fails unless that request
+/// reaches the file's lock, held by the push.
 fn asked_behind_the_store(
     engine: &'static InProcess,
     later: &PolicySpec,
@@ -204,7 +180,6 @@ fn asked_behind_the_store(
             at_the_file(move || reaches.send(()).expect("the case waits for the word"));
             ask()
         });
-        // The word's sender ends with the thread: no word then.
         let at_the_lock = reached.recv_timeout(Duration::from_secs(30));
         assert!(at_the_lock.is_ok(), "the request comes to the file's lock");
         assert!(!asking.is_finished(), "the request waits for the push");
