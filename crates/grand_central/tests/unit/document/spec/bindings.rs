@@ -1112,13 +1112,13 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
             vec![(0, "chat", false), (0, "extra", true)],
             2,
         ),
-        // The submitted document is built and asked of `sticky`; each name
-        // but the binding's own is built once more.
+        // The submitted document is built and asked of `sticky`; `extra` is
+        // built once more, and `sticky`, which lacks the filter, is not.
         (
             "pair",
             &pair,
             vec![(0, "chat", false), (0, "extra", true)],
-            4,
+            3,
         ),
         (
             "two bindings",
@@ -1131,7 +1131,7 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
                 (1, own.as_str(), true),
                 (1, "turns", true),
             ],
-            8,
+            7,
         ),
     ] {
         builds.store(0, Ordering::Relaxed);
@@ -1151,4 +1151,39 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
         assert_eq!(taken, names, "{label}");
         assert_eq!(builds.load(Ordering::Relaxed), built, "{label}");
     }
+}
+
+/// A profile the check could not name stays out when the judge takes it later.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_name_installed_for_an_overload_block_lists_the_filter_whatever_the_judge_said_first() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::document::applied::AppliedSpec;
+
+    let refused_once = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&refused_once);
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(move |document| {
+            let profile = &document.bindings[0].profile;
+            let spare = matches!(profile, Some(ProfileNames::One(name)) if name == "spare");
+            if spare && !seen.swap(true, Ordering::Relaxed) {
+                return Err(SpecError::Kind("not yet".to_owned()));
+            }
+            Ok(())
+        });
+    let text = format!(
+        "apiVersion: smg.policy/v1\ngeneration: 1\nbindings:\n  - {{ profile: chat, \
+         overload: {{}}, override: allowed }}\nprofiles:\n{CHAT_AND_SPARE}"
+    );
+    let document: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+    let mut applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    assert!(refused_once.load(Ordering::Relaxed));
+    let names: Vec<_> = applied
+        .take_named()
+        .into_iter()
+        .map(|named| (named.name, named.spec.is_some()))
+        .collect();
+    assert_eq!(names, [(Box::<str>::from("chat"), false)]);
 }

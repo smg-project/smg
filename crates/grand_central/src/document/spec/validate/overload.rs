@@ -1,9 +1,13 @@
 //! The rule that ties a binding's overload block to its profiles' filters,
 //! and the document a binding's override turns into.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+#[cfg(feature = "in-process")]
+use std::sync::Arc;
 
-use super::{canary_names, Engine, HashDepths, SignalColumn, StageRegistry};
+use super::{canary_names, StageRegistry};
+#[cfg(feature = "in-process")]
+use super::{Engine, HashDepths, SignalColumn};
 use crate::{
     document::spec::{
         BindingSpec, OverloadSpec, Override, PlanName, PolicySpec, ProfileNames, ProfileSpec,
@@ -55,10 +59,11 @@ impl PolicySpec {
     /// This document with the binding at `at` turned to the profile `name`,
     /// as a request that names it under `override: allowed` is decided: on
     /// both sides of a pair, the encode side of `epd` kept, and no canary.
-    /// None where `name` is already the binding's one profile.
+    /// None where `name` is already the binding's one profile, or a shadow.
     fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
-        if self.is_own_profile(at, name) {
+        let shadow = self.bindings.iter().any(|binding| shadows(binding, name));
+        if shadow || self.is_own_profile(at, name) {
             return None;
         }
         let single = binding.plan.unwrap_or_default() == PlanName::Single;
@@ -91,10 +96,27 @@ impl PolicySpec {
         own == Some(name)
     }
 
+    /// Whether the binding at `at` can name `name`: the document it turns
+    /// into ([`Self::naming_on`]) passes every rule but the overload rule.
+    pub(super) fn can_name(
+        &self,
+        at: usize,
+        name: &str,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> bool {
+        self.naming_on(at, name).is_some_and(|turned| {
+            turned
+                .built_but_the_overload_rule(catalog, denied_headers)
+                .is_ok()
+        })
+    }
+
     /// The document a request naming `name` on the binding at `at` is
-    /// decided under ([`Self::naming_on`]), with its build: None for the
-    /// binding's own profile, a shadow (unbuilt) and a refused document.
-    /// The overload rule is asked of the submitted document only.
+    /// decided under, with its build, where it passes every rule: the
+    /// turned binding's overload block is asked of `name` alone, as the
+    /// override arm of the rule is the submitted document's.
+    #[cfg(feature = "in-process")]
     #[expect(clippy::type_complexity, reason = "the build is `PolicySpec::built`'s")]
     pub(in crate::document) fn named_build(
         &self,
@@ -103,10 +125,8 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Option<(Self, (Engine, HashDepths, Arc<[SignalColumn]>))> {
-        if self.bindings.iter().any(|binding| shadows(binding, name)) {
-            return None;
-        }
         let turned = self.naming_on(at, name)?;
+        check_overload_filters(&turned.bindings, &turned.profiles, |_, _| false).ok()?;
         let built = turned.built_but_the_overload_rule(catalog, denied_headers);
         Some((turned, built.ok()?))
     }
