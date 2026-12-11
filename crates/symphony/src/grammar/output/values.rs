@@ -14,12 +14,12 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
 };
 
 use serde_json::{json, Map, Value};
 
-use crate::grammar::schema::{LISTED_SCHEMAS, NAMED_SCHEMAS, ONE_SCHEMA};
+use crate::grammar::schema::NAMED_SCHEMAS;
 
 /// How deep `$ref`s and combinators are followed within one value.
 const MAX_DEPTH: usize = 32;
@@ -837,22 +837,141 @@ fn parse_ebnf_uint(s: &str) -> Option<(u64, &str)> {
     (cur.len() != s.len()).then_some((value, cur))
 }
 
-/// Whether `map` rules out JSON values of `target` kind on its own (`type`, `const`, `enum`, a
-/// non-empty `anyOf`/`oneOf` whose branches all rule out `target`, or an `allOf` with any branch
-/// that rules out `target`).
-fn rules_out_kind(map: &Map<String, Value>, target: Kind, depth: usize) -> bool {
-    let type_rules_out = match map.get("type") {
-        Some(Value::String(name)) => Kind::parse(name).is_some_and(|kind| kind != target),
-        Some(Value::Array(names)) => {
-            !names.is_empty()
-                && names.iter().all(|name| {
-                    name.as_str()
-                        .and_then(Kind::parse)
-                        .is_some_and(|kind| kind != target)
-                })
+/// Decodes `%HH` percent-escapes in a URI fragment before JSON Pointer lookup (RFC 6901 §6),
+/// matching xgrammar's fragment decoding in `json_schema_converter.cc`.
+fn percent_decode(s: &str) -> Option<Cow<'_, str>> {
+    if !s.contains('%') {
+        return Some(Cow::Borrowed(s));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
         }
-        _ => false,
-    };
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// Resolves a local JSON Pointer fragment (without the leading `#`) according to `scope`:
+/// - At `Scope::Root` or `Scope::Param`, `Root::target` resolves against the tool `root` (keeping
+///   the target as its own parameter document when expanding a parameter).
+/// - At `Scope::Inside` (within an emitted JSON Schema leaf), shadowed `$defs`/`definitions`
+///   resolve within `doc`, while carried root definitions keep `doc` as the active document so
+///   sibling references inside carried definitions resolve against the emitted document.
+fn resolve_ref<'a>(
+    scope: Scope,
+    doc: &'a Value,
+    root: &'a Value,
+    fragment: &str,
+) -> Option<(&'a Value, &'a Value)> {
+    let decoded = percent_decode(fragment)?;
+    let pointer = decoded.as_ref();
+    if scope != Scope::Inside {
+        let target = root.pointer(pointer)?;
+        let target_doc = if scope == Scope::Param { target } else { root };
+        return Some((target_doc, target));
+    }
+    if pointer.is_empty() {
+        return Some((doc, doc));
+    }
+    let top = pointer.strip_prefix('/')?.split('/').next()?;
+    if matches!(top, "$defs" | "definitions") {
+        if doc.as_object().is_some_and(|map| map.contains_key(top)) {
+            doc.pointer(pointer).map(|target| (doc, target))
+        } else {
+            root.pointer(pointer).map(|target| (doc, target))
+        }
+    } else if let Some(target) = doc.pointer(pointer) {
+        Some((doc, target))
+    } else {
+        root.pointer(pointer).map(|target| (root, target))
+    }
+}
+
+/// Step cap for [`rules_out_kind`] so shared or recursive `$defs` never trigger exponential work.
+const KIND_CHECK_BUDGET: usize = 256;
+
+/// Whether `map` rules out JSON values of `target` kind (`$ref`, `const`, `enum`, `type`, a
+/// non-empty `anyOf`/`oneOf` whose branches all rule out `target`, or an `allOf` with any branch
+/// that rules out `target`), matching `Root::options_at`'s precedence at `Scope::Param` so
+/// literal `const`/`enum` values are never masked by a conflicting `type`.
+fn rules_out_kind(
+    map: &Map<String, Value>,
+    target: Kind,
+    scope: Scope,
+    doc: &Value,
+    root: &Value,
+) -> bool {
+    let mut budget = KIND_CHECK_BUDGET;
+    rules_out_kind_bounded(map, target, &mut budget, scope, doc, root)
+}
+
+fn rules_out_kind_bounded(
+    map: &Map<String, Value>,
+    target: Kind,
+    budget: &mut usize,
+    scope: Scope,
+    doc: &Value,
+    root: &Value,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if scope == Scope::Param {
+        if let Some(fragment) = map
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+        {
+            return resolve_ref(scope, doc, root, fragment).is_some_and(|(next_doc, resolved)| {
+                match resolved {
+                    Value::Bool(false) => true,
+                    Value::Object(next) => {
+                        rules_out_kind_bounded(next, target, budget, scope, next_doc, root)
+                    }
+                    _ => false,
+                }
+            });
+        }
+        if let Some(value) = map.get("const") {
+            return Kind::of(value) != target;
+        }
+        if let Some(values) = map.get("enum").and_then(Value::as_array) {
+            return !values.iter().any(|value| Kind::of(value) == target);
+        }
+    }
+    let has_target_literal = map
+        .get("const")
+        .is_some_and(|value| Kind::of(value) == target)
+        || map
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(|value| Kind::of(value) == target));
+    let type_rules_out = !has_target_literal
+        && match map.get("type") {
+            Some(Value::String(name)) => Kind::parse(name).is_some_and(|kind| kind != target),
+            Some(Value::Array(names)) => {
+                !names.is_empty()
+                    && names.iter().all(|name| {
+                        name.as_str()
+                            .and_then(Kind::parse)
+                            .is_some_and(|kind| kind != target)
+                    })
+            }
+            _ => false,
+        };
     let const_rules_out = map
         .get("const")
         .is_some_and(|value| Kind::of(value) != target);
@@ -863,15 +982,32 @@ fn rules_out_kind(map: &Map<String, Value>, target: Kind, depth: usize) -> bool 
     if type_rules_out || const_rules_out || enum_rules_out {
         return true;
     }
-    if depth == 0 {
-        return false;
+    if let Some(fragment) = map
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.strip_prefix('#'))
+    {
+        if resolve_ref(scope, doc, root, fragment).is_some_and(
+            |(next_doc, resolved)| match resolved {
+                Value::Bool(false) => true,
+                Value::Object(next) => {
+                    rules_out_kind_bounded(next, target, budget, scope, next_doc, root)
+                }
+                _ => false,
+            },
+        ) {
+            return true;
+        }
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = map.get(key).and_then(Value::as_array) {
             if !branches.is_empty()
                 && branches.iter().all(|branch| match branch {
                     Value::Bool(false) => true,
-                    Value::Object(branch) => rules_out_kind(branch, target, depth - 1),
+                    Value::Object(next) => {
+                        let next_doc = if scope == Scope::Param { branch } else { doc };
+                        rules_out_kind_bounded(next, target, budget, scope, next_doc, root)
+                    }
                     _ => false,
                 })
             {
@@ -882,37 +1018,16 @@ fn rules_out_kind(map: &Map<String, Value>, target: Kind, depth: usize) -> bool 
     if let Some(branches) = map.get("allOf").and_then(Value::as_array) {
         if branches.iter().any(|branch| match branch {
             Value::Bool(false) => true,
-            Value::Object(branch) => rules_out_kind(branch, target, depth - 1),
+            Value::Object(next) => {
+                let next_doc = if scope == Scope::Param { branch } else { doc };
+                rules_out_kind_bounded(next, target, budget, scope, next_doc, root)
+            }
             _ => false,
         }) {
             return true;
         }
     }
     false
-}
-
-/// Resolves a local JSON Pointer (`#...`, without the leading `#`) against the active parameter
-/// document `doc` or the tool `root`, respecting shadowed `$defs`/`definitions` groups.
-fn resolve_local_ref<'a>(
-    doc: &'a Value,
-    root: &'a Value,
-    pointer: &str,
-) -> Option<(&'a Value, &'a Value)> {
-    if pointer.is_empty() {
-        return Some((doc, doc));
-    }
-    let top = pointer.strip_prefix('/')?.split('/').next()?;
-    if matches!(top, "$defs" | "definitions") {
-        if doc.as_object().is_some_and(|map| map.contains_key(top)) {
-            doc.pointer(pointer).map(|target| (doc, target))
-        } else {
-            root.pointer(pointer).map(|target| (target, target))
-        }
-    } else if let Some(target) = doc.pointer(pointer) {
-        Some((doc, target))
-    } else {
-        root.pointer(pointer).map(|target| (root, target))
-    }
 }
 
 /// Position of a node during [`has_uncompiled_pattern`]: at the tool's parameters schema (`Root`),
@@ -925,14 +1040,17 @@ enum Scope {
     Inside,
 }
 
-/// Whether any schema reachable from `root` (following schema-valued keywords and local `$ref`
-/// pointers, while skipping unreferenced `$defs`/`definitions` and unreferenced extension
+/// Whether any schema reachable from `root` (following active schema-valued keywords and local
+/// `$ref` pointers, while skipping unreferenced `$defs`/`definitions` and unreferenced extension
 /// metadata) holds an uncompilable `pattern` that can apply to a string value.
 ///
-/// Visits each `(document, node, scope)` triple at most once so shared or recursive `$defs` stay
-/// linear.
+/// Visits each `(document, node, scope)` triple at most once, expands each dynamic definition
+/// group at most once, and caches `compiles(pattern)` per schema node so shared or recursive
+/// `$defs` stay linear.
 pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
     let mut visited: HashSet<(*const Value, *const Value, Scope)> = HashSet::new();
+    let mut expanded_groups: HashSet<(*const Value, *const Value, &'static str)> = HashSet::new();
+    let mut pattern_ok: HashMap<*const Value, bool> = HashMap::new();
     let mut stack: Vec<(&Value, &Value, Scope)> = vec![(root, root, Scope::Root)];
     while let Some((doc, node, scope)) = stack.pop() {
         let Value::Object(map) = node else {
@@ -941,36 +1059,49 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
         if !visited.insert((std::ptr::from_ref(doc), std::ptr::from_ref(node), scope)) {
             continue;
         }
-        if map
-            .get("pattern")
-            .and_then(Value::as_str)
-            .is_some_and(|pattern| !pattern.is_empty() && !compiles(pattern))
-            && !rules_out_kind(map, Kind::String, MAX_DEPTH)
-        {
-            return true;
-        }
-        if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-            if let Some(pointer) = reference.strip_prefix('#') {
-                if let Some((target_doc, target)) = resolve_local_ref(doc, root, pointer) {
-                    stack.push((target_doc, target, scope));
+        // A tool's arguments are always an object (`strict.rs` rejects non-object parameter roots),
+        // so a direct `pattern` on `Scope::Root` cannot apply to any string value.
+        if scope != Scope::Root {
+            if let Some(pattern) = map.get("pattern").and_then(Value::as_str) {
+                if !pattern.is_empty() {
+                    let ok = *pattern_ok
+                        .entry(std::ptr::from_ref(node))
+                        .or_insert_with(|| compiles(pattern));
+                    if !ok && !rules_out_kind(map, Kind::String, scope, doc, root) {
+                        return true;
+                    }
                 }
+            }
+        }
+        if let Some(fragment) = map
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+        {
+            if let Some((target_doc, target)) = resolve_ref(scope, doc, root, fragment) {
+                stack.push((target_doc, target, scope));
             }
         }
         if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
             for group_key in ["$defs", "definitions"] {
-                let holder = if doc.as_object().is_some_and(|m| m.contains_key(group_key)) {
+                let holder = if scope == Scope::Inside
+                    && doc.as_object().is_some_and(|m| m.contains_key(group_key))
+                {
                     doc
                 } else {
                     root
                 };
-                if let Some(Value::Object(named)) = holder.get(group_key) {
-                    for sub in named.values() {
-                        let sub_doc = if std::ptr::eq(holder, root) {
-                            sub
-                        } else {
-                            holder
-                        };
-                        stack.push((sub_doc, sub, Scope::Inside));
+                let expand_doc = if scope == Scope::Inside { doc } else { holder };
+                if expanded_groups.insert((
+                    std::ptr::from_ref(expand_doc),
+                    std::ptr::from_ref(holder),
+                    group_key,
+                )) {
+                    if let Some(Value::Object(named)) = holder.get(group_key) {
+                        for sub in named.values() {
+                            let target_doc = if scope == Scope::Inside { doc } else { sub };
+                            stack.push((target_doc, sub, Scope::Inside));
+                        }
                     }
                 }
             }
@@ -979,11 +1110,11 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
         let mut no_array: Option<bool> = None;
         for (key, member) in map {
             match key.as_str() {
-                // Definitions are visited only when reached through a `$ref`.
-                "$defs" | "definitions" => {}
+                // Definitions and `contentSchema` annotations are visited only when targeted by `$ref`.
+                "$defs" | "definitions" | "contentSchema" => {}
                 "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
                     let excluded = *no_object
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, MAX_DEPTH));
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, scope, doc, root));
                     if !excluded {
                         if let Value::Object(named) = member {
                             let is_param_map = scope == Scope::Root && key == "properties";
@@ -999,7 +1130,7 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                 }
                 "additionalProperties" | "unevaluatedProperties" | "propertyNames" => {
                     let excluded = *no_object
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, MAX_DEPTH));
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Object, scope, doc, root));
                     if !excluded {
                         if scope == Scope::Root && key == "additionalProperties" {
                             stack.push((member, member, Scope::Param));
@@ -1010,7 +1141,7 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                 }
                 "items" | "additionalItems" | "unevaluatedItems" | "contains" => {
                     let excluded = *no_array
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, MAX_DEPTH));
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, scope, doc, root));
                     if !excluded {
                         match member {
                             Value::Array(items) => {
@@ -1022,19 +1153,17 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
                 }
                 "prefixItems" => {
                     let excluded = *no_array
-                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, MAX_DEPTH));
+                        .get_or_insert_with(|| rules_out_kind(map, Kind::Array, scope, doc, root));
                     if !excluded {
                         if let Value::Array(items) = member {
                             stack.extend(items.iter().map(|sub| (doc, sub, Scope::Inside)));
                         }
                     }
                 }
-                "contentSchema" => {
-                    if !rules_out_kind(map, Kind::String, MAX_DEPTH) {
-                        stack.push((doc, member, Scope::Inside));
-                    }
+                "not" | "if" => {
+                    stack.push((doc, member, Scope::Inside));
                 }
-                "not" | "if" | "then" | "else" => {
+                "then" | "else" if map.contains_key("if") => {
                     stack.push((doc, member, Scope::Inside));
                 }
                 "anyOf" | "oneOf" | "allOf" => {
@@ -1052,141 +1181,45 @@ pub(super) fn has_uncompiled_pattern(root: &Value) -> bool {
     false
 }
 
-/// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every schema
-/// position and every local `$ref` target within `schema`; whether any dropped pattern could apply
-/// to a string value.
-///
-/// Empty `pattern: ""` constrains nothing in JSON Schema (whereas xgrammar's JSON-schema path
-/// matches it against the full string, admitting only `""`), so it is stripped without reporting
-/// a lost constraint. Likewise, an uncompilable `pattern` on a schema that already rules out
-/// strings is stripped without reporting a lost constraint. Only schema-valued keywords
-/// ([`ONE_SCHEMA`], [`NAMED_SCHEMAS`], [`LISTED_SCHEMAS`]) and resolved local `$ref` targets are
-/// traversed, so unreferenced extension metadata (e.g. `x-ui`) and value keywords
-/// (`const`/`enum`/`default`/`examples`) are left untouched.
-pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
-    let mut changed = false;
-    let mut visited: HashMap<String, bool> = HashMap::new();
-    let mut dropped_inactive: HashSet<String> = HashSet::new();
-    let mut pending: VecDeque<(String, bool)> = VecDeque::new();
-    visited.insert(String::new(), true);
-    pending.push_back((String::new(), true));
-
-    while let Some((pointer, active)) = pending.pop_front() {
-        if active && dropped_inactive.contains(&pointer) {
-            changed = true;
-        }
-        let mut refs = Vec::new();
-        if let Some(target) = schema.pointer_mut(&pointer) {
-            let (dropped_active, dropped_any) = clean_schema_patterns(target, active, &mut refs);
-            changed |= dropped_active;
-            if !active && dropped_any {
-                dropped_inactive.insert(pointer);
+/// Strips `pattern`s xgrammar does not compile ([`compiles`]), and empty `pattern: ""` (which
+/// constrains nothing in JSON Schema but matches only `""` on xgrammar's JSON-schema path), at
+/// every position in `schema` outside literal-value keywords (`const`, `enum`, `default`,
+/// `examples`). Named schema maps ([`NAMED_SCHEMAS`]) are traversed by value so user properties
+/// or definitions named `default`/`const`/`enum`/`examples` are still cleaned without mutating
+/// declared literal values.
+pub(super) fn drop_uncompiled_patterns(schema: &mut Value) {
+    const VALUES: [&str; 4] = ["const", "enum", "default", "examples"];
+    match schema {
+        Value::Object(map) => {
+            if map
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_some_and(|pattern| pattern.is_empty() || !compiles(pattern))
+            {
+                map.remove("pattern");
             }
-        }
-        for (ref_ptr, ref_active) in refs {
-            let needs_visit = match visited.get(&ref_ptr).copied() {
-                None => true,
-                Some(false) if ref_active => true,
-                _ => false,
-            };
-            if needs_visit {
-                visited.insert(ref_ptr.clone(), ref_active);
-                if ref_active {
-                    pending.push_front((ref_ptr, true));
+            for (key, member) in map.iter_mut() {
+                if VALUES.contains(&key.as_str()) {
+                    continue;
+                }
+                if NAMED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Object(named) = member {
+                        for subschema in named.values_mut() {
+                            drop_uncompiled_patterns(subschema);
+                        }
+                    }
                 } else {
-                    pending.push_back((ref_ptr, false));
+                    drop_uncompiled_patterns(member);
                 }
             }
         }
-    }
-    changed
-}
-
-fn clean_schema_patterns(
-    schema: &mut Value,
-    active: bool,
-    refs: &mut Vec<(String, bool)>,
-) -> (bool, bool) {
-    let Value::Object(map) = schema else {
-        return (false, false);
-    };
-    let mut dropped_active = false;
-    let mut dropped_any = false;
-    match map.get("pattern").and_then(Value::as_str) {
-        Some("") => {
-            map.remove("pattern");
-        }
-        Some(pattern) if !compiles(pattern) => {
-            if !rules_out_kind(map, Kind::String, MAX_DEPTH) {
-                dropped_any = true;
-                if active {
-                    dropped_active = true;
-                }
+        Value::Array(members) => {
+            for member in members {
+                drop_uncompiled_patterns(member);
             }
-            map.remove("pattern");
         }
         _ => {}
     }
-    if let Some(pointer) = map
-        .get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|reference| reference.strip_prefix('#'))
-    {
-        refs.push((pointer.to_string(), active));
-    }
-    let no_object = rules_out_kind(map, Kind::Object, MAX_DEPTH);
-    let no_array = rules_out_kind(map, Kind::Array, MAX_DEPTH);
-    let no_string = rules_out_kind(map, Kind::String, MAX_DEPTH);
-    for (key, member) in map.iter_mut() {
-        let child_active = active
-            && match key.as_str() {
-                "properties"
-                | "patternProperties"
-                | "dependentSchemas"
-                | "dependencies"
-                | "additionalProperties"
-                | "unevaluatedProperties"
-                | "propertyNames" => !no_object,
-                "items" | "additionalItems" | "prefixItems" | "unevaluatedItems" | "contains" => {
-                    !no_array
-                }
-                "contentSchema" => !no_string,
-                _ => true,
-            };
-        if ONE_SCHEMA.contains(&key.as_str()) {
-            match member {
-                Value::Array(items) => {
-                    for item in items {
-                        let (a, any) = clean_schema_patterns(item, child_active, refs);
-                        dropped_active |= a;
-                        dropped_any |= any;
-                    }
-                }
-                one => {
-                    let (a, any) = clean_schema_patterns(one, child_active, refs);
-                    dropped_active |= a;
-                    dropped_any |= any;
-                }
-            }
-        } else if NAMED_SCHEMAS.contains(&key.as_str()) {
-            if let Value::Object(named) = member {
-                for subschema in named.values_mut() {
-                    let (a, any) = clean_schema_patterns(subschema, child_active, refs);
-                    dropped_active |= a;
-                    dropped_any |= any;
-                }
-            }
-        } else if LISTED_SCHEMAS.contains(&key.as_str()) {
-            if let Value::Array(items) = member {
-                for item in items {
-                    let (a, any) = clean_schema_patterns(item, child_active, refs);
-                    dropped_active |= a;
-                    dropped_any |= any;
-                }
-            }
-        }
-    }
-    (dropped_active, dropped_any)
 }
 
 #[cfg(test)]
@@ -1408,6 +1441,7 @@ mod tests {
         let mut schema = json!({
             "type": "object",
             "default": {"pattern": r"^(?!ignored)"},
+            "const": {"type": "string", "pattern": ""},
             "x-ui": {"pattern": "*.csv"},
             "properties": {
                 "a": {"type": "string", "pattern": r"^(?!x)"},
@@ -1418,9 +1452,10 @@ mod tests {
                 "n": {"type": "integer", "pattern": "a^b"},
             }
         });
-        assert!(drop_uncompiled_patterns(&mut schema));
+        assert!(has_uncompiled_pattern(&schema));
+        drop_uncompiled_patterns(&mut schema);
         assert_eq!(schema["default"]["pattern"], r"^(?!ignored)");
-        assert_eq!(schema["x-ui"]["pattern"], "*.csv");
+        assert_eq!(schema["const"]["pattern"], "");
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
         assert!(schema["properties"]["c"].get("pattern").is_none());
@@ -1428,8 +1463,9 @@ mod tests {
         assert!(schema["properties"]["const"].get("pattern").is_none());
         assert!(schema["properties"]["n"].get("pattern").is_none());
 
-        // Non-string schemas and extension metadata do not report a lost pattern constraint.
-        let mut non_string = json!({
+        // Non-string schemas, inactive keywords, and unreferenced extension metadata do not
+        // report an uncompilable pattern in `has_uncompiled_pattern`.
+        let non_string = json!({
             "type": "object",
             "x-ui": {"pattern": "*.csv"},
             "properties": {
@@ -1438,41 +1474,45 @@ mod tests {
                 "e": {"enum": [1, 2], "pattern": "a^b"},
                 "u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"},
                 "p": {"type": "integer", "properties": {"v": {"type": "string", "pattern": "a^b"}}},
+                "r": {"$ref": "#/$defs/Int", "pattern": "a^b"},
+                "t": {"type": "string", "then": {"pattern": "a^b"}},
+                "cs": {"type": "string", "contentSchema": {"type": "string", "pattern": "a^b"}},
+            },
+            "$defs": {
+                "Int": {"type": "integer"},
+                "default": {"type": "string", "pattern": "(?=x)x"},
             }
         });
-        assert!(!drop_uncompiled_patterns(&mut non_string));
-        assert_eq!(non_string["x-ui"]["pattern"], "*.csv");
-        assert!(non_string["properties"]["n"].get("pattern").is_none());
-        assert!(non_string["properties"]["u"].get("pattern").is_none());
-        assert!(non_string["properties"]["p"]["properties"]["v"]
-            .get("pattern")
-            .is_none());
+        assert!(!has_uncompiled_pattern(&non_string));
 
-        // Local `$ref` targets under extension keys and `contentSchema` are cleaned.
+        // Local `$ref` targets (including percent-encoded pointers and `contentSchema`) are
+        // detected by `has_uncompiled_pattern` and cleaned by `drop_uncompiled_patterns`, while
+        // `const` values are never mutated in place.
         let mut ref_target = json!({
             "type": "object",
-            "properties": {"v": {"$ref": "#/x-shared"}},
+            "properties": {
+                "v": {"$ref": "#/x%2Dshared"},
+                "raw": {"const": {"type": "string", "pattern": ""}},
+                "ref_const": {"$ref": "#/properties/raw/const"},
+            },
             "x-shared": {"type": "string", "pattern": "(?=x)x"},
-            "x-ui": {"pattern": "*.csv"},
         });
-        assert!(drop_uncompiled_patterns(&mut ref_target));
+        assert!(has_uncompiled_pattern(&ref_target));
+        drop_uncompiled_patterns(&mut ref_target);
         assert!(ref_target["x-shared"].get("pattern").is_none());
-        assert_eq!(ref_target["x-ui"]["pattern"], "*.csv");
-
-        let mut content_schema = json!({
-            "type": "string",
-            "contentSchema": {"type": "string", "pattern": "(?=x)x"},
-        });
-        assert!(drop_uncompiled_patterns(&mut content_schema));
-        assert!(content_schema["contentSchema"].get("pattern").is_none());
+        assert_eq!(ref_target["properties"]["raw"]["const"]["pattern"], "");
 
         // `items` does not exclude strings in JSON Schema when `type` is absent.
-        let mut union_with_items = json!({
-            "anyOf": [{"type": "string"}, {"type": "array"}],
-            "items": {"type": "integer"},
-            "pattern": "a^b"
+        let union_with_items = json!({
+            "type": "object",
+            "properties": {
+                "v": {
+                    "anyOf": [{"type": "string"}, {"type": "array"}],
+                    "items": {"type": "integer"},
+                    "pattern": "a^b"
+                }
+            }
         });
-        assert!(drop_uncompiled_patterns(&mut union_with_items));
-        assert!(union_with_items.get("pattern").is_none());
+        assert!(has_uncompiled_pattern(&union_with_items));
     }
 }

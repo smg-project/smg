@@ -1100,8 +1100,10 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
 
     // Unreferenced definitions (including escaped `$defs` keys, sub-definition pointers, shadowed
     // local `$defs`, and `$ref` strings inside literal `const` values), non-string schemas (both
-    // top-level and nested, including `anyOf` of non-strings and object keywords on integers), and
-    // unreferenced extension metadata do not cause a strict tool to be refused.
+    // top-level and nested, including `anyOf` of non-strings, `$ref` to integer, root-level
+    // `pattern`, and object keywords on integers), inactive keywords (`then` without `if`,
+    // unreferenced `contentSchema`), and unreferenced extension metadata do not cause a strict
+    // tool to be refused.
     for schema in [
         json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/Ok"}}}}, "required": ["o"], "$defs": {"Ok": {"type": "string", "pattern": "^[a-z]+$"}, "default": {"type": "string", "pattern": "(?=x)x"}}}),
@@ -1109,15 +1111,19 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/D/properties/Good"}}}}, "required": ["o"], "$defs": {"D": {"type": "object", "properties": {"Good": {"type": "string"}, "Bad": {"type": "string", "pattern": "(?=x)x"}}}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}}}, "required": ["o"], "$defs": {"A": {"$ref": "#/definitions/B"}}, "definitions": {"B": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"c": {"const": {"$ref": "#/$defs/Unused"}}}}}, "required": ["o"], "$defs": {"Unused": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"properties": {"n": {"type": "integer"}}, "required": ["n"], "pattern": "a^b"}),
         json!({"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}, "required": ["n"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}, "required": ["n"]}),
+        json!({"type": "object", "properties": {"n": {"$ref": "#/$defs/Int", "pattern": "a^b"}}, "required": ["n"], "$defs": {"Int": {"type": "integer"}}}),
         json!({"type": "object", "properties": {"n": {"type": "integer", "properties": {"v": {"type": "string", "pattern": "a^b"}}}}, "required": ["n"]}),
         json!({"type": "object", "properties": {"c": {"const": 42, "pattern": "a^b"}}, "required": ["c"]}),
         json!({"type": "object", "properties": {"e": {"enum": [1, 2], "pattern": "a^b"}}, "required": ["e"]}),
         json!({"type": "object", "properties": {"u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"}}, "required": ["u"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"u": {"anyOf": [{"type": "integer"}, {"type": "null"}], "pattern": "a^b"}}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"s": {"type": "string", "then": {"pattern": "a^b"}}}, "required": ["s"]}),
+        json!({"type": "object", "properties": {"s": {"type": "string", "contentSchema": {"type": "string", "pattern": "a^b"}}}, "required": ["s"]}),
     ] {
         assert!(
             run(schema.clone(), true)
@@ -1126,6 +1132,31 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
             "expected strict grammar for {schema}"
         );
     }
+
+    // A declared `const` value carrying `"pattern":""` is never mutated when another property
+    // references it via `$ref`.
+    let const_ref = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": ""}},
+                    "other": {"$ref": "#/properties/raw/const"},
+                }
+            }
+        },
+        "required": ["o"],
+    });
+    let const_ref_text = run(const_ref, true)
+        .expect("strict const ref")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        const_ref_text.contains(r#""const":{"pattern":"","type":"string"}"#)
+            || const_ref_text.contains(r#""const":{"type":"string","pattern":""}"#),
+        "declared const value was mutated during cleanup: {const_ref_text}"
+    );
 
     // Shared recursive definitions stay linear during strict validation (no exponential blowup).
     let mut recursive_defs = serde_json::Map::new();
@@ -1164,8 +1195,10 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"const": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["const"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"default": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["default"]}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"v": {"$ref": "#/$defs/S", "$defs": {"S": {"type": "string"}}}}, "required": ["v"], "$defs": {"S": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"type": "integer", "enum": [1, "blue"], "pattern": "(?=red)red"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["(", "x"], "pattern": "^[(?]$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"anyOf": [{"type": "string"}], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
@@ -1174,7 +1207,10 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"o": {"enum": [{"s": "red"}, {"s": "blue"}], "properties": {"s": {"pattern": "^(?=red$).*$"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"v": {"oneOf": [{"$ref": "#/$defs/S"}, {"allOf": [{"$ref": "#/$defs/S"}], "pattern": "^(?=red$).*$"}]}}, "required": ["v"], "$defs": {"S": {"type": "string"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/Message/contentSchema"}}}}, "required": ["o"], "$defs": {"Message": {"type": "string", "contentSchema": {"type": "string", "pattern": "(?=x)x"}}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/Message/x-shared"}}}}, "required": ["o"], "$defs": {"Message": {"type": "object", "x-shared": {"type": "string", "pattern": "(?=x)x"}}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"$ref": "#/x-shared"}}, "x-shared": {"type": "string", "pattern": "(?=x)x"}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"$ref": "#/x%2Dshared"}}, "x-shared": {"type": "string", "pattern": "(?=x)x"}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/D"}}, "x-shared": {"type": "string", "pattern": "(?=x)x"}}}, "required": ["o"], "x-shared": {"type": "string"}, "$defs": {"D": {"type": "object", "properties": {"b": {"$ref": "#/x-shared"}}}}}),
         json!({"type": "object", "properties": {"v": {"anyOf": [{}], "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "any", "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "array"}], "items": {"type": "integer"}, "pattern": "a^b"}}}}, "required": ["o"]}),
@@ -1202,9 +1238,32 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
             .unwrap()
             .unwrap_or_else(|| panic!("expected non-strict grammar for {schema}"));
         let non_strict_text = non_strict.payload_text();
+        fn collect_patterns(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, member) in map {
+                        match (key.as_str(), member) {
+                            ("pattern", Value::String(pattern)) => out.push(pattern.clone()),
+                            _ => collect_patterns(member, out),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| collect_patterns(item, out)),
+                _ => {}
+            }
+        }
+        let mut fixture_patterns = Vec::new();
+        collect_patterns(&schema, &mut fixture_patterns);
         assert!(
-            !non_strict_text.contains("(?=x)x"),
-            "uncompilable lookahead pattern survived non-strict emission for {schema}: {non_strict_text}"
+            !fixture_patterns.is_empty(),
+            "fixture has no pattern: {schema}"
         );
+        for pattern in &fixture_patterns {
+            let encoded = serde_json::to_string(pattern).unwrap();
+            assert!(
+                !non_strict_text.contains(&encoded),
+                "uncompilable pattern {pattern:?} survived non-strict emission for {schema}: {non_strict_text}"
+            );
+        }
     }
 }
