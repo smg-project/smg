@@ -1,4 +1,5 @@
-//! `WatchWorkers` (design 5.2): the store's membership as one history. A
+//! `WatchWorkers` (`docs/design-controller.md`, "On main, call by call"):
+//! the store's membership as one history. A
 //! watcher is sent the rows as one write of the log left them, then every
 //! membership and status event after that write in the log's order, or it
 //! is told to start again: never a gap, never a replay.

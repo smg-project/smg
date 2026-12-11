@@ -1,4 +1,4 @@
-//! A replica that does not lead follows (design 10.1): the standby's half of
+//! A replica that does not lead follows: the standby's half of
 //! the replication scope. It applies the batches of `Replicate` and, where
 //! the leader's log does not continue its own, is restored from the
 //! leader's snapshot, which arrives in parts on the same stream.

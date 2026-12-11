@@ -1870,7 +1870,7 @@ struct Buffers {
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
     /// ([`Constraints::counted`]): the word the door of a pair or of an
-    /// encode request states to the scratch ([`Scratch::count_among`],
+    /// encode request states to the scratch (`Scratch::count_among`,
     /// `Scratch::count_meeting`). No other decision reads them.
     counted: Vec<u32>,
     /// The draw behind which a decision made with these buffers answered a
@@ -2771,7 +2771,7 @@ impl Scratch {
         self.decode.count_meeting(records, demands, places);
     }
 
-    /// Holds the places a decode's number counts ([`Self::count_among`],
+    /// Holds the places a decode's number counts (`Self::count_among`,
     /// `Self::count_meeting`) to the `decodes` that take images, where
     /// the list stands. The encode pass holds it so to the decodes it
     /// admits, as it holds the side's own places: the number counts no
@@ -9242,7 +9242,7 @@ fn carries_a_column(facts: &RequestFacts<'_>) -> bool {
 /// What reads the rows a decode's number counts where its host counts it
 /// over more places than the side may take ([`Constraints::counted`]): the
 /// side's list, and the classes its chosen prefill pairs with. The places
-/// themselves stand in the pass's buffers ([`Scratch::count_among`]).
+/// themselves stand in the pass's buffers (`Scratch::count_among`).
 type Counted<'a> = (&'a [Candidate], &'a [u32]);
 
 /// The one row `number` reaches among `kept`, left as the set's one row:

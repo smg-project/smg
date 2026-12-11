@@ -1,5 +1,5 @@
-//! What an operator hands the controller at start (design 5: the addresses,
-//! the credentials and the shutdown settings are read at start; the routing
+//! What an operator hands the controller at start (the addresses, the
+//! credentials and the shutdown settings are read at start; the routing
 //! policy is the spec's and never here): the listeners with their scopes and
 //! TLS, the admin listener, the controller's identity, the election and the
 //! shutdown bounds, and worker discovery settings when built with discovery.
@@ -32,10 +32,10 @@ use crate::service::elector::ElectError;
 #[expect(clippy::exhaustive_enums, reason = "no case: discovery is not built")]
 pub enum DiscoverySettings {}
 
-/// A credentialed group of the controller's calls (design 8). Each scope is
-/// mounted on exactly one listener, alone or beside others; a listener's
-/// credential rule is its scopes' rule, so scopes with different rules go
-/// on different listeners.
+/// A credentialed group of the controller's calls (`docs/service.md`,
+/// "Listeners"). Each scope is mounted on exactly one listener, alone or
+/// beside others; a listener's credential rule is its scopes' rule, so
+/// scopes with different rules go on different listeners.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Scope {
@@ -51,7 +51,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// Every scope, in the order the design lists them.
+    /// Every scope.
     pub const ALL: [Scope; 3] = [Scope::Gateway, Scope::Control, Scope::Replication];
 
     /// The scope's name on the command line, in log lines and in refusals.
@@ -84,7 +84,7 @@ pub struct Tls {
     /// The authority the clients' certificates chain to. With it the
     /// listener is mutual TLS: every client presents a certificate the
     /// authority signed, and the verified subject is the scope's principal
-    /// (design 8: the principal is transport metadata, never a message
+    /// (the principal is transport metadata, never a message
     /// field). Without it the scope's credential rides the call metadata.
     pub client_ca: Option<PathBuf>,
 }
@@ -158,7 +158,7 @@ impl Listener {
 #[non_exhaustive]
 pub struct Config {
     /// This controller's identity: the holder of the leases it takes
-    /// (design 10, `controller-id@host:port`) and the name on its log lines.
+    /// (`controller-id@host:port`) and the name on its log lines.
     /// One token of letters, digits, `.`, `_` and `-`.
     pub controller_id: String,
     /// The gRPC listeners. The binary mounts each scope on a listener of
@@ -197,13 +197,14 @@ pub struct Config {
     /// and at most 1. A signal that states none has no default: a worker
     /// that registers none for it is not judged by it.
     pub worker_overload: OverloadThresholds,
-    /// How many threads decide (design 5.5): a model's decisions all run on
+    /// How many threads decide (`docs/service.md`,
+    /// "Shutdown, threads and logs"): a model's decisions all run on
     /// one of them, behind one bounded queue. From 1 to
     /// [`Config::MAX_DECIDE_SHARDS`].
     pub decide_shards: usize,
-    /// The election (design 5.3): where the lease lives, its timing and
-    /// this replica's dialable address. The default is one replica that
-    /// leads itself over a lease in its own process.
+    /// The election (`docs/service.md`, "Leader election"): where the lease
+    /// lives, its timing and this replica's dialable address. The default is
+    /// one replica that leads itself over a lease in its own process.
     pub election: ElectionConfig,
     /// The worker discovery provider to run while this replica leads. A
     /// build without the `discovery` feature runs none: the type has no
