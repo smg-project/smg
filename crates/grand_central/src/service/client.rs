@@ -74,8 +74,8 @@ const HASH: usize = 8;
 /// room too, so the fit may cut a few more.
 pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
 
-/// The bound on each wait of the client for its peer, laid over the dial and each call whole: an
-/// endpoint's own time-outs end at a call's response headers, and a peer may stall after them.
+/// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
+/// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// How often a channel [`Client::connect`] dials pings its peer. A peer that answers none within
@@ -165,8 +165,8 @@ pub enum Error {
     /// drops no other field for size, and sends nothing.
     #[error("a DecideRequest of {0} bytes is over the call's limit of {limit} bytes with no block hash to cut", limit = MAX_FRAME)]
     TooLarge(usize),
-    /// A field of an ask (by path) is outside what the call or session's protocol reads; a linked
-    /// ask is refused with it, unsent ([`Link::ask`]; `DecisionGuard` names `constraints.demands`).
+    /// An ask's field (by path) is out of range in its call or session's protocol; a linked ask
+    /// is refused unsent ([`Link::ask`], [`DecisionGuard::asked`](crate::tracking::DecisionGuard::asked)).
     #[error("an ask's {0} is out of its range in this protocol version")]
     OutOfRange(&'static str),
     /// A link's session ended for want of room: in its report queue ([`Link::queue_frame`]), there
@@ -247,8 +247,8 @@ impl Interceptor for Principal {
 /// and at each change; left unread, those frames fill the stream's window and the controller
 /// reads no report meanwhile. A count of gateways comes in a frame of its own
 /// (`ControllerFrame.gateways`) only to a session whose hello sets `Hello.reads_counts`, which
-/// this client's does not. A client that reports
-/// nothing reads no frame; a [`Link`] reads every frame as it comes and sets `reads_counts`.
+/// this client's does not. A client that reports nothing reads no frame; a [`Link`] reads every
+/// frame as it comes and sets `reads_counts`.
 #[derive(Debug)]
 struct Session {
     /// The queue toward the controller. Its drop ends the gateway's side of
