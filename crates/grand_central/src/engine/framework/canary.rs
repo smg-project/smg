@@ -287,9 +287,11 @@ impl Engine {
     /// - where it reads the record of sent prefixes that another binding of
     ///   the model keeps for its shadow alone: a model keeps one record under
     ///   one bound ([`Self::record_kept_for_a_shadow`]);
-    /// - when the spec matches by a fact of the request: the binding's own
-    ///   profile then names a request's holders ([`Self::names_holders`]),
-    ///   and the canary would decide over no column.
+    /// - when the spec matches by a fact of the request, named rows or not
+    ///   (any canary profile that reads who holds a prompt behind an own
+    ///   profile that reads none): the binding's own profile then names a
+    ///   request's holders ([`Self::names_holders`]), and the canary would
+    ///   decide over no column.
     ///
     /// A canary profile that reads a hash ring by a place of its own
     /// ([`Self::rings_apart`]) is accepted only where `places_apart`, the

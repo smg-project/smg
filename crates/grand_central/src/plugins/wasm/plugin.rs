@@ -256,8 +256,8 @@ pub struct Stats {
     /// The stage fell back; the breaker, which judges a plugin against its
     /// own frames, counted nothing. On a host with a thread clock, a call no
     /// clock reading covered spends only its fuel, so a call starved by a
-    /// host hold before it is counted here (and in `unread`, where the time the earlier calls
-    /// took would have made it the plugin's own).
+    /// host hold before it is counted here (and in `unread`, where the time
+    /// the earlier calls took would have made it the plugin's own).
     pub budget_spent: u64,
     /// Calls whose answer broke a validity rule.
     pub invalid: u64,
