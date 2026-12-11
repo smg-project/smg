@@ -963,16 +963,21 @@ const fn sided(shed: Unplaced, side: Option<PairSide>) -> Unplaced {
 }
 
 /// The call's routine behind an ask lent `lent` ([`asks`]) none of whose targets held, or whose
-/// `shed` goes to the rule ([`goes_to_the_rule`]), for a pair or an encode request with items;
-/// `next` is the caller's own ask. Behind the first ask it asks the rule of both `lists`
-/// ([`rule_of_both`]) and holds the next ask to the workers it takes ([`Call::again`]); elsewhere
-/// a shed stands. Places of the encoders alone, and an encode pass that leaves a prefill or a
-/// decode out, hold no part of the pair's lists.
+/// `shed` goes to the rule ([`goes_to_the_rule`]), for a pair or an encode request with items.
+/// Behind the first ask it asks the rule of both `lists` ([`rule_of_both`]) and holds `next`, the
+/// caller's own ask, to the workers it takes ([`Call::again`]). Places of the encoders alone, and
+/// an encode pass that leaves a prefill or a decode out, hold no part of the pair's lists.
 ///
 /// Behind a refused named prefill the gateway, asking the rule of every prefill it can pair,
 /// judges the prefills left and can place the pair on one, by its fallback over a veto too; it
 /// refuses for the decode's role where a prefill left is open and none pairs with an open decode,
 /// unless that fallback finds a pair. This call sheds instead, as [`rule_of_both`] says.
+///
+/// # Errors
+///
+/// - A first shed as saturated over the encoders stands: no rule is asked ([`FirstShed::read`]).
+/// - [`rule_of_both`] can shed or refuse, as can [`answer_of_decision_more`] with no decode lent.
+/// - Behind a later ask, or under no rule, `shed` stands.
 #[cold]
 #[inline(never)]
 pub(super) fn again<'a>(
@@ -1000,15 +1005,12 @@ pub(super) fn again<'a>(
         }
         super::Named::Neither | super::Named::Prefill => {}
     }
-    // The rule is asked of a list once a call: behind the first ask.
     let ruled = if call.spent.get() == 0 {
         let first = FirstShed::read(request, lists, call, shed)?;
         rule_of_both(engine, request, lists, &first)?
     } else {
         RuledPlaces::default()
     };
-    // A shed stands where the rule was not asked here: behind a later ask,
-    // and under no rule.
     if let (Some(shed), None) = (shed, &ruled.prefills) {
         return Err(shed);
     }
@@ -1025,11 +1027,9 @@ pub(super) fn again<'a>(
                 ..three
             })
         }
-        // No places were found here: the next ask is lent what this one was.
         _ => *lent,
     };
-    // The next ask's answer is the call's, returned as it is made: a
-    // placement is not moved once more on its way out.
+    // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = ruled.unjudged else {
         return call.again(|call| next(&lent, call));
     };
@@ -1169,11 +1169,11 @@ fn rule_of_both(
     let mut unjudged = None;
     let asked = hold_to_rule(request, Some(lists.decode), among[1], &mut decodes);
     if let Err(none) = asked {
-        let side = |(shed, word): (Unplaced, ShedOver)| {
+        let standing_shed = |(shed, word): (Unplaced, ShedOver)| {
             Some(sided(shed, Some(stands(lists, taken, word)?)))
         };
-        if let Some(standing) = first.over.and_then(side) {
-            return Err(standing);
+        if let Some(shed) = first.over.and_then(standing_shed) {
+            return Err(shed);
         }
         let told = first.emptied(none, PairSide::Decode);
         // One decision more, for a request held to no part of a list:
