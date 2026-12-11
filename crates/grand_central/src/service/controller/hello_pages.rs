@@ -53,7 +53,7 @@ use crate::{
 };
 
 /// The leases a `Hello` counts at most, and the pins: twice what a gateway's decide streams hold
-/// unanswered at once; no store bounds leases. The session keeps both to the last page: 6.5, 2 MiB.
+/// unanswered at once. No store bounds leases, so the session does: 6.5 MiB of them, 2 MiB of pins.
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
 
 // A link lists its leases up to the bound the two sides hold alike.

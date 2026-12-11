@@ -1149,7 +1149,8 @@ impl<'a> DecisionCall<'a, Checked> {
 /// A decision as its deciding thread takes it from the engine, or the reason its request is
 /// answered `Busy`. A panic the engine caught is written into `caught`, and the request is
 /// answered as one the decider caught. No other refusal reaches a single request or a pair at
-/// its prefill: one that did would be no panic, and is counted as none.
+/// its prefill: one that did would be no panic, and is counted as none. Inline in each caller, so
+/// a single request's decision stays the code it was before a pair's took the same step.
 #[inline(always)]
 fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, Reason> {
     match decided {
@@ -1214,9 +1215,9 @@ enum FiledBeside {
 
 /// A prefill frame's decision and leases. Under a plan that pairs it, the frame is its pair's one
 /// request ([`frame_decision::decide_pair`]), its pick issued a lease a side; a decode side its
-/// frame asks for later is chosen, not issued. An encode request with items is decided so under
-/// any plan ([`frame_decision::decide_encode`]), with no lease for an encoder, and never stands
-/// alone. Any other prefill stands alone ([`stands_alone`]).
+/// frame asks for later is chosen, not issued. An encode request with items is decided so under any
+/// plan ([`frame_decision::decide_encode`]), with no lease for an encoder, and never stands alone.
+/// Any other stands alone ([`stands_alone`]). Out of line: no single's decision has a pair's part.
 #[inline(never)]
 fn prefill(
     store: &MemoryStore,
@@ -1282,7 +1283,8 @@ fn stands_alone(
 /// The decision of a decode frame that names no lease. Where the decode phase's own lookup
 /// resolves to a plan that pairs it, the frame is a pair's side with no lease to decide behind:
 /// no decision, `Busy` with no reason, counted with the sides, and its gateway decides it
-/// locally. Under any other plan it stands alone ([`stands_alone`]).
+/// locally. Under any other plan it stands alone ([`stands_alone`]). Out of line: no other
+/// request carries a part of it.
 #[inline(never)]
 fn decode_alone(
     store: &MemoryStore,
