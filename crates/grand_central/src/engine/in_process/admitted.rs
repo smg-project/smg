@@ -722,7 +722,7 @@ fn charge_at(
         }
     };
     if let Some(under) = issued {
-        return Ok(turned(own, under, again));
+        return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
     // A limit under `count-only` that lacks says so: to the request's host,
@@ -746,8 +746,8 @@ fn charge_at(
 
 /// The word of a ticket's turn. The ticket states `under`, the number of
 /// the document whose limits charged its request, and `again` makes the
-/// word again: it gives back where that document is the one `own` reads,
-/// and takes alone under any other. The ticket of a put-back whose charge
+/// word again: it gives back where that document is `in_force`, and takes
+/// alone under any other. The ticket of a put-back whose charge
 /// a good end trued up first states no document ([`TRUED_UP`]). Its turn
 /// takes the word of none: the end of the second run settles nothing, so
 /// the request is charged what the run that was trued up used, whichever
@@ -757,11 +757,11 @@ fn charge_at(
 /// that call, behind a pick it gave up, is handed no word of the ticket:
 /// it takes the word of any later decision ([`charge_at`]), and its end
 /// takes what the run used beyond the request's size.
-fn turned(own: Loaded<'_, '_>, under: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
     if under == TRUED_UP {
         return Charged::NONE;
     }
-    again(under == Rooms::number(own.document))
+    again(under == in_force)
 }
 
 /// What the limits' step answers a request under a document that takes
@@ -871,7 +871,7 @@ pub(super) fn charge_looking<'d>(
     let turn = turn.and_then(|(place, ticket)| {
         let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
         let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-        Some(turned(own, under, again).holding(cached))
+        Some(turned(under, Rooms::number(own.document), again).holding(cached))
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
