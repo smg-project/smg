@@ -630,19 +630,20 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
 
 /// What the engine says of its profiles' reads holds under a limit
 /// (`Engine::worker_reads`). A place that is charged and then picked reads
-/// as one pick, a labelled place too. Under a limit of tokens its request
-/// is made and takes its whole decision, so no row says one pick there.
-/// The words that the placing call is answered say the same of each place.
+/// as one pick, a labelled place too. Under a limit of tokens, or in a
+/// document that keeps a sample, its request is made and takes its whole
+/// decision, so no row says one pick there. The words that the placing
+/// call is answered say the same of each place.
 #[test]
 fn the_engines_rows_of_a_charged_place_follow_its_limit() {
-    let text = |limit: &str| {
+    let text = |limit: &str, explain: &str| {
         format!(
-            r#"{{"apiVersion":"smg.policy/v1","generation":1,"view":{{"labels":["zone"]}},
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,{explain}"view":{{"labels":["zone"]}},
             "profiles":{{"turns":{{"filter":["healthy","not-overloaded","not-tried"],
               "pick":"round-robin"}}}},
             "admissions":{{"batch":{{"rate_limits":[{{"by":"admission",{limit}}}]}}}},
             "bindings":[
-              {{"match":{{"model":"zoned","labels":["zone"]}},"profile":"turns",
+              {{"match":{{"model":"zoned"}},"labels":["zone"],"profile":"turns",
                 "admission":"batch"}},
               {{"match":{{"model":"*"}},"profile":"turns","admission":"batch"}}]}}"#
         )
@@ -651,12 +652,15 @@ fn the_engines_rows_of_a_charged_place_follow_its_limit() {
         .stating_tenants()
         .stating_priorities()
         .holding_labels();
+    let requests = r#""requests_per_minute":600"#;
+    let sampled = r#""explain":{"sample":1},"#;
     let limits = [
-        (r#""requests_per_minute":600"#, true),
-        (r#""tokens_per_minute":600"#, false),
+        (requests, "", true),
+        (r#""tokens_per_minute":600"#, "", false),
+        (requests, sampled, false),
     ];
-    for (limit, picked) in limits {
-        let document: PolicySpec = serde_json::from_str(&text(limit)).expect("a document");
+    for (limit, explain, picked) in limits {
+        let document: PolicySpec = serde_json::from_str(&text(limit, explain)).expect("a document");
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         let host = hosted_as(applied.expect("the document validates"));
         let in_force = host.in_force();
@@ -668,11 +672,16 @@ fn the_engines_rows_of_a_charged_place_follow_its_limit() {
         assert_eq!(rows.len(), 2, "{said}");
         for row in rows {
             let pick = row.starts_with("- turns, single: one pick of the picker `round-robin`");
-            assert_eq!(pick, picked, "{limit}: {row}");
+            assert_eq!(pick, picked, "{limit} {explain}: {row}");
         }
+        // The placing call picks only where the engine answers a place
+        // and the document's words let it.
         let labelled = engine.labelled_for("zoned", Phase::Single);
-        assert_eq!(labelled.is_some(), picked, "{limit}");
-        let alone = engine.alone_for(MODEL, Phase::Single);
-        assert_eq!(alone.is_some(), picked, "{limit}");
+        let labelled = labelled.is_some() && in_force.picks_labelled;
+        assert_eq!(labelled, picked, "{limit} {explain}");
+        let first = &in_force.first_ask;
+        let charged = first.picks_charged || first.notes_charged;
+        let alone = engine.alone_for(MODEL, Phase::Single).is_some() && charged;
+        assert_eq!(alone, picked, "{limit} {explain}");
     }
 }

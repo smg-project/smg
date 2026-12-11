@@ -272,7 +272,8 @@ fn a_picker_that_leaves_the_placement_to_its_rule_reads_every_worker_but_for_one
     );
     assert_eq!(drew(&engine, "any"), (false, Some(64)));
 
-    by_load["bindings"][0]["sessions"]["assignment"] = "min_load".into();
+    let rule = by_load["bindings"][0]["sessions"].as_str().expect("a named rule").to_owned();
+    by_load["sessions"][rule]["assignment"] = "min_load".into();
     let by_load: PolicySpec = serde_json::from_value(by_load).expect("a spec");
     let by_load = by_load.validate().expect("the spec validates");
     assert_eq!(
@@ -551,7 +552,7 @@ fn a_draws_row_says_what_a_scorer_that_reads_holders_is_handed() {
     let pair = engine_of(&format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{"side":{holders}}},"bindings":[
             {{"match":{{"model":"*"}},"plan":"pd-pair",
-              "profiles":{{"prefill":"side","decode":"side"}}}}]}}"#
+              "profile":{{"prefill":"side","decode":"side"}}}}]}}"#
     ));
     for side in ["prefill", "decode"] {
         let said = reads(&pair, "side", side);
@@ -575,11 +576,11 @@ fn a_bindings_labels_take_a_drawing_profile_to_a_pass() {
             "two":{"score":["least-requests"],"pick":"power-of-two"},
             "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
             "bindings":[
-            {"match":{"model":"zoned-*","labels":["zone"]},"profile":"two"},
-            {"match":{"model":"turned-*","labels":["zone"]},"profile":"turns"},
+            {"match":{"model":"zoned-*"},"labels":["zone"],"profile":"two"},
+            {"match":{"model":"turned-*"},"labels":["zone"],"profile":"turns"},
             {"match":{"model":"*"},"profile":"two"}]}"#,
     );
-    let held = "every worker that carries its binding's labels (`match.labels`): a request \
+    let held = "every worker that carries its binding's labels (`labels`): a request \
                 held to those workers takes a pass over them, whatever its stages say. Under a \
                 binding that lists no label, this profile's stages spare the pass.";
     let free = "- two, single: the workers that the picker `power-of-two` draws, in a list of \
@@ -664,13 +665,25 @@ fn a_scope_and_a_hosts_own_draw_are_handed_every_worker() {
     let kept = engine_under(r#"{"score":["team-scorer"],"pick":"own-draw"}"#);
     assert_eq!(reads(&kept, "mine", "single"), own_draw);
     assert!(!told_its_draw(&kept, "any"));
+    // A sole hash ring is spared by a picker that takes the best scores,
+    // so its row names `best`, not a picker that draws.
+    let ring = engine_under(r#"{"score":["consistent-hash"],"pick":"own-draw"}"#);
+    assert_eq!(
+        reads(&ring, "mine", "single"),
+        "every worker. The scorer `consistent-hash` places a request with a routing key by \
+         itself as its profile's one scorer, but the picker `own-draw` does not say that it \
+         takes the best scores of every worker (its `Picker::takes_best` answers no, the \
+         default). Once each filter and the picker say so, as the picker `best` does, such a \
+         request takes no pass over every worker."
+    );
+    assert!(!told_its_draw(&ring, "any"));
 
     // A pair's side under such a stage is decided by no draw either.
     let pair = engine_of(
         r#"{"apiVersion":"smg.policy/v1","profiles":{
             "side":{"score":["scoped-scorer"],"pick":"power-of-two"}},"bindings":[
             {"match":{"model":"*"},"plan":"pd-pair",
-              "profiles":{"prefill":"side","decode":"side"}}]}"#,
+              "profile":{"prefill":"side","decode":"side"}}]}"#,
     );
     for side in ["prefill", "decode"] {
         let said = reads(&pair, "side", side);

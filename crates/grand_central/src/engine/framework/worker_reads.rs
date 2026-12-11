@@ -41,6 +41,8 @@ use super::{
 #[cfg(feature = "in-process")]
 use super::{DrawnPair, DRAWS_BY_ITS_TEST, WRITTEN_PAIR_FROM};
 use crate::engine::view::Phase;
+#[cfg(feature = "in-process")]
+use crate::tracking::lease::EventSet;
 
 /// A stage of a profile, by its kind and its name there. `{:#}` writes it
 /// at the head of a sentence.
@@ -334,8 +336,16 @@ impl Engine {
         };
         #[cfg(not(feature = "in-process"))]
         let own = false;
+        let owning = |stage: &&WeightedScorer| stage.scorer.owns();
+        let ring = profile.scorers.iter().find(owning);
+        let ring = ring.map(|stage| stage.scorer.name());
         if own && !marks.owns() {
-            return Road::Whole(Cause::OwnDraw);
+            // A sole ring that the picker keeps off is spared by a picker
+            // that takes the best scores, not by one that draws.
+            let sole_ring = ring.filter(|_| profile.scorers.len() == 1);
+            let kept = sole_ring.zip(profile.off_the_ring());
+            let cause = kept.map_or(Cause::OwnDraw, |(ring, kept)| Cause::OffTheRing(ring, kept));
+            return Road::Whole(cause);
         }
         let ahead = marks.ahead();
         if ahead == Marks::DRAWS_FIRST {
@@ -350,9 +360,6 @@ impl Engine {
                 }
             };
         }
-        let owning = |stage: &&WeightedScorer| stage.scorer.owns();
-        let ring = profile.scorers.iter().find(owning);
-        let ring = ring.map(|stage| stage.scorer.name());
         if let (Some(ring), [_]) = (ring, &profile.scorers[..]) {
             if marks.owns() {
                 return Road::Ring(ring);
@@ -386,16 +393,22 @@ impl Engine {
         // every request one pick decides (`Engine::place_for`).
         let asked = cfg!(feature = "in-process");
         // That call charges a request and then picks only under an
-        // admission that states no limit of tokens: a request that such a
-        // limit charges is made, and takes its whole decision. And it
-        // names a labelled pick's workers by one byte: the request of a
-        // mask past the 256th of a document is made too
-        // (`Engine::alone_for`, `Engine::labelled_for`).
+        // admission that states no limit of tokens, and in a document that
+        // keeps no sample: a request that such a limit charges is made, and
+        // takes its whole decision. It picks a labelled place only in a
+        // document that takes no word on a lease and keeps no sample, and
+        // names its workers by one byte: the request of a mask past the
+        // 256th of a document is made too (`Engine::alone_for`,
+        // `Engine::labelled_for`, `InForce::leases_or_samples`).
         #[cfg(feature = "in-process")]
-        let (charged, cut) = (
-            !self.trues_at(place.at),
-            u8::try_from(self.mask_place(self.labels_at(place.at))).is_ok(),
-        );
+        let (charged, cut) = {
+            let samples = self.explain_sample() != 0;
+            let leases = self.hears_untrued().intersects(EventSet::LEASE);
+            (
+                !self.trues_at(place.at) && !samples,
+                !leases && !samples && u8::try_from(self.mask_place(self.labels_at(place.at))).is_ok(),
+            )
+        };
         #[cfg(not(feature = "in-process"))]
         let (charged, cut) = (false, false);
         let mut no_ring_key = false;
@@ -422,7 +435,7 @@ impl Engine {
         // A request held to the workers that carry its binding's labels is
         // decided by no draw, and no scorer places it by itself.
         if self.labels_at(place.at) != 0 && !matches!(road, Road::Whole(_)) {
-            return "every worker that carries its binding's labels (`match.labels`): a request \
+            return "every worker that carries its binding's labels (`labels`): a request \
                     held to those workers takes a pass over them, whatever its stages say. \
                     Under a binding that lists no label, this profile's stages spare the pass."
                 .to_owned();
@@ -545,7 +558,7 @@ impl Engine {
                  whole.",
             ),
             Some(entry) if entry.labels != 0 => Err(
-                "Its binding lists labels (`match.labels`), and a pair held to the workers \
+                "Its binding lists labels (`labels`), and a pair held to the workers \
                  that carry them is decided by no draw.",
             ),
             Some(entry) if entry.canary.is_some() => Err(
