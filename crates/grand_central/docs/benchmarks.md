@@ -94,6 +94,7 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 | `asked_answered` (feature `client`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
 | `asked_decode` (feature `client`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
 | `kv_adapter` (feature `worker-host`) | A turn's two batches of cache events (its blocks stored, then evicted) through the worker host's adapter, beside the same writes on a bare index. |
+| `store_journal_parked` | A status write of the store's journal that wakes the replication feed's parked thread. Linux only, and it needs two CPUs. |
 
 ## Many callers in wall-clock time
 
@@ -164,7 +165,7 @@ An entry can mark its ids `whole_pass`: such an id times a whole pass over many 
 | [Power of two](../../../.github/bench-gates/grand-central-engine-power-of-two.toml) | `power_of_two` | Each form of the preset. The `least-cost` rows do not run. | 10% |
 | [Prefix hash](../../../.github/bench-gates/grand-central-engine-prefix-hash.toml) | `prefix_hash` | Every row. | 10–15% |
 | [Store](../../../.github/bench-gates/policy-store.toml) | `store_view` | The floor (a view build), the veto's write and three membership writes at 512 members, two writes of a fleet of pairs, and one beside a worker of 1,024 models. | 10–40% |
-| [Store journal](../../../.github/bench-gates/policy-store-journal.toml) | `store_journal` | Every row but `status_write_parked`, which does not run. | 10–30% |
+| [Store journal](../../../.github/bench-gates/policy-store-journal.toml) | `store_journal` | Every row. | 10–30% |
 
 - Each gate file gives the reason for each threshold.
 
