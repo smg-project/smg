@@ -273,9 +273,7 @@ impl WordPieceEncoder {
     /// the model hands out.
     fn short_vocab(read: Option<&ReadBpe>, model: &WordPiece) -> ShortVocab {
         match read.and_then(|read| read.tokens.as_deref()) {
-            Some(tokens) => ShortVocab::of(
-                (0..tokens.len()).filter_map(|id| tokens.get(id).map(|piece| (piece, id))),
-            ),
+            Some(tokens) => ShortVocab::of(tokens.entries()),
             None => ShortVocab::of(
                 model
                     .get_vocab()
