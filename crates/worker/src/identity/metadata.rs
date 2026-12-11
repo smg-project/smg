@@ -88,13 +88,6 @@ pub struct WorkerMetadata {
     /// model for it on every request, so nothing on a request path looks a
     /// label up.
     pub running_window: Option<u16>,
-    /// Expected number of DP ranks covered by this worker's load reports,
-    /// resolved once at construction so hot-path load scoring never parses
-    /// labels: `Some(1)` for a rank-pinned worker, `Some(width)` when the
-    /// worker's managed DP width is known (from `spec.dp_size`, discovered or
-    /// spec `dp_size`/`attn_dp_size` labels, or registration config), and
-    /// `None` for an unpinned worker whose managed rank count is unknown.
-    pub expected_load_ranks: Option<usize>,
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -287,37 +280,6 @@ impl WorkerMetadata {
     pub fn is_wildcard(&self) -> bool {
         self.spec.models.is_wildcard()
     }
-}
-
-/// The routing DP width stated by metadata labels (`dp_size`, `attn_dp_size`,
-/// or their product): `Ok(None)` when neither key is present, `Err` when either
-/// value is malformed, zero, or overflows `usize`.
-pub(crate) fn dp_width_from_labels(
-    labels: &HashMap<String, String>,
-) -> Result<Option<usize>, String> {
-    let width = |name: &str| {
-        labels
-            .get(name)
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid {name} in discovered metadata: {value}"))
-            })
-            .transpose()
-    };
-    let dp_size = width("dp_size")?;
-    let attn_dp_size = width("attn_dp_size")?;
-    if dp_size.is_none() && attn_dp_size.is_none() {
-        return Ok(None);
-    }
-    // A newer engine reports model replicas apart from attention-DP groups;
-    // an older one reports its routing width in dp_size alone.
-    dp_size
-        .unwrap_or(1)
-        .checked_mul(attn_dp_size.unwrap_or(1))
-        .filter(|&width| width > 0)
-        .map(Some)
-        .ok_or_else(|| "DP sizes must be positive and their product must fit usize".to_string())
 }
 
 /// The form of a URL a route is joined to: an `http://` or `https://` base

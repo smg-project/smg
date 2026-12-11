@@ -463,6 +463,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     idle_cached.num_used_tokens = 0;
     idle_cached.max_total_num_tokens = 220_783;
 
+    // Mean across two reported ranks: (136_557 + 0) / 2 = 68_278.
     let row = load_row(
         &report(vec![busy.clone(), idle_cached]),
         Role::Decode,
@@ -472,7 +473,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     );
     assert_eq!(
         (row.active_kv_tokens, row.active_kv_tokens_counted),
-        (136_557, true)
+        (68_278, true)
     );
 
     // Ratio-only rank (max_total_num_tokens == 0) leaves the row uncounted.
@@ -489,7 +490,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (0, false)
     );
 
-    // Incomplete DP report or unknown expected DP width leaves the row uncounted.
+    // Incomplete DP report (`dp_rank_count > loads.len()`) is uncounted.
     let mut incomplete = report(vec![busy.clone()]);
     incomplete.dp_rank_count = 2;
     let partial = load_row(&incomplete, Role::Decode, now, now, SignalSource::Poll);
@@ -497,35 +498,22 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (partial.active_kv_tokens, partial.active_kv_tokens_counted),
         (0, false)
     );
-    let partial_for_4 = load_row_for_ranks(
-        &report(vec![busy.clone(), busy.clone()]),
-        Role::Decode,
-        Some(4),
-        now,
-        now,
-        SignalSource::Poll,
-    );
-    assert_eq!(
-        (
-            partial_for_4.active_kv_tokens,
-            partial_for_4.active_kv_tokens_counted,
-            partial_for_4.active_kv_invalid,
-        ),
-        (0, false, false)
-    );
-    let unknown_ranks = load_row_for_ranks(
+
+    // Resident-only telemetry (`active_token_usage == None`) is uncounted when
+    // `require_active_usage` is set (legacy TokenSpeed).
+    let legacy_ts = load_row_with_options(
         &report(vec![busy.clone()]),
         Role::Decode,
-        None,
+        true,
         now,
         now,
         SignalSource::Poll,
     );
     assert_eq!(
         (
-            unknown_ranks.active_kv_tokens,
-            unknown_ranks.active_kv_tokens_counted,
-            unknown_ranks.active_kv_invalid,
+            legacy_ts.active_kv_tokens,
+            legacy_ts.active_kv_tokens_counted,
+            legacy_ts.active_kv_invalid,
         ),
         (0, false, false)
     );
@@ -543,11 +531,10 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert!(invalid.active_kv_invalid);
     assert!(!invalid.active_kv_tokens_counted);
 
-    // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
-    // while `LoadRow.queued` remains pure `num_waiting_reqs` (matching Classic
-    // and preserving plugin/regime semantics).
-    let mut transfer = rank(0, 0, 260_000.0 / 733_386.0, 0.0, None);
-    transfer.decode_queue_reqs = Some(4);
+    // Decode transfer-queue occupancy stays visible in `active_kv_tokens` and
+    // `decode_handoff_reqs`, while `LoadRow.queued` stays pure `num_waiting_reqs`.
+    let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
+    transfer.decode_queue_reqs = Some(3);
     transfer.num_used_tokens = 260_000;
     transfer.max_total_num_tokens = 733_386;
     let handoff = load_row(
@@ -560,9 +547,10 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert_eq!(
         (
             handoff.queued,
+            handoff.decode_handoff_reqs,
             handoff.active_kv_tokens,
             handoff.active_kv_tokens_counted
         ),
-        (0, 260_000, true)
+        (2, 3, 260_000, true)
     );
 }

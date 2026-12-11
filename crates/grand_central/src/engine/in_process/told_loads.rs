@@ -208,7 +208,7 @@ impl InProcess {
                 report,
                 sampled_at,
                 worker.role,
-                worker.expected_load_ranks,
+                worker.require_active_usage,
                 clock,
             );
             let signals = if document.keepers_read_signals {

@@ -90,6 +90,7 @@ def test_aggregate_disabled_loggers_preserve_nonzero_global_ranks():
     e.engine_core = NS(engine_ranks_managed=[4, 5])
 
     result = loads.build_loads_response(e, pb.GetLoadsRequest())
+    assert result.dp_rank_count == 2
     assert [(item.dp_rank, item.num_running_reqs) for item in result.loads] == [(4, 7)]
     assert not loads.build_loads_response(e, pb.GetLoadsRequest(dp_rank=5)).loads
 

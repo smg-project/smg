@@ -35,38 +35,39 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    load_row_for_ranks(report, role, Some(1), now, sampled_at, source)
+    load_row_with_options(report, role, false, now, sampled_at, source)
 }
 
-/// [`load_row`] with the worker's expected DP rank count: `active_kv_tokens`
-/// is marked counted only when `expected_ranks` is known (`Some(n)`) and the
-/// report covers at least `n` ranks as well as `report.dp_rank_count`,
-/// preventing a partial DP report or an unpinned worker of unknown DP width
-/// from underpricing a multi-rank decode worker.
-pub(crate) fn load_row_for_ranks(
+/// [`load_row`] with `require_active_usage`: when set (runtimes whose plain
+/// `token_usage` includes reclaimable prefix cache unless `active_token_usage`
+/// is populated, such as legacy TokenSpeed `GetLoad`), ranks without explicit
+/// `active_token_usage` leave `active_kv_tokens_counted` false.
+pub(crate) fn load_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
-    expected_ranks: Option<usize>,
+    require_active_usage: bool,
     now: Instant,
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
+    let mut decode_handoff: i64 = 0;
     let mut uncached: i64 = 0;
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
-    let complete_for_kv =
-        complete && expected_ranks.is_some_and(|ranks| report.loads.len() >= ranks.max(1));
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = complete_for_kv.then_some(0);
+    let mut active_kv_tokens: Option<u64> = complete.then_some(0);
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
+        if role == Role::Decode {
+            decode_handoff += i64::from(rank.fresh_decode_queue_reqs());
+        }
         uncached += i64::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
         kv_usage += rank.token_usage;
@@ -87,13 +88,15 @@ pub(crate) fn load_row_for_ranks(
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
         active_kv_tokens = active_kv_tokens
-            .zip(rank.active_kv_tokens())
+            .zip(rank.active_kv_tokens(require_active_usage))
             .map(|(sum, count)| sum.saturating_add(count));
     }
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let ranks = report.loads.len().max(1) as f64;
+    let rank_count = report.loads.len().max(1);
+    let ranks = rank_count as f64;
+    let mean_active_kv_tokens = active_kv_tokens.map(|sum| sum / rank_count as u64);
     LoadRow {
         running: narrow(running),
         queued: narrow(queued),
@@ -110,9 +113,10 @@ pub(crate) fn load_row_for_ranks(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
-        active_kv_tokens: active_kv_tokens
+        active_kv_tokens: mean_active_kv_tokens
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
-        active_kv_tokens_counted: active_kv_tokens.is_some(),
+        decode_handoff_reqs: narrow(decode_handoff),
+        active_kv_tokens_counted: mean_active_kv_tokens.is_some(),
         active_kv_invalid: active_kv.is_nan(),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),

@@ -152,7 +152,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.credit_work(report, 2, 0, 0);
+        let in_flight = ll.credit_work(report, 2, 0, 0, false);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -163,7 +163,10 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         }
         let (tokens, requests) = ll.held_word_at(pool[0].id, 0);
         assert_eq!((tokens, requests), (2 * u64::from(mean), 2));
-        assert_eq!(ll.credit_work(report, 2, tokens, requests), in_flight);
+        assert_eq!(
+            ll.credit_work(report, 2, tokens, requests, false),
+            in_flight
+        );
         // A stated size is credited as stated.
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
     }
@@ -1181,7 +1184,13 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 let sent = ll.sent.read(&facts, row);
                 let tokens = sent.tokens
                     + u64::from(sent.unsized_requests) * u64::from(ll.mean_prefill_tokens);
-                let work = ll.credit_work(report, row.in_flight, tokens, u64::from(sent.requests));
+                let work = ll.credit_work(
+                    report,
+                    row.in_flight,
+                    tokens,
+                    u64::from(sent.requests),
+                    false,
+                );
                 let drain = if report.live_rate > 0 {
                     report.live_rate as f32
                 } else {
@@ -1415,16 +1424,16 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "after poll releases credit into active_kv_tokens, heavy (136.6k) must still beat light (182k): {scores:?}"
     );
 
-    // Transfer-queue parity: a decode worker holding 260k active KV with 4
-    // in-flight handoffs (`running == 0, queued == 0`) prices 260k + 4 * 1024
-    // tokens (matching Classic, never double-charging `queued` or inflating
-    // unaccounted work by `active_kv / running`).
+    // Disjoint transfer-queue reconciliation: 5 in-flight with 0 running,
+    // 2 ordinary waiters, and 3 separately reported fresh transfers reconciles
+    // to 0 unaccounted requests (260k active KV + 2 * 1024 waiters = 262,048).
     let transfer_ll = LeastLoad::new(0.15, 1024, 2000.0);
-    let mut transfer_a = candidate(0, 4);
+    let mut transfer_a = candidate(0, 5);
     transfer_a.role = Role::Decode;
     transfer_a.load = Some(LoadRow {
         running: 0,
-        queued: 0,
+        queued: 2,
+        decode_handoff_reqs: 3,
         kv_usage_permille: 355,
         active_kv_permille: 355,
         active_kv_tokens: 260_000,
@@ -1438,16 +1447,17 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         queued: 0,
         kv_usage_permille: 355,
         active_kv_permille: 355,
-        active_kv_tokens: 265_000,
+        active_kv_tokens: 263_000,
         active_kv_tokens_counted: true,
         ..LoadRow::default()
     });
-    // transfer_a = 260_000 + 4 * 1024 = 264_096 < transfer_b = 265_000.
+    // transfer_a = 260_000 + 2 * 1024 = 262_048 < transfer_b = 263_000
+    // (would be 265_120 > 263_000 if the 3 transfers were double-billed).
     let transfer_pool = [transfer_a, transfer_b];
     transfer_ll.score(&facts, &transfer_pool, &kept(2), &mut scores);
     assert!(
         scores[0] > scores[1],
-        "transfer-queue decode worker must price active_kv + unaccounted * mean_prefill: {scores:?}"
+        "fresh decode transfers must reconcile to 0 unaccounted requests: {scores:?}"
     );
 
     // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,

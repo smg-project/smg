@@ -88,7 +88,7 @@ use tokio::sync::broadcast::{
 use super::InProcess;
 use crate::{
     engine::{
-        records::{stated_rank, stated_ranks, stated_role, worker_id},
+        records::{requires_active_usage, stated_rank, stated_ranks, stated_role, worker_id},
         view::{FixedFacts, Role, WorkerId},
     },
     stages::Lifecycle,
@@ -272,9 +272,9 @@ pub(super) struct Joined {
     /// report of several rows is told its named values where it lists
     /// that many.
     pub(super) ranks: usize,
-    /// Expected managed DP rank count for load completeness checks
-    /// (`WorkerMetadata::expected_load_ranks`).
-    pub(super) expected_load_ranks: Option<usize>,
+    /// Whether this worker's runtime requires explicit `active_token_usage`
+    /// to price active KV tokens (`records::requires_active_usage`).
+    pub(super) require_active_usage: bool,
     /// The sample instant of the report the stages were told last of this
     /// record: none until its first.
     pub(super) told_at: Cell<Option<Instant>>,
@@ -289,7 +289,7 @@ impl Joined {
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
-            expected_load_ranks: metadata.expected_load_ranks,
+            require_active_usage: requires_active_usage(spec),
             told_at: Cell::new(None),
         }
     }

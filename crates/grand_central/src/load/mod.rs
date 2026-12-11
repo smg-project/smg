@@ -7,7 +7,7 @@ pub(crate) mod load_report_reader;
 pub(crate) mod signals;
 
 #[cfg(feature = "in-process")]
-pub(crate) use load_report::load_row_for_ranks;
+pub(crate) use load_report::load_row_with_options;
 #[cfg(feature = "in-process")]
 pub use load_report::{load_row, signal_values};
 pub use load_report_reader::{LoadReportPass, LoadReportReader};

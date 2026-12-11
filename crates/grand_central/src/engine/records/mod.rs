@@ -88,7 +88,7 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    identity::basic::{BasicWorker, Worker},
+    identity::basic::{BasicWorker, RuntimeType, Worker},
     load::state::LoadSnapshot,
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
@@ -113,7 +113,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row_for_ranks, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{load_row_with_options, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -785,7 +785,7 @@ fn report_into(
         report,
         sampled_at,
         row.role,
-        worker.metadata().expected_load_ranks,
+        requires_active_usage(&worker.metadata().spec),
         clock,
     );
     row.load = Some(load);
@@ -817,6 +817,12 @@ pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     }
 }
 
+/// Whether `spec`'s runtime requires explicit `active_token_usage` to price
+/// active KV (rejecting legacy resident-only `token_usage` telemetry).
+pub(super) fn requires_active_usage(spec: &WorkerSpec) -> bool {
+    spec.runtime_type == RuntimeType::TokenSpeed
+}
+
 /// A worker's report as a record states it: the row of a worker of `role`,
 /// converted at the report's own sample ([`crate::load::load_row`]), and the sample's
 /// instant on `clock`. One conversion for a list's record and for the
@@ -826,14 +832,14 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
-    expected_ranks: Option<usize>,
+    require_active_usage: bool,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
     // The conversion is asked the age of a report at its own sample.
-    let row = load_row_for_ranks(
+    let row = load_row_with_options(
         report,
         role,
-        expected_ranks,
+        require_active_usage,
         sampled_at,
         sampled_at,
         SignalSource::Poll,

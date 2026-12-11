@@ -47,7 +47,7 @@
 //! ([`records::object_stated`]), with the count of the gateways whose veto
 //! stands on the worker; the worker rows keep the status the log told. A
 //! load sample is the worker's report as a decision's record states it
-//! ([`crate::load::load_row`]): the report's ranks summed, aged at the take. A worker
+//! ([`load_row`]): the report's ranks summed, aged at the take. A worker
 //! the load monitor holds no report of has none. A row whose object left
 //! since the rows were read is in neither slice: a worker row with no
 //! health row means that, and never a cut.
@@ -266,7 +266,7 @@ use crate::{
         records,
         view::{Health, Session, SignalSource, WorkerId},
     },
-    load::load_row_for_ranks,
+    load::load_row,
     plugins::{grpc::view, shared::Shown},
     service::proto::{self, snapshot_request::Slice},
     store::{memory::SideOnFile, GatewayId, MemoryStore},
@@ -1087,7 +1087,7 @@ fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
 }
 
 /// The sample of the loads slice for the worker `id`. It is the report of
-/// its `object` as a decision's record states it ([`crate::load::load_row`], under the
+/// its `object` as a decision's record states it ([`load_row`], under the
 /// role the object's registration states): the report's ranks summed, aged
 /// at `now`. `None` where the load monitor holds no report of the worker.
 fn load_sample(
@@ -1097,16 +1097,8 @@ fn load_sample(
     now: Instant,
 ) -> Option<proto::LoadSample> {
     let (report, sampled_at) = loads.report_or_kept(object.url())?;
-    let metadata = object.metadata();
-    let role = records::stated_role(&metadata.spec);
-    let load = load_row_for_ranks(
-        report,
-        role,
-        metadata.expected_load_ranks,
-        now,
-        sampled_at,
-        SignalSource::Poll,
-    );
+    let role = records::stated_role(&object.metadata().spec);
+    let load = load_row(report, role, now, sampled_at, SignalSource::Poll);
     Some(proto::LoadSample {
         worker_id: id.0,
         // One sample a worker, under no rank: the report's ranks summed.

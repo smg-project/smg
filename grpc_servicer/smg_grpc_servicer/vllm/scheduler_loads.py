@@ -129,6 +129,6 @@ def build_loads_response(engine, request, version="", *, trackers=None):
     return pb.GetLoadsResponse(
         timestamp=datetime.now(timezone.utc).isoformat(),
         version=version,
-        dp_rank_count=len(loads),
+        dp_rank_count=1 if requested_rank is not None else len(ranks),
         loads=loads,
     )
