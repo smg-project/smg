@@ -16,25 +16,22 @@ use crate::{
     tracking::lease::{Lease, Membership, Side},
 };
 
-/// How many workers a tally keeps a note of ([`Credits::forget`]): the
-/// ones its newest membership changes named. A worker that a change named
-/// ahead of this many others has none of its own: the next row of a rank
-/// of it counts its ended sends behind the latest instant of a note that
-/// went ([`Dropped`]), which is no earlier than its own was.
+/// How many workers' notes a tally keeps ([`Credits::forget`]): the most
+/// recently noted. An older note leaves for [`Dropped::floor`].
 pub(super) const DROPPED_KEPT: usize = 1_024;
 
 /// The workers a tally's membership changes named, each beside the
 /// instant the next row of a rank of it counts its ended sends behind
-/// ([`Credits::forget`]).
+/// ([`Credits::forget`]). A worker whose note left stands behind `floor`,
+/// no earlier than its note was, so the end of a send decided ahead of
+/// that change still takes nothing. A worker no change named stands behind
+/// it too: no send to it was decided so early.
 #[derive(Debug, Default)]
 pub(super) struct Dropped {
     /// The notes of the newest [`DROPPED_KEPT`] workers, oldest first.
     pub(super) notes: VecDeque<(WorkerId, u64)>,
     /// The latest instant of a note that left the list for a newer one:
-    /// zero while none has. A worker with no note stands behind it, so
-    /// the end of a send decided ahead of a change whose note went still
-    /// takes nothing. A worker no change named stands behind it too: no
-    /// send to that worker was decided so early.
+    /// zero while none has.
     pub(super) floor: u64,
 }
 
@@ -61,10 +58,8 @@ pub(crate) struct RankSend {
     pub(in crate::tracking) rank: (WorkerId, u16),
     pub(in crate::tracking) at_micros: u64,
     pub(in crate::tracking) size: SendSize,
-    /// The share of the prompt the send's decision said that worker
-    /// holds, as a lease's dispatch states its pick's: none where the
-    /// decision stated none. A tally reads none of it: a count that
-    /// credits a send's remainder does.
+    /// The share of the prompt the send's decision said that worker holds,
+    /// none where it stated none. Read by a count that credits a send's remainder, not a tally.
     pub(in crate::tracking) share: Share,
 }
 
@@ -98,23 +93,11 @@ impl RankSend {
 #[derive(Debug)]
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
-    /// The workers a membership change named, each beside the instant
-    /// the next row of a rank of it counts its ended sends behind
-    /// ([`Self::forget`]): the newest [`DROPPED_KEPT`] of them, oldest
-    /// first. Written where a membership change is told and read where a
-    /// row is entered, and on no road of a decision or a send to a rank
-    /// the tally knows.
+    /// The notes of the workers membership changes named ([`Dropped`]). Not
+    /// locked on the road of a decision or of a send to a rank the tally knows.
     pub(super) dropped: Mutex<Dropped>,
-    /// The mark of each row the tally enters from here on
-    /// ([`RankCredit::copied`]): the generation of the newest engine
-    /// whose count took a copy that is told this tally's later words
-    /// ([`Self::copy_told`]), and zero where none did. Written under
-    /// the notes' lock, ahead of the first row a copy's walk reads. A
-    /// row's entry reads it under that lock, and a send and an end
-    /// under a load limit read it under their lane's
-    /// ([`RankCredit::record_told`]). The count that holds the tally
-    /// records a send and an end through the tally, which hands its rows
-    /// this mark ([`Self::record_told`], [`Self::send_ended`]).
+    /// The generation of the newest engine whose count took a copy told this tally's later words
+    /// ([`Self::copy_told`]), zero if none. Set under the notes' lock; read under it or a lane's.
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
 }
@@ -150,19 +133,17 @@ impl Credits {
     }
 
     /// The entry of `rank`, entered where the tally did not know the rank.
-    /// `None` where a membership change took the rank away meanwhile.
+    /// `None` where a membership change took the rank away meanwhile. A
+    /// rank of a worker a change named stands behind that change's note
+    /// ([`Dropped::behind`]): the end of a send decided ahead of the change
+    /// takes nothing here.
     pub(super) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
         }
-        // A rank of a worker that a membership change named stands
-        // behind that change's note: the end of a send decided ahead of
-        // the change takes nothing here. A rank of a worker no change
-        // named starts at zero, and every send it records ends here.
         // The note is read and the row laid under the notes' lock, which
-        // a change holds from its removal of a row to that row's note
-        // ([`Self::forget`]): a row laid between those two would stand
-        // behind the note before.
+        // `forget` holds from a row's removal to its note: a row laid between
+        // those two would stand behind the note before.
         let dropped = self.dropped.lock();
         let since = dropped.behind(rank.0);
         self.tally.rcu(|tally| {
@@ -182,40 +163,23 @@ impl Credits {
         self.tally.load().get(&rank).map(Arc::clone)
     }
 
-    /// The tally without the ranks `gone` names: the table laid anew where a
-    /// rank goes and kept as it stands where none does, as a membership change
-    /// is rare and a decision never waits on it.
+    /// The tally without the ranks `gone` names: the table laid anew only
+    /// where a rank goes. Each removed rank's worker is noted at the later of
+    /// its row's [`RankCredit::dropped_at`] and the change's instant, `now()`.
+    /// A row that stands for the worker again counts its ended sends behind
+    /// the note ([`Self::entry`]): the end of a send the removed row took, or
+    /// of one no row took while the worker was away, takes nothing of it.
+    /// One send lands on the note's wrong side: one
+    /// decided ahead of the change and sent after the removal (a leave and
+    /// return, a resize) counts on the new row, and its end takes nothing there.
     ///
-    /// The worker of each rank that goes is noted beside an instant: the
-    /// change's own, where its host states one, and no earlier than the
-    /// instant the rank's row counted its sends through
-    /// ([`RankCredit::dropped_at`]). The change's instant is read on the
-    /// engine's clock, `now`, behind the removal. A dispatch that found
-    /// a row ahead of the removal may record on it behind the row's own
-    /// instant: its lease was issued at or ahead of that read, so its
-    /// end takes nothing of the worker's next row either. A host with
-    /// no clock hands one that reads zero, and states no instant. A
-    /// row that stands for a rank of the worker again counts its ended
-    /// sends behind the noted instant ([`Self::entry`]). So the end of
-    /// a send the dropped row took takes
-    /// nothing of it, and neither does the end of a send that no row
-    /// took, one dispatched while the worker was away. The tally keeps
-    /// the notes of [`DROPPED_KEPT`] workers.
-    ///
-    /// One send is left to the note's wrong side: one decided ahead of
-    /// the change and sent behind its removal of the rows, as across a
-    /// leave and a return or a resize, counts on the new row, and its
-    /// end takes nothing there.
-    ///
-    /// `named` is the worker the change names, noted beside the change's
-    /// instant where its host states one: a worker that held no row has
-    /// a note too, and the end of a send decided ahead of the change
-    /// takes nothing of a row that stands for it behind the change.
-    ///
-    /// The notes' lock is held from the removal to the last note, and a
-    /// rank's first send lays its row under that lock too
-    /// ([`Self::entry`]): no row stands for a worker between its row's
-    /// removal and its note.
+    /// # Invariants
+    /// - `named` is noted no earlier than `now()` even with no row, unless `now()` reads zero
+    ///   (a host with no clock).
+    /// - `now()` is read after the removal: a dispatch that found the row first may record on it
+    ///   past its `dropped_at`, but was leased by that read: its end takes nothing of the next row.
+    /// - The notes' lock is held from the removal to the last note, and
+    ///   [`Self::entry`] lays rows under it: no row stands between a removal and its note.
     pub(super) fn forget(
         &self,
         gone: impl Fn(&RankKey) -> bool,
@@ -299,31 +263,18 @@ impl Credits {
         }
     }
 
-    /// Holds from here on a copy of what the `standing` tallies hold: of
-    /// each rank, the dispatches of the tally that holds the most there.
-    /// A tally takes every dispatch its engine is told and lets go by
-    /// time: a dispatch of its lanes at its own instant, a folded one with
-    /// its fold. The fullest row of a rank is the one that counts the most
-    /// at its own read, and no more is said of it: it can lack a dispatch
-    /// another row of the rank still holds. One an earlier copy missed,
-    /// which a row that came of that copy lacks too; one a row whose
-    /// folds take no more let go ([`RankCredit::settle_held`]); or one
-    /// this row let go where another row, read through other instants,
-    /// keeps it, in a lane or in a fold. Every standing row of a rank is
-    /// read, one row's lanes held at a time for the read of its
-    /// dispatches alone, and the longest read is the one copied
-    /// ([`Self::longest_read`]). The rows are compared by
-    /// what was read under their locks, since the choice is handed the
-    /// reads and no row: a release that crosses the copy takes no dispatch
-    /// between the choice of a row and its read. The reads of a rank's
-    /// rows are of different instants: a dispatch told between two of them
-    /// is in the copy only where the longest read holds it. The folds of
-    /// the row read enter first, as they stand
-    /// ([`RankCredit::hold_folds`]). The dispatches of each of its lanes
-    /// then enter the same lane here, at their instants and their sizes
-    /// ([`RankCredit::hold_lane`]): what lands later folds in the copy as
-    /// it folds in the row read. What this tally held until then is let
-    /// go, and it shares no row with the standing ones.
+    /// Replaces this tally's rows with a copy of the `standing` tallies':
+    /// their notes taken first beside its own ([`Self::take_notes`]), then of each rank the row
+    /// whose read counts the most ([`Self::longest_read`]). That row can lack
+    /// a dispatch another row of the rank holds: one an earlier copy missed,
+    /// one a row let go when its folds took no more ([`RankCredit::settle_held`]),
+    /// or one it let go that another row, read through other instants, keeps.
+    /// Rows are read one row's lanes at a time and compared by their reads, so
+    /// a release that crosses the copy takes no dispatch between the choice and
+    /// the read; a dispatch told between two reads is in the copy only where the
+    /// longest read holds it. The folds enter first, then each lane's dispatches
+    /// enter the same lane at their instants and sizes ([`RankCredit::hold_lane`]),
+    /// so what lands later folds in the copy as in the row read. No row is shared.
     pub(crate) fn copy_fullest<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
         let standing: Vec<&Self> = standing.collect();
         // The standing notes come first: a row laid here for a worker
@@ -473,29 +424,18 @@ impl Credits {
         longest.unwrap_or_default()
     }
 
-    /// Credits the rank a dispatch landed on. `credit` is handed the
-    /// rank's entry with the dispatch's instant and its size
-    /// ([`SendSize::of`]): the tokens its lease states, and where it
-    /// states none its text's bytes over four as an estimate. `credit`
-    /// records it ([`RankCredit::record`]). A count of sends records the
-    /// size as it is, a profile's and the one a `least-load` built by
-    /// hand keeps: the entry counts a send of no stated tokens as one of
-    /// no stated size and keeps its estimate, and each reader prices it.
-    /// `resident-work` keeps a tally of its own and records its mean
-    /// there: a credit of no tokens would read its worker as free until
-    /// that worker's next report.
-    ///
-    /// A rank the tally does not know is entered only where `present`
-    /// says its row still stands, so a late dispatch enters no rank
-    /// behind a removal. A rank the tally knows takes the dispatch
-    /// unasked: a removal forgets the worker's entries, and a join of the
-    /// id forgets what entered under it since.
-    ///
-    /// Built into each caller. An engine counts a send by one of two
-    /// loops, and runs each a second time where an admission's load limits
-    /// follow the counts. Left to the compiler, the two copies of a loop
-    /// shared this function out of line: 15 instructions a dispatch,
-    /// counted with Callgrind.
+    /// Credits the rank a dispatch landed on and returns it. `credit` gets the
+    /// rank's entry, the dispatch's instant and its size ([`SendSize::of`]: the
+    /// lease's tokens, else its text's bytes over four as an estimate), and
+    /// records it ([`RankCredit::record`]). A profile's count and a hand-built
+    /// `least-load`'s record the size as it is, an estimate kept marked as one for
+    /// each reader to price; `resident-work` records its mean in a tally of its own, as a
+    /// credit of no tokens would read the worker as free until its next report.
+    /// A rank the tally does not know is entered only where `present` says its
+    /// row still stands, so a late dispatch enters no rank behind a removal. A
+    /// known rank takes the dispatch unasked: a removal forgets the worker's
+    /// entries, and a join of the id forgets what entered under it since.
+    /// Inlined: out of line it cost 15 instructions a dispatch (Callgrind).
     #[inline(always)]
     pub(crate) fn dispatched(
         &self,
@@ -506,10 +446,9 @@ impl Credits {
         present: impl FnOnce() -> bool,
         credit: impl FnOnce(&RankCredit, u64, SendSize),
     ) -> RankKey {
-        // The decode side of a pair target is the pair's decode rank; the
-        // target itself is the prefill. The credit dates from the dispatch,
-        // so a report sampled while a queue held the decision does not
-        // release it.
+        // The decode side of a pair target is the pair's decode rank. The
+        // credit dates from the dispatch, so a report sampled while a queue
+        // held the decision does not release it.
         let rank: RankKey = match side {
             Side::Decode => target.pair.map_or((target.id, target.dp_rank), |p| {
                 (p.decode_id, p.decode_dp_rank)
@@ -580,21 +519,17 @@ impl Credits {
     /// names is noted beside it ([`Self::forget`]).
     pub(crate) fn membership_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
         match change {
-            // Every rank of the worker goes with it. A resized worker's ranks
-            // are a new set: what a vanished rank held would never release,
-            // and a kept rank's next report is one interval away. Rare, so a
-            // walk over the tally is cheaper than a second index per worker.
+            // Every rank goes, a resized worker's too: a vanished rank's credit
+            // would never release, a kept rank's next report is one interval
+            // away. Rare, so a walk over the tally beats an index per worker.
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
             | Membership::Resized(id) => {
                 self.forget(|(worker, _)| worker == id, Some(*id), now);
             }
-            // A join drops what a dispatch told behind the id's removal
-            // entered: the worker that joins took none of those sends. A
-            // send to the joining worker told ahead of this word goes with
-            // them: an id alone does not tell the two apart. A join that
-            // finds no rank of its id copies no map, and notes its worker
-            // under the same hold of the notes' lock.
+            // Drops what late dispatches entered under the id after its removal;
+            // a send to the joining worker told ahead of this word goes too, as
+            // an id alone does not tell the two apart.
             Membership::Added(id) => {
                 self.forget(|(worker, _)| worker == id, Some(*id), now);
             }
