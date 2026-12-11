@@ -507,14 +507,16 @@ impl Shared {
         }
     }
 
-    /// A stream this standby stood on ended under `ended`, after frames
-    /// that stated `take` under `under`. Where the leader that left names a
-    /// successor there ([`successor`]), the election is told whether the
-    /// name is this replica's own, with that term and take
-    /// ([`ElectionNotifier::named`]). An end that names nobody says
+    /// A stream this standby stood on ended under `ended`. Where the leader
+    /// that left names a successor there ([`nomination`]), the election is
+    /// told whether the name is this replica's own, with the take and term
+    /// the leader states it left. A leader of an older build states none:
+    /// the name goes with `dialed`, what this replica dialed
+    /// ([`Take::counts_for`]). An end that names nobody says
     /// nothing, and so does every end at a replica of an earlier build.
-    pub(crate) fn stream_ended(&self, ended: &Status, under: u64, take: Take) {
-        if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
+    pub(crate) fn stream_ended(&self, ended: &Status, dialed: (Take, u64)) {
+        if let (Some((named, left)), Some(door)) = (nomination(ended), self.election.get()) {
+            let (take, under) = left.unwrap_or(dialed);
             door.named(named == self.controller_id, under, take);
         }
     }
@@ -1061,6 +1063,9 @@ struct Any {
 /// The type a `NotLeader` stands under in a status's details.
 const NOT_LEADER: &str = "type.googleapis.com/smg.policy.v1.NotLeader";
 
+/// The type a `TakeLeft` stands under in a status's details.
+const TAKE_LEFT: &str = "type.googleapis.com/smg.policy.v1.TakeLeft";
+
 /// The refusal of a replica that does not lead, under `code` and `message`.
 /// Its details are a `google.rpc.Status`, the form every gRPC client decodes
 /// them as: it says both again and holds a `NotLeader` that names the
@@ -1070,31 +1075,58 @@ pub(crate) fn not_leader(code: Code, message: impl Into<String>, leader_address:
         leader_address,
         successor_id: String::new(),
     };
-    detailed(code, message.into(), &named)
+    detailed(code, message.into(), &named, None)
 }
 
 /// `ended`, the end of a standby's stream at its leader's leave, with the
-/// successor that leave was asked for. It keeps the code and the message,
-/// and holds a `NotLeader` whose `successor_id` is the name. It names no
-/// leader: until a replica takes the lease, none leads. No other status
-/// names a successor.
-pub(crate) fn names_successor(ended: &Status, successor_id: String) -> Status {
+/// successor that leave was asked for and the take `left` under `term` that
+/// it left. It keeps the code and the message, and holds a `NotLeader`
+/// whose `successor_id` is the name, and a `TakeLeft`. It names no leader:
+/// until a replica takes the lease, none leads. No other status names a
+/// successor.
+pub(crate) fn names_successor(
+    ended: &Status,
+    successor_id: String,
+    left: &Take,
+    term: u64,
+) -> Status {
     let named = proto::NotLeader {
         leader_address: String::new(),
         successor_id,
     };
-    detailed(ended.code(), ended.message().to_owned(), &named)
+    let left = proto::TakeLeft {
+        holder: left.holder.clone(),
+        acquired_at_micros: left.stamp,
+        term,
+    };
+    detailed(
+        ended.code(),
+        ended.message().to_owned(),
+        &named,
+        Some(&left),
+    )
 }
 
-/// The status under `code` and `message` whose details hold `named`.
-fn detailed(code: Code, message: String, named: &proto::NotLeader) -> Status {
+/// The status under `code` and `message` whose details hold `named`, and
+/// `left` where there is one.
+fn detailed(
+    code: Code,
+    message: String,
+    named: &proto::NotLeader,
+    left: Option<&proto::TakeLeft>,
+) -> Status {
+    let mut details = vec![Any {
+        type_url: NOT_LEADER.to_owned(),
+        value: named.encode_to_vec(),
+    }];
+    details.extend(left.map(|left| Any {
+        type_url: TAKE_LEFT.to_owned(),
+        value: left.encode_to_vec(),
+    }));
     let details = RpcStatus {
         code: code as i32,
         message: message.clone(),
-        details: vec![Any {
-            type_url: NOT_LEADER.to_owned(),
-            value: named.encode_to_vec(),
-        }],
+        details,
     };
     Status::with_details(code, message, details.encode_to_vec().into())
 }
@@ -1103,13 +1135,37 @@ fn detailed(code: Code, message: String, named: &proto::NotLeader) -> Status {
 /// ([`names_successor`]): `None` where the details hold no `NotLeader`, or
 /// it names nobody.
 pub(crate) fn successor(ended: &Status) -> Option<String> {
-    let details = RpcStatus::decode(ended.details()).ok()?;
-    let named = details
-        .details
-        .iter()
-        .find(|any| any.type_url == NOT_LEADER)?;
-    let named = proto::NotLeader::decode(named.value.as_slice()).ok()?;
+    let named = detail(ended, NOT_LEADER)?;
+    let named = proto::NotLeader::decode(named.as_slice()).ok()?;
     Some(named.successor_id).filter(|id| !id.is_empty())
+}
+
+/// The successor `ended` names ([`successor`]), and the take that the
+/// leader left with its term ([`names_successor`]): none from a leader of
+/// an older build, which sends no `TakeLeft`.
+pub(crate) fn nomination(ended: &Status) -> Option<(String, Option<(Take, u64)>)> {
+    let successor = successor(ended)?;
+    let left = detail(ended, TAKE_LEFT)
+        .and_then(|left| proto::TakeLeft::decode(left.as_slice()).ok())
+        .filter(|left| !left.holder.is_empty())
+        .map(|left| {
+            let take = Take {
+                holder: left.holder,
+                stamp: left.acquired_at_micros,
+            };
+            (take, left.term)
+        });
+    Some((successor, left))
+}
+
+/// The bytes of the detail of type `url` in `ended`'s details.
+fn detail(ended: &Status, url: &str) -> Option<Vec<u8>> {
+    let details = RpcStatus::decode(ended.details()).ok()?;
+    let found = details
+        .details
+        .into_iter()
+        .find(|any| any.type_url == url)?;
+    Some(found.value)
 }
 
 /// The status of a call that needs a led store and found none

@@ -542,25 +542,30 @@ impl Lag {
 }
 
 /// The take a stream serves and its term, as its first frame states them:
-/// the one source of what this replica records of the leader it follows,
-/// or passes on. Before that frame nothing is recorded or passed on. A
-/// leader of an older build states none of them: its frame names the
-/// holder this replica dialed, with no stamp ([`Take::counts_for`]), under
-/// the term it was dialed at.
-fn served(batch: &proto::ReplicationBatch, dialed: &Leader) -> (Take, u64) {
+/// what this replica records of its sync with the leader. Before that
+/// frame no sync is recorded. A leader of an older build states none of
+/// them ([`as_dialed`]).
+fn served(batch: &proto::ReplicationBatch, leader: &Leader) -> (Take, u64) {
     if batch.acquired_by.is_empty() {
-        let holder = identity(&dialed.controller_id, Some(&dialed.address));
-        let take = Take {
-            holder,
-            stamp: batch.acquired_at_micros,
-        };
-        return (take, dialed.term);
+        return as_dialed(leader);
     }
     let take = Take {
         holder: batch.acquired_by.clone(),
         stamp: batch.acquired_at_micros,
     };
     (take, batch.acquired_term)
+}
+
+/// What stands for the take of a leader of an older build, which states
+/// none: the holder this replica dialed, with no stamp
+/// ([`Take::counts_for`]), under the term it dialed at. The one place a
+/// take is read from the dial.
+fn as_dialed(leader: &Leader) -> (Take, u64) {
+    let take = Take {
+        holder: identity(&leader.controller_id, Some(&leader.address)),
+        stamp: 0,
+    };
+    (take, leader.term)
 }
 
 /// The one writer of a [`Lag`], made with it ([`Lag::new`]): every other
@@ -1134,7 +1139,7 @@ impl Standby {
         // The leader's snapshot while its parts arrive.
         let mut staged: Option<Staged> = None;
         // The take and term the stream's frames state ([`served`]): none
-        // until its first frame.
+        // until its first frame, and no sync recorded before it.
         let mut serving: Option<(Take, u64)> = None;
         loop {
             let landed = applied.load(Ordering::Relaxed);
@@ -1145,11 +1150,8 @@ impl Standby {
                 }
                 Ok(Err(status)) => {
                     // A leader that left for a named successor says the
-                    // name here, and nowhere else: passed on under the take
-                    // its frames stated, and not at all before a frame.
-                    if let Some((take, term)) = serving {
-                        self.shared.stream_ended(&status, term, take);
-                    }
+                    // name here, and nowhere else, with the take it left.
+                    self.shared.stream_ended(&status, as_dialed(leader));
                     return Ended::refused(&status, landed);
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),

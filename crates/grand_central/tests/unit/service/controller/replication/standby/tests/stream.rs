@@ -1351,7 +1351,7 @@ async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_i
     // The leader ends the stream behind its release's write, with the
     // name: the election is told.
     let left = Status::aborted("this replica no longer leads term 1");
-    let end = names_successor(&left, "standby-0".to_owned());
+    let end = names_successor(&left, "standby-0".to_owned(), &Take::default(), 0);
     opened.refuses(end).await;
     assert_eq!(opened.frame().await, None, "the leader's end is read");
     assert_eq!(said.names(), [true]);
@@ -1396,10 +1396,15 @@ async fn a_standby_keeps_its_sync_through_its_leaders_release_and_takes_at_its_n
     let held = b.tick(Instant::now()).expect("a look");
     assert!(matches!(held, TickOutcome::Following { term: 1, .. }));
     assert!(a.release().expect("the release"));
-    standing.send_replace(nobody(1));
+    // The sight alone: b's own read tells the lag what the release records.
+    standing.sender.send_replace(nobody(1));
     let left = Status::aborted("this replica no longer leads term 1");
     opened.refuses(left).await;
     assert_eq!(opened.frame().await, None, "the leader's end is read");
+    assert!(
+        !lag.unsynced_at(Instant::now()),
+        "the frame counts before the tick"
+    );
     let look = Instant::now();
     assert_eq!(
         b.tick(look).expect("the take"),
@@ -1513,11 +1518,13 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     let sent = Instant::now();
     second.says(heartbeat(&mut feed, retake + BEAT)).await;
     let applied = async {
-        while lag
-            .age(Instant::now())
-            .and_then(|age| Instant::now().checked_sub(age))
-            .is_none_or(|at| at < sent)
-        {
+        // One clock sample dates the frame.
+        let older = || {
+            let now = Instant::now();
+            let at = lag.age(now).and_then(|age| now.checked_sub(age));
+            at.is_none_or(|at| at < sent)
+        };
+        while older() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -1622,19 +1629,21 @@ async fn a_standby_is_synced_by_the_take_its_frame_states_not_the_term_it_dialed
         lag.tell(Some(&take(&format!("{leader}@{addr}"), stamp)));
         !lag.unsynced_at(Instant::now())
     };
-    let stamped = |take| proto::ReplicationBatch {
+    let stamped = |leader: &str, term, take| proto::ReplicationBatch {
         acquired_at_micros: take,
+        acquired_by: format!("{leader}@{addr}"),
+        acquired_term: term,
         ..proto::ReplicationBatch::default()
     };
     // Term 1's take, then a dial under term 2 that lands on term 3's.
-    for (leader, term, take) in [("leader-1", 1, 11), ("leader-2", 2, 33)] {
+    for (leader, term, serves, take) in [("leader-1", 1, 1, 11), ("leader-2", 2, 3, 33)] {
         standing.send_replace(bed.holds(leader, term));
         let mut opened = bed.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
         // No frame of this take came: the last take's counts for no other.
         assert!(!synced(leader, take), "take {take}, before its frame");
         let _ = turns.borrow_and_update();
-        opened.says(stamped(take)).await;
+        opened.says(stamped(leader, serves, take)).await;
         let turned = timeout(far, turns.changed()).await;
         assert!(matches!(turned, Ok(Ok(()))), "take {take}");
         assert!(synced(leader, take), "take {take}, at its frame");

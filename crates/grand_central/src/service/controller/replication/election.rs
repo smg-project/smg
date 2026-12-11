@@ -53,7 +53,8 @@
 //! to every candidate.
 //!
 //! A standby that reads the name at the end of its stream says so, with
-//! the term and take the frames of the stream it stood on stated
+//! the take and term the leader states it left; a leader of an older build
+//! states none, and the standby says the holder and term it dialed
 //! (`ElectionNotifier::named`). The leader ends a stream with the name
 //! only behind this thread's answer. The elector of every replica that
 //! reads the name is handed that take, named or not, and binds the word
@@ -517,7 +518,8 @@ enum Word {
     /// tells behind its leave ([`ElectionNotifier::hand_over_told`]).
     HandOver(u64, Option<oneshot::Sender<()>>),
     /// A leader that left named its successor: this replica (`true`) or
-    /// another, and the term and take the stream that told the name stated
+    /// another, and the term and take the leader states it left, or for a
+    /// leader of an older build the holder and term dialed
     /// ([`ElectionNotifier::named`]).
     Named(bool, u64, Take),
 }
@@ -635,8 +637,8 @@ impl ElectionNotifier {
     /// holds the lease keeps its steps, and one word counts between two
     /// steps.
     ///
-    /// `under` and `take` are the term and take the stream's frames
-    /// stated. The replica's elector is handed them ahead of that step,
+    /// `under` and `take` are the term and take the leader states it
+    /// left. The replica's elector is handed them ahead of that step,
     /// named or not. Where that take is the one it saw held last, it waits
     /// out no duration that take's release states
     /// ([`Elector::named_under`]). The word is the

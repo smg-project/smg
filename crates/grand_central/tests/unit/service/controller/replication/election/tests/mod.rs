@@ -86,12 +86,12 @@ impl Said {
     }
 
     /// The successors' names said since the last call, in order: whether
-    /// each was this replica's own, and the term it was said under.
-    pub(in crate::service::controller) fn named(&self) -> Vec<(bool, u64)> {
+    /// each was this replica's own, and the term and take it was said with.
+    pub(in crate::service::controller) fn named(&self) -> Vec<(bool, u64, Take)> {
         self.heard
             .try_iter()
             .filter_map(|word| match word {
-                Word::Named(own, under, _) => Some((own, under)),
+                Word::Named(own, under, take) => Some((own, under, take)),
                 Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
             })
             .collect()

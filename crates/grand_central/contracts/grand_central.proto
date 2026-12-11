@@ -708,6 +708,17 @@ message NotLeader {
   string successor_id = 2;
 }
 
+// Beside a NotLeader that names a successor, at the end of a standby's
+// Replicate stream: the take the leader left, as its lease record stated
+// it. A standby binds the name to that take alone. A leader of a build
+// before this message sends none: the standby names the holder it dialed,
+// with no stamp, under the term it dialed at.
+message TakeLeft {
+  string holder = 1;
+  uint64 acquired_at_micros = 2;
+  uint64 term = 3;
+}
+
 // The controller names a lease whose request an arrival may put out: an
 // admission of its spec gives the arrival's band that right. The gateway
 // that holds the lease decides. Where the request has sent no byte of its

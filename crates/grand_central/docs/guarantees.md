@@ -367,7 +367,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - After a failed read of the lease, a release or a lost record counts no frame until a take is read held again.
   So a synced standby waits the two renew periods, 2 seconds at the default timings.
 
-- A leader that takes again and releases inside one renew period leaves its new take unread.
+- A leader that takes again and releases between two of a standby's reads leaves its new take unread.
   A synced standby counts no frame for that release, and waits the two renew periods.
 
 - A frame that states no take, from a leader of an older build, counts for every take of its holder.
@@ -378,8 +378,13 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The wait runs from the end of the read that first showed the record, and is checked at the end of each later read.
 
-- The successor a `StepDown` named takes at once, synced or not, where it read the name on a stream that brought a frame.
+- The successor a `StepDown` named takes at once, synced or not.
   Another standby that read the name waits one renew period, then takes under the same rule as any other.
+
+- The name binds to the take its leader states it left, where that is the take the standby last read held.
+  A leader of an older build states none: the name binds to a take of the holder and term the standby dialed.
+
+- A standby of an older build reads the name and skips the take beside it: it binds by the dialed term.
 
 - With replication on, a replica that restarts with no running leader holds no frame, so it takes the lease two renew periods later than before.
   That covers a crash restart of one replica, a clean stop and start, and two replicas restarted together.

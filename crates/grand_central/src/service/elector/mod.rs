@@ -267,11 +267,11 @@ pub(crate) struct Take {
 type Teller = Box<dyn Fn(Option<&Take>) + Send>;
 
 impl Take {
-    /// Whether a frame of this take counts for `lease`, the take the lease
-    /// records now: the same take. The one exception: a frame that states
-    /// no stamp comes from a leader of an older build, and counts for every
-    /// take of its holder.
-    #[cfg(feature = "controller")]
+    /// Whether a frame or a successor's name of this take counts for
+    /// `lease`, the take the lease records now: the same take. The one
+    /// exception: one that states no stamp comes from a leader of an older
+    /// build, and counts for every take of its holder.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn counts_for(&self, lease: &Self) -> bool {
         self == lease || (self.stamp == 0 && self.holder == lease.holder)
     }
@@ -828,14 +828,14 @@ impl Elector {
     /// The leader of `take` under `term` left for a successor it named,
     /// and said so to this run: the named one, or another standby. It says
     /// so at the end of each standby's stream, and only behind its
-    /// election's answer to the leave; the take and the term are the ones
-    /// that stream's frames stated.
+    /// election's answer to the leave, with the take it left and its term.
     ///
     /// The word binds to that take where it is the one this run saw held
-    /// last, under `term`, compared whole. The term must have stood above
-    /// every term the run had counted at the take's first sight. A run
-    /// counts a term from a record held, from a release, from a term said
-    /// and from its own take.
+    /// last, under `term` ([`Take::counts_for`]): compared whole, or by
+    /// holder alone for a leader of an older build, which states no stamp.
+    /// The term must have stood above every term the run had counted at
+    /// the take's first sight. A run counts a term from a record held,
+    /// from a release, from a term said and from its own take.
     ///
     /// A run whose last sight is another take binds nothing. Neither
     /// does one that counted the term before the take's first sight: the
@@ -887,7 +887,7 @@ impl Elector {
         let take = self
             .held_take
             .as_ref()
-            .filter(|&(held_take, alone, _)| held && *alone && held_take == take);
+            .filter(|&(held_take, alone, _)| held && *alone && take.counts_for(held_take));
         self.named = take.map(|(take, ..)| Named {
             term,
             stamp: take.stamp,

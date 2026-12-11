@@ -1199,7 +1199,9 @@ impl Feed {
             return match self.source.leave.successor(self.term) {
                 None => self.idle_until(now + RECHECK),
                 Some(successor) if successor.is_empty() => Step::Close(status),
-                Some(successor) => Step::Close(names_successor(&status, successor)),
+                Some(successor) => {
+                    Step::Close(names_successor(&status, successor, &self.take, self.term))
+                }
             };
         }
         match std::mem::replace(&mut self.restore, Restore::No) {
