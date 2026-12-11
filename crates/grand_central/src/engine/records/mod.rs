@@ -1642,7 +1642,7 @@ impl PoolRecords {
     ///   by a look-up in its own snapshot, waiting for nothing. A worker the
     ///   snapshot holds no report of carries none, and the facts say whether
     ///   every worker carries one ([`PoolFacts::reported`]). The report's
-    ///   age is this decision's.
+    ///   age is this decision's, where it stamps one (`Live::of_front`).
     /// - Left for the caller where it holds them: the pair class (zero), the
     ///   two admission bits (open) and the session key's pin.
     ///
