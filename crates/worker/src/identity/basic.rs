@@ -1865,7 +1865,11 @@ impl Worker for BasicWorker {
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
-        if self.metadata.health_config.disable_health_check {
+        // A worker whose checks are off is taken as healthy unasked. One
+        // this side refuses by its certificate is not: only a dial under
+        // the rules in use says whether it passes again, and the host that
+        // took it out of service asks here to learn it.
+        if self.metadata.health_config.disable_health_check && self.peer_refusal().is_none() {
             return Ok(());
         }
 

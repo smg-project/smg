@@ -200,6 +200,12 @@ impl Engine {
     /// The gateway's record of the engine as a worker of [`MODEL`]: one
     /// probe that passes promotes it, one that fails demotes it.
     fn worker(&self) -> Arc<dyn Worker> {
+        self.worker_with_health_checks(true)
+    }
+
+    /// [`Self::worker`], with its health checks on or off. A worker with
+    /// them off is ready from the start and is never probed.
+    fn worker_with_health_checks(&self, checked: bool) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{}", self.port))
                 .worker_type(WorkerType::Regular)
@@ -211,7 +217,7 @@ impl Engine {
                     check_interval_secs: PROBE.as_secs(),
                     success_threshold: 1,
                     failure_threshold: 1,
-                    disable_health_check: false,
+                    disable_health_check: !checked,
                     drain_settle_secs: 0,
                 })
                 .build(),
@@ -435,6 +441,38 @@ async fn a_worker_is_chosen_again_after_a_handshake_that_passes() {
             worker.status(),
             WorkerStatus::Ready,
             "a probe promoted a worker whose certificate is refused"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(worker.peer_refusal(), Some("denied"));
+    assert_eq!(status_of(router.as_ref()).await, 503);
+
+    rules().deny_no_more(&engine);
+    promoted(&worker).await;
+    assert_eq!(worker.peer_refusal(), None);
+    assert_eq!(status_of(router.as_ref()).await, 200);
+}
+
+/// A worker whose health checks are off has no probe to bring it back. The
+/// rules' follower dials it instead: while the deny list holds it, it stays
+/// out, and off the list it is chosen again at the first handshake that
+/// passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_passes() {
+    let engine = Engine::start(MODEL).await;
+    let worker = engine.worker_with_health_checks(false);
+    let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+    promoted(&worker).await;
+    assert_eq!(status_of(router.as_ref()).await, 200);
+
+    rules().deny(&engine);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    let watched = tokio::time::Instant::now();
+    while watched.elapsed() < WATCHED {
+        assert_ne!(
+            worker.status(),
+            WorkerStatus::Ready,
+            "a worker whose certificate is refused was put back"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
