@@ -76,8 +76,8 @@ impl std::error::Error for Refusal {}
 /// A peer that passed, as its certificate names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
-    /// The serial number of its certificate, in lowercase hexadecimal, as a
-    /// line of a list holds it.
+    /// The serial number of its certificate, in lowercase hexadecimal,
+    /// without the zero bytes at its front.
     pub serial: String,
     /// The URI name of its certificate, where it has exactly one.
     pub uri_name: Option<String>,
@@ -179,7 +179,7 @@ impl Checks {
                 _ => Refusal::NotChained,
             })?;
 
-        let serial = hexadecimal(end.serial());
+        let serial = without_leading_zero_bytes(&hexadecimal(end.serial())).to_owned();
         if self.deny.contains(&serial) {
             return Err(Refusal::Denied);
         }
@@ -198,7 +198,8 @@ impl Checks {
 }
 
 /// The serial numbers of a list file: one a line, in lowercase hexadecimal,
-/// the bytes as the certificate holds them. An empty line is skipped.
+/// whole bytes. A line is kept without the zero bytes at its front
+/// ([`without_leading_zero_bytes`]). An empty line is skipped.
 fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
     let text =
         std::str::from_utf8(text).map_err(|_| format!("{}: not a text file", path.display()))?;
@@ -218,9 +219,21 @@ fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
                 index + 1
             ));
         }
-        serials.insert(line.to_owned());
+        serials.insert(without_leading_zero_bytes(line).to_owned());
     }
     Ok(serials)
+}
+
+/// `serial`, whole bytes in hexadecimal, without the zero bytes at its
+/// front: the one form a certificate's serial and a list's line are
+/// compared in. A certificate holds a zero byte in front of a serial whose
+/// first bit is set, and the tools that print a serial leave that byte out.
+/// So a line names a certificate with the byte or without it.
+fn without_leading_zero_bytes(mut serial: &str) -> &str {
+    while serial.len() > 2 && serial.starts_with("00") {
+        serial = &serial[2..];
+    }
+    serial
 }
 
 /// `bytes` in lowercase hexadecimal.

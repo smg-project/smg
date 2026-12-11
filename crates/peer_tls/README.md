@@ -25,7 +25,7 @@ sent, so every connection proves its certificate again.
 | certificate chain | this side's certificate first, then its intermediates (PEM) |
 | private key | the key of that certificate (PEM) |
 | trust roots | one file or several (PEM) |
-| deny list, optional | serial numbers, one per line, lowercase hexadecimal |
+| deny list, optional | serial numbers, one per line, lowercase hexadecimal; zero bytes at the front do not count |
 | allow list, optional | the same form; an empty file admits nobody |
 
 The files are read again when they change, by file events and by a read

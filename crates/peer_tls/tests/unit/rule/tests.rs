@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use rcgen::{SanType, SerialNumber};
 use rustls::pki_types::{pem::PemObject, CertificateDer, UnixTime};
 use serde::Deserialize;
 use time::{Duration as Span, OffsetDateTime};
@@ -223,6 +224,48 @@ fn an_unknown_extension_passes_unless_it_is_marked_critical() {
         check_at(&checks, &critical.chain_pem, PeerSide::Client, now()),
         Err(Refusal::NotChained)
     );
+}
+
+/// A certificate holds a zero byte in front of a serial whose first bit is
+/// set, and the tools that print a serial leave that byte out. A line names
+/// the certificate with the byte or without it.
+#[test]
+fn a_serial_is_listed_with_or_without_the_zero_bytes_at_its_front() {
+    let authority = Authority::new();
+    let numbered = |serial: &[u8]| {
+        authority.issue_with(|params| {
+            params.subject_alt_names = vec![SanType::URI(ROUTER.try_into().expect("a name"))];
+            params.serial_number = Some(SerialNumber::from_slice(serial));
+        })
+    };
+    let first_bit_set = numbered(&[0x8a; 16]);
+    let printed = "8a".repeat(16);
+    let held = format!("00{printed}");
+    let padded = format!("0000{printed}");
+    for line in [&printed, &held, &padded] {
+        let list = lines(&[line]);
+        let deny = checks(&authority.root_pem, &list, None).expect("a list that reads");
+        assert_eq!(
+            check_at(&deny, &first_bit_set.chain_pem, PeerSide::Client, now()),
+            Err(Refusal::Denied),
+            "{line}"
+        );
+        let allow = checks(&authority.root_pem, "", Some(&list)).expect("a list that reads");
+        let facts = check_at(&allow, &first_bit_set.chain_pem, PeerSide::Client, now())
+            .unwrap_or_else(|refusal| panic!("{line}: {refusal}"));
+        assert_eq!(facts.serial, printed, "{line}");
+    }
+
+    // A zero digit that is half of a byte is part of the serial.
+    let small_first_byte = numbered(&[0x0a; 16]);
+    let own = "0a".repeat(16);
+    let allow = checks(&authority.root_pem, "", Some(&lines(&[&own]))).expect("a list that reads");
+    let facts = check_at(&allow, &small_first_byte.chain_pem, PeerSide::Client, now())
+        .expect("a listed serial");
+    assert_eq!(facts.serial, own);
+    let other =
+        checks(&authority.root_pem, &lines(&[&"a0".repeat(16)]), None).expect("a list that reads");
+    assert!(check_at(&other, &small_first_byte.chain_pem, PeerSide::Client, now()).is_ok());
 }
 
 #[test]
