@@ -465,6 +465,65 @@ impl CacheAwarePolicy {
         self.instance_id
     }
 
+    /// Whether this policy stores prefix state in radix trees (`Tree` mode)
+    /// rather than the TTL'd `placement_index` (`Hash` mode). Hash-mode
+    /// policies never sweep `self.trees`, so mesh tree sync skips them.
+    pub(crate) fn uses_prefix_tree(&self) -> bool {
+        self.config.cache_index != CacheIndexKind::Hash
+    }
+
+    /// Configured KV page size (tokens) for this policy's token radix tree.
+    pub(crate) fn block_size(&self) -> usize {
+        self.config.block_size
+    }
+
+    /// Look up live tenants holding the exact path named by `entry` when a
+    /// policy missed hash lookup (for example, an unhashed split prefix node).
+    pub(crate) fn lookup_tenants_for_entry(
+        &self,
+        model_id: &str,
+        entry: &RepairEntry,
+    ) -> Vec<(Arc<str>, u64)> {
+        if !self.uses_prefix_tree() {
+            return Vec::new();
+        }
+        let model_id = normalize_model_key(model_id);
+        match entry {
+            RepairEntry::String { path, .. } => {
+                if path.is_empty() {
+                    return Vec::new();
+                }
+                let Some(tree) = self.trees.string_tree(model_id) else {
+                    return Vec::new();
+                };
+                let result = tree.match_prefix_with_counts(path);
+                if result.matched_char_count == result.input_char_count
+                    && !result.matched_tenants.is_empty()
+                {
+                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            RepairEntry::Token { tokens, .. } => {
+                let Some(tree) = self.trees.token_tree(model_id) else {
+                    return Vec::new();
+                };
+                if tokens.is_empty() || tree.aligned_len(tokens.len()) != tokens.len() {
+                    return Vec::new();
+                }
+                let result = tree.match_prefix_with_counts(tokens);
+                if result.matched_token_count == result.input_token_count
+                    && !result.matched_tenants.is_empty()
+                {
+                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
     /// Test-only: the mesh flag without an adapter, so tests of the hashed
     /// inserts and of a delta's resolution need no mesh wiring; production
     /// code goes through [`Self::set_mesh_tree_sync`], which flips both
@@ -918,10 +977,17 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// generation still matches `expected_generation`.
     fn mark_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind, _expected_generation: u64) {}
 
-    /// Look up one [`RepairEntry`] by its `node_hash` in O(1) without walking
-    /// the tree. Implementations without a hash index (or tests with canned
-    /// full streams) inherit the `None` default, signaling the adapter to fall
-    /// back to [`Self::open_repair_stream`].
+    /// Whether this handle maintains a hash-indexed prefix tree for `model_id`,
+    /// distinguishing "no hash index available" from "hash missing or evicted"
+    /// when [`Self::lookup_repair_entry`] returns `None`.
+    fn supports_hash_lookup(&self, _model_id: &str) -> bool {
+        false
+    }
+
+    /// Resolve one [`RepairEntry`] by its `node_hash` via the hash index,
+    /// reconstructing the root-to-node path in `O(depth)` without scanning the
+    /// full tree. Returns `None` when the hash is absent/evicted or when
+    /// [`Self::supports_hash_lookup`] is `false`.
     fn lookup_repair_entry(
         &self,
         _model_id: &str,
@@ -963,6 +1029,9 @@ impl TreeHandle for CacheAwarePolicy {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
+        if !self.uses_prefix_tree() {
+            return false;
+        }
         // Normalize empty → UNKNOWN_MODEL_ID so lookups match the
         // key shape every insert site already uses.
         let model_id = normalize_model_key(model_id);
@@ -979,6 +1048,9 @@ impl TreeHandle for CacheAwarePolicy {
     }
 
     fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        if !self.uses_prefix_tree() {
+            return TreeSeedState::NoPolicy;
+        }
         let model_id = normalize_model_key(model_id);
         if self
             .seeded_trees
@@ -992,7 +1064,7 @@ impl TreeHandle for CacheAwarePolicy {
     }
 
     fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
-        if expected_generation != self.instance_id {
+        if !self.uses_prefix_tree() || expected_generation != self.instance_id {
             return;
         }
         let model_id = normalize_model_key(model_id);
@@ -1001,12 +1073,19 @@ impl TreeHandle for CacheAwarePolicy {
             .insert((model_id.to_owned(), tree_kind));
     }
 
+    fn supports_hash_lookup(&self, _model_id: &str) -> bool {
+        self.uses_prefix_tree()
+    }
+
     fn lookup_repair_entry(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
         node_hash: u64,
     ) -> Option<RepairEntry> {
+        if !self.uses_prefix_tree() {
+            return None;
+        }
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
@@ -1026,6 +1105,9 @@ impl TreeHandle for CacheAwarePolicy {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        if !self.uses_prefix_tree() {
+            return None;
+        }
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
@@ -1044,6 +1126,9 @@ impl TreeHandle for CacheAwarePolicy {
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
+        if !self.uses_prefix_tree() {
+            return 0;
+        }
         let model_id = normalize_model_key(&page.model_id);
         let mut applied: usize = 0;
         match page.tree_kind {
@@ -1081,15 +1166,22 @@ impl TreeHandle for CacheAwarePolicy {
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
-                            // A request names the sequence it routed, a repair
-                            // the page-aligned path the tree holds: the node
-                            // keeps the hash this gateway recorded itself and the
-                            // repair fills the rest.
-                            let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash,
-                                );
+                            // Hash only the prefix aligned to this policy's
+                            // `block_size`: `TokenTree` truncates `tokens` to
+                            // that aligned prefix before storing the hash, so
+                            // hashing unaligned extra tokens would bind a
+                            // longer path's hash to a shorter node.
+                            let aligned = tree.aligned_len(tokens.len());
+                            if aligned > 0 {
+                                let aligned_tokens = &tokens[..aligned];
+                                let path_hash = kv_index::hash_token_path(aligned_tokens);
+                                for (tenant, _epoch) in tenants {
+                                    tree.insert_tokens_with_hash_unless_named(
+                                        aligned_tokens,
+                                        tenant,
+                                        path_hash,
+                                    );
+                                }
                             }
                             applied += 1;
                         }

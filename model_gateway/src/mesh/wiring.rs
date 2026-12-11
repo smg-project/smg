@@ -7,9 +7,8 @@
 //! mesh server's gossip starts so every remote op merges through its
 //! registered engine.
 
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, sync::Arc};
 
-use kv_index::{hash_node_path, hash_token_path};
 use smg_mesh::{
     gossip::NodeStatus, ClusterState, MergeStrategy, MeshKV, StreamConfig, StreamRouting,
 };
@@ -24,8 +23,7 @@ use super::adapters::{
 };
 use crate::{
     policies::{
-        as_cache_aware, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry, TreeHandle,
-        TreeKind, TreeSeedState,
+        as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind, TreeSeedState,
     },
     routers::common::snapshot::WorkerRegistry,
 };
@@ -42,10 +40,9 @@ const TD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// reason enum) so this stays modest.
 const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Buffer budget for the targeted repair-page namespace. Each per-session
-/// windowed repair response caps itself to at most half this budget (clamped to
-/// 16 MiB), so 64 MiB holds up to four concurrent 16 MiB per-session windows
-/// before the next gossip round drains the buffer.
+/// Buffer budget for the targeted repair-page namespace. Raised from 32 MiB to
+/// 64 MiB so multi-policy cold-start replay streams have extra headroom in the
+/// shared drop-oldest send buffer before the next gossip round drains it.
 const REPAIR_PAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Owns the started mesh sync adapters. Mesh on means every adapter here is
@@ -192,34 +189,28 @@ impl PolicyRegistryTreeHandle {
         Self { registry }
     }
 
-    /// Visit every distinct [`CacheAwarePolicy`] the registry could
-    /// dispatch requests through for `model_id`, in
-    /// most-specific-first order (per-model → default → PD/EPD roles),
-    /// invoking `f` on each. The `Arc<dyn ...>` is held for the
-    /// duration of each `f` call, so downcast borrows are safe
-    /// against concurrent registry churn.
-    ///
-    /// Emits a single `debug!` when the chain contains no
-    /// cache-aware policy so operators can distinguish a legitimate
-    /// empty result from "this node is not authoritative for that
-    /// model" — the two look identical on the wire otherwise, and
-    /// the second case can drive spurious repair traffic.
-    fn for_each_cache_aware(&self, model_id: &str, mut f: impl FnMut(&CacheAwarePolicy)) {
+    /// Visit all distinct tree-mode [`CacheAwarePolicy`] instances reachable for
+    /// `model_id` (excluding hash-mode policies, which never sweep radix trees),
+    /// in most-specific-first order (per-model → default → PD/EPD roles).
+    fn with_tree_policies<R>(
+        &self,
+        model_id: &str,
+        log_if_empty: bool,
+        f: impl FnOnce(&[&CacheAwarePolicy]) -> R,
+    ) -> R {
         let policies = self.registry.policies_for_model(model_id);
-        let mut hit = false;
-        for policy in &policies {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                hit = true;
-                f(cache_aware);
-            }
-        }
-        if !hit {
+        let tree_policies: Vec<&CacheAwarePolicy> = policies
+            .iter()
+            .filter_map(|p| as_cache_aware(p.as_ref()).filter(|ca| ca.uses_prefix_tree()))
+            .collect();
+        if log_if_empty && tree_policies.is_empty() {
             debug!(
                 model_id,
                 candidate_policies = policies.len(),
                 "tree-sync bridge: no cache-aware policy for model on this node",
             );
         }
+        f(&tree_policies)
     }
 }
 
@@ -238,52 +229,53 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // Apply the delta to every cache-aware policy in the chain that knows
-        // this hash so PD/EPD deployments keep both prefill and decode trees
-        // updated when a shared or decode-only prefix gains a new worker.
-        let mut applied = false;
-        self.for_each_cache_aware(model_id, |policy| {
-            if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
-                applied = true;
+        // Apply the delta to every tree-mode cache-aware policy in the chain
+        // that knows this hash so PD/EPD deployments keep both prefill and
+        // decode trees updated when a shared or decode-only prefix gains a
+        // new worker.
+        self.with_tree_policies(model_id, true, |policies| {
+            let mut applied = false;
+            for policy in policies {
+                if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
+                    applied = true;
+                }
             }
-        });
-        applied
+            applied
+        })
     }
 
     fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
-        let policies = self.registry.policies_for_model(model_id);
-        let cache_aware: Vec<&CacheAwarePolicy> = policies
-            .iter()
-            .filter_map(|p| as_cache_aware(p.as_ref()))
-            .collect();
-        if cache_aware.is_empty() {
-            return TreeSeedState::NoPolicy;
-        }
-        let generation = policy_set_generation(&cache_aware);
-        if cache_aware.iter().all(|policy| {
-            matches!(
-                policy.tree_seed_state(model_id, tree_kind),
-                TreeSeedState::Seeded(_)
-            )
-        }) {
-            TreeSeedState::Seeded(generation)
-        } else {
-            TreeSeedState::Unseeded(generation)
-        }
+        self.with_tree_policies(model_id, false, |policies| {
+            if policies.is_empty() {
+                return TreeSeedState::NoPolicy;
+            }
+            let generation = policy_set_generation(policies);
+            if policies.iter().all(|policy| {
+                matches!(
+                    policy.tree_seed_state(model_id, tree_kind),
+                    TreeSeedState::Seeded(_)
+                )
+            }) {
+                TreeSeedState::Seeded(generation)
+            } else {
+                TreeSeedState::Unseeded(generation)
+            }
+        })
     }
 
     fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
-        let policies = self.registry.policies_for_model(model_id);
-        let cache_aware: Vec<&CacheAwarePolicy> = policies
-            .iter()
-            .filter_map(|p| as_cache_aware(p.as_ref()))
-            .collect();
-        if cache_aware.is_empty() || policy_set_generation(&cache_aware) != expected_generation {
-            return;
-        }
-        for policy in cache_aware {
-            policy.mark_tree_seeded(model_id, tree_kind, policy.instance_id());
-        }
+        self.with_tree_policies(model_id, false, |policies| {
+            if policies.is_empty() || policy_set_generation(policies) != expected_generation {
+                return;
+            }
+            for policy in policies {
+                policy.mark_tree_seeded(model_id, tree_kind, policy.instance_id());
+            }
+        });
+    }
+
+    fn supports_hash_lookup(&self, model_id: &str) -> bool {
+        self.with_tree_policies(model_id, false, |policies| !policies.is_empty())
     }
 
     fn lookup_repair_entry(
@@ -292,19 +284,32 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         tree_kind: TreeKind,
         node_hash: u64,
     ) -> Option<RepairEntry> {
-        // Merge tenant sets across all cache-aware policies that hold the same
-        // path for `node_hash` so PD/EPD deployments keep both prefill and
-        // decode workers without duplicating path bytes on the wire.
-        let mut merged: Option<RepairEntry> = None;
-        self.for_each_cache_aware(model_id, |policy| {
-            if let Some(entry) = policy.lookup_repair_entry(model_id, tree_kind, node_hash) {
-                match &mut merged {
-                    Some(dst) => merge_repair_entry(dst, entry),
-                    None => merged = Some(entry),
+        // Merge tenant sets across all tree-mode policies holding this path:
+        // first resolve by hash, then check any policy that missed hash lookup
+        // by exact path so unhashed split nodes are included too.
+        self.with_tree_policies(model_id, true, |policies| {
+            let mut merged: Option<RepairEntry> = None;
+            let mut missed: Vec<&CacheAwarePolicy> = Vec::new();
+            for &policy in policies {
+                if let Some(entry) = policy.lookup_repair_entry(model_id, tree_kind, node_hash) {
+                    match &mut merged {
+                        Some(dst) => merge_repair_entry(dst, entry),
+                        None => merged = Some(entry),
+                    }
+                } else {
+                    missed.push(policy);
                 }
             }
-        });
-        merged
+            if let Some(ref mut entry) = merged {
+                for policy in missed {
+                    let tenants = policy.lookup_tenants_for_entry(model_id, entry);
+                    if !tenants.is_empty() {
+                        merge_repair_tenants(repair_entry_tenants_mut(entry), tenants);
+                    }
+                }
+            }
+            merged
+        })
     }
 
     fn open_repair_stream(
@@ -312,60 +317,34 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        // Walk every cache-aware policy's tree for `model_id` so PD/EPD
-        // deployments stream both prefill and decode trees (matching
-        // `lookup_repair_entry`). When only one policy holds a tree, return
-        // its iterator directly; when multiple policies hold trees, wrap them
-        // in `DedupRepairStream` so shared paths merge tenants and ship once.
-        let policies = self.registry.policies_for_model(model_id);
-        let mut hit = false;
-        let mut active_policies: Vec<Arc<dyn LoadBalancingPolicy>> = Vec::new();
-        let mut streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>> = Vec::new();
-        for policy in &policies {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                hit = true;
-                if let Some(stream) = cache_aware.open_repair_stream(model_id, tree_kind) {
-                    active_policies.push(Arc::clone(policy));
-                    streams.push(stream);
+        // Walk every tree-mode cache-aware policy's tree for `model_id` so
+        // PD/EPD deployments stream both prefill and decode trees. Merge
+        // streams incrementally in shared traversal order (`MergeRepairStream`)
+        // so shared paths ship once in O(K) memory and without scanning a
+        // duplicate tail in one `next()` call.
+        self.with_tree_policies(model_id, true, |policies| {
+            let mut streams: Vec<(usize, Box<dyn Iterator<Item = RepairEntry> + Send>)> =
+                Vec::new();
+            for &policy in policies {
+                if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
+                    streams.push((policy.block_size(), stream));
                 }
             }
-        }
-        if !hit {
-            debug!(
-                model_id,
-                candidate_policies = policies.len(),
-                "tree-sync bridge: no cache-aware policy for model on this node",
-            );
-        }
-        let mut iter = streams.into_iter();
-        let first = iter.next()?;
-        if iter.len() == 0 {
-            return Some(first);
-        }
-        let mut all_streams = Vec::with_capacity(iter.len() + 1);
-        all_streams.push(first);
-        all_streams.extend(iter);
-        Some(Box::new(DedupRepairStream {
-            model_id: model_id.to_owned(),
-            tree_kind,
-            policies: active_policies,
-            streams: all_streams,
-            current: 0,
-            emitted: HashSet::new(),
-        }))
+            build_merged_repair_stream(tree_kind, streams)
+        })
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        // Seed every cache-aware policy in the chain from the same
-        // page: in PD/EPD deployments both the prefill role and the
-        // decode role maintain their own routing tree and each needs
-        // the peer's state; delivering the page once per role is
-        // cheap (per-entry `insert_text` / `insert_tokens`).
-        let mut total: usize = 0;
-        self.for_each_cache_aware(&page.model_id, |policy| {
-            total = total.saturating_add(policy.apply_repair_page(page));
-        });
-        total
+        // Seed every tree-mode cache-aware policy in the chain from the same
+        // page: in PD/EPD deployments both the prefill role and the decode
+        // role maintain their own routing tree and each needs the peer's state.
+        self.with_tree_policies(&page.model_id, true, |policies| {
+            let mut total: usize = 0;
+            for policy in policies {
+                total = total.saturating_add(policy.apply_repair_page(page));
+            }
+            total
+        })
     }
 }
 
@@ -421,66 +400,169 @@ fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)
     dst.sort_by(|a, b| a.0.cmp(&b.0));
 }
 
-/// Lazy multi-policy repair stream that merges tenants for shared hashed paths
-/// across remaining cache-aware policies on first sight and skips already-
-/// emitted `(path_hash, tenant)` pairs in later streams so shared entries ship
-/// once without dropping distinct tenants on unhashed split nodes.
-struct DedupRepairStream {
-    model_id: String,
+fn build_merged_repair_stream(
     tree_kind: TreeKind,
-    policies: Vec<Arc<dyn LoadBalancingPolicy>>,
-    streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
-    current: usize,
-    emitted: HashSet<(u64, Arc<str>)>,
-}
-
-impl Iterator for DedupRepairStream {
-    type Item = RepairEntry;
-
-    fn next(&mut self) -> Option<RepairEntry> {
-        while self.current < self.streams.len() {
-            let Some(mut entry) = self.streams[self.current].next() else {
-                self.current += 1;
-                continue;
-            };
-            let is_last_stream = self.current + 1 == self.streams.len();
-            if is_last_stream && self.emitted.is_empty() {
-                return Some(entry);
+    mut streams: Vec<(usize, Box<dyn Iterator<Item = RepairEntry> + Send>)>,
+) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    if streams.len() <= 1 {
+        return streams.pop().map(|(_, stream)| stream);
+    }
+    match tree_kind {
+        TreeKind::String => {
+            let iter_streams = streams.into_iter().map(|(_, stream)| stream).collect();
+            Some(Box::new(MergeRepairStream::new(iter_streams, 0)))
+        }
+        TreeKind::Token => {
+            let mut by_block_size: BTreeMap<
+                usize,
+                Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
+            > = BTreeMap::new();
+            for (block_size, stream) in streams {
+                by_block_size.entry(block_size).or_default().push(stream);
             }
-            let path_hash = repair_entry_path_hash(&entry);
-            if !is_last_stream {
-                for policy in &self.policies[self.current + 1..] {
-                    if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                        if let Some(other) = cache_aware.lookup_repair_entry(
-                            &self.model_id,
-                            self.tree_kind,
-                            path_hash,
-                        ) {
-                            merge_repair_entry(&mut entry, other);
-                        }
+            let mut group_iters: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>> =
+                Vec::with_capacity(by_block_size.len());
+            for (block_size, mut group) in by_block_size {
+                if group.len() <= 1 {
+                    if let Some(only) = group.pop() {
+                        group_iters.push(only);
                     }
+                } else {
+                    group_iters.push(Box::new(MergeRepairStream::new(group, block_size)));
                 }
             }
-            let tenants = repair_entry_tenants_mut(&mut entry);
-            if is_last_stream {
-                tenants
-                    .retain(|(tenant, _)| !self.emitted.contains(&(path_hash, Arc::clone(tenant))));
+            if group_iters.len() <= 1 {
+                group_iters.pop()
             } else {
-                tenants.retain(|(tenant, _)| self.emitted.insert((path_hash, Arc::clone(tenant))));
+                Some(Box::new(group_iters.into_iter().flatten()))
             }
-            if tenants.is_empty() {
-                continue;
-            }
-            return Some(entry);
         }
-        None
     }
 }
 
-fn repair_entry_path_hash(entry: &RepairEntry) -> u64 {
-    match entry {
-        RepairEntry::String { path, .. } => hash_node_path(path),
-        RepairEntry::Token { tokens, .. } => hash_token_path(tokens),
+/// Incremental k-way merge stream across multiple policy repair iterators.
+/// Keeps at most one pending entry per policy stream (`O(K)` memory) and merges
+/// entries sharing the smallest path in shared traversal order (`str::cmp` for
+/// strings, `cmp_token_entry_order` for same-block-size token trees) so
+/// each step advances at most one entry per stream without scanning a
+/// duplicate tail in a single `next()` call.
+struct MergeRepairStream {
+    streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
+    pending: Vec<Option<RepairEntry>>,
+    exhausted: Vec<bool>,
+    token_page_size: usize,
+}
+
+impl MergeRepairStream {
+    fn new(
+        streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
+        token_page_size: usize,
+    ) -> Self {
+        let len = streams.len();
+        let mut pending = Vec::with_capacity(len);
+        pending.resize_with(len, || None);
+        Self {
+            streams,
+            pending,
+            exhausted: vec![false; len],
+            token_page_size,
+        }
+    }
+
+    fn refill_pending(&mut self) {
+        for i in 0..self.streams.len() {
+            if !self.exhausted[i] && self.pending[i].is_none() {
+                match self.streams[i].next() {
+                    Some(entry) => self.pending[i] = Some(entry),
+                    None => self.exhausted[i] = true,
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for MergeRepairStream {
+    type Item = RepairEntry;
+
+    fn next(&mut self) -> Option<RepairEntry> {
+        self.refill_pending();
+        let mut min_idx: Option<usize> = None;
+        for i in 0..self.pending.len() {
+            let Some(candidate) = self.pending[i].as_ref() else {
+                continue;
+            };
+            match min_idx {
+                None => min_idx = Some(i),
+                Some(best) => {
+                    let best_entry = self.pending[best].as_ref()?;
+                    if cmp_repair_entry_order(candidate, best_entry, self.token_page_size)
+                        == Ordering::Less
+                    {
+                        min_idx = Some(i);
+                    }
+                }
+            }
+        }
+        let best = min_idx?;
+        let mut merged = self.pending[best].take()?;
+        for slot in &mut self.pending {
+            if let Some(other) = slot.as_ref() {
+                if repair_entry_same_path(&merged, other) {
+                    if let Some(other) = slot.take() {
+                        merge_repair_entry(&mut merged, other);
+                    }
+                }
+            }
+        }
+        Some(merged)
+    }
+}
+
+fn token_page_key(page: &[u32]) -> u64 {
+    let mut acc = 0u64;
+    for &tok in page {
+        acc = acc
+            .wrapping_add(u64::from(tok))
+            .wrapping_mul(0x517cc1b727220a95);
+    }
+    acc
+}
+
+pub(crate) fn cmp_token_entry_order(a: &[u32], b: &[u32], page_size: usize) -> Ordering {
+    if page_size == 0 {
+        return a.cmp(b);
+    }
+    for (pa, pb) in a.chunks(page_size).zip(b.chunks(page_size)) {
+        let ord = if pa.len() == page_size && pb.len() == page_size {
+            token_page_key(pa)
+                .cmp(&token_page_key(pb))
+                .then_with(|| pa.cmp(pb))
+        } else {
+            pa.cmp(pb)
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn cmp_repair_entry_order(a: &RepairEntry, b: &RepairEntry, token_page_size: usize) -> Ordering {
+    match (a, b) {
+        (RepairEntry::String { path: pa, .. }, RepairEntry::String { path: pb, .. }) => pa.cmp(pb),
+        (RepairEntry::Token { tokens: ta, .. }, RepairEntry::Token { tokens: tb, .. }) => {
+            cmp_token_entry_order(ta, tb, token_page_size)
+        }
+        (RepairEntry::String { .. }, RepairEntry::Token { .. }) => Ordering::Less,
+        (RepairEntry::Token { .. }, RepairEntry::String { .. }) => Ordering::Greater,
+    }
+}
+
+fn repair_entry_same_path(a: &RepairEntry, b: &RepairEntry) -> bool {
+    match (a, b) {
+        (RepairEntry::String { path: pa, .. }, RepairEntry::String { path: pb, .. }) => pa == pb,
+        (RepairEntry::Token { tokens: ta, .. }, RepairEntry::Token { tokens: tb, .. }) => ta == tb,
+        _ => false,
     }
 }
 
