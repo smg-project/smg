@@ -22,7 +22,8 @@
 //! The watcher loses its place ([`WatchPositionLost`]) on `SnapshotRequired`,
 //! an event the wire's conversion refuses, one out of order, or one that does
 //! not land where the store stands. It takes nothing more of that stream; the
-//! next starts from a snapshot, and what the store held stands until its last page.
+//! next starts from a snapshot, and what the store held stands until its last
+//! page.
 
 use std::{
     future::Future,
@@ -61,8 +62,9 @@ pub enum WatchPositionLost {
         /// Why it is refused.
         why: &'static str,
     },
-    /// A page of another snapshot or at a place held; a tail event where a page is due
-    /// or not past the last place; a page or change of a stream that lost the place.
+    /// A page of another snapshot or at a place held; a tail event where a page
+    /// is due or not past the last place; a page or change of a stream that
+    /// lost the place.
     Order,
     /// The event did not land: the store does not stand where the
     /// controller's stood before it.
@@ -390,11 +392,12 @@ impl<G: Generation> Watcher<G> {
         }
     }
 
-    /// Takes back `link`'s breaker veto ([`Link::say_breaker_vetoes`]) on each worker whose
-    /// status the lay behind `wrote` put on its object, where its breaker is not open. The
-    /// registry puts an open breaker on trial when its status turns ready, ahead of the veto's
-    /// window, so the lift follows the breaker, not the status. Nothing unless the host turned
-    /// the vetoes on, and nothing for a worker the holder holds no object for.
+    /// Takes back `link`'s breaker veto ([`Link::say_breaker_vetoes`]) on each
+    /// worker whose status the lay behind `wrote` put on its object, where its
+    /// breaker is not open. The registry puts an open breaker on trial when its
+    /// status turns ready, ahead of the veto's window, so the lift follows the
+    /// breaker, not the status. Nothing unless the host turned the vetoes on,
+    /// and nothing for a worker the holder holds no object for.
     fn lift(&self, link: &Link, wrote: Wrote) {
         if wrote == Wrote::Nothing || !link.says_breaker_vetoes() {
             return;
