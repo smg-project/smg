@@ -18,9 +18,9 @@ use tokio::{
 
 use crate::{
     bed::{Bed, Load},
-    cell::{Cell, LoadRead, SendStep, Step, Until, REQUEST_NUMBER},
+    cell::{Cell, Condition, LoadRead, SendStep, Step, REQUEST_NUMBER},
     http,
-    metrics::{self, Sample},
+    metrics::{self, Metric, Sample},
 };
 
 /// The route of a send that names none.
@@ -155,7 +155,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 // A read send to the gateway is held against no count, and
                 // reads none.
                 let to = send.to.as_deref();
-                let before = match (to, send.open) {
+                let before = match (to, send.open && !send.held) {
                     (None, false) => 0,
                     _ => counted(bed, client, to).await.with_context(at)?,
                 };
@@ -169,10 +169,13 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     // this script is on its way behind a step: a worker's
                     // count that is read later holds every request sent
                     // before it, and one that rises over a later step rises
-                    // by that step's own requests alone.
-                    until_counted(bed, client, &mut open, to, before + sent, sent)
-                        .await
-                        .with_context(at)?;
+                    // by that step's own requests alone. Held requests reach
+                    // no worker: the `until` behind their step counts them.
+                    if !send.held {
+                        until_counted(bed, client, &mut open, to, before + sent, sent)
+                            .await
+                            .with_context(at)?;
+                    }
                 } else {
                     let mut answers = if send.at_once {
                         together(requests).await
@@ -198,7 +201,23 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
-            Step::Until(until) => until_reads(until, bed, client).await.with_context(at)?,
+            Step::StateLoad(state) => {
+                let worker = bed.worker(&state.worker).with_context(at)?;
+                let load = Value::Object(state.load.clone());
+                bed.state_load(client, worker, &load)
+                    .await
+                    .with_context(at)?;
+            }
+            Step::Until(until) => match &until.condition {
+                Condition::GatewayReads(want) => until_reads(want, until.within_ms, bed, client)
+                    .await
+                    .with_context(at)?,
+                Condition::Metric(want) => {
+                    until_metric(want, until.within_ms, bed, client, &mut open)
+                        .await
+                        .with_context(at)?;
+                }
+            },
         }
         bed.all_alive().with_context(at)?;
     }
@@ -684,11 +703,15 @@ fn served_by(answer: &Answer, send: &SendStep, bed: &Bed) -> Option<String> {
 
 /// Waits until the gateway's last read of a worker's load report is the
 /// one the step names.
-async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()> {
-    let want = &until.gateway_reads;
+async fn until_reads(
+    want: &LoadRead,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+) -> Result<()> {
     let worker = bed.worker(&want.worker)?.clone();
     let mut last = None;
-    let within = Duration::from_millis(until.within_ms);
+    let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     // The step's time bounds every read and every pause: a report read
     // after it does not end the wait.
@@ -711,10 +734,45 @@ async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()
             );
             bail!(
                 "within {} ms the gateway did not read the report the step names of `{}`: it last read {last}",
-                until.within_ms,
+                within_ms,
                 want.worker
             )
         }
+    }
+}
+
+/// Waits until a series of the gateway's metrics page holds the value the
+/// step names. An open request that has failed fails the step at once.
+async fn until_metric(
+    want: &Metric,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let within = Duration::from_millis(within_ms);
+    let deadline = Instant::now() + within;
+    let mut last = None;
+    let reads = async {
+        loop {
+            let page = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+            while let Some(ended) = open.try_join_next() {
+                ended??;
+            }
+            last = metrics::series(want, &page, &|text| fill(text, None, bed));
+            if last.is_none() && Instant::now() < deadline {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            sleep(POLL).await;
+        }
+    };
+    match timeout(within, reads).await {
+        Ok(read) => read,
+        Err(_) => bail!(
+            "within {within_ms} ms {}",
+            last.unwrap_or_else(|| "the series did not hold".to_string())
+        ),
     }
 }
 

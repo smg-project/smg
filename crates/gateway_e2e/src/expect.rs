@@ -7,14 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    cell::{Answers, Bound, Expectation, HeaderRule, Metric, Statuses},
+    cell::{Answers, Bound, Expectation, HeaderRule, Statuses},
     metrics,
     script::{Answer, Seen},
 };
-
-/// How far a metric's value may stand from the value a cell names and
-/// still be that value.
-const SAME: f64 = 1e-9;
 
 /// The findings of a run: empty where every expectation holds. `fill` fills
 /// the placeholders of a label's value.
@@ -29,11 +25,17 @@ pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> Strin
     for expectation in expected {
         match expectation {
             Expectation::Answers(want) => match seen.answers.get(&want.of) {
-                Some(got) => answers(want, got, &mut findings),
+                Some(got) => {
+                    let of_status = |answer: &&Answer| want.only.is_none_or(|s| s == answer.status);
+                    let got: Vec<Answer> = got.iter().filter(of_status).cloned().collect();
+                    answers(want, &got, &mut findings);
+                }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },
             Expectation::Received(counts) => received(counts, seen, &mut findings),
-            Expectation::Metric(want) => findings.extend(metric(want, seen, fill)),
+            Expectation::Metric(want) => {
+                findings.extend(metrics::series(want, &seen.metrics, fill));
+            }
         }
     }
     findings
@@ -237,47 +239,6 @@ fn received(counts: &BTreeMap<String, Bound>, seen: &Seen, findings: &mut Vec<St
             None => findings.push(format!("`{worker}` gave no count of its requests")),
         }
     }
-}
-
-/// One series of the metrics page against the cell's value.
-fn metric(want: &Metric, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Option<String> {
-    let labels: BTreeMap<String, String> = want
-        .labels
-        .iter()
-        .map(|(name, value)| (name.clone(), fill(value)))
-        .collect();
-    let series = {
-        let labels: Vec<String> = labels
-            .iter()
-            .map(|(name, value)| format!("{name}=\"{value}\""))
-            .collect();
-        format!("{}{{{}}}", want.name, labels.join(","))
-    };
-    let Some(value) = metrics::sum(&seen.metrics, &want.name, &labels) else {
-        return Some(format!("the metrics page has no sample of {series}"));
-    };
-    if value.is_nan() {
-        // No comparison below would name it: NaN is on neither side of a
-        // number.
-        return Some(format!("{series} reads NaN, which is no value"));
-    }
-    let mut expected = Vec::new();
-    if let Some(is) = want.is.filter(|is| (value - is).abs() > SAME) {
-        expected.push(format!("{is}"));
-    }
-    if let Some(min) = want.min.filter(|min| value < *min) {
-        expected.push(format!("at least {min}"));
-    }
-    if let Some(max) = want.max.filter(|max| value > *max) {
-        expected.push(format!("at most {max}"));
-    }
-    if expected.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{series} reads {value}, where the cell expects {}",
-        expected.join(" and ")
-    ))
 }
 
 #[cfg(test)]

@@ -404,3 +404,22 @@ fn out_of_turn_follows_its_definition_for_every_short_sequence() {
         }
     }
 }
+
+#[test]
+fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
+    // The code, the header and the time hold of the two refusals, not of
+    // the 18 answers served.
+    let refusals = "{ 429: 2 }, only: 429, code: rate_limited, headers: { retry-after: \"7\" }";
+    let held = findings(&format!(
+        "  - answers: {{ of: burst, status: {refusals}, took_ms: {{ max: 5 }} }}"
+    ));
+    assert!(held.is_empty(), "{held:?}");
+    // Read whole, the same rules break on the answers served.
+    let whole = beside_status("code: rate_limited");
+    assert_eq!(whole.len(), 1, "{whole:?}");
+    let short = findings("  - answers: { of: burst, status: { 429: 3 }, only: 429 }");
+    assert_eq!(
+        short,
+        ["`burst`: 2 of 2 answers carry status 429, where the cell expects 3"]
+    );
+}

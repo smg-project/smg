@@ -47,3 +47,8 @@ expect:
       name: smg_policy_admission_tickets_total
       labels: { admission: gate, end: turn }
       is: 1
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      min: 1

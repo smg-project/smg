@@ -2,6 +2,52 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::{ensure, Result};
+use serde::Deserialize;
+
+/// A series of the gateway's metrics page and the value it must read: the
+/// sum of the samples that carry every label named.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    /// The series' name.
+    pub name: String,
+    /// Labels a sample must carry. A value may hold a placeholder.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// The value itself.
+    pub is: Option<f64>,
+    /// The least value.
+    pub min: Option<f64>,
+    /// The greatest value.
+    pub max: Option<f64>,
+}
+
+impl Metric {
+    /// The series held against the cell's names.
+    pub(crate) fn check(&self, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
+        let name = &self.name;
+        ensure!(
+            self.is.is_some() || self.min.is_some() || self.max.is_some(),
+            "the metric `{name}` has none of `is`, `min` and `max`"
+        );
+        // No value compares with NaN, so no sample could break it.
+        let values = [self.is, self.min, self.max];
+        ensure!(
+            values.iter().flatten().all(|value| !value.is_nan()),
+            "the metric `{name}` expects a value that is no number"
+        );
+        for value in self.labels.values() {
+            filled(value, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// How far a metric's value may stand from the value a cell names and
+/// still be that value.
+const SAME: f64 = 1e-9;
+
 /// One sample of a metrics page: a series' name, its labels and its value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -32,6 +78,48 @@ pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) ->
         .peekable();
     matching.peek()?;
     Some(matching.sum())
+}
+
+/// One series of the metrics page against the cell's value: what breaks it,
+/// or `None` where it holds.
+pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
+    let labels: BTreeMap<String, String> = want
+        .labels
+        .iter()
+        .map(|(name, value)| (name.clone(), fill(value)))
+        .collect();
+    let series = {
+        let labels: Vec<String> = labels
+            .iter()
+            .map(|(name, value)| format!("{name}=\"{value}\""))
+            .collect();
+        format!("{}{{{}}}", want.name, labels.join(","))
+    };
+    let Some(value) = sum(page, &want.name, &labels) else {
+        return Some(format!("the metrics page has no sample of {series}"));
+    };
+    if value.is_nan() {
+        // No comparison below would name it: NaN is on neither side of a
+        // number.
+        return Some(format!("{series} reads NaN, which is no value"));
+    }
+    let mut expected = Vec::new();
+    if let Some(is) = want.is.filter(|is| (value - is).abs() > SAME) {
+        expected.push(format!("{is}"));
+    }
+    if let Some(min) = want.min.filter(|min| value < *min) {
+        expected.push(format!("at least {min}"));
+    }
+    if let Some(max) = want.max.filter(|max| value > *max) {
+        expected.push(format!("at most {max}"));
+    }
+    if expected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{series} reads {value}, where the cell expects {}",
+        expected.join(" and ")
+    ))
 }
 
 /// One line as a sample: `name{label="value",...} value`, or `name value`.

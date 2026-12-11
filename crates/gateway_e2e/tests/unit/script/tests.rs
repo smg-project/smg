@@ -1,3 +1,5 @@
+use std::sync::mpsc;
+
 use super::*;
 use crate::{
     bed::tests::{bed_of, hanging_up, serving, with_admin, writing},
@@ -451,14 +453,10 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
     let mut bed = bed();
     bed.gateway = gateway;
     let client = http::client().unwrap();
-    let until = |within_ms: u64| -> Until {
-        let step =
-            format!("{{ gateway_reads: {{ worker: busy, waiting: 5 }}, within_ms: {within_ms} }}");
-        serde_yaml::from_str(&step).unwrap()
-    };
+    let want: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
     // The second read stands behind a pause that is longer than the step's
     // time: the report it would read does not end the wait.
-    let late = until_reads(&until(20), &mut bed, &client).await;
+    let late = until_reads(&want, 20, &mut bed, &client).await;
     let late = format!("{:#}", late.unwrap_err());
     assert!(
         late.starts_with(
@@ -466,7 +464,138 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
         ),
         "{late}"
     );
-    until_reads(&until(5000), &mut bed, &client).await.unwrap();
+    until_reads(&want, 5000, &mut bed, &client).await.unwrap();
+}
+
+/// A metrics page whose held gauge reads 0 at its first read and 8 at every
+/// later one.
+fn held_page(read: usize) -> String {
+    let body = format!(
+        "smg_held{{admission=\"gate\"}} {}\n",
+        if read == 0 { 0 } else { 8 }
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn a_wait_for_a_metric_ends_when_the_series_holds_and_fails_at_its_time() {
+    let mut bed = bed();
+    bed.metrics = format!("{}/metrics", writing(held_page));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let want = |is: u32| -> Metric {
+        let text = format!("{{ name: smg_held, labels: {{ admission: gate }}, is: {is} }}");
+        serde_yaml::from_str(&text).unwrap()
+    };
+    until_metric(&want(8), 5000, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    let never = until_metric(&want(9), 200, &mut bed, &client, &mut open).await;
+    let never = format!("{:#}", never.unwrap_err());
+    assert_eq!(
+        never,
+        "within 200 ms smg_held{admission=\"gate\"} reads 8, where the cell expects 9"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_for_a_metric_fails_at_once_where_an_open_request_failed() {
+    let mut bed = bed();
+    bed.metrics = format!("{}/metrics", writing(held_page));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 9 }").unwrap();
+    let failed = until_metric(&want, 5000, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "`queued`: open request 1 ended with status 429"
+    );
+}
+
+/// A server that takes one request, hands its head and body to the test,
+/// and answers it with no body.
+fn taking_one() -> (String, mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (send, taken) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut part = [0_u8; 4096];
+        // The head, then as much body as it states.
+        while !whole(&request) {
+            let read = stream.read(&mut part).unwrap();
+            request.extend_from_slice(&part[..read]);
+        }
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        stream.write_all(ok.as_bytes()).unwrap();
+        send.send(String::from_utf8(request).unwrap()).unwrap();
+    });
+    (address, taken)
+}
+
+/// Whether a request's bytes hold its head and the body its head states.
+fn whole(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(str::to_string)
+        })
+        .and_then(|length| length.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    body.len() >= length
+}
+
+#[tokio::test]
+async fn a_stated_load_is_posted_to_the_workers_own_load_route() {
+    let mut bed = bed();
+    let (admin, taken) = taking_one();
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    let busy = bed.worker("busy").unwrap().clone();
+    let client = http::client().unwrap();
+    let load = json!({ "num_waiting_reqs": 8 });
+    bed.state_load(&client, &busy, &load).await.unwrap();
+    let request = taken.recv().unwrap();
+    assert!(
+        request.starts_with("POST /admin/load/http:7002 HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request.ends_with("\r\n\r\n{\"num_waiting_reqs\":8}"),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
+    let mut bed = bed();
+    let load = json!({ "num_waiting_reqs": 8 });
+    let client = http::client().unwrap();
+    with_admin(&mut bed, "busy", &serving(|_| json!({})), "http:7002");
+    let busy = bed.worker("busy").unwrap().clone();
+    bed.state_load(&client, &busy, &load).await.unwrap();
+    let refusing = writing(|_| {
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()
+    });
+    with_admin(&mut bed, "busy", &refusing, "http:7002");
+    let busy = bed.worker("busy").unwrap().clone();
+    let refused = bed.state_load(&client, &busy, &load).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("/admin/load/http:7002"),
+        "{refused:#}"
+    );
 }
 
 /// A stream on a route that ends with a known last event, and that ends

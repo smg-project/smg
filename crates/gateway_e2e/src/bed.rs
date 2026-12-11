@@ -436,6 +436,13 @@ impl Bed {
         Ok(load_of(&list, &worker.url))
     }
 
+    /// Makes a worker state `load` in its reports from now on. The worker
+    /// refuses a field it does not take.
+    pub async fn state_load(&self, client: &Client, worker: &Worker, load: &Value) -> Result<()> {
+        let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
+        http::post_json(client, &url, load).await.map(drop)
+    }
+
     /// How many generation requests a worker says it received, whoever sent
     /// them.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {

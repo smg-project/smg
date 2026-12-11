@@ -138,6 +138,8 @@ So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
+With no retry, the gateway streams each request's body to the worker unread, where it reads the body whole otherwise.
+A cell holds which path it takes with the metric `smg_router_request_body_path_total` and its label `path`.
 That cell names no `--retry-max-retries` of its own, or it is refused when it is read: the gateway takes no command line that holds the word twice.
 Every other cell's gateway retries as the gateway's defaults and the cell's own words say, and a worker then counts each try.
 A cell cannot turn the gateway's own key on yet.
@@ -145,7 +147,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ### The steps of `script`
 
-Each step is a map of one key: `send`, `wait` or `until`.
+Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 
 **`send`** sends requests.
 
@@ -156,6 +158,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
+| `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. | The step waits for the workers' count. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
@@ -183,16 +186,22 @@ A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
-**`until`** pauses the script until the gateway has read a load report, and fails the cell when that does not come in time.
+**`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
+The condition is one of `gateway_reads`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
-| `gateway_reads.worker` | The worker whose load report it is. | Required |
+| `gateway_reads.worker` | The worker whose load report it is. | Required in a `gateway_reads` |
 | `gateway_reads.running` | The requests the report counts as running. | Not asked |
 | `gateway_reads.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
+| `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A step names `running`, `waiting` or both.
+A `gateway_reads` names `running`, `waiting` or both.
+An open request that fails while an `until` of a metric waits fails the step.
+
+**`state_load`** makes a worker state a load in its reports from the step on, in the place of its own counts: `state_load: { worker: a, load: { num_waiting_reqs: 8 } }`.
+The `load` is the body of the mock worker's `POST /admin/load`, which its README lists: a field it does not take refuses the cell.
 
 ### The entries of `expect`
 
@@ -210,6 +219,7 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `one_worker` | `true`: one worker served every answer. |
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
 | `took_ms` | How long each answer took, in milliseconds. |
+| `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. |
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.

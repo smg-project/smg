@@ -35,3 +35,8 @@ expect:
       name: smg_worker_selection_total
       labels: { policy: rest }
       is: 12
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      min: 1
