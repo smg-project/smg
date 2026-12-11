@@ -19,40 +19,49 @@ const DRAWING: [&str; 6] = [
 fn a_draw_over_generated_pools_hands_out_only_rows_the_whole_pass_keeps() {
     let mut seeds = Draw::new(RUN_SEED);
     for name in DRAWING {
-        let (mut drew, mut widened) = (0, 0);
+        let (mut drew, mut gave_up, mut lifted) = (0, 0, 0);
         for _ in 0..CASES_PER_PRESET {
             match generated_case(name, seeds.next_u64()) {
-                Some(true) => drew += 1,
-                Some(false) => widened += 1,
-                None => {}
+                Held::Drew => drew += 1,
+                Held::GaveUp => gave_up += 1,
+                Held::Lifted => lifted += 1,
+                Held::ReadWhole | Held::Shed => {}
             }
         }
         assert!(
-            drew > CASES_PER_PRESET / 10 && widened > CASES_PER_PRESET / 10,
-            "{name}: {drew} drew, {widened} widened"
+            drew > CASES_PER_PRESET / 20
+                && gave_up > CASES_PER_PRESET / 100
+                && lifted > CASES_PER_PRESET / 20,
+            "{name}: {drew} drew, {gave_up} gave up, {lifted} lifted"
         );
     }
 }
 
 /// One case under the preset `name`, every input drawn from `seed`. A
 /// failure names the call that replays it.
-fn generated_case(name: &str, seed: u64) -> Option<bool> {
+fn generated_case(name: &str, seed: u64) -> Held {
     let mut draw = Draw::new(seed);
     // As many sizes in each octave from 1 to 511 rows, across the draw's floor.
     let octave = draw.below(9);
     let rows = (1 << octave) + draw.below(1 << octave);
     let refused_of_16 = [0, 1, 4, 8, 15, 16][draw.below(6)];
+    let broken_of_16 = [0, 1, 4][draw.below(3)];
+    let overloaded_of_16 = [0, 1, 4, 8, 16][draw.below(5)];
+    let stalled_of_16 = [0, 0, 1, 2, 16][draw.below(5)];
     let load_below = [1, 4, 1024][draw.below(3)];
     let pool: Vec<Candidate> = (0..rows as u32)
         .map(|row| {
-            let healthy = draw.below(16) >= refused_of_16;
-            let in_flight = draw.below(load_below) as u32;
+            let mut drawn_of_16 = |of_16: usize| draw.below(16) < of_16;
+            let health = Health {
+                healthy: !drawn_of_16(refused_of_16),
+                breaker_open: drawn_of_16(broken_of_16),
+                draining: drawn_of_16(broken_of_16),
+                overloaded: drawn_of_16(overloaded_of_16),
+                stalled: drawn_of_16(stalled_of_16),
+            };
             Candidate {
-                health: Health {
-                    healthy,
-                    ..Health::default()
-                },
-                ..candidate(row, in_flight)
+                health,
+                ..candidate(row, draw.below(load_below) as u32)
             }
         })
         .collect();
