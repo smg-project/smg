@@ -10,8 +10,8 @@
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
 //! samples. A standby serves that watch too, while it is synced with its
-//! leader's log. The leader serves `StepDown` too: the planned hand-over
-//! of its lease, and a standby's `Replicate` on the replication scope
+//! leader's log. The leader serves `StepDown` too (the planned hand-over
+//! of its lease), and a standby's `Replicate` on the replication scope
 //! ([`Replication`]). A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
