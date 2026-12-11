@@ -1,5 +1,5 @@
 //! The running-window label: a width beyond the count's type saturates, a zero or a word reads as
-//! none, and max_num_seqs still wins.
+//! none, max_num_seqs still wins, and a label that names no window gives way to the next.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -34,6 +34,30 @@ fn a_window_label_wider_than_the_count_saturates_instead_of_reading_as_none() {
     }
     let both = with_labels(&[("max_num_seqs", "16"), ("max_running_requests", "70000")]);
     assert_eq!(both.max_running_requests(), Some(16));
+}
+
+/// A window label that names no window gives way to the next label, and
+/// each label skipped is logged once.
+#[tracing_test::traced_test]
+#[test]
+fn a_window_label_that_names_no_window_gives_way_to_the_next_label() {
+    for first in ["abc", "0"] {
+        let worker = with_labels(&[("max_num_seqs", first), ("max_running_requests", "8")]);
+        assert_eq!(worker.max_running_requests(), Some(8), "{first}");
+    }
+    logs_assert(|lines| {
+        for first in ["abc", "0"] {
+            let value = format!("value={first}");
+            let logged = lines
+                .iter()
+                .filter(|line| line.contains("max_num_seqs") && line.contains(&value))
+                .count();
+            if logged != 1 {
+                return Err(format!("{value} logged {logged} times"));
+            }
+        }
+        Ok(())
+    });
 }
 
 /// The window is read where a worker is built: its spec is set once there

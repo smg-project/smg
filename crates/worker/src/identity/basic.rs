@@ -102,18 +102,22 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
 /// (`Worker::max_running_requests`) prefers them.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-/// The running window `labels` name. Whoever builds a worker's metadata
-/// reads it here once, into [`WorkerMetadata::running_window`].
+/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
+/// that holds a count above zero. Whoever builds a worker's metadata reads
+/// it here once, into [`WorkerMetadata::running_window`].
 pub fn running_window(labels: &HashMap<String, String>) -> Option<u16> {
-    WINDOW_LABELS
-        .iter()
-        .find_map(|key| labels.get(*key))
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        // A figure wider than the count (an explicit flag above 65535 on
-        // a large engine) saturates: a window that wide is the widest the
-        // gate and the capacity sum can use, not no window at all.
-        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+    let window = WINDOW_LABELS.iter().find_map(|label| {
+        let value = labels.get(*label)?;
+        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
+        if window.is_none() {
+            tracing::warn!(%label, %value, "skipped a running-window label with no count");
+        }
+        window
+    })?;
+    // A figure wider than the count (an explicit flag above 65535 on
+    // a large engine) saturates: a window that wide is the widest the
+    // gate and the capacity sum can use, not no window at all.
+    Some(u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 /// The labels that name a model's context window (one spelling per engine
