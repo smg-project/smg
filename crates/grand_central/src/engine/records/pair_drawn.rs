@@ -98,9 +98,9 @@ impl PoolRecords {
     /// ([`Self::pair_drawn_now`]): the classes are not asked here again.
     /// `false` leaves the decision to the whole pass, which writes every
     /// record itself. A pick of two draws again past a drawn place its
-    /// host refuses. Draws that give up behind such a place are written on
-    /// the prefill list's records: the list's pairs are told no ahead of
-    /// this road for one window ([`Self::pair_drawn_now`]).
+    /// filters refuse. Draws that give up behind a host's refusal are
+    /// written on the prefill list's records: the list's pairs are told no
+    /// ahead of this road for one window ([`Self::pair_drawn_now`]).
     ///
     /// The decision is written into `room`, which the caller lends, and is
     /// read there behind a `true` alone ([`Engine::decide_pair_drawn`]).
@@ -193,20 +193,17 @@ impl PoolRecords {
         // the lists', so that a pair no draw is asked of pays none of it,
         // and of a place only where a draw writes that place's record: a
         // record's stamp asks, once a place. A place the host refuses is
-        // never its side's pick. The classes were asked ahead of this
-        // road, by the word, and are not asked again.
+        // passed over where its side's filter reads that answer. The
+        // classes were asked ahead of this road, by the word, and are not
+        // asked again.
         let refused = Cell::new(false);
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
             prefill_singly.write_as::<RESTS>(fixed, row);
-            let admitted = prefill_stamp(row);
-            refused.set(refused.get() | !admitted);
-            admitted
+            refused.set(refused.get() | !prefill_stamp(row));
         };
         let mut write_decode = |fixed: &Candidate, row: &mut Candidate| {
             decode_singly.write_as::<RESTS>(fixed, row);
-            let admitted = decode_stamp(row);
-            refused.set(refused.get() | !admitted);
-            admitted
+            refused.set(refused.get() | !decode_stamp(row));
         };
         let decided = engine.decide_pair_drawn(
             drawn,

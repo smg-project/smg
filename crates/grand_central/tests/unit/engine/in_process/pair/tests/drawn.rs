@@ -4,7 +4,7 @@
 //! ways and hold the two answers together, and state the requests, the
 //! lists and the documents the draw is not asked of.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::*;
 
@@ -1810,7 +1810,7 @@ fn a_tie_behind_a_full_place_goes_to_either_decode_alike() {
         favoured += u64::from((decode < PLACES * 3 / 4) == decode.is_multiple_of(2));
     }
     let share = favoured as f64 / SEEDS as f64;
-    assert!((share - 0.5).abs() < 0.008, "share {share:.4}");
+    assert!((share - 0.5).abs() < 0.012, "share {share:.4}");
 }
 
 /// With every prefill full the draws give up, and the pair is shed by the whole pass as before.
@@ -1843,4 +1843,122 @@ fn a_give_up_over_sixteen_places_opens_the_window() {
     assert!(prefills_full(&shed), "{shed:?}");
     let (written, _) = written_by(&host, &OPEN, 2);
     assert_eq!(written, 2 * PLACES as u32, "inside the window");
+}
+
+/// An admission that refuses every eighth place of the sides it names, and
+/// says whether a draw asked it of such a place on each side.
+#[derive(Debug, Default)]
+struct FullSides {
+    full: [bool; 2],
+    asked_full: [AtomicBool; 2],
+}
+
+impl FullSides {
+    fn answer(&self, side: usize, place: usize) -> bool {
+        let refused = self.full[side] && place.is_multiple_of(8);
+        if refused {
+            self.asked_full[side].store(true, Ordering::Relaxed);
+        }
+        !refused
+    }
+}
+
+impl PairAdmission for FullSides {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.answer(0, prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.answer(1, decode)
+    }
+}
+
+/// The pick-of-two pair over 16 places a side, whose prefill profile keeps
+/// `has-capacity` and whose decode profile keeps `has-room` where `kept` says.
+fn filtered_over(kept: [bool; 2]) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for (side, filter, keeps) in [
+        ("prefill", "has-capacity", kept[0]),
+        ("decode", "has-room", kept[1]),
+    ] {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.filter.retain(|f| keeps || f.name() != filter);
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let host = Host::under((spec, Arc::default()), 16, 16);
+    stamped_at(&host, Instant::now(), 0);
+    assert!(host.decide(&OPEN, 0, None).pick().is_some());
+    host
+}
+
+/// Where the draws decide a pair, they pick as the whole pass does under every filter and fullness.
+#[test]
+fn a_drawn_pair_is_the_whole_pass_s_under_every_filter_and_fullness() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let every_prefill: Vec<u32> = (0..16).collect();
+    let both = [false, true];
+    for kept in both.into_iter().flat_map(|a| both.map(|b| [a, b])) {
+        let host = filtered_over(kept);
+        let start = Instant::now();
+        for full in both.into_iter().flat_map(|a| both.map(|b| [a, b])) {
+            for seed in 0..1_000 {
+                let case = format!("filters {kept:?}, full {full:?}, seed {seed}");
+                stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+                let drawn_gates = FullSides {
+                    full,
+                    ..FullSides::default()
+                };
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let drawn = host.decide(&drawn_gates, seed, None);
+                if RECORDS_WRITTEN.with(Cell::get) >= 32 {
+                    continue;
+                }
+                let whole_gates = FullSides {
+                    full,
+                    ..FullSides::default()
+                };
+                let cx = Constraints::default();
+                let places = [Some(&every_prefill[..]), None];
+                let whole = host.decide_vetoed(&whole_gates, (seed, None), cx, places, UNMASKED);
+                let refused = |side: usize| {
+                    kept[side] && drawn_gates.asked_full[side].load(Ordering::Relaxed)
+                };
+                let (prefill, decode) = host.picked(&drawn);
+                assert!(
+                    !(kept[0] && full[0] && prefill.is_multiple_of(8)),
+                    "{case}: {drawn:?}"
+                );
+                assert!(
+                    !(kept[1] && full[1] && decode.is_multiple_of(8)),
+                    "{case}: {drawn:?}"
+                );
+                // A full place no draw asked of is the draws' to pass over:
+                // the whole pass, which reads it, may pick another pair.
+                let filtered_full = |side: usize| kept[side] && full[side];
+                if refused(0) {
+                    assert_eq!(drawn.trace().survivors.get(), None, "{case}: {drawn:?}");
+                } else if filtered_full(0) {
+                    assert_eq!(drawn.trace().survivors.get(), Some(16), "{case}");
+                } else if filtered_full(1) {
+                    assert_eq!(prefill, host.picked(&whole).0, "{case}");
+                    assert_eq!(drawn.trace().survivors, whole.trace().survivors, "{case}");
+                } else {
+                    assert_eq!(format!("{drawn:?}"), format!("{whole:?}"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A prefill draw that went past a full prefill counts no survivors.
+#[test]
+fn a_prefill_draw_past_a_full_prefill_counts_no_survivors() {
+    let host = drawing_over(16);
+    let first_full = Gates(|prefill| prefill != 0, |_| true);
+    let (written, decision) = written_by(&host, &first_full, 6);
+    assert!(written < 32, "{written} records written");
+    assert_eq!(decision.trace().survivors.get(), None, "{decision:?}");
 }

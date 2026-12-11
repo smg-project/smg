@@ -844,7 +844,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A drawn pair asks its host's admission of the places its draws name alone, once a place, where a draw writes that place's record.
    Where the host refuses no place of either list, the drawn pair is the one the whole pass names for that seed, and its targets and trace are the whole pass's.
    A place the host would refuse that no draw names is not asked about: the pair is the draws', its trace counts every prefill of the list as a survivor, and the whole pass, which draws over the places the host admits, may name another pair for that seed.
-   From 16 places a side, a pick of two draws again past a drawn place the host refuses, up to eight refused draws a side.
+   From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
+   The trace of a pair whose prefill draw went past a refused place counts no survivors.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
    Where the draws give up, the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
    That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
