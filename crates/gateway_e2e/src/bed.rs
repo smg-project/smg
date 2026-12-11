@@ -261,11 +261,13 @@ impl Bed {
         })
     }
 
-    /// Fails where a program has ended or found a port taken. An end counts
-    /// as a taken port only where the ended program's own log names one, read
+    /// Fails where a program has ended or found a port taken. An end counts as
+    /// a taken port only where the ended program's own log names one, read once
     /// after the end: any other end is the failure, whatever the other logs say.
+    /// Else it names the first ended, then the first live, program whose log does.
     fn standing(&mut self) -> Result<()> {
-        for program in &mut self.programs {
+        let mut ended_on_a_taken_port = None;
+        for (at, program) in self.programs.iter_mut().enumerate() {
             if let Some(status) = program.child.try_wait()? {
                 ensure!(
                     program.port_taken(),
@@ -273,14 +275,14 @@ impl Bed {
                     program.name,
                     program.tail()
                 );
+                ended_on_a_taken_port.get_or_insert(at);
             }
         }
-        self.on_their_ports()
-    }
-
-    /// Fails where a program's log says that a port it was given was taken.
-    fn on_their_ports(&self) -> Result<()> {
-        match self.programs.iter().find(|program| program.port_taken()) {
+        let taken = match ended_on_a_taken_port {
+            Some(at) => self.programs.get(at),
+            None => self.programs.iter().find(|program| program.port_taken()),
+        };
+        match taken {
             Some(program) => bail!(
                 "{} found a port taken ({PORT_TAKEN})\n{}",
                 program.name,

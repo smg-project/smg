@@ -852,12 +852,21 @@ const STANDINGS: &[Standing] = &[
         failure: Some("worker-b found a port taken"),
         tried_again: true,
     },
+    Standing {
+        programs: &[
+            ("worker-a", StandIn::RunningOnATakenPort),
+            ("worker-b", StandIn::EndedOfATakenPort),
+        ],
+        failure: Some("worker-b found a port taken"),
+        tried_again: true,
+    },
 ];
 
 /// A start is tried again only where every program that ended names a taken
 /// port in its own log, however long that log ran on after the line.
 #[tokio::test]
 async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
+    let client = http::client().unwrap();
     let later = Instant::now() + START_TIMEOUT;
     for (row, standing) in STANDINGS.iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
@@ -884,7 +893,14 @@ async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
                 bed.programs.last_mut().unwrap().child.wait().await.unwrap();
             }
         }
-        let stood = bed.standing();
+        // A wait on an address that never answers ends only on a failure.
+        let stood = match standing.failure {
+            Some(_) => {
+                bed.until_ready(&client, "http://127.0.0.1:1", later, |_| false)
+                    .await
+            }
+            None => bed.standing(),
+        };
         match (standing.failure, &stood) {
             (None, Ok(())) => {}
             (Some(first), Err(error)) => {
