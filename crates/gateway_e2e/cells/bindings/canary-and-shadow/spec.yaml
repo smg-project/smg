@@ -1,0 +1,19 @@
+# One binding with both: next decides a quarter of the requests, drawn
+# per request; stable decides the rest, and twin is asked beside those
+# alone. stable and next keep to the first healthy worker; twin takes the
+# workers in turn and is only counted.
+apiVersion: smg.policy/v1
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: passthrough
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 25
+    shadow: twin
