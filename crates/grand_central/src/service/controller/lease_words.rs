@@ -362,11 +362,11 @@ impl<'a> Settles<'a> {
         }
     }
 
-    /// [`Self::end`] for a pair's lease, by `InProcess::told_settling`'s rule. A chosen decode's
-    /// dispatch puts the word with those of requests out; the decode's end trues the limits up;
-    /// the prefill's end or release ends it where the decode still stood chosen (one that went
-    /// keeps it); a decode's release ends it untrued unless a decode call issued it (then it
-    /// stands with a decode chosen again); a no-side release ends it (`Admitted::given_up_under`).
+    /// [`Self::end`] for a pair's lease, by `InProcess::told_settling`'s rule. Each word goes by
+    /// its `Admitted` rule: a dispatch by [`Admitted::went`], the decode's end by
+    /// [`Admitted::settled_under`], the prefill's end or release by [`Admitted::never_went_under`],
+    /// a decode's release by [`Admitted::decode_given_up_under`], and a no-side release by
+    /// [`Admitted::given_up_under`], which gives the pair up and keeps the request's charge.
     fn end_pair(self, world: &StoreSnapshot, key: Key) {
         let admitted = self.admitted;
         match self.said {

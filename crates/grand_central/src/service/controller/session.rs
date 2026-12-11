@@ -19,9 +19,9 @@
 //! again counts generations anew). From there it pushes each generation that enters while it
 //! stands, once, under the fence's verdict at that instant ([`push`]); one whose spec the door does
 //! not hold yet is pushed once it does. A `SpecAck` is kept with the seat and ends nothing
-//! ([`acked`]); no push waits for one. Ticket turns and evictions go out as `Turns` and `Preempt`
-//! ([`tell_turns`], [`tell_named`]); each frame states the count of present gateways ([`Answers`]).
-//! The lifecycle's three frames are served in [`lifecycle`](super::lifecycle).
+//! ([`acked`]); no push waits for one. Ticket turns and leases to put out go out as `Turns` and
+//! `Preempt` ([`tell_turns`], [`tell_named`]); each frame states the count of present gateways
+//! ([`Answers`]). The lifecycle's three frames are served in [`lifecycle`](super::lifecycle).
 //!
 //! # Invariants
 //!
@@ -714,11 +714,11 @@ async fn tell_turns(
     true
 }
 
-/// Tells the leases an arrival named for eviction ([`Turned::take_named`]), one `Preempt` each in
-/// order, under `term`, with no reason: the gateway's host decides whether to evict. Off the
-/// turns' list, so only on protocol 3 or later. A session replaced after [`tell_turns`] asked may
-/// write a frame no one reads: that try is lost, the request runs on and nothing names its lease
-/// again. Each frame counts as a try sent in the engine's log alone ([`Shared::named_sent`]).
+/// Tells the leases an arrival named to be put out ([`Turned::take_named`]) under `term`: the
+/// gateway puts a request out only where no byte of its answer went, and the lease's end says which
+/// it was. Off the turns' list, so only on protocol 3 or later. A session replaced after
+/// [`tell_turns`] asked may write a frame no one reads: the request runs on and nothing names its
+/// lease again. Each frame counts as a try sent in the engine's log alone ([`Shared::named_sent`]).
 async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
     let Some(turns) = turns else {
         return;
