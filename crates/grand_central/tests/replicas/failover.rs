@@ -389,7 +389,7 @@ async fn reads(replica: &Replica, name: &str, value: f64) -> bool {
     let asked = Instant::now();
     loop {
         let read = series(replica, name).await;
-        if read.is_ok_and(|read| (read - value).abs() < 0.5) {
+        if read.is_ok_and(|read| read == value) {
             return true;
         }
         if asked.elapsed() >= ROOM {
@@ -397,6 +397,15 @@ async fn reads(replica: &Replica, name: &str, value: f64) -> bool {
         }
         tokio::time::sleep(PACE).await;
     }
+}
+
+/// Whether `replica` logged `message` as a warning.
+fn warned(replica: &Replica, message: &str) -> bool {
+    replica
+        .log()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|entry| entry["level"] == "WARN" && entry["fields"]["message"] == message)
 }
 
 /// Whether `standby` reads synced with its leader and applied its last
@@ -862,7 +871,7 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 /// nothing. While it follows, it warns of its differing file and its series
 /// reads 1. The old leader is killed: the new one runs what its file says,
 /// the new document as the next generation, though its file never moved,
-/// and its series reads 0.
+/// and its series reads 0, as every leader's does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_that_starts_over_another_document_follows_its_leader_and_reports_it() {
     if !loopback_alias::answers_or_skip(
@@ -934,7 +943,7 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader_and_repo
             "a standby runs its leader's document"
         );
         assert!(
-            standby.logs(|replica| replica.logged(DIFFERS)).await,
+            standby.logs(|replica| warned(replica, DIFFERS)).await,
             "a synced standby warns of a file that differs from its leader's spec: {}",
             standby.log()
         );
@@ -974,7 +983,7 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader_and_repo
         }
         assert!(
             reads(&standby, FILE_DIFFERS, 0.0).await,
-            "a leader that runs its own file reports no difference: {:?}",
+            "a replica that leads reports no difference, whatever its file holds: {:?}",
             series(&standby, FILE_DIFFERS).await
         );
 
