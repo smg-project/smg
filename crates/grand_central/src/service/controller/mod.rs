@@ -868,6 +868,30 @@ impl Controller {
         following(&self.listeners)
     }
 
+    /// [`Controller::follows`] as the serve's start tells it: the port a
+    /// standby dials, or none. A replica under a shared lease that follows
+    /// no leader says why in a warning and reads
+    /// [`metrics::REPLICATION_OFF`] as `1`; a replica alone over its own
+    /// lease says nothing and reads `0`.
+    fn tell_follows(&self) -> Option<u16> {
+        let follows = match self.follows() {
+            Ok(port) => Some(port),
+            // Nobody else leads under a lease of the replica's own.
+            Err(NoFollow::Lease) => None,
+            Err(why) => {
+                warn!(
+                    controller_id = %self.config.controller_id,
+                    why = why.as_str(),
+                    "this replica follows no leader: after a takeover it starts with no worker list and no spec generations from the old leader"
+                );
+                self.metrics.replication_off(true);
+                return None;
+            }
+        };
+        self.metrics.replication_off(false);
+        follows
+    }
+
     /// Refuses a replica that follows a leader ([`Controller::follows`])
     /// with its replication listener configured on port `0`: asked first
     /// at the serve's start, before anything is served. Replicas are
@@ -1171,7 +1195,9 @@ impl Controller {
         fault: impl Future<Output = Error>,
     ) -> Result<(), Error> {
         self.names_its_port()?;
-        let follows = self.follows();
+        // A replica under a shared lease follows its leader where it can,
+        // and says once why it cannot.
+        let follows = self.tell_follows();
         let Self {
             config,
             phase,
@@ -1195,22 +1221,6 @@ impl Controller {
             discovery,
             ..
         } = self;
-        // A replica under a shared lease follows its leader where it can,
-        // and says once why it cannot: it then behaves as before a standby
-        // existed.
-        let follows = match follows {
-            Ok(port) => Some(port),
-            // Nobody else leads under a lease of the replica's own.
-            Err(NoFollow::Lease) => None,
-            Err(why) => {
-                info!(
-                    controller_id = %config.controller_id,
-                    why = why.as_str(),
-                    "this replica follows no leader"
-                );
-                None
-            }
-        };
         let mut tasks: JoinSet<Result<(), Error>> = JoinSet::new();
         let mut reporters = Vec::with_capacity(listeners.len());
         // The reporters of the listeners whose door a caller can pass: the
