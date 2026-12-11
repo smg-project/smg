@@ -595,4 +595,40 @@ async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
         streamed.contains(&decode_only_tokens),
         "open_repair_stream must include decode-only policy entries"
     );
+
+    // After full repair populates both policies with decode-only tokens, a
+    // subsequent remote delta for another decode worker must update BOTH
+    // policies that know the hash, not stop after prefill accepts it.
+    let repair_page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: decode_only_tokens.clone(),
+            tenants: vec![(Arc::from("http://d0:8000"), 2)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(handle.apply_repair_page(&repair_page), 2);
+    assert!(handle.apply_known_remote_insert(
+        "glm-5",
+        TreeKind::Token,
+        decode_only_hash,
+        "http://d1:8000",
+    ));
+    let decode_entry = decode
+        .lookup_repair_entry("glm-5", TreeKind::Token, decode_only_hash)
+        .expect("decode policy retains decode-only path");
+    match decode_entry {
+        RepairEntry::Token { tenants, .. } => {
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert!(
+                urls.contains(&"http://d1:8000"),
+                "decode policy must receive remote delta even when prefill also knows the hash: {urls:?}"
+            );
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
 }

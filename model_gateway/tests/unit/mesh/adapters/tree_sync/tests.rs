@@ -3965,3 +3965,62 @@ async fn overflow_sweep_respects_policy_generation_and_interleaves_under_steady_
         "coverage recorded for generation 1 must not exclude router-0 under generation 2"
     );
 }
+
+#[tokio::test]
+async fn overflow_sweep_reconciles_membership_churn_and_rescans_returning_producer_on_drain() {
+    let mut pending = PendingRepair::default();
+    let initial_alive: Vec<String> = (0..=MAX_PENDING_REPAIR_PEERS)
+        .map(|i| format!("router-{i}"))
+        .collect();
+    for peer in &initial_alive {
+        pending.push(&[1], false, Some(peer));
+    }
+
+    // Suppose router-64 (the 65th producer) is temporarily absent when the
+    // first forced sweep fires, and two other peers are replaced by new peers.
+    let mut churned_alive: Vec<String> = (0..MAX_PENDING_REPAIR_PEERS)
+        .map(|i| format!("router-{i}"))
+        .collect();
+    churned_alive[0] = "router-new-a".into();
+    churned_alive[1] = "router-new-b".into();
+
+    // Drive MAX_PENDING_REPAIR_PEERS ordinary dispatches while keeping `by_peer`
+    // non-empty so an early forced sweep fires against `churned_alive`.
+    for step in 0..=MAX_PENDING_REPAIR_PEERS {
+        let _ = pending.pop_next(&churned_alive, Some(1));
+        if step < MAX_PENDING_REPAIR_PEERS {
+            let origin = format!("router-{}", (step % (MAX_PENDING_REPAIR_PEERS - 2)) + 2);
+            pending.push(&[(step as u64) + 10], false, Some(&origin));
+        }
+    }
+    assert!(
+        pending.overflow_sweep.len() <= churned_alive.len(),
+        "overflow_sweep must stay bounded by current alive peer count"
+    );
+    assert!(
+        !pending
+            .overflow_sweep
+            .iter()
+            .any(|p| p == "router-0" || p == "router-1"),
+        "departed peer IDs must be pruned from overflow_sweep"
+    );
+    assert!(
+        pending.overflow_rescan_on_drain,
+        "early forced sweep while by_peer is non-empty must schedule a drain rescan"
+    );
+
+    // Now router-64 returns before `by_peer` drains; draining the queue must
+    // rescan membership and sweep router-64.
+    let mut recovered_alive = churned_alive;
+    recovered_alive.push("router-64".into());
+    let mut swept_64 = false;
+    while let Some((peer, work)) = pending.pop_next(&recovered_alive, Some(1)) {
+        if work == PendingPeerWork::FullSync && peer.as_deref() == Some("router-64") {
+            swept_64 = true;
+        }
+    }
+    assert!(
+        swept_64,
+        "65th producer returning after early forced sweep must still be swept on drain"
+    );
+}

@@ -1131,11 +1131,15 @@ struct PendingRepair {
     /// Set when a distinct producer arrives while `by_peer` is already at
     /// `MAX_PENDING_REPAIR_PEERS`.
     peer_overflow_full_sync: bool,
+    /// Set when an early forced overflow sweep expanded while ordinary work
+    /// remained in `by_peer`, so membership is rescanned once `by_peer` drains
+    /// and any temporarily absent 65th+ producer that returned is not missed.
+    overflow_rescan_on_drain: bool,
     /// Remaining live peers queued by a post-drain overflow sweep.
     overflow_sweep: VecDeque<String>,
-    /// Peers that completed a valid full sync while `peer_overflow_full_sync`
-    /// was set, keyed to the policy-set generation that received every page so
-    /// a replacement policy generation never skips them.
+    /// Peers that completed a valid full sync while overflow work was pending,
+    /// keyed to the policy-set generation that received every page so a
+    /// replacement policy generation never skips them.
     overflow_synced_peers: HashMap<String, u64>,
     /// Ordinary `by_peer` dispatches served while overflow work is pending;
     /// bounds latency of overflow sweeps even under continuous arrivals.
@@ -1205,14 +1209,17 @@ impl PendingRepair {
     /// `generation` so a pending overflow sweep for the same generation does
     /// not repeat it (unless a later overflowed delta invalidates the marker).
     fn record_full_sync_completed(&mut self, peer_id: &str, generation: u64) {
-        if self.peer_overflow_full_sync && !peer_id.is_empty() {
+        if (self.peer_overflow_full_sync || self.overflow_rescan_on_drain) && !peer_id.is_empty() {
             self.overflow_synced_peers
                 .insert(peer_id.to_owned(), generation);
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.by_peer.is_empty() && !self.peer_overflow_full_sync && self.overflow_sweep.is_empty()
+        self.by_peer.is_empty()
+            && !self.peer_overflow_full_sync
+            && !self.overflow_rescan_on_drain
+            && self.overflow_sweep.is_empty()
     }
 
     /// Pop the oldest queued `(origin_peer, work)` in FIFO order so newly
@@ -1220,11 +1227,20 @@ impl PendingRepair {
     /// `peer_overflow_full_sync` sweep across `alive_peers` once `by_peer`
     /// drains or after `MAX_PENDING_REPAIR_PEERS` ordinary dispatches so
     /// continuous arrivals cannot starve overflowed origins indefinitely.
+    /// Reconciles queued sweep entries with `alive_peers` before expanding or
+    /// dispatching so departed peer IDs never accumulate, and schedules a final
+    /// drain rescan whenever a forced sweep starts with ordinary work queued.
     fn pop_next(
         &mut self,
         alive_peers: &[String],
         current_generation: Option<u64>,
     ) -> Option<(Option<String>, PendingPeerWork)> {
+        let alive_set: HashSet<&str> = alive_peers.iter().map(String::as_str).collect();
+        self.overflow_sweep
+            .retain(|peer| alive_set.contains(peer.as_str()));
+        self.overflow_synced_peers
+            .retain(|peer, _| alive_set.contains(peer.as_str()));
+
         let has_overflow = self.peer_overflow_full_sync || !self.overflow_sweep.is_empty();
         let force_overflow =
             has_overflow && self.dispatches_since_overflow_sweep >= MAX_PENDING_REPAIR_PEERS;
@@ -1238,13 +1254,25 @@ impl PendingRepair {
             }
         }
 
-        if self.peer_overflow_full_sync {
+        let should_expand = self.peer_overflow_full_sync
+            || (self.by_peer.is_empty() && self.overflow_rescan_on_drain);
+        if should_expand {
+            let early_sweep = !self.by_peer.is_empty();
             self.peer_overflow_full_sync = false;
-            let mut seen: HashSet<String> = std::mem::take(&mut self.overflow_synced_peers)
-                .into_iter()
-                .filter(|(_, gen)| current_generation == Some(*gen))
-                .map(|(peer, _)| peer)
-                .collect();
+            self.overflow_rescan_on_drain = early_sweep;
+            let mut seen: HashSet<String> = if early_sweep {
+                self.overflow_synced_peers
+                    .iter()
+                    .filter(|(_, gen)| current_generation == Some(**gen))
+                    .map(|(peer, _)| peer.clone())
+                    .collect()
+            } else {
+                std::mem::take(&mut self.overflow_synced_peers)
+                    .into_iter()
+                    .filter(|(_, gen)| current_generation == Some(*gen))
+                    .map(|(peer, _)| peer)
+                    .collect()
+            };
             for existing in &self.overflow_sweep {
                 seen.insert(existing.clone());
             }

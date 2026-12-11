@@ -236,14 +236,11 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // First cache-aware policy in the chain that knows this
-        // hash wins; further policies are skipped because the delta
-        // has already been applied where it belongs.
+        // Apply the delta to every cache-aware policy in the chain that knows
+        // this hash so PD/EPD deployments keep both prefill and decode trees
+        // updated when a shared or decode-only prefix gains a new worker.
         let mut applied = false;
         self.for_each_cache_aware(model_id, |policy| {
-            if applied {
-                return;
-            }
             if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
                 applied = true;
             }
