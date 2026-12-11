@@ -314,3 +314,93 @@ fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
         ["the metrics page has no sample of smg_gone_total{worker=\"http://w1\"}"]
     );
 }
+
+/// Answers served in turn repeat one round of distinct workers, from any
+/// worker; a run of one worker, a broken round or an unnamed worker fails.
+#[test]
+fn answers_in_turn_repeat_one_round_of_workers() {
+    let served = |workers: &[Option<&str>]| {
+        let burst = workers
+            .iter()
+            .map(|worker| answer(200, *worker, 2))
+            .collect();
+        findings_of(
+            &seen_of(burst),
+            "  - answers: { of: burst, status: 200, in_turn: true }",
+        )
+    };
+    let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+    assert!(served(&[b, c, a, b, c, a, b]).is_empty());
+    let broken = |answer: usize| {
+        vec![format!(
+            "`burst`: the workers did not serve in turn from answer {answer}"
+        )]
+    };
+    // `a` serves twice before `b` and `c` have served once.
+    assert_eq!(served(&[a, a, b, b, c, c]), broken(2));
+    assert_eq!(served(&[a, b, c, a, c, b]), broken(5));
+    assert_eq!(served(&[a, b, None, a, b, None]), broken(3));
+    // `a` serves two rounds of one worker; the unnamed answer breaks them.
+    assert_eq!(served(&[a, a, None]), broken(3));
+    // Fewer answers than workers, or a worker of the cell that serves
+    // none, is a round of the workers that served: their counts pin which.
+    assert!(served(&[a, b]).is_empty());
+    assert!(served(&[a, b, a, b]).is_empty());
+    assert!(served(&[a, a, a]).is_empty());
+    assert!(served(&[]).is_empty());
+}
+
+/// The definition of `in_turn`, written out plainly: n is the number of
+/// distinct workers named; the first n answers name different workers;
+/// each later answer names the worker of the answer n before it; an answer
+/// that names no worker breaks the turns where it stands.
+fn first_out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
+    let mut named: Vec<&str> = workers.iter().flatten().copied().collect();
+    named.sort_unstable();
+    named.dedup();
+    let n = named.len();
+    for at in 0..workers.len() {
+        let Some(worker) = workers[at] else {
+            return Some(at + 1);
+        };
+        let ok = if at < n {
+            !workers[..at].contains(&Some(worker))
+        } else {
+            workers[at - n] == Some(worker)
+        };
+        if !ok {
+            return Some(at + 1);
+        }
+    }
+    None
+}
+
+/// Every sequence over {a, b, none} up to six answers, and over {a, b, c}
+/// up to five, against the definition.
+#[test]
+fn out_of_turn_follows_its_definition_for_every_short_sequence() {
+    let alphabets: [(&[Option<&str>], u32); 2] = [
+        (&[Some("a"), Some("b"), None], 6),
+        (&[Some("a"), Some("b"), Some("c")], 5),
+    ];
+    for (letters, longest) in alphabets {
+        for length in 0..=longest {
+            for mut number in 0..letters.len().pow(length) {
+                let mut workers = Vec::new();
+                for _ in 0..length {
+                    workers.push(letters[number % letters.len()]);
+                    number /= letters.len();
+                }
+                let got: Vec<Answer> = workers
+                    .iter()
+                    .map(|worker| answer(200, *worker, 2))
+                    .collect();
+                assert_eq!(
+                    out_of_turn(&got),
+                    first_out_of_turn(&workers),
+                    "{workers:?}"
+                );
+            }
+        }
+    }
+}

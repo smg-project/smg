@@ -1,0 +1,23 @@
+shows: A binding that matches the prompt's size takes the long prompts alone; the short ones fall to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # 4,096 words of four bytes: 16,384 bytes, so 4,096 tokens, the least
+  # the first binding takes.
+  - send: { as: long, count: 2, prompt_tokens: 4096 }
+  # One token short of it.
+  - send: { as: short, count: 3, prompt_tokens: 4095 }
+
+expect:
+  - answers: { of: long, status: 200 }
+  - answers: { of: short, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: long }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: short }
+      is: 3

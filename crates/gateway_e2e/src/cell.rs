@@ -277,6 +277,10 @@ pub struct Answers {
     /// Whether one worker served every answer.
     #[serde(default)]
     pub one_worker: bool,
+    /// Whether the workers served the answers in turn: in the order the
+    /// requests were sent, each worker once, and that round again.
+    #[serde(default)]
+    pub in_turn: bool,
     /// How long each answer took, in milliseconds.
     pub took_ms: Option<Bound>,
 }
@@ -633,6 +637,7 @@ impl Cell {
         // The sends whose answers are read, and the ones that stay open.
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
+        let mut at_once = BTreeSet::new();
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
@@ -648,6 +653,9 @@ impl Cell {
                         open.insert(name);
                     } else {
                         read.insert(name);
+                    }
+                    if send.at_once {
+                        at_once.insert(name);
                     }
                 }
                 Step::Until(until) => until.gateway_reads.check(&known).with_context(at)?,
@@ -669,6 +677,12 @@ impl Cell {
                         at()
                     );
                     ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    ensure!(
+                        !(answers.in_turn && at_once.contains(of)),
+                        "{}: the send `{of}` goes at once, so its answers are in no order \
+                         for `in_turn`",
+                        at()
+                    );
                     unread.remove(of);
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;

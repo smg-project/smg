@@ -4,7 +4,7 @@
 //! names the send or the worker, what was expected and what was seen. A cell
 //! passes when its run gives no finding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     cell::{Answers, Bound, Expectation, HeaderRule, Metric, Statuses},
@@ -95,6 +95,11 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             by_worker()
         ));
     }
+    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
+        findings.push(format!(
+            "`{of}`: the workers did not serve in turn from answer {answer}"
+        ));
+    }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -103,6 +108,28 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
     }
+}
+
+/// The first answer, counted from 1, that breaks the turns, in request
+/// order. With n the number of distinct workers the answers name: the first
+/// n answers each name a different worker; every later answer names the
+/// worker of the answer n before it; an answer that names no worker breaks
+/// the turns at its own place.
+fn out_of_turn(got: &[Answer]) -> Option<usize> {
+    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+    let round = tally(workers.iter().flatten()).len();
+    let mut served = BTreeSet::new();
+    for (at, worker) in workers.iter().enumerate() {
+        let breaks = match worker {
+            None => true,
+            Some(_) if at < round => !served.insert(*worker),
+            Some(_) => *worker != workers[at - round],
+        };
+        if breaks {
+            return Some(at + 1);
+        }
+    }
+    None
 }
 
 /// One finding for a rule that some answers of a send break: how many break

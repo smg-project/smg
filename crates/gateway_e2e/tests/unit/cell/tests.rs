@@ -840,3 +840,17 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
     );
     assert!(refused.contains("is no file"), "{refused}");
 }
+
+/// `in_turn` reads the order of answers sent one after another: answers of
+/// a send at once come in no order, and the rule is refused there.
+#[test]
+fn in_turn_of_a_send_at_once_is_refused() {
+    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    assert_eq!(
+        refusal(&text),
+        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
+         no order for `in_turn`"
+    );
+    let one_by_one = text.replace("      at_once: true\n", "");
+    parse(&one_by_one).unwrap();
+}
