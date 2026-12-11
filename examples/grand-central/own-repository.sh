@@ -48,8 +48,8 @@ if [ "${url}" = "--snapshot" ]; then
     written+=("${snapshot}")
 fi
 for folder in "${written[@]}"; do
-    if [ -e "${folder}" ]; then
-        echo "own-repository.sh: ${folder} exists; remove ${written[*]} to run again" >&2
+    if [ -e "${folder}" ] || [ -L "${folder}" ]; then
+        echo "own-repository.sh: ${folder} exists; this run writes ${written[*]}, so choose a directory where none of them exists" >&2
         exit 2
     fi
 done
