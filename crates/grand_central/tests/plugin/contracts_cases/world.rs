@@ -33,7 +33,6 @@ fn wit_mirrors() -> Vec<WitMirror> {
             host_only: &[
                 "resident_counted",
                 "active_kv_tokens",
-                "decode_handoff_reqs",
                 "active_kv_tokens_counted",
                 "active_kv_invalid",
             ],

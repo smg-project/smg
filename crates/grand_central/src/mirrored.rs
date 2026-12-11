@@ -247,7 +247,6 @@ pub fn load_row() -> &'static [&'static str] {
             resident_tokens,
             resident_counted,
             active_kv_tokens,
-            decode_handoff_reqs,
             active_kv_tokens_counted,
             active_kv_invalid,
             report_age_ms,

@@ -52,22 +52,19 @@ pub(crate) fn load_row_with_options(
 ) -> LoadRow {
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
-    let mut decode_handoff: i64 = 0;
     let mut uncached: i64 = 0;
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
+    let complete_for_kv = complete && report.ranks_are_dp_ranks();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = complete.then_some(0);
+    let mut active_kv_tokens: Option<u64> = complete_for_kv.then_some(0);
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
-        if role == Role::Decode {
-            decode_handoff += i64::from(rank.fresh_decode_queue_reqs());
-        }
         uncached += i64::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
         kv_usage += rank.token_usage;
@@ -94,9 +91,7 @@ pub(crate) fn load_row_with_options(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let rank_count = report.loads.len().max(1);
-    let ranks = rank_count as f64;
-    let mean_active_kv_tokens = active_kv_tokens.map(|sum| sum / rank_count as u64);
+    let ranks = report.loads.len().max(1) as f64;
     LoadRow {
         running: narrow(running),
         queued: narrow(queued),
@@ -113,10 +108,9 @@ pub(crate) fn load_row_with_options(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
-        active_kv_tokens: mean_active_kv_tokens
+        active_kv_tokens: active_kv_tokens
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
-        decode_handoff_reqs: narrow(decode_handoff),
-        active_kv_tokens_counted: mean_active_kv_tokens.is_some(),
+        active_kv_tokens_counted: active_kv_tokens.is_some(),
         active_kv_invalid: active_kv.is_nan(),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),

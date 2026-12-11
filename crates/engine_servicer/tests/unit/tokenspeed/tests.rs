@@ -1535,6 +1535,7 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     assert_eq!(idle.dp_rank_count, 1);
     assert_eq!(idle.loads[0].max_running_requests, 64);
     assert_eq!(idle.loads[0].num_running_reqs, 0);
+    assert_eq!(idle.loads[0].active_token_usage, Some(0.0));
     assert_eq!(idle.version, "tokenspeed");
     // The rank the request names gets its own zero entry before any step (the
     // records-only stream reads each rank this way); a rank past the

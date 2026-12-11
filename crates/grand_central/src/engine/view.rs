@@ -364,15 +364,10 @@ pub struct LoadRow {
     /// count them sends none, which is not a count of zero. The host's own
     /// reading of the report, in no plugin's view.
     pub resident_counted: bool,
-    /// Mean non-evictable KV tokens held by active requests per reported rank;
-    /// `0` too when the engine does not report absolute KV capacity. The host's
-    /// own reading of the report, in no plugin's view.
-    pub active_kv_tokens: u32,
-    /// Fresh PD decode handoff queue depth (`prealloc + transfer + retracted`)
-    /// for reconciliation when active-KV pricing is enabled, separate from
-    /// `queued` so plugin views and other readers keep pure `num_waiting_reqs`.
+    /// Non-evictable KV tokens held by active requests summed across all DP
+    /// ranks; `0` too when the engine does not report absolute KV capacity.
     /// The host's own reading of the report, in no plugin's view.
-    pub decode_handoff_reqs: u32,
+    pub active_kv_tokens: u32,
     /// Whether the report carries absolute KV token counts: an engine that
     /// reports ratios alone sends none, which is not a count of zero. The
     /// host's own reading of the report, in no plugin's view.

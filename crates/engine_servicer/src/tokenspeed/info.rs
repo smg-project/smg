@@ -317,6 +317,7 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::Sch
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
+        active_token_usage: Some(0.0),
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,

@@ -463,7 +463,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     idle_cached.num_used_tokens = 0;
     idle_cached.max_total_num_tokens = 220_783;
 
-    // Mean across two reported ranks: (136_557 + 0) / 2 = 68_278.
+    // Sum across two reported ranks: 136_557 + 0 = 136_557.
     let row = load_row(
         &report(vec![busy.clone(), idle_cached]),
         Role::Decode,
@@ -473,7 +473,22 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     );
     assert_eq!(
         (row.active_kv_tokens, row.active_kv_tokens_counted),
-        (68_278, true)
+        (136_557, true)
+    );
+
+    // Nested-gateway fleet rollup (`worker.is_some()`) leaves active_kv uncounted.
+    let mut fleet_rank = busy.clone();
+    fleet_rank.worker = Some("http://decode-1:8000".to_string());
+    let fleet = load_row(
+        &report(vec![fleet_rank]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (fleet.active_kv_tokens, fleet.active_kv_tokens_counted),
+        (0, false)
     );
 
     // Ratio-only rank (max_total_num_tokens == 0) leaves the row uncounted.
@@ -531,8 +546,8 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert!(invalid.active_kv_invalid);
     assert!(!invalid.active_kv_tokens_counted);
 
-    // Decode transfer-queue occupancy stays visible in `active_kv_tokens` and
-    // `decode_handoff_reqs`, while `LoadRow.queued` stays pure `num_waiting_reqs`.
+    // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
+    // while `LoadRow.queued` stays pure `num_waiting_reqs`.
     let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
     transfer.decode_queue_reqs = Some(3);
     transfer.num_used_tokens = 260_000;
@@ -547,10 +562,9 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert_eq!(
         (
             handoff.queued,
-            handoff.decode_handoff_reqs,
             handoff.active_kv_tokens,
             handoff.active_kv_tokens_counted
         ),
-        (2, 3, 260_000, true)
+        (2, 260_000, true)
     );
 }

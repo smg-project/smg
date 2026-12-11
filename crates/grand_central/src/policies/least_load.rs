@@ -153,22 +153,15 @@ impl LeastLoad {
 
     /// A reporting candidate's dispatch credit as token-work: the since-report
     /// tokens plus the host's in-flight requests no report or credit accounts
-    /// for, at the mean prefill. No division here. When `include_handoffs` is
-    /// set (decode active-KV mode), fresh PD decode handoff requests are
-    /// counted as reported so requests whose KV is already reflected in
-    /// `active_kv_tokens` are not also billed as unaccounted.
+    /// for, at the mean prefill. No division here.
     fn credit_work(
         &self,
         report: &LoadRow,
         in_flight: u32,
         credit_tokens: u64,
         credit_requests: u64,
-        include_handoffs: bool,
     ) -> f32 {
-        let mut reported = u64::from(report.running) + u64::from(report.queued);
-        if include_handoffs {
-            reported += u64::from(report.decode_handoff_reqs);
-        }
+        let reported = u64::from(report.running) + u64::from(report.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
     }
@@ -240,7 +233,6 @@ impl LeastLoad {
                         facts.in_flight(c),
                         tokens,
                         u64::from(sent.requests),
-                        false,
                     );
                     let owed = self.owed_work(report, work, false);
                     *slot = self.wait_of(report, owed, self.default_throughput);
@@ -412,6 +404,12 @@ impl LeastLoad {
                         PENDING
                     } else {
                         let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                        let work = self.credit_work(
+                            report,
+                            facts.in_flight(c),
+                            tokens,
+                            u64::from(sent.requests),
+                        );
                         // Decode workers run requests concurrently in a batch, so
                         // their live generation throughput scales with
                         // `num_running_reqs`. Draining them at `default_throughput`
@@ -426,23 +424,9 @@ impl LeastLoad {
                             } else {
                                 walked.decode_missing_kv = true;
                             }
-                            let work = self.credit_work(
-                                report,
-                                facts.in_flight(c),
-                                tokens,
-                                u64::from(sent.requests),
-                                active_kv,
-                            );
                             let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.default_throughput)
                         } else {
-                            let work = self.credit_work(
-                                report,
-                                facts.in_flight(c),
-                                tokens,
-                                u64::from(sent.requests),
-                                false,
-                            );
                             let owed = self.owed_work(report, work, false);
                             if report.live_rate > 0 {
                                 let rate = report.live_rate as f32;
