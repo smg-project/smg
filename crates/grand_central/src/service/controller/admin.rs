@@ -104,21 +104,29 @@ async fn version() -> Json<Version> {
 }
 
 async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
-    let mut page = admin.metrics.render(
-        || admin.readiness.sample(),
-        &(admin.loads)(),
-        &admin.decides,
-        || Scraped {
-            store: admin.store.stats(),
-            outside: (admin.outside)(),
-            shadows: Some(&admin.store),
-        },
-    );
-    // The store's engine writes the series it keeps itself behind the
-    // page's other text: the families of a spec's admissions and the count
-    // of hosts, which no recorder of the controller holds.
-    let store = &admin.store;
-    store.deciding(|world| world.applied().render_series(&mut page));
+    let start = admin.metrics.start_scrape(move |metrics| {
+        let mut page = metrics.render(
+            || admin.readiness.sample(),
+            &(admin.loads)(),
+            &admin.decides,
+            || Scraped {
+                store: admin.store.stats(),
+                outside: (admin.outside)(),
+                shadows: Some(&admin.store),
+            },
+        );
+        // Only the store's engine holds the admission families and host count.
+        admin
+            .store
+            .deciding(|world| world.applied().render_series(&mut page));
+        page
+    });
+    let Some(render) = start.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(page) = render.await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     (
         [(
             header::CONTENT_TYPE,

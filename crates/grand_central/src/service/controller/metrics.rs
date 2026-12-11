@@ -18,7 +18,7 @@
 //! render, onto a recorder of that render's own.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -33,13 +33,14 @@ use smg_worker::{
     identity::basic::Worker,
     load::{
         counts::{FailureTotals, PollTotals},
-        state::LoadSnapshot,
+        state::LoadReceiver,
     },
-    metrics::writers::registered_engine_role,
+    metrics::{intern_model_label, writers::registered_engine_role},
     metrics_labels::{CB_FAILURE, CB_SUCCESS},
-    registry::worker_model_ids,
+    registry::WorkerRegistry,
     worker::WorkerType,
 };
+use tokio::task::{self, JoinHandle};
 
 use super::{
     decision_slots::DecideStats,
@@ -47,11 +48,13 @@ use super::{
     readiness::{Sample, State},
 };
 use crate::{
+    document::operator::SerialTurn,
     engine::{
         explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
         POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
+    worker_host::Members,
 };
 
 /// `1` for the controller's state (`starting`, `leader`, `syncing`,
@@ -209,17 +212,14 @@ pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisi
 /// renders it. A replica counts the probes of the terms it leads. A pair
 /// of labels joins the render at its first probe, as it does on a gateway.
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
-/// Running requests of each rank of the load report this replica holds for
-/// a worker it holds, by `worker`, `model`, `dp_rank` and `role`: the
-/// gateway's series of that name, with its description and labels. Read at
-/// each scrape, so a worker that left, or holds no report, renders none.
+/// A fresh recorder keeps only ranks reported at currently registered URLs.
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 /// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
-/// The held workers whose overload verdict is on, by `model`: the gateway's
-/// series of that name. Each model a held worker serves has its series,
-/// at 0 too; a worker counts under each model it serves.
+/// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+
+const SCRAPES_WAITING: usize = 32;
 
 /// The controller's series and the handle that renders them.
 pub(crate) struct Metrics {
@@ -246,6 +246,7 @@ pub(crate) struct Metrics {
     lifecycle_faults: Counter,
     /// The panics the store's engine held: `decision`, `event`, `upkeep`.
     policy_faults: [Counter; 3],
+    render_queue: SerialTurn,
     /// Held from a scrape's sample of the state to the end of its render:
     /// the gauges are written from one sample and read back whole. It
     /// holds the engine's shadow counts as the scrape before read them, so
@@ -256,24 +257,15 @@ pub(crate) struct Metrics {
     recorder: PrometheusRecorder,
     /// The spec's series and the generations it reads, once bound.
     spec: OnceLock<SpecSeries>,
-    /// The reader of the held workers and their loads, once bound.
-    held_loads: OnceLock<Box<HeldLoadsReader>>,
+    held_loads: OnceLock<HeldLoads>,
 }
 
-type HeldLoadsReader = dyn Fn() -> HeldLoads + Send + Sync;
-
-/// What a scrape reads of the workers: the objects this replica holds,
-/// which carry the overload verdicts, and the load snapshot its decisions
-/// read.
-pub(crate) struct HeldLoads {
-    pub(crate) workers: Vec<Arc<dyn Worker>>,
-    pub(crate) loads: Arc<LoadSnapshot>,
+struct HeldLoads {
+    registry: Arc<WorkerRegistry<Members>>,
+    loads: LoadReceiver,
 }
 
 impl HeldLoads {
-    /// Appends to `page` the running and waiting counts of each rank of
-    /// each held worker's report, under each model it serves, and the
-    /// overloaded workers by model.
     fn render(&self, page: &mut String) {
         let recorder = PrometheusBuilder::new().build_recorder();
         let descriptions = [
@@ -294,43 +286,82 @@ impl HeldLoads {
             recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
         }
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
-        let gauge = |name: &'static str, labels: Vec<Label>, value: f64| {
-            recorder
-                .register_gauge(&Key::from_parts(name, labels), &metadata)
-                .set(value);
-        };
-        let mut overloaded: BTreeMap<String, u32> = BTreeMap::new();
-        for worker in &self.workers {
-            let models = worker_model_ids(worker);
+        self.for_each_sample(|key, value| {
+            recorder.register_gauge(&key, &metadata).set(value);
+        });
+        page.push_str(&recorder.handle().render());
+    }
+
+    /// Count each worker once per model label. Sum backends that share a gateway rank.
+    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
+        let workers = self.registry.get_all_with_ids();
+        let loads = Arc::clone(&self.loads.borrow());
+        let mut overloaded = BTreeMap::<Label, u32>::new();
+        for (id, worker) in workers {
+            let models = model_labels(worker.as_ref());
             let flagged = u32::from(worker.is_overloaded());
             for model in &models {
                 *overloaded.entry(model.clone()).or_default() += flagged;
             }
-            let Some((report, _)) = self.loads.report_or_kept(worker.url()) else {
+            let Some((report, _)) = loads.report_or_kept(worker.url()) else {
                 continue;
             };
-            let role = registered_engine_role(*worker.worker_type());
-            for model in &models {
-                for rank in &report.loads {
-                    let labels = vec![
-                        Label::new("worker", worker.url().to_owned()),
-                        Label::new("model", model.clone()),
-                        Label::new("dp_rank", rank.dp_rank.to_string()),
-                        Label::new("role", role),
-                    ];
-                    let running = f64::from(rank.num_running_reqs);
-                    gauge(ENGINE_RUNNING_REQUESTS, labels.clone(), running);
-                    let waiting = f64::from(rank.num_waiting_reqs);
-                    gauge(ENGINE_WAITING_REQUESTS, labels, waiting);
+            let mut ranks = BTreeMap::<_, (f64, f64)>::new();
+            for row in &report.loads {
+                let (running, waiting) = ranks.entry(row.dp_rank).or_default();
+                *running += f64::from(row.num_running_reqs);
+                *waiting += f64::from(row.num_waiting_reqs);
+            }
+            // Redaction can give distinct registrations the same address.
+            let url = worker.redacted_url();
+            let address: Arc<str> = if url == worker.url() {
+                url.into()
+            } else {
+                format!("{url} [{}]", id.as_str()).into()
+            };
+            let address = literal_label("worker", address);
+            let role =
+                Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
+            for (rank, (running, waiting)) in ranks {
+                let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
+                for model in &models {
+                    let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
+                    sample(
+                        Key::from_parts(ENGINE_RUNNING_REQUESTS, labels.clone()),
+                        running,
+                    );
+                    sample(Key::from_parts(ENGINE_WAITING_REQUESTS, labels), waiting);
                 }
             }
         }
         for (model, count) in overloaded {
-            let labels = vec![Label::new("model", model)];
-            gauge(WORKERS_OVERLOADED, labels, f64::from(count));
+            sample(
+                Key::from_parts(WORKERS_OVERLOADED, vec![model]),
+                f64::from(count),
+            );
         }
-        page.push_str(&recorder.handle().render());
     }
+}
+
+fn model_labels(worker: &dyn Worker) -> BTreeSet<Label> {
+    let label = |model: &str| literal_label("model", intern_model_label(model));
+    let mut labels = BTreeSet::new();
+    worker.any_model(&mut |card| {
+        labels.insert(label(&card.id));
+        false
+    });
+    if labels.is_empty() {
+        labels.insert(label(worker.model_id()));
+    }
+    labels
+}
+
+// The exporter treats a backslash before another backslash or a quote as an escape.
+fn literal_label(name: &'static str, mut value: Arc<str>) -> Label {
+    if value.contains('\\') {
+        value = value.replace('\\', r"\\").into();
+    }
+    Label::new(name, value)
 }
 
 /// The spec's series, set from the generations at each render.
@@ -667,6 +698,7 @@ impl Metrics {
             overload_flips,
             lifecycle_faults,
             policy_faults,
+            render_queue: SerialTurn::new(SCRAPES_WAITING),
             scrape: Mutex::new(ShadowsRead::default()),
             recorder,
             spec: OnceLock::new(),
@@ -717,16 +749,27 @@ impl Metrics {
         });
     }
 
-    /// Renders the workers and loads `read` gives from here on, read at
-    /// each render. Bound once, at the serve's start.
-    pub(crate) fn worker_loads(&self, read: impl Fn() -> HeldLoads + Send + Sync + 'static) {
-        let _ = self.held_loads.set(Box::new(read));
+    pub(super) fn worker_loads(&self, registry: Arc<WorkerRegistry<Members>>, loads: LoadReceiver) {
+        let _ = self.held_loads.set(HeldLoads { registry, loads });
     }
 
     /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
     /// lease and follows no leader. Written once, at the serve's start.
     pub(crate) fn replication_off(&self, off: bool) {
         self.off.set(if off { 1.0 } else { 0.0 });
+    }
+
+    /// Wait before taking a blocking thread. The render keeps its turn after a disconnect.
+    pub(super) async fn start_scrape(
+        self: &Arc<Self>,
+        render: impl FnOnce(&Self) -> String + Send + 'static,
+    ) -> Option<JoinHandle<String>> {
+        let turn = self.render_queue.take().await?;
+        let metrics = Arc::clone(self);
+        Some(task::spawn_blocking(move || {
+            let _turn = turn;
+            render(&metrics)
+        }))
     }
 
     /// One scrape's text form: the state and the standby's lag sampled once
@@ -762,8 +805,8 @@ impl Metrics {
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);
         let mut page = self.handle.render();
-        if let Some(read) = self.held_loads.get() {
-            read().render(&mut page);
+        if let Some(held) = self.held_loads.get() {
+            held.render(&mut page);
         }
         page
     }

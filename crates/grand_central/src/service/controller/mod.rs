@@ -1258,9 +1258,7 @@ impl Controller {
             teller.await;
             Ok(())
         });
-        // The load monitor's counts are read where they are rendered: the
-        // reader is taken ahead of the monitor's task. The prober's count
-        // of its probes joins the same read, taken ahead of its task.
+        // Take both readers before their tasks start. Each scrape reads both counts.
         let loads = {
             let (loads, probes) = (monitor.counts(), prober.counts());
             Arc::new(move || {
@@ -1269,16 +1267,10 @@ impl Controller {
                 totals
             })
         };
-        metrics.worker_loads({
-            let (registry, loads) = (
-                Arc::clone(workers.holder().registry()),
-                shared.loads.clone(),
-            );
-            move || metrics::HeldLoads {
-                workers: registry.get_all(),
-                loads: Arc::clone(&loads.borrow()),
-            }
-        });
+        metrics.worker_loads(
+            Arc::clone(workers.holder().registry()),
+            shared.loads.clone(),
+        );
         if let Some(port) = follows {
             info!(
                 controller_id = %config.controller_id,
@@ -1301,18 +1293,14 @@ impl Controller {
                 kv_feed.run(kv_stop).await;
                 Ok(())
             });
-            // The probes run under the role's word on every replica: one
-            // that leads alone hears it from its own election, and one
-            // that does not lead dials no engine for its health.
+            // Only the elected leader probes health or polls load, even on a single replica.
             let (probes_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 prober.run(probes_stop, led).await;
                 Ok(())
             });
-            // The load monitor runs under the same word: a replica that
-            // does not lead polls no engine for its load either. Its stop
-            // publishes the snapshot empty for the deciding threads, but
-            // for the one loop `LoadMonitor::run` names.
+            // Stopping the monitor clears the decision snapshot. One poll loop
+            // can still publish after the stop, as `LoadMonitor::run` explains.
             let (loads_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 monitor.run(loads_stop, led).await;

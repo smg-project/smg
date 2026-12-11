@@ -87,6 +87,10 @@ One keeps every pick or shed that is counted.
 
 ## The service's metrics
 
+The controller renders one `/metrics` page at a time on a blocking thread.
+Up to 32 scrapes can wait.
+Further scrapes receive HTTP 503 until a place opens.
+
 The admin `/metrics` endpoint exports the following series.
 A spec source adds the three spec series.
 
@@ -120,9 +124,20 @@ A spec source adds the three spec series.
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
-| `smg_engine_running_requests` | Running requests in the load report the controller holds for each worker, by `worker`, `model`, `dp_rank` and `role`, as a gateway labels them. |
-| `smg_engine_waiting_requests` | Waiting requests in that report, with the same labels. A worker that left or has no report has no series. |
-| `smg_workers_overloaded` | Workers the controller judges overloaded, by `model`. Each model of a worker it holds has a series, at 0 too. |
+| `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. Both request gauges require a registered worker and a report at its URL. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, both gauges sum downstream counts by rank. |
+| `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+
+After a failed poll, both request gauges disappear if every rank last reported zero running and waiting requests.
+If any rank reported work, both gauges keep their last values.
+The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+
+The `worker` label masks URL user information and drops the query and fragment.
+When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
+During replacement at the same URL, a scrape can pair one worker's request counts with the other worker's model and role.
+
+All three gauges share the gateway's limit of 1,024 distinct model IDs per process.
+New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
 
 **`smg_worker_health_checks_total`.**
 This is the series a gateway publishes for its own probes, under the same name, description and labels.
