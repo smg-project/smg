@@ -874,8 +874,7 @@ fn the_last_of_256_view_headers_is_named_by_its_place() {
     assert_eq!(made.make(engine.standing_spec()).facts.headers, [last]);
 }
 
-/// A stage is shown every listed header a request carries, in the view's
-/// order, for any count: none, up to four, and past four.
+/// A stage is shown every listed header a request carries, in the view's order.
 #[test]
 fn a_request_is_shown_its_listed_headers_in_the_views_order_at_any_count() {
     let mut document = PolicySpec::preset("random").expect("a built-in preset");

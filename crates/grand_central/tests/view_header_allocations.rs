@@ -22,7 +22,6 @@ static GLOBAL: Counting = Counting(System);
 
 const MODEL: &str = "m";
 
-/// The headers the view lists.
 const LISTED: [&str; 8] = [
     "x-tier", "x-team", "x-region", "x-canary", "x-zone", "x-plan", "x-lane", "x-shard",
 ];
@@ -39,13 +38,10 @@ const UNLISTED: [&str; 8] = [
     "x-other-7",
 ];
 
-/// Allocation calls a decision makes beyond the one under a view that lists
-/// no header, by how many listed headers its request carries.
+/// Allocation calls beyond a decision under a view listing no header, by listed headers carried.
 const ADDED_BY_LISTED_COUNT: [usize; 9] = [0, 0, 0, 0, 0, 1, 1, 1, 1];
 
-/// Each decision is made whole, past a tried worker, so its request is made
-/// and the view's headers are read. The second of two like decisions is
-/// counted: the first after a change of engine resizes the thread's scratch.
+/// Listed view headers add the table's allocations to a decision.
 #[test]
 fn listed_view_headers_add_allocations_to_a_decision_as_the_table_states() {
     let engine_listing = |listed: &[&str]| -> &'static InProcess {
@@ -78,10 +74,11 @@ fn listed_view_headers_add_allocations_to_a_decision_as_the_table_states() {
             drop(placement);
             calls() - before
         };
+        // The first decision after a change of engine reads that engine's
+        // document into the thread's kept slot anew, an allocation of its own.
         decide();
         decide()
     };
-    // Eight headers each, the first `count` of them listed.
     let carried: [[(&str, &str); 8]; 9] = std::array::from_fn(|count| {
         std::array::from_fn(|at| (if at < count { LISTED[at] } else { UNLISTED[at] }, "v"))
     });
