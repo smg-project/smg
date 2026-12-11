@@ -1203,6 +1203,7 @@ fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
         (vec![on], 0, "extra", true),
         (vec![off], 0, "spare", true),
         (vec![off, other_lacks], 0, "extra", true),
+        (vec![off, other_lacks], 0, "spare", true),
     ] {
         let bindings: String = bindings.iter().map(|b| format!("  - {b}\n")).collect();
         let text = format!("apiVersion: smg.policy/v1\nbindings:\n{bindings}profiles:\n{profiles}");
