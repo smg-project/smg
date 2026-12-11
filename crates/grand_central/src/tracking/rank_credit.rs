@@ -40,7 +40,7 @@ pub(crate) use self::{
 /// - A release and a read one by one take the folds' lock only where [`RankCredit::folds_idle`]
 ///   is false; while the held word's count holds ([`LANES_MOST`]), none waits where it is true.
 /// - A copy's read takes the folds' lock always, whatever the word counts. A told copy holds the
-///   row it read while it lays the copy's row ([`RankCredit::copy_marked`]), never the reverse.
+///   row it read while it lays the copy's row (`RankCredit::copy_marked`), never the reverse.
 #[derive(Debug)]
 pub(crate) struct RankCredit {
     /// The held token-work in the high bits and the held requests in the low
@@ -199,8 +199,8 @@ impl Dispatches {
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
 /// another lane. The row's head has no word to spare, so the lane's spare 24 bytes (`ended`)
 /// hold, in the first three lanes only: the row's ended sends ([`Ended`]), what its far bound let
-/// go ([`RankCredit::gone`]) and its mark ([`RankCredit::copied`]). A send and an end read the
-/// mark only where a copy took the row's tally ([`Credits::copy_told`]).
+/// go ([`RankCredit::gone`]) and its mark (`RankCredit::copied`). A send and an end read the
+/// mark only where a copy took the row's tally (`Credits::copy_told`).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -209,8 +209,8 @@ struct DispatchLane {
 }
 
 /// A row's ended sends: the requests and tokens of the sends that ended while the row held them,
-/// and `since`, the instant they count behind ([`RankCredit::send_ended`]). Only an admission's
-/// load limit reads them, as the row's sends less these ([`RankCredit::ended_so_far`]).
+/// and `since`, the instant they count behind (`RankCredit::send_ended`). Only an admission's
+/// load limit reads them, as the row's sends less these (`RankCredit::ended_so_far`).
 ///
 /// `since` is the instant the row's last release ran through ([`RankCredit::start_ended`]), or
 /// the note of the worker's last membership change where the row stands for a rank again
@@ -222,8 +222,8 @@ struct DispatchLane {
 /// - A second set of these words keeps what went that way; a start lays it out of the sums again
 ///   while the release falls short of those sends ([`RankCredit::gone_behind`]).
 /// - A send made at or before `since` adds no part to the sums, at its end or born ended
-///   ([`RankCredit::record_told`]), and the far bound takes none out for it.
-/// - A row that reads its sends as ended lets those sends go first ([`RankCredit::end_held`]).
+///   (`RankCredit::record_told`), and the far bound takes none out for it.
+/// - A row that reads its sends as ended lets those sends go first (`RankCredit::end_held`).
 #[derive(Debug, Default)]
 struct Ended {
     since: AtomicU64,
@@ -534,7 +534,7 @@ impl RankCredit {
 
     /// [`Self::record`], with `held_too` run behind the row's words and
     /// under the lane's lock still: what a send under a load limit adds
-    /// there ([`Self::record_told`]). Built into its callers: a
+    /// there (`Self::record_told`). Built into its callers: a
     /// record that adds nothing is the body it was.
     #[inline(always)]
     fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) {
@@ -920,7 +920,7 @@ impl RankCredit {
 
     /// [`Self::held_sends`], handed to `then` under the same hold of
     /// every lane's lock: what a copy lays and marks in one step
-    /// ([`Self::copy_marked`]). What the far bound let go is read
+    /// (`Self::copy_marked`). What the far bound let go is read
     /// beside the ended sends ([`Self::gone`]): a start of the copy's
     /// sums lays it out of them as a start of this row's does.
     fn read_held<R>(&self, then: impl FnOnce(HeldSends) -> R) -> R {

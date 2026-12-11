@@ -1,6 +1,6 @@
 //! The stages a build knows by name: the stock filters, scorers and
 //! pickers, the ones a host adds in code, and the plugins it loaded
-//! ([`StageRegistry::plugin`]), in one namespace. A spec names a stage; the
+//! (`StageRegistry::plugin`), in one namespace. A spec names a stage; the
 //! validator resolves every name here, once, when the spec becomes an
 //! engine. No decision reads the registry.
 //!
@@ -403,7 +403,7 @@ pub struct StageRegistry {
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
     /// The plugins the host loaded and handed over, by the name each was
-    /// loaded under ([`Self::plugin`]).
+    /// loaded under (`Self::plugin`).
     plugins: Vec<(&'static str, PluginHolder)>,
     /// The same plugins behind [`Any`](std::any::Any), in the order handed
     /// over, for what each shows an operator ([`Self::plugins_shown`]).
@@ -437,7 +437,7 @@ pub struct StageRegistry {
     /// (`Self::holding_requests`, under `in-process`).
     holds_requests: bool,
     /// Whether the host answers a refused request by the `refusal` block
-    /// of the place that refused it ([`Self::answering_refusal_blocks`]).
+    /// of the place that refused it (`Self::answering_refusal_blocks`).
     answers_refusal_blocks: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
@@ -464,7 +464,7 @@ pub struct StageRegistry {
     /// so ([`Self::resolving_callers`]).
     callers: Option<Box<dyn Callers>>,
     /// 0 for the stock stages alone, else a number unique in the process,
-    /// renewed at each added stage ([`Engine::keep_from`](crate::engine::Engine::keep_from)).
+    /// renewed at each added stage (`Engine::keep_from`).
     pub(crate) own: u64,
 }
 

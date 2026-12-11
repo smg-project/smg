@@ -93,7 +93,7 @@ impl OneLoad {
 
 /// A ring entry of a lease: what a frame said of it, or the controller's
 /// own take-back of a decode call's issue. No frame carries the second
-/// and no host says it: only [`MemoryStore::hand_taken_back`] writes it.
+/// and no host says it: only `MemoryStore::hand_taken_back` writes it.
 #[derive(Clone, Copy)]
 enum Word {
     /// What a frame said, or a stream's release.

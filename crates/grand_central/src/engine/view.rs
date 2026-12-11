@@ -764,11 +764,11 @@ impl<'a> AffinityRows<'a> {
     /// ([`Cap::Filled`]). A draw that keeps none of the holders named
     /// then makes no decision. It answers a pick of no target that names
     /// its profile
-    /// ([`Decision::again_under`](super::Decision::again_under)): the
+    /// (`Decision::again_under`): the
     /// profile's filters refused each holder. Every other road answers a
     /// pick of no target before it reads a row
-    /// ([`Decision::again`](super::Decision::again)). The host names past
-    /// the holders refused and asks once more ([`Self::asked_again`]).
+    /// (`Decision::again`). The host names past
+    /// the holders refused and asks once more (`Self::asked_again`).
     ///
     /// A decision whose host is not ready for that answer is handed no
     /// word of the cap: the host holds such a naming to the pass's test
