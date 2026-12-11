@@ -65,7 +65,7 @@ fn queued_and_sent() -> Value {
 /// The list of two workers of the cases over one pool, and the list as
 /// its host publishes it. The list was asked of `engine`, and a report of
 /// each worker was read that states nothing: 0 of 24.
-fn staffed(engine: &'static InProcess) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
+pub(super) fn staffed(engine: &'static InProcess) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     asked(engine, &members);
@@ -109,7 +109,10 @@ fn held<'a>(
 
 /// Held requests over `members` ask one after another until one does not
 /// pass: the placements of those that passed, each sent and in flight.
-fn passing<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Vec<Placement<'a>> {
+pub(super) fn passing<'a>(
+    engine: &'static InProcess,
+    members: &'a PublishedList,
+) -> Vec<Placement<'a>> {
     let asks = request(-100, 0, WorkerLists::Single(members.lent()));
     std::iter::from_fn(|| held(engine, &asks, &[Side::Single])).collect()
 }
@@ -458,12 +461,12 @@ fn following(mut document: PolicySpec, number: u64) -> AppliedSpec {
 
 /// The engine of [`following`] over the stock rotation, for the life of
 /// the process.
-fn auto() -> &'static InProcess {
+pub(super) fn auto() -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(following(stock("round_robin"), 1))))
 }
 
 /// `hosts` as a host states it.
-fn count(hosts: u32) -> NonZeroU32 {
+pub(super) fn count(hosts: u32) -> NonZeroU32 {
     NonZeroU32::new(hosts).expect("a count above zero")
 }
 

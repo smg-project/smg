@@ -83,10 +83,19 @@ pub(super) fn asked(engine: &'static InProcess, members: &PublishedList) {
 /// send made in the sample's own microsecond reads as one that the report
 /// states.
 pub(super) fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
+    reported_each(engine, list, |_| waiting);
+}
+
+/// [`reported`] with each worker's own count of `waiting` requests.
+pub(super) fn reported_each(
+    engine: &InProcess,
+    list: &[Arc<dyn Worker>],
+    waiting: impl Fn(&Arc<dyn Worker>) -> i32,
+) {
     thread::sleep(Duration::from_millis(2));
     let sampled = Instant::now();
     let report = |worker: &Arc<dyn Worker>| {
-        let mut report = one_rank_load_reqs_only(waiting, 0.0, 0.0);
+        let mut report = one_rank_load_reqs_only(waiting(worker), 0.0, 0.0);
         report.sampled_at = Some(sampled);
         (worker.url().to_owned(), report)
     };

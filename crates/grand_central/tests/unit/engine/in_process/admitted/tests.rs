@@ -44,6 +44,7 @@ use crate::{
 };
 
 mod ended;
+mod fleet;
 mod labels;
 mod limits;
 mod shared;
