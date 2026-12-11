@@ -8,8 +8,9 @@
 //! is refused. They are read again whenever they change, without a restart
 //! and without `--secrets-auto-reload`: the lists are how a worker is turned
 //! away while the gateway serves. A worker that no longer passes loses its
-//! connection at once, and files that stop reading admit no worker until
-//! they read again.
+//! connection at once. Files that stop reading leave the rules in use for
+//! 10 seconds, the time a writer has to finish a set it writes file by
+//! file, and admit no worker after that until they read again.
 //!
 //! Routing follows the rules by the worker's status ([`follow`]). The read
 //! of the files that refuses a worker takes it out of service before it

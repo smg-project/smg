@@ -31,7 +31,12 @@ sent, so every connection proves its certificate again.
 The files are read again when they change, by file events and by a read
 every 5 seconds under them. The next handshake uses the new files. Each live
 connection is checked against them too, and one whose peer no longer passes
-is closed. Files that stop reading admit nobody until they read again.
+is closed.
+
+Files that stop reading leave the set in use for 10 seconds: a writer that
+replaces the files one by one leaves, between two of its writes, a key that is
+not its certificate's. Files that still do not read after that admit nobody,
+and every live connection is closed, until they read again.
 
 A certificate runs out of date with no file changed. So every live connection
 is also checked once a minute. A peer that renews its certificate in time

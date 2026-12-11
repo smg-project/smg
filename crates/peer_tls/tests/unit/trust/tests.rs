@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
 
@@ -80,34 +80,105 @@ fn a_file_that_is_missing_or_holds_nothing_of_its_kind_does_not_load() {
     );
 }
 
+/// Files that stop reading leave the set in use for a grace, and admit
+/// nobody once they have not read for that long. A set that reads again is
+/// used at once, inside the grace and after it.
 #[test]
-fn a_set_that_stops_reading_is_told_once_and_one_that_reads_again_is_used() {
+fn a_set_that_stops_reading_is_held_for_a_grace_and_one_that_reads_again_is_used() {
     let authority = Authority::new();
     let router = authority.issue(ROUTER);
     let files = PlainFiles::new(&authority, &router, &[&router.serial]);
     let trust = files.trust();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
 
     files.put("allow.txt", "Not A Serial\n");
-    let Reloaded::Unreadable { reason, closed } = trust.reload() else {
-        panic!("a list that is no list was read");
+    let Reloaded::Held { reason } = trust.reload_at(at(0)) else {
+        panic!("a list that is no list was read, or the set was not held");
     };
     assert!(reason.contains("allow.txt: line 1"), "{reason}");
-    assert_eq!(closed, 0);
-    assert_eq!(trust.reload(), Reloaded::Unchanged);
-
+    assert_eq!(trust.reload_at(at(5)), Reloaded::Unchanged);
+    // Another failure inside the grace does not start the grace again.
     std::fs::remove_file(files.path("allow.txt")).expect("a removal");
-    assert!(matches!(trust.reload(), Reloaded::Unreadable { .. }));
-    assert_eq!(trust.reload(), Reloaded::Unchanged);
+    assert!(matches!(trust.reload_at(at(9)), Reloaded::Held { .. }));
+    let Reloaded::Unreadable { reason, closed } = trust.reload_at(at(10)) else {
+        panic!("the set was held past its grace");
+    };
+    assert!(reason.contains("allow.txt"), "{reason}");
+    assert_eq!(closed, 0);
+    assert_eq!(trust.reload_at(at(11)), Reloaded::Unchanged);
+
+    // With no set in use there is none to hold: a new failure is said at
+    // once.
+    files.put("allow.txt", "Still No Serial\n");
+    assert!(matches!(
+        trust.reload_at(at(12)),
+        Reloaded::Unreadable { closed: 0, .. }
+    ));
 
     files.put("allow.txt", "");
     assert_eq!(
-        trust.reload(),
+        trust.reload_at(at(13)),
         Reloaded::Changed {
             checked: 0,
             closed: 0
         }
     );
-    assert_eq!(trust.reload(), Reloaded::Unchanged);
+    assert_eq!(trust.reload_at(at(14)), Reloaded::Unchanged);
+
+    // Files that read again inside the grace end the hold.
+    files.put("allow.txt", "Not A Serial\n");
+    assert!(matches!(trust.reload_at(at(20)), Reloaded::Held { .. }));
+    files.put("allow.txt", &lines(&[&router.serial]));
+    assert!(matches!(trust.reload_at(at(25)), Reloaded::Changed { .. }));
+    assert_eq!(trust.reload_at(at(60)), Reloaded::Unchanged);
+}
+
+/// A writer replaces the certificate and then its key. A read between the
+/// two finds a key that is not the certificate's. The set in use stays, and
+/// so does the connection under it: the next read finds the whole new set.
+#[tokio::test]
+async fn a_set_written_file_by_file_closes_no_connection() {
+    let pair = Pair::new();
+    let (dialed, accepted) = handshake(&pair.connector(&[ENGINE]), &pair.acceptor(&[ROUTER])).await;
+    let (_near, _near_live) = dialed.expect("a dial that passes");
+    let (_far, far_live) = accepted.expect("an accept that passes");
+    let told = Arc::new(Mutex::new(0_usize));
+    pair.listener_trust.on_change({
+        let told = Arc::clone(&told);
+        move || *told.lock().unwrap_or_else(PoisonError::into_inner) += 1
+    });
+    let told = || *told.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = Instant::now();
+
+    let renewed = pair.authority.issue(ENGINE);
+    pair.listener_files.put("chain.pem", &renewed.chain_pem);
+    let Reloaded::Held { reason } = pair.listener_trust.reload_at(start) else {
+        panic!("a key of another certificate read as a set, or closed the connections");
+    };
+    assert!(
+        reason.contains("are not a certificate and its key"),
+        "{reason}"
+    );
+    assert_eq!(far_live.refusal(), None);
+    assert_eq!(pair.listener_trust.live_connections(), 1);
+    assert_eq!(told(), 0, "a held set is no change");
+    // The set in use still serves: a handshake passes, by the certificate
+    // of before.
+    let (dialed, accepted) = handshake(&pair.connector(&[ENGINE]), &pair.acceptor(&[ROUTER])).await;
+    let (_stream, live) = dialed.expect("a dial under the set that is held");
+    assert!(accepted.is_ok());
+    assert_eq!(live.peer().serial, pair.listener.serial);
+    drop(live);
+
+    pair.listener_files.put("key.pem", &renewed.key_pem);
+    assert!(matches!(
+        pair.listener_trust
+            .reload_at(start + Duration::from_secs(5)),
+        Reloaded::Changed { closed: 0, .. }
+    ));
+    assert_eq!(far_live.refusal(), None);
+    assert_eq!(told(), 1);
 }
 
 /// A listener is told of each reload that changes what is in use, and of no
@@ -154,10 +225,17 @@ fn a_listener_is_told_of_each_change_once_the_connections_are_judged() {
     assert_eq!(pair.listener_trust.live_connections(), 0);
     assert_eq!(standing.refusal(), Some(Refusal::Denied));
 
-    // Files that stop reading are a change too.
+    // Files that stop reading are a change once the set in use is held no
+    // longer, and none before.
+    let stopped = Instant::now();
     std::fs::remove_file(pair.listener_files.path("deny.txt")).expect("a removal");
     assert!(matches!(
-        pair.listener_trust.reload(),
+        pair.listener_trust.reload_at(stopped),
+        Reloaded::Held { .. }
+    ));
+    assert_eq!(told().len(), 1);
+    assert!(matches!(
+        pair.listener_trust.reload_at(stopped + UNREADABLE_GRACE),
         Reloaded::Unreadable { .. }
     ));
     assert_eq!(told().len(), 2);

@@ -4,6 +4,7 @@
 use std::{
     fmt,
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -46,8 +47,19 @@ pub enum Reloaded {
         /// retired is not among them.
         closed: usize,
     },
-    /// The files do not read. Nobody is admitted, and every live connection
-    /// was closed.
+    /// The files do not read, and the set in use stays in use for now. A
+    /// writer that replaces the files one by one leaves, between two of its
+    /// writes, files that do not read as a set: a key that is not its
+    /// certificate's. The files are read again at the next poll. Once they
+    /// have not read for [`UNREADABLE_GRACE`], the read that finds it so is
+    /// [`Reloaded::Unreadable`].
+    Held {
+        /// Why they do not read.
+        reason: String,
+    },
+    /// The files do not read, and have not for [`UNREADABLE_GRACE`], or no
+    /// set was in use. Nobody is admitted, and every live connection was
+    /// closed.
     Unreadable {
         /// Why they do not read.
         reason: String,
@@ -108,11 +120,26 @@ impl TrustSet {
     }
 }
 
+/// How long the set in use stays in use after the files stopped reading:
+/// two reads of the watch ([`POLL_INTERVAL`](crate::POLL_INTERVAL)). A set
+/// written file by file reads whole again well inside it. Files that still
+/// do not read then admit nobody.
+pub const UNREADABLE_GRACE: Duration = Duration::from_secs(10);
+
 /// What the files held at the last read.
 #[derive(PartialEq, Eq)]
 enum LastRead {
     Set(RawSet),
     Failed(String),
+}
+
+/// What a reload keeps from one read to the next.
+struct Reads {
+    /// What the files held at the last read.
+    last: LastRead,
+    /// While the set in use is held over files that do not read: when the
+    /// first read failed, and why the last one did.
+    held: Option<(Instant, String)>,
 }
 
 pub(crate) struct Inner {
@@ -121,7 +148,7 @@ pub(crate) struct Inner {
     /// The set in use: `None` while the files do not read.
     pub(crate) set: ArcSwap<Option<TrustSet>>,
     /// Held for the length of a reload, so two never interleave.
-    last_read: Mutex<LastRead>,
+    reads: Mutex<Reads>,
     pub(crate) live: Registry,
     /// Who is told of a reload that changed what is in use
     /// ([`PeerTrust::on_change`]).
@@ -172,7 +199,10 @@ impl PeerTrust {
                 files,
                 provider,
                 set: ArcSwap::from_pointee(Some(set)),
-                last_read: Mutex::new(LastRead::Set(raw)),
+                reads: Mutex::new(Reads {
+                    last: LastRead::Set(raw),
+                    held: None,
+                }),
                 live: Registry::default(),
                 told: Mutex::default(),
             }),
@@ -221,8 +251,10 @@ impl PeerTrust {
 
     /// Reads the files again. A new set is used from the next handshake on,
     /// and every live connection is checked against it: one whose peer no
-    /// longer passes is closed. Files that do not read admit nobody and
-    /// close every connection, until they read again.
+    /// longer passes is closed. Files that stop reading leave the set in
+    /// use for [`UNREADABLE_GRACE`], the time a writer has to finish a set
+    /// it writes file by file. Files that still do not read then admit
+    /// nobody and close every connection, until they read again.
     ///
     /// A connection this side dialled is retired when the new set holds
     /// another certificate of this side's than the connection presented
@@ -236,8 +268,17 @@ impl PeerTrust {
     /// The call reads files and checks chains, so an async caller runs it
     /// off its executor threads.
     pub fn reload(&self) -> Reloaded {
-        let reloaded = self.read_again();
-        if reloaded != Reloaded::Unchanged {
+        self.reload_at(Instant::now())
+    }
+
+    /// [`Self::reload`] at a time of the caller's.
+    pub(crate) fn reload_at(&self, now: Instant) -> Reloaded {
+        let reloaded = self.read_again(now);
+        // A set that is held is still the set in use: nothing changed.
+        if matches!(
+            reloaded,
+            Reloaded::Changed { .. } | Reloaded::Unreadable { .. }
+        ) {
             self.tell();
         }
         reloaded
@@ -263,9 +304,9 @@ impl PeerTrust {
     pub(crate) fn recheck_at(&self, now: UnixTime) -> Rechecked {
         let rechecked = {
             // Kept apart from a reload, as two reloads are.
-            let _last_read = self
+            let _reads = self
                 .inner
-                .last_read
+                .reads
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let own = self.inner.identity();
@@ -311,26 +352,34 @@ impl PeerTrust {
     }
 
     /// The reload itself, under the lock that keeps two apart.
-    fn read_again(&self) -> Reloaded {
+    fn read_again(&self, now: Instant) -> Reloaded {
         let inner = &self.inner;
-        let mut last_read = inner
-            .last_read
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut reads = inner.reads.lock().unwrap_or_else(PoisonError::into_inner);
         let read = match files::read(&inner.files) {
             Ok(raw) => LastRead::Set(raw),
             Err(reason) => LastRead::Failed(reason),
         };
-        if read == *last_read {
-            return Reloaded::Unchanged;
+        let over = |since: Instant| now.saturating_duration_since(since) >= UNREADABLE_GRACE;
+        if read == reads.last {
+            // The files hold what they held. Where that does not read and
+            // the set in use is held over it, this read may be the one the
+            // hold ends at.
+            return match reads.held.take() {
+                Some((since, reason)) if over(since) => self.admit_nobody(reason),
+                held => {
+                    reads.held = held;
+                    Reloaded::Unchanged
+                }
+            };
         }
         let parsed = match &read {
             LastRead::Set(raw) => TrustSet::parse(&inner.files, raw, &inner.provider),
             LastRead::Failed(reason) => Err(reason.clone()),
         };
-        *last_read = read;
-        match parsed {
+        reads.last = read;
+        let reason = match parsed {
             Ok(set) => {
+                reads.held = None;
                 let own = Arc::clone(&set.identity);
                 inner.set.store(Arc::new(Some(set)));
                 let Rechecked {
@@ -342,19 +391,39 @@ impl PeerTrust {
                     checked,
                     retired, closed, "the peer TLS files changed: the new set is in use"
                 );
-                Reloaded::Changed { checked, closed }
+                return Reloaded::Changed { checked, closed };
             }
-            Err(reason) => {
-                inner.set.store(Arc::new(None));
-                let Rechecked { closed, .. } = inner.live.recheck(None);
-                error!(
-                    %reason,
-                    closed,
-                    "the peer TLS files do not read: no peer is admitted until they do"
-                );
-                Reloaded::Unreadable { reason, closed }
-            }
-        }
+            Err(reason) => reason,
+        };
+        // With no set in use there is none to hold.
+        let since = match (inner.set.load().is_some(), reads.held.take()) {
+            (false, _) => return self.admit_nobody(reason),
+            (true, Some((since, _))) if over(since) => return self.admit_nobody(reason),
+            (true, Some((since, _))) => since,
+            (true, None) => now,
+        };
+        reads.held = Some((since, reason.clone()));
+        warn!(
+            %reason,
+            grace_secs = UNREADABLE_GRACE.as_secs(),
+            "the peer TLS files do not read: the set in use stays until they do, or until \
+             they have not for the grace"
+        );
+        Reloaded::Held { reason }
+    }
+
+    /// Files that do not read, with no set to hold over them any longer:
+    /// no set is in use, and every live connection is closed.
+    fn admit_nobody(&self, reason: String) -> Reloaded {
+        let inner = &self.inner;
+        inner.set.store(Arc::new(None));
+        let Rechecked { closed, .. } = inner.live.recheck(None);
+        error!(
+            %reason,
+            closed,
+            "the peer TLS files do not read: no peer is admitted until they do"
+        );
+        Reloaded::Unreadable { reason, closed }
     }
 }
 

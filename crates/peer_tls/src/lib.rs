@@ -74,7 +74,7 @@ pub use crate::{
     live::{Guarded, Live, Standing, RETIRE_GRACE},
     name::{NameRule, NameRuleError, Names},
     rule::{Peer, PeerSide, Refusal, START_AHEAD_ALLOWANCE},
-    trust::{LoadError, PeerTrust, Reloaded},
+    trust::{LoadError, PeerTrust, Reloaded, UNREADABLE_GRACE},
     verify::refusal_of,
     watch::{Watch, POLL_INTERVAL, RECHECK_INTERVAL, SETTLE},
 };

@@ -14,7 +14,7 @@ use crate::{
         bare_client, chain_of, handshake, key_of, lines, stock_client, AnyServer, Authority,
         Dialed, Pair, PlainFiles, ENGINE, GATEWAY, H2, ROUTER,
     },
-    Peer, Reloaded,
+    Peer, Reloaded, UNREADABLE_GRACE,
 };
 
 const ENGINES: &str = "spiffe://example/engine/{model}";
@@ -392,11 +392,18 @@ async fn a_set_that_does_not_read_admits_nobody() {
     let (_near, near_live) = dialed.expect("a dial that passes");
     let (_far, far_live) = accepted.expect("an accept that passes");
 
-    // The dialing side's files stop reading: its connection closes, and it
+    // The dialing side's files stop reading, and still do not read when
+    // the set in use is held no longer: its connection closes, and it
     // dials nobody.
+    let stopped = std::time::Instant::now();
     pair.dialer_files.put("allow.txt", "Not A Serial\n");
     assert!(matches!(
-        pair.dialer_trust.reload(),
+        pair.dialer_trust.reload_at(stopped),
+        Reloaded::Held { .. }
+    ));
+    assert_eq!(near_live.refusal(), None);
+    assert!(matches!(
+        pair.dialer_trust.reload_at(stopped + UNREADABLE_GRACE),
         Reloaded::Unreadable { closed: 1, .. }
     ));
     assert_eq!(near_live.refused().await, Refusal::Unreadable);
@@ -407,10 +414,15 @@ async fn a_set_that_does_not_read_admits_nobody() {
         Some(Refusal::Unreadable)
     );
 
-    // The accepting side's files stop reading: it accepts nobody.
+    // The accepting side's files stop reading the same way: it accepts
+    // nobody.
     std::fs::remove_file(pair.listener_files.path("roots.pem")).expect("a removal");
     assert!(matches!(
-        pair.listener_trust.reload(),
+        pair.listener_trust.reload_at(stopped),
+        Reloaded::Held { .. }
+    ));
+    assert!(matches!(
+        pair.listener_trust.reload_at(stopped + UNREADABLE_GRACE),
         Reloaded::Unreadable { closed: 1, .. }
     ));
     assert_eq!(far_live.refused().await, Refusal::Unreadable);
