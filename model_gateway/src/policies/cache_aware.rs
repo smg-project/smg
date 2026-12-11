@@ -472,11 +472,6 @@ impl CacheAwarePolicy {
         self.config.cache_index != CacheIndexKind::Hash
     }
 
-    /// Configured KV page size (tokens) for this policy's token radix tree.
-    pub(crate) fn block_size(&self) -> usize {
-        self.config.block_size
-    }
-
     /// Look up live tenants holding the exact path named by `entry` when a
     /// policy missed hash lookup (for example, an unhashed split prefix node).
     pub(crate) fn lookup_tenants_for_entry(

@@ -533,7 +533,7 @@ async fn bridge_seeded_state_clears_when_policy_is_replaced() {
 }
 
 #[tokio::test]
-async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
+async fn bridge_propagates_deltas_and_repairs_across_prefill_and_decode_policies() {
     use kv_index::hash_token_path;
 
     use crate::{
@@ -582,14 +582,14 @@ async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
     );
 
     let handle = PolicyRegistryTreeHandle::new(policy_registry);
-    // Targeted lookup hits decode-only entry; full fallback stream must also
-    // include entries from both prefill and decode policies.
+    // Targeted lookup hits decode-only entry; single-stream full repair walks
+    // the primary tree policy without failing on Random default.
     assert!(handle
         .lookup_repair_entry("glm-5", TreeKind::Token, decode_only_hash)
         .is_some());
     let streamed: Vec<Vec<u32>> = handle
         .open_repair_stream("glm-5", TreeKind::Token)
-        .expect("chained stream across prefill and decode policies")
+        .expect("primary tree policy stream")
         .filter_map(|e| match e {
             RepairEntry::Token { tokens, .. } => Some(tokens),
             RepairEntry::String { .. } => None,
@@ -597,11 +597,7 @@ async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
         .collect();
     assert!(
         streamed.contains(&prefill_tokens),
-        "open_repair_stream must include prefill policy entries"
-    );
-    assert!(
-        streamed.contains(&decode_only_tokens),
-        "open_repair_stream must include decode-only policy entries"
+        "open_repair_stream must include primary tree policy entries"
     );
 
     // After full repair populates both policies with decode-only tokens, a
@@ -639,88 +635,6 @@ async fn bridge_open_repair_stream_walks_both_prefill_and_decode_policies() {
         }
         other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn bridge_open_repair_stream_deduplicates_shared_paths_across_policies() {
-    use crate::{
-        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
-        policies::{CacheAwareConfig, CacheAwarePolicy},
-    };
-
-    let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
-    let default_policy = policy_registry.get_default_policy();
-    let default_ca =
-        as_cache_aware(default_policy.as_ref()).expect("default policy is cache-aware");
-    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
-    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
-    policy_registry.set_prefill_policy(prefill.clone());
-    policy_registry.set_decode_policy(decode.clone());
-
-    let shared_tokens: Vec<u32> = (0..32).collect();
-    let decode_only_tokens: Vec<u32> = (64..96).collect();
-    let page_for = |tokens: Vec<u32>, tenant: &str, epoch: u64| TreeRepairPage {
-        session_id: uuid::Uuid::nil(),
-        model_id: "glm-5".into(),
-        tree_kind: TreeKind::Token,
-        page_index: 0,
-        entries: vec![RepairEntry::Token {
-            tokens,
-            tenants: vec![(Arc::from(tenant), epoch)],
-        }],
-        next_cursor: None,
-        is_last: true,
-    };
-
-    assert_eq!(
-        default_ca.apply_repair_page(&page_for(shared_tokens.clone(), "http://shared:8000", 1)),
-        1
-    );
-    assert_eq!(
-        prefill.apply_repair_page(&page_for(shared_tokens.clone(), "http://p0:8000", 2)),
-        1
-    );
-    assert_eq!(
-        decode.apply_repair_page(&page_for(shared_tokens.clone(), "http://d0:8000", 3)),
-        1
-    );
-    assert_eq!(
-        decode.apply_repair_page(&page_for(decode_only_tokens.clone(), "http://d0:8000", 4)),
-        1
-    );
-
-    let handle = PolicyRegistryTreeHandle::new(policy_registry);
-    let entries: Vec<RepairEntry> = handle
-        .open_repair_stream("glm-5", TreeKind::Token)
-        .expect("deduplicated stream across default, prefill, and decode policies")
-        .collect();
-
-    let shared_entries: Vec<&Vec<(Arc<str>, u64)>> = entries
-        .iter()
-        .filter_map(|e| match e {
-            RepairEntry::Token { tokens, tenants } if *tokens == shared_tokens => Some(tenants),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        shared_entries.len(),
-        1,
-        "shared path across three cache-aware policies must be emitted once, not repeated"
-    );
-    let shared_urls: Vec<&str> = shared_entries[0].iter().map(|(t, _)| t.as_ref()).collect();
-    assert_eq!(
-        shared_urls,
-        vec!["http://d0:8000", "http://p0:8000", "http://shared:8000"]
-    );
-
-    let decode_only_count = entries
-        .iter()
-        .filter(|e| matches!(e, RepairEntry::Token { tokens, .. } if *tokens == decode_only_tokens))
-        .count();
-    assert_eq!(
-        decode_only_count, 1,
-        "decode-only path must still be streamed once"
-    );
 }
 
 #[tokio::test]
@@ -1005,178 +919,4 @@ async fn bridge_excludes_hash_mode_policies_from_mesh_trees() {
         mixed_handle.tree_seed_state("glm-5", TreeKind::String),
         TreeSeedState::Seeded(gen)
     );
-}
-
-#[tokio::test]
-async fn bridge_open_repair_stream_order_is_independent_of_policy_assignment() {
-    use crate::{
-        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
-        policies::{CacheAwareConfig, CacheAwarePolicy},
-    };
-
-    let build_peer =
-        |prefill_entries: Vec<RepairEntry>, decode_entries: Vec<RepairEntry>, kind: TreeKind| {
-            let registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-            let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
-            let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
-            registry.set_prefill_policy(prefill.clone());
-            registry.set_decode_policy(decode.clone());
-            assert_eq!(
-                prefill.apply_repair_page(&TreeRepairPage {
-                    session_id: uuid::Uuid::nil(),
-                    model_id: "glm-5".into(),
-                    tree_kind: kind,
-                    page_index: 0,
-                    entries: prefill_entries,
-                    next_cursor: None,
-                    is_last: true,
-                }),
-                2
-            );
-            assert_eq!(
-                decode.apply_repair_page(&TreeRepairPage {
-                    session_id: uuid::Uuid::nil(),
-                    model_id: "glm-5".into(),
-                    tree_kind: kind,
-                    page_index: 0,
-                    entries: decode_entries,
-                    next_cursor: None,
-                    is_last: true,
-                }),
-                2
-            );
-            PolicyRegistryTreeHandle::new(registry)
-                .open_repair_stream("glm-5", kind)
-                .expect("merged stream")
-                .collect::<Vec<_>>()
-        };
-
-    let normalize = |entries: Vec<RepairEntry>| -> Vec<(Vec<u8>, Vec<String>)> {
-        entries
-            .into_iter()
-            .map(|e| match e {
-                RepairEntry::String { path, tenants } => (
-                    path.into_bytes(),
-                    tenants.into_iter().map(|(t, _)| t.to_string()).collect(),
-                ),
-                RepairEntry::Token { tokens, tenants } => (
-                    tokens.into_iter().flat_map(u32::to_le_bytes).collect(),
-                    tenants.into_iter().map(|(t, _)| t.to_string()).collect(),
-                ),
-            })
-            .collect()
-    };
-
-    let str_a = RepairEntry::String {
-        path: "alpha/prefix".into(),
-        tenants: vec![(Arc::from("http://w1:8000"), 1)],
-    };
-    let str_b = RepairEntry::String {
-        path: "zeta/prefix".into(),
-        tenants: vec![(Arc::from("http://w2:8000"), 2)],
-    };
-    let str_shared_1 = RepairEntry::String {
-        path: "middle/shared".into(),
-        tenants: vec![(Arc::from("http://w3:8000"), 3)],
-    };
-    let str_shared_2 = RepairEntry::String {
-        path: "middle/shared".into(),
-        tenants: vec![(Arc::from("http://w4:8000"), 4)],
-    };
-    let peer1_str = normalize(build_peer(
-        vec![str_a.clone(), str_shared_1.clone()],
-        vec![str_b.clone(), str_shared_2.clone()],
-        TreeKind::String,
-    ));
-    let peer2_str = normalize(build_peer(
-        vec![str_b, str_shared_2],
-        vec![str_a, str_shared_1],
-        TreeKind::String,
-    ));
-    assert_eq!(peer1_str, peer2_str);
-
-    let tok_a = RepairEntry::Token {
-        tokens: (0..32).collect(),
-        tenants: vec![(Arc::from("http://w1:8000"), 1)],
-    };
-    let tok_b = RepairEntry::Token {
-        tokens: (100..132).collect(),
-        tenants: vec![(Arc::from("http://w2:8000"), 2)],
-    };
-    let tok_shared_1 = RepairEntry::Token {
-        tokens: (50..82).collect(),
-        tenants: vec![(Arc::from("http://w3:8000"), 3)],
-    };
-    let tok_shared_2 = RepairEntry::Token {
-        tokens: (50..82).collect(),
-        tenants: vec![(Arc::from("http://w4:8000"), 4)],
-    };
-    let peer1_tok = normalize(build_peer(
-        vec![tok_a.clone(), tok_shared_1.clone()],
-        vec![tok_b.clone(), tok_shared_2.clone()],
-        TreeKind::Token,
-    ));
-    let peer2_tok = normalize(build_peer(
-        vec![tok_b, tok_shared_2],
-        vec![tok_a, tok_shared_1],
-        TreeKind::Token,
-    ));
-    assert_eq!(peer1_tok, peer2_tok);
-}
-
-#[tokio::test]
-async fn bridge_merge_repair_stream_matches_token_tree_traversal_order() {
-    use crate::{
-        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
-        policies::{CacheAwareConfig, CacheAwarePolicy},
-    };
-
-    let block_size = 16usize;
-    let policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
-        block_size,
-        eviction_interval_secs: 0,
-        ..Default::default()
-    }));
-    let mut entries = Vec::new();
-    for i in 0u32..40 {
-        let base = i * 100;
-        let path1: Vec<u32> = (base..base + 16).collect();
-        let path2: Vec<u32> = (base..base + 32).collect();
-        let path3: Vec<u32> = (base..base + 16).chain(base + 50..base + 66).collect();
-        for tokens in [path1, path2, path3] {
-            entries.push(RepairEntry::Token {
-                tokens,
-                tenants: vec![(Arc::from("http://w0:8000"), 1)],
-            });
-        }
-    }
-    assert_eq!(
-        policy.apply_repair_page(&TreeRepairPage {
-            session_id: uuid::Uuid::nil(),
-            model_id: "glm-5".into(),
-            tree_kind: TreeKind::Token,
-            page_index: 0,
-            entries,
-            next_cursor: None,
-            is_last: true,
-        }),
-        120
-    );
-
-    let streamed: Vec<Vec<u32>> = policy
-        .open_repair_stream("glm-5", TreeKind::Token)
-        .expect("token stream")
-        .filter_map(|e| match e {
-            RepairEntry::Token { tokens, .. } => Some(tokens),
-            RepairEntry::String { .. } => None,
-        })
-        .collect();
-    assert!(streamed.len() >= 120);
-    for pair in streamed.windows(2) {
-        assert_eq!(
-            cmp_token_entry_order(&pair[0], &pair[1], block_size),
-            Ordering::Less,
-            "TokenTree::iter_entries order must strictly match cmp_token_entry_order"
-        );
-    }
 }

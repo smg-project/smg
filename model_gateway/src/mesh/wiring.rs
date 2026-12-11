@@ -7,7 +7,7 @@
 //! mesh server's gossip starts so every remote op merges through its
 //! registered engine.
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use smg_mesh::{
     gossip::NodeStatus, ClusterState, MergeStrategy, MeshKV, StreamConfig, StreamRouting,
@@ -41,8 +41,8 @@ const TD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Buffer budget for the targeted repair-page namespace. Raised from 32 MiB to
-/// 64 MiB so multi-policy cold-start replay streams have extra headroom in the
-/// shared drop-oldest send buffer before the next gossip round drains it.
+/// 64 MiB for extra headroom in the shared drop-oldest send buffer before the
+/// next gossip round drains it.
 const REPAIR_PAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Owns the started mesh sync adapters. Mesh on means every adapter here is
@@ -317,20 +317,13 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        // Walk every tree-mode cache-aware policy's tree for `model_id` so
-        // PD/EPD deployments stream both prefill and decode trees. Merge
-        // streams incrementally in shared traversal order (`MergeRepairStream`)
-        // so shared paths ship once in O(K) memory and without scanning a
-        // duplicate tail in one `next()` call.
+        // Defer multi-policy stream merging until bounded repair-page windows
+        // land in the downstream `tree_sync` responder PR; meanwhile, skip
+        // non-tree policies and serve the first populated tree stream.
         self.with_tree_policies(model_id, true, |policies| {
-            let mut streams: Vec<(usize, Box<dyn Iterator<Item = RepairEntry> + Send>)> =
-                Vec::new();
-            for &policy in policies {
-                if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
-                    streams.push((policy.block_size(), stream));
-                }
-            }
-            build_merged_repair_stream(tree_kind, streams)
+            policies
+                .iter()
+                .find_map(|policy| policy.open_repair_stream(model_id, tree_kind))
         })
     }
 
@@ -398,172 +391,6 @@ fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)
         }
     }
     dst.sort_by(|a, b| a.0.cmp(&b.0));
-}
-
-fn build_merged_repair_stream(
-    tree_kind: TreeKind,
-    mut streams: Vec<(usize, Box<dyn Iterator<Item = RepairEntry> + Send>)>,
-) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-    if streams.len() <= 1 {
-        return streams.pop().map(|(_, stream)| stream);
-    }
-    match tree_kind {
-        TreeKind::String => {
-            let iter_streams = streams.into_iter().map(|(_, stream)| stream).collect();
-            Some(Box::new(MergeRepairStream::new(iter_streams, 0)))
-        }
-        TreeKind::Token => {
-            let mut by_block_size: BTreeMap<
-                usize,
-                Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
-            > = BTreeMap::new();
-            for (block_size, stream) in streams {
-                by_block_size.entry(block_size).or_default().push(stream);
-            }
-            let mut group_iters: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>> =
-                Vec::with_capacity(by_block_size.len());
-            for (block_size, mut group) in by_block_size {
-                if group.len() <= 1 {
-                    if let Some(only) = group.pop() {
-                        group_iters.push(only);
-                    }
-                } else {
-                    group_iters.push(Box::new(MergeRepairStream::new(group, block_size)));
-                }
-            }
-            if group_iters.len() <= 1 {
-                group_iters.pop()
-            } else {
-                Some(Box::new(group_iters.into_iter().flatten()))
-            }
-        }
-    }
-}
-
-/// Incremental k-way merge stream across multiple policy repair iterators.
-/// Keeps at most one pending entry per policy stream (`O(K)` memory) and merges
-/// entries sharing the smallest path in shared traversal order (`str::cmp` for
-/// strings, `cmp_token_entry_order` for same-block-size token trees) so
-/// each step advances at most one entry per stream without scanning a
-/// duplicate tail in a single `next()` call.
-struct MergeRepairStream {
-    streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
-    pending: Vec<Option<RepairEntry>>,
-    exhausted: Vec<bool>,
-    token_page_size: usize,
-}
-
-impl MergeRepairStream {
-    fn new(
-        streams: Vec<Box<dyn Iterator<Item = RepairEntry> + Send>>,
-        token_page_size: usize,
-    ) -> Self {
-        let len = streams.len();
-        let mut pending = Vec::with_capacity(len);
-        pending.resize_with(len, || None);
-        Self {
-            streams,
-            pending,
-            exhausted: vec![false; len],
-            token_page_size,
-        }
-    }
-
-    fn refill_pending(&mut self) {
-        for i in 0..self.streams.len() {
-            if !self.exhausted[i] && self.pending[i].is_none() {
-                match self.streams[i].next() {
-                    Some(entry) => self.pending[i] = Some(entry),
-                    None => self.exhausted[i] = true,
-                }
-            }
-        }
-    }
-}
-
-impl Iterator for MergeRepairStream {
-    type Item = RepairEntry;
-
-    fn next(&mut self) -> Option<RepairEntry> {
-        self.refill_pending();
-        let mut min_idx: Option<usize> = None;
-        for i in 0..self.pending.len() {
-            let Some(candidate) = self.pending[i].as_ref() else {
-                continue;
-            };
-            match min_idx {
-                None => min_idx = Some(i),
-                Some(best) => {
-                    let best_entry = self.pending[best].as_ref()?;
-                    if cmp_repair_entry_order(candidate, best_entry, self.token_page_size)
-                        == Ordering::Less
-                    {
-                        min_idx = Some(i);
-                    }
-                }
-            }
-        }
-        let best = min_idx?;
-        let mut merged = self.pending[best].take()?;
-        for slot in &mut self.pending {
-            if let Some(other) = slot.as_ref() {
-                if repair_entry_same_path(&merged, other) {
-                    if let Some(other) = slot.take() {
-                        merge_repair_entry(&mut merged, other);
-                    }
-                }
-            }
-        }
-        Some(merged)
-    }
-}
-
-fn token_page_key(page: &[u32]) -> u64 {
-    let mut acc = 0u64;
-    for &tok in page {
-        acc = acc
-            .wrapping_add(u64::from(tok))
-            .wrapping_mul(0x517cc1b727220a95);
-    }
-    acc
-}
-
-pub(crate) fn cmp_token_entry_order(a: &[u32], b: &[u32], page_size: usize) -> Ordering {
-    if page_size == 0 {
-        return a.cmp(b);
-    }
-    for (pa, pb) in a.chunks(page_size).zip(b.chunks(page_size)) {
-        let ord = if pa.len() == page_size && pb.len() == page_size {
-            token_page_key(pa)
-                .cmp(&token_page_key(pb))
-                .then_with(|| pa.cmp(pb))
-        } else {
-            pa.cmp(pb)
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-fn cmp_repair_entry_order(a: &RepairEntry, b: &RepairEntry, token_page_size: usize) -> Ordering {
-    match (a, b) {
-        (RepairEntry::String { path: pa, .. }, RepairEntry::String { path: pb, .. }) => pa.cmp(pb),
-        (RepairEntry::Token { tokens: ta, .. }, RepairEntry::Token { tokens: tb, .. }) => {
-            cmp_token_entry_order(ta, tb, token_page_size)
-        }
-        (RepairEntry::String { .. }, RepairEntry::Token { .. }) => Ordering::Less,
-        (RepairEntry::Token { .. }, RepairEntry::String { .. }) => Ordering::Greater,
-    }
-}
-
-fn repair_entry_same_path(a: &RepairEntry, b: &RepairEntry) -> bool {
-    match (a, b) {
-        (RepairEntry::String { path: pa, .. }, RepairEntry::String { path: pb, .. }) => pa == pb,
-        (RepairEntry::Token { tokens: ta, .. }, RepairEntry::Token { tokens: tb, .. }) => ta == tb,
-        _ => false,
-    }
 }
 
 fn repair_entry_tenants_mut(entry: &mut RepairEntry) -> &mut Vec<(Arc<str>, u64)> {
