@@ -59,6 +59,31 @@ set_number() {
     exit 2
   fi
   printf -v "$1" '%d' "$((10#$3))"
+  # Bash arithmetic wraps above 2^63-1; a value that wrapped no longer reads as $3.
+  local digits="${3#"${3%%[!0]*}"}"
+  if [[ "${!1}" != "${digits:-0}" ]]; then
+    echo "$2 is too large: '$3'" >&2
+    exit 2
+  fi
+}
+
+# Exit unless every range "flag first count" given lies within 1-65535 and
+# shares no port with another; a shared port would leave one process unbound.
+refuse_bad_port_ranges() {
+  local flags=() firsts=() counts=() i j
+  while (($# > 0)); do
+    flags+=("$1"); firsts+=("$2"); counts+=("$3"); shift 3
+  done
+  for i in "${!flags[@]}"; do
+    if ((firsts[i] < 1 || firsts[i] > 65535 || counts[i] > 65536 - firsts[i])); then
+      echo "${flags[i]} ${firsts[i]} with ${counts[i]} port(s) is not within 1-65535" >&2; exit 2
+    fi
+    for ((j = 0; j < i; j++)); do
+      if ((firsts[i] < firsts[j] + counts[j] && firsts[j] < firsts[i] + counts[i])); then
+        echo "${flags[i]} and ${flags[j]} share a port; move one of them" >&2; exit 2
+      fi
+    done
+  done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -91,10 +116,8 @@ esac
 if ((WORKERS < 1 || DURATION < 1)); then
   echo "--workers and --duration must be at least 1" >&2; exit 2
 fi
-if ((GW_PORT < 1 || GW_PORT > 65535 || METRICS_PORT < 1 || METRICS_PORT > 65535 ||
-  MOCK_BASE < 1 || MOCK_BASE + WORKERS > 65536)); then
-  echo "the port flags and --workers must keep every port within 1-65535" >&2; exit 2
-fi
+refuse_bad_port_ranges --gw-port "$GW_PORT" 1 --metrics-port "$METRICS_PORT" 1 \
+  "$MOCK_BASE_FLAG" "$MOCK_BASE" "$WORKERS"
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
@@ -251,7 +274,7 @@ run_policy() {
   start_fleet
 
   local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT"
-    --enable-igw --policy "$policy")
+    --prometheus-host 127.0.0.1 --enable-igw --policy "$policy")
   # NOTE: tokenizer autoload stays ENABLED in grpc mode — the sim needs real
   # tokenization for token-aware routing. (scale_test.sh disables it because it
   # only measures registration/routing cost, not generation.)

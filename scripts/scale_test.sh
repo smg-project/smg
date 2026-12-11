@@ -39,6 +39,31 @@ set_number() {
     exit 2
   fi
   printf -v "$1" '%d' "$((10#$3))"
+  # Bash arithmetic wraps above 2^63-1; a value that wrapped no longer reads as $3.
+  local digits="${3#"${3%%[!0]*}"}"
+  if [[ "${!1}" != "${digits:-0}" ]]; then
+    echo "$2 is too large: '$3'" >&2
+    exit 2
+  fi
+}
+
+# Exit unless every range "flag first count" given lies within 1-65535 and
+# shares no port with another; a shared port would leave one process unbound.
+refuse_bad_port_ranges() {
+  local flags=() firsts=() counts=() i j
+  while (($# > 0)); do
+    flags+=("$1"); firsts+=("$2"); counts+=("$3"); shift 3
+  done
+  for i in "${!flags[@]}"; do
+    if ((firsts[i] < 1 || firsts[i] > 65535 || counts[i] > 65536 - firsts[i])); then
+      echo "${flags[i]} ${firsts[i]} with ${counts[i]} port(s) is not within 1-65535" >&2; exit 2
+    fi
+    for ((j = 0; j < i; j++)); do
+      if ((firsts[i] < firsts[j] + counts[j] && firsts[j] < firsts[i] + counts[i])); then
+        echo "${flags[i]} and ${flags[j]} share a port; move one of them" >&2; exit 2
+      fi
+    done
+  done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -61,10 +86,10 @@ done
 if [[ "$HTTP" -eq 0 && "$GRPC" -eq 0 ]]; then
   echo "pass --http N and/or --grpc N" >&2; exit 2
 fi
-if ((GW_PORT < 1 || GW_PORT > 65535 || METRICS_PORT < 1 || METRICS_PORT > 65535 ||
-  HTTP_BASE < 1 || HTTP_BASE + HTTP > 65536 || GRPC_BASE < 1 || GRPC_BASE + GRPC > 65536)); then
-  echo "the port flags, --http and --grpc must keep every port within 1-65535" >&2; exit 2
-fi
+PORT_RANGES=(--gw-port "$GW_PORT" 1 --metrics-port "$METRICS_PORT" 1)
+if ((HTTP > 0)); then PORT_RANGES+=(--http-base-port "$HTTP_BASE" "$HTTP"); fi
+if ((GRPC > 0)); then PORT_RANGES+=(--grpc-base-port "$GRPC_BASE" "$GRPC"); fi
+refuse_bad_port_ranges "${PORT_RANGES[@]}"
 if ((RPS > 0 && DURATION < 1)); then
   echo "--duration must be at least 1 with --rps" >&2; exit 2
 fi
@@ -202,7 +227,8 @@ require_children
 
 # ---- start gateway in IGW mode ----
 echo "==> starting gateway on :$GW_PORT (policy=$POLICY, IGW)"
-GW_ARGS=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT" --enable-igw --policy "$POLICY")
+GW_ARGS=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT"
+  --prometheus-host 127.0.0.1 --enable-igw --policy "$POLICY")
 # gRPC workers need a tokenizer; skip autoload so registration/routing can be
 # measured without a real tokenizer (generation itself is not exercised here).
 [[ "$GRPC" -gt 0 ]] && GW_ARGS+=(--disable-tokenizer-autoload)

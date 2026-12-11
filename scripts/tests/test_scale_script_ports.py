@@ -8,6 +8,7 @@ with "the gateway exited" after both have started.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 from pathlib import Path
@@ -44,7 +45,11 @@ def run(tmp_path, script, *args):
         text=True,
         timeout=60,
     )
-    if "is in use" in result.stderr:
+    busy = re.search(r"port (\d+) is in use", result.stderr)
+    if busy:
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", int(busy.group(1)))) != 0:
+                pytest.fail(f"a free port was reported busy: {result.stderr}")
         pytest.skip(result.stderr.strip())
     assert "the gateway exited" in result.stderr, result.stderr
     return (calls / "mock").read_text().split(), (calls / "smg").read_text().split()
@@ -66,6 +71,7 @@ def test_scale_test_passes_every_port_flag_on(tmp_path):
     assert flag(mock, "--grpc-base-port") == str(grpc)
     assert flag(smg, "--port") == str(gw)
     assert flag(smg, "--prometheus-port") == str(metrics)
+    assert flag(smg, "--prometheus-host") == "127.0.0.1"
 
 
 def test_scale_test_keeps_its_ports_by_default(tmp_path):
@@ -88,6 +94,7 @@ def test_sim_ab_passes_every_port_flag_on(tmp_path, mode):
     assert flag(mock, f"--{mode}-base-port") == str({"http": http, "grpc": grpc}[mode])
     assert flag(smg, "--port") == str(gw)
     assert flag(smg, "--prometheus-port") == str(metrics)
+    assert flag(smg, "--prometheus-host") == "127.0.0.1"
 
 
 def test_sim_ab_keeps_its_ports_by_default(tmp_path):
@@ -96,28 +103,64 @@ def test_sim_ab_keeps_its_ports_by_default(tmp_path):
     assert flag(smg, "--prometheus-port") == "29000"
 
 
+TOO_LARGE = "18446744073709580616"  # 2**64 + 29000
+HUGE_COUNT = "9223372036854775807"  # 2**63 - 1: fits, but first port + count wraps
+
+
 @pytest.mark.parametrize(
-    "script,args",
+    "script,args,refusal",
     [
-        ("scale_test.sh", ("--http", "1", "--metrics-port", "0")),
-        ("scale_test.sh", ("--http", "1", "--metrics-port", "65536")),
-        ("scale_test.sh", ("--http", "1", "--http-base-port", "0")),
-        ("scale_test.sh", ("--grpc", "2", "--grpc-base-port", "65535")),
-        ("sim_ab.sh", ("--metrics-port", "0")),
-        ("sim_ab.sh", ("--metrics-port", "65536")),
-        ("sim_ab.sh", ("--mode", "http", "--http-base-port", "0")),
-        ("sim_ab.sh", ("--workers", "2", "--grpc-base-port", "65535")),
+        ("scale_test.sh", ("--http", "1", "--metrics-port", "0"), "within 1-65535"),
+        ("scale_test.sh", ("--http", "1", "--metrics-port", "65536"), "within 1-65535"),
+        ("scale_test.sh", ("--http", "1", "--http-base-port", "0"), "within 1-65535"),
+        ("scale_test.sh", ("--grpc", "2", "--grpc-base-port", "65535"), "within 1-65535"),
+        ("scale_test.sh", ("--http", "1", "--metrics-port", TOO_LARGE), "too large"),
+        ("scale_test.sh", ("--http", HUGE_COUNT), "within 1-65535"),
+        ("scale_test.sh", ("--http", "1", "--grpc", "1", "--grpc-base-port", "9000"), "share"),
+        ("scale_test.sh", ("--http", "3", "--http-base-port", "29998"), "share"),
+        ("scale_test.sh", ("--grpc", "1", "--gw-port", "19000"), "share"),
+        ("scale_test.sh", ("--http", "1", "--gw-port", "29000"), "share"),
+        ("sim_ab.sh", ("--metrics-port", "0"), "within 1-65535"),
+        ("sim_ab.sh", ("--metrics-port", "65536"), "within 1-65535"),
+        ("sim_ab.sh", ("--mode", "http", "--http-base-port", "0"), "within 1-65535"),
+        ("sim_ab.sh", ("--workers", "2", "--grpc-base-port", "65535"), "within 1-65535"),
+        ("sim_ab.sh", ("--gw-port", TOO_LARGE), "too large"),
+        ("sim_ab.sh", ("--workers", HUGE_COUNT), "within 1-65535"),
+        ("sim_ab.sh", ("--workers", "2", "--grpc-base-port", "30099"), "share"),
+        ("sim_ab.sh", ("--metrics-port", "30100"), "share"),
+        ("sim_ab.sh", ("--mode", "http", "--metrics-port", "9200"), "share"),
     ],
 )
-def test_a_port_out_of_range_is_refused(script, args):
+def test_ports_a_run_cannot_bind_are_refused(tmp_path, script, args, refusal):
     result = subprocess.run(
         ["bash", str(ROOT / "scripts" / script), "--no-build", *args],
+        env={**os.environ, "CARGO_TARGET_DIR": str(tmp_path)},
         capture_output=True,
         text=True,
         timeout=60,
     )
     assert result.returncode == 2, result.stderr
-    assert "within 1-65535" in result.stderr, result.stderr
+    assert refusal in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize(
+    "script,args",
+    [
+        ("scale_test.sh", ("--http", "1", "--grpc", "1", "--grpc-base-port", "9001")),
+        ("scale_test.sh", ("--http", "1", "--http-base-port", "29001", "--gw-port", "29002")),
+        ("sim_ab.sh", ("--workers", "2", "--grpc-base-port", "30101", "--metrics-port", "30099")),
+    ],
+)
+def test_ranges_that_touch_without_sharing_a_port_are_accepted(tmp_path, script, args):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts" / script), "--no-build", *args],
+        env={**os.environ, "CARGO_TARGET_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "binaries" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize(
