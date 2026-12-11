@@ -907,13 +907,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
 
 - A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file.
+  Its take then reads no file, and it reads no difference from its leader.
 
 - The base is the file with its bindings as written.
   A file of one profile is the base with its one binding written out, and with none.
-
-- A standby says nothing of its file while an audit stands, as at any time.
-  No status line, count or readiness word reads it.
 
 - A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
 
@@ -975,6 +972,12 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - A standby follows the leader's spec if replication is configured and working.
 
 - It validates its own file at startup, and watches without applying it while following.
+
+- While following, it compares its file with the leader's spec at each change of its file and each generation that enters.
+  A difference logs one warning, and the same one found at the next comparison logs none.
+
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts and the replica follows.
+  An unreadable file, or one that does not run, differs in nothing.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.

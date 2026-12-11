@@ -11,8 +11,8 @@ use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
     MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
     POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_OFF,
-    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION,
-    START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
+    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_FILE_DIFFERS,
+    SPEC_GENERATION, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -653,6 +653,59 @@ fn the_spec_series_render_once_a_source_is_bound() {
         .apply(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
     series(2, 2, 1);
+}
+
+/// 1 while the followed leader runs another document than the file, 0 once it runs the file's.
+#[test]
+fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
+    use crate::{
+        service::controller::policy::generations::{
+            tests::{election, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        stages::StageRegistry,
+    };
+
+    let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
+    let rendered = |metrics: &Metrics| {
+        let rendered = metrics.render(
+            || State::Follower,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        line(&rendered, SPEC_FILE_DIFFERS, "")
+    };
+    let elector = election();
+    let standby = Arc::new(Generations::validating(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+        AppliedSpec::validate_digested,
+        Some(elector.fence()),
+    ));
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&standby));
+    assert_eq!(rendered(&metrics), read(0));
+    let leader = Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+    );
+    let follow = |document: &str| {
+        leader
+            .apply(document.into(), Format::Yaml)
+            .expect("a valid document");
+        let told = leader.standing_sent().expect("a held document");
+        standby
+            .following(&told)
+            .expect("above its own")
+            .land(None)
+            .expect("it lands");
+    };
+    standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    follow(RANDOM);
+    assert_eq!(rendered(&metrics), read(1));
+    follow(LEAST_LOAD);
+    assert_eq!(rendered(&metrics), read(0));
 }
 
 #[test]

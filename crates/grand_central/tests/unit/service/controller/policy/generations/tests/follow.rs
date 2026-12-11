@@ -6,23 +6,24 @@ use std::{
     cell::Cell,
     sync::{mpsc, Arc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{
     super::{Generations, NOT_ABOVE, NUMBER},
-    applied, followed, generations, sent, stored, switched, yaml,
+    applied, election, followed, generations, generations_under, sent, stored, switched, yaml,
 };
 use crate::{
     document::{
         operator::{
-            test_support::{faulting, standing, stock, with_line, LEAST_LOAD, RANDOM},
+            test_support::{faulting, standing, stock, with_line, Logged, LEAST_LOAD, RANDOM},
             ApplyOutcome, Format,
         },
         spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     },
     service::{
         controller::{wire, workers::worker_wire},
+        elector::Elector,
         proto,
     },
     stages::registry::StageRegistry,
@@ -369,4 +370,112 @@ fn a_refused_generation_sent_again_is_refused_from_memory() {
     followed(&standby, &sent(&leader)).expect("a document that runs");
     assert_eq!(PASSES.with(Cell::get), 2);
     assert_eq!(standing(&store).0, 2);
+}
+
+/// One warning per new difference, at a look or at a followed generation; none once it leads.
+#[test]
+fn a_replica_that_follows_tells_where_its_file_differs_from_its_leaders_spec() {
+    const SAID: &str = "this replica's spec file differs from the spec its leader runs";
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _kept = tracing::subscriber::set_default(subscriber);
+    // A case on another thread may have cached the warning's callsite as off.
+    tracing::callsite::rebuild_interest_cache();
+    let said = || {
+        String::from_utf8_lossy(&lines.0.lock())
+            .matches(SAID)
+            .count()
+    };
+
+    let mut elector = election();
+    let (_, door) = generations_under(elector.fence());
+    let (_, leader) = generations();
+    door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    assert!(!door.file_differs(), "no generation stands to compare with");
+    yaml(&leader, RANDOM).expect("a valid document");
+    followed(&door, &sent(&leader)).expect("above no generation");
+    assert!(door.file_differs(), "the leader runs another document");
+    door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    assert!(door.file_differs());
+    assert_eq!(said(), 1, "a look that finds the same says nothing");
+    yaml(&leader, LEAST_LOAD).expect("a changed document");
+    followed(&door, &sent(&leader)).expect("above its own");
+    assert!(!door.file_differs(), "the leader runs the file's document");
+    door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
+    assert!(door.file_differs(), "the file moved away from it");
+    assert_eq!(said(), 2);
+    door.shown(Some(b"{ no policy"), Format::Yaml);
+    assert!(!door.file_differs(), "no document that runs to compare");
+    door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
+    assert_eq!(said(), 3);
+    elector.tick(Instant::now()).expect("a take");
+    door.at_take();
+    door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    assert_eq!(said(), 3, "a leader warns of nothing");
+}
+
+/// A standby under `elector`'s fence that shows `file`, then follows `leader`.
+fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Generations {
+    let (_, door) = generations_under(elector.fence());
+    door.shown(Some(file), Format::Yaml);
+    followed(&door, &sent(leader)).expect("above no generation");
+    door
+}
+
+#[test]
+fn a_replica_that_led_and_follows_again_reads_its_file_differs() {
+    let mut elector = election();
+    let (_, leader) = generations();
+    yaml(&leader, RANDOM).expect("a valid document");
+    let door = following_with(&elector, &leader, LEAST_LOAD.as_bytes());
+    assert!(door.file_differs());
+    elector.tick(Instant::now()).expect("a take");
+    door.at_take();
+    assert!(!door.file_differs(), "a leader runs its own file");
+    elector.release().expect("a release");
+    assert!(
+        door.file_differs(),
+        "no new generation and an unmoved file, as before the take"
+    );
+}
+
+#[test]
+fn a_file_differs_by_its_generation_line_alone() {
+    let (_, leader) = generations();
+    yaml(&leader, LEAST_LOAD).expect("a valid document");
+    let door = following_with(&election(), &leader, &with_line(LEAST_LOAD, 9));
+    assert!(door.file_differs(), "the leader runs it under 1");
+    door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
+    assert!(!door.file_differs());
+}
+
+#[test]
+fn an_audits_base_differs_only_under_a_line_above_the_audits() {
+    let (_, leader) = generations();
+    yaml(&leader, LEAST_LOAD).expect("the file's document");
+    assert_eq!(leader.audit_now(RANDOM).map(|ran| ran.0), Ok(2));
+    let door = following_with(&election(), &leader, LEAST_LOAD.as_bytes());
+    assert!(!door.file_differs(), "the base, under no line");
+    door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
+    assert!(!door.file_differs(), "the base, under a lower line");
+    door.shown(Some(&with_line(LEAST_LOAD, 9)), Format::Yaml);
+    assert!(door.file_differs(), "the base, under a higher line");
+}
+
+/// The elector stamps the fence ahead of its call into the door, and a look may compare between.
+#[test]
+fn a_replica_that_leads_reads_no_difference_from_the_stamp_of_its_fence() {
+    let mut elector = election();
+    let (_, leader) = generations();
+    yaml(&leader, RANDOM).expect("a valid document");
+    let door = following_with(&elector, &leader, LEAST_LOAD.as_bytes());
+    assert!(door.file_differs());
+    elector.tick(Instant::now()).expect("a take");
+    assert!(!door.file_differs(), "led, the take not yet told");
+    door.at_take();
+    assert!(!door.file_differs());
 }

@@ -88,7 +88,7 @@ One keeps every pick or shed that is counted.
 ## The service's metrics
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the two spec series.
+A spec source adds the three spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -106,6 +106,7 @@ A spec source adds the two spec series.
 | `smg_grand_central_load_values_dropped_total` | Named values that the list bounds removed from the load monitor's polled answers. |
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
+| `smg_grand_central_spec_file_differs` | 1 while this standby's spec file passed and would not stand as the generation it follows: another digest or `generation` line. 0 otherwise, on a leader too. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |

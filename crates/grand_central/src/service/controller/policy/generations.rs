@@ -247,6 +247,10 @@ pub(crate) struct Generations {
     /// again at a retry is refused from here: no second pass and no second
     /// warning.
     unfollowed: Mutex<Option<Unfollowable>>,
+    /// The digest and own line of the source's last document that passed.
+    file: Mutex<Option<(Digest, u64)>>,
+    /// The file and the generation's number its difference was last warned of.
+    warned: Mutex<Option<((Digest, u64), u64)>>,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -412,6 +416,8 @@ impl Generations {
             takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
+            file: Mutex::new(None),
+            warned: Mutex::new(None),
             entered: watch::Sender::new(0),
         }
     }
@@ -486,7 +492,10 @@ impl Generations {
                 if news {
                     match passed {
                         Some((digest, line)) => self.sourced(digest, line),
-                        None => *self.handed.lock() = Handed::Undigested,
+                        None => {
+                            *self.handed.lock() = Handed::Undigested;
+                            *self.file.lock() = None;
+                        }
                     }
                 }
             },
@@ -945,7 +954,7 @@ impl Generations {
     /// document that does not parse and one the pass refuses count as a
     /// document that never stood, and the take tells them: equal digests
     /// say nothing of a document that was not validated. A replica that
-    /// follows says nothing of its file. A leader's look that could read
+    /// follows warns of a file that runs and differs. A leader's look that could read
     /// no file says so here as well, behind its own telling of it.
     ///
     /// The document is compared with the standing generation under the
@@ -976,7 +985,50 @@ impl Generations {
                 Some(Checked { digest, line, .. }) => Handed::Unstood { digest, line },
                 None => Handed::Undigested,
             };
+            *self.file.lock() = passed
+                .as_ref()
+                .map(|checked| (checked.digest, checked.line));
+            self.compare_file(number, standing, base);
         });
+    }
+
+    pub(crate) fn file_differs(&self) -> bool {
+        let mut differs = false;
+        self.observing(|number, standing, base| {
+            differs = self.differing_file(number, standing, base).is_some();
+        });
+        differs
+    }
+
+    fn differing_file(
+        &self,
+        number: u64,
+        standing: Option<Digest>,
+        base: Option<audit::Base>,
+    ) -> Option<(Digest, u64)> {
+        let file = (*self.file.lock())?;
+        let standing = standing?;
+        (self.lead().is_none() && !stood(file, (number, standing), base)).then_some(file)
+    }
+
+    /// Warns of a new difference. The caller holds the lock of the bytes held.
+    fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
+        let differing = self
+            .differing_file(number, standing, base)
+            .map(|file| (file, number));
+        let mut warned = self.warned.lock();
+        let new = differing.filter(|differing| *warned != Some(*differing));
+        if let (Some(((file_digest, file_generation), _)), Some(standing_digest)) = (new, standing)
+        {
+            warn!(
+                generation = number,
+                file_generation,
+                %file_digest,
+                %standing_digest,
+                "this replica's spec file differs from the spec its leader runs"
+            );
+        }
+        *warned = differing;
     }
 
     /// The source handed a document that passed, by its digest and its
@@ -985,6 +1037,7 @@ impl Generations {
     /// source from here on ([`Generations::takes_audits`]).
     fn sourced(&self, digest: Digest, line: u64) {
         *self.handed.lock() = Handed::Unstood { digest, line };
+        *self.file.lock() = Some((digest, line));
         self.file_sourced.store(true, Ordering::Relaxed);
     }
 
@@ -1004,6 +1057,8 @@ impl Generations {
         if fits {
             *handed = Handed::Stood;
         }
+        drop(handed);
+        self.compare_file(generation, Some(digest), base);
     }
 
     /// A leader's generation as the replication stream tells it, passed
