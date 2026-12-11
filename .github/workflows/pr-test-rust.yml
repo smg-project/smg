@@ -548,10 +548,6 @@ jobs:
           sudo=""; command -v sudo >/dev/null 2>&1 && sudo=sudo
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends cmake libde265-dev libdav1d-dev
-          source "$HOME/.cargo/env"
-          # Force libheif-sys's CMake build to pick up the freshly installed system codecs
-          # even if rust-cache restored a libheif-sys artifact built without them.
-          cargo clean -p libheif-sys 2>/dev/null || true
 
       - name: Build the Rust tests
         id: build-rust-tests
