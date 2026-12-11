@@ -569,12 +569,19 @@ impl SpecFile {
         // the digest of the bytes read both agree with the last read. Bytes
         // stood where the look before read them at the same identity. A
         // failed read stood where the look before saw that identity, and
-        // leaves the bytes pending there as they were.
+        // leaves the bytes pending there as they were. A read that gives
+        // nothing keeps pending only a state seen at its identity.
         let document = match &now {
             Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
             Seen::File(identity) => match read(identity) {
                 Some(document) => document,
-                None => return self.settling(lead.is_some()),
+                None => {
+                    if self.moved.as_ref().is_none_or(|(seen, _)| *seen != now) {
+                        self.moved = None;
+                        self.unread = None;
+                    }
+                    return self.settling(lead.is_some());
+                }
             },
         };
         let failed = matches!(

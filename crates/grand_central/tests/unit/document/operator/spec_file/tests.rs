@@ -135,79 +135,127 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
 /// Each look reads once; bytes are taken when the look before read them too.
 #[test]
 fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
+    use Gives::{Bytes, Fails, Gone};
     let first = padded(LEAST_LOAD, 160);
     let edit = padded(RANDOM, 160);
     let mut edited_again = edit.clone();
     edited_again[150] = b'y';
     let fails = || unread(NO_DESCRIPTOR);
     let read = || Look::Read(Ok(ApplyOutcome::Generation(2)));
-    // Per look: whether it sees the identity last read, the bytes it
-    // reads (none where the read fails), and its answer. Then the
-    // running generation, its bytes and the rejections counted.
-    type Row<'a> = (
-        &'a str,
-        Vec<(bool, Option<&'a [u8]>, Look)>,
-        (u64, &'a [u8], u64),
-    );
+    // What a look's read gives: bytes, an error, or nothing where the file
+    // moved between the look and the read.
+    #[derive(Clone, Copy)]
+    enum Gives<'a> {
+        Bytes(&'a [u8]),
+        Fails,
+        Gone,
+    }
+    // Per look: the identity it sees (0 is the one last read, 1 and 2 are
+    // others), what its read gives, and its answer. Then the running
+    // generation, its bytes and the rejections counted.
+    type Row<'a> = (&'a str, Vec<(u64, Gives<'a>, Look)>, (u64, &'a [u8], u64));
     let rows: Vec<Row> = vec![
         (
             "the bytes as read",
-            vec![(true, Some(&first), Look::Same)],
+            vec![(0, Bytes(&first), Look::Same)],
             (1, &first, 0),
         ),
         (
             "an edit in place",
-            vec![
-                (true, Some(&edit), Look::Settling),
-                (true, Some(&edit), read()),
-            ],
+            vec![(0, Bytes(&edit), Look::Settling), (0, Bytes(&edit), read())],
             (2, &edit, 0),
         ),
         (
             "an edit in place made again",
             vec![
-                (true, Some(&edit), Look::Settling),
-                (true, Some(&edited_again), Look::Settling),
-                (true, Some(&edited_again), read()),
+                (0, Bytes(&edit), Look::Settling),
+                (0, Bytes(&edited_again), Look::Settling),
+                (0, Bytes(&edited_again), read()),
             ],
             (2, &edited_again, 0),
         ),
         (
             "a new identity edited in place",
             vec![
-                (false, Some(&edit), Look::Settling),
-                (false, Some(&edited_again), Look::Settling),
-                (false, Some(&edited_again), read()),
+                (1, Bytes(&edit), Look::Settling),
+                (1, Bytes(&edited_again), Look::Settling),
+                (1, Bytes(&edited_again), read()),
             ],
             (2, &edited_again, 0),
         ),
         (
             "a failed read, nothing pending",
             vec![
-                (true, None, Look::Settling),
-                (true, None, fails()),
-                (true, Some(&first), Look::Same),
+                (0, Fails, Look::Settling),
+                (0, Fails, fails()),
+                (0, Bytes(&first), Look::Same),
             ],
             (1, &first, 1),
         ),
         (
             "a failed read behind an edit in place",
             vec![
-                (true, Some(&edit), Look::Settling),
-                (true, None, fails()),
-                (true, Some(&edit), read()),
+                (0, Bytes(&edit), Look::Settling),
+                (0, Fails, fails()),
+                (0, Bytes(&edit), read()),
             ],
             (2, &edit, 1),
         ),
         (
             "an edit in place behind a failed read",
             vec![
-                (true, None, Look::Settling),
-                (true, None, fails()),
-                (true, Some(&edit), Look::Settling),
-                (true, Some(&edit), read()),
+                (0, Fails, Look::Settling),
+                (0, Fails, fails()),
+                (0, Bytes(&edit), Look::Settling),
+                (0, Bytes(&edit), read()),
             ],
             (2, &edit, 1),
+        ),
+        (
+            "a file gone under the read, nothing pending",
+            vec![(0, Gone, Look::Settling), (0, Bytes(&first), Look::Same)],
+            (1, &first, 0),
+        ),
+        (
+            "a file gone under the read behind an edit in place",
+            vec![
+                (0, Bytes(&edit), Look::Settling),
+                (0, Gone, Look::Settling),
+                (0, Bytes(&edit), read()),
+            ],
+            (2, &edit, 0),
+        ),
+        (
+            "a new identity seen again behind a third gone under its read",
+            vec![
+                (1, Bytes(&edit), Look::Settling),
+                (2, Gone, Look::Settling),
+                (1, Bytes(&edit), Look::Settling),
+                (1, Bytes(&edit), read()),
+            ],
+            (2, &edit, 0),
+        ),
+        (
+            "a failed read told again behind another identity gone under its read",
+            vec![
+                (1, Fails, Look::Settling),
+                (1, Fails, fails()),
+                (2, Gone, Look::Settling),
+                (1, Fails, Look::Settling),
+                (1, Fails, fails()),
+            ],
+            (1, &first, 2),
+        ),
+        (
+            "a file gone under each read",
+            vec![
+                (0, Gone, Look::Settling),
+                (0, Gone, Look::Settling),
+                (0, Gone, Look::Settling),
+                (0, Gone, Look::Settling),
+                (0, Gone, Look::Restless),
+            ],
+            (1, &first, 1),
         ),
     ];
     for (case, looks, (generation, bytes, rejected)) in rows {
@@ -217,22 +265,24 @@ fn a_state_is_read_once_two_looks_read_the_same_identity_and_bytes() {
         let Seen::File(identity) = &as_read else {
             panic!("the bed's file is a file");
         };
-        let other = Seen::File(Identity {
-            len: identity.len + 1,
-            ..identity.clone()
-        });
-        for (at, (last_read, gives, answer)) in looks.into_iter().enumerate() {
-            let seen = if last_read { &as_read } else { &other };
+        let seen_at = |other: u64| {
+            Seen::File(Identity {
+                len: identity.len + other,
+                ..identity.clone()
+            })
+        };
+        for (at, (other, gives, answer)) in looks.into_iter().enumerate() {
+            let seen = seen_at(other);
             let reads = Cell::new(0);
             let found = file.poll_reading(
                 |_: &Path| seen.clone(),
                 |_: &Identity| {
                     reads.set(reads.get() + 1);
-                    Some(
-                        gives
-                            .map(<[u8]>::to_vec)
-                            .ok_or_else(|| SpecRejected::Unreadable(NO_DESCRIPTOR.to_owned())),
-                    )
+                    match gives {
+                        Bytes(bytes) => Some(Ok(bytes.to_vec())),
+                        Fails => Some(Err(SpecRejected::Unreadable(NO_DESCRIPTOR.to_owned()))),
+                        Gone => None,
+                    }
                 },
             );
             assert_eq!(found, answer, "{case}: look {at}");
