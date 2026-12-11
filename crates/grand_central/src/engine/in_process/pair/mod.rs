@@ -1242,8 +1242,8 @@ impl<'a> PairLists<'a> {
             // leaves at that one test, ahead of the word), in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
-            // named rows or number beside no places, and no draw over
-            // the prefill list was refused by its host within the last
+            // named rows or number beside no places, and no draws over
+            // the prefill list gave up behind its host within the last
             // tenth of a second (the records' word, one call, which asks
             // the engine's own first), the request
             // states nothing else beside its two lists and every row of
@@ -1258,8 +1258,8 @@ impl<'a> PairLists<'a> {
             // engine's own question and the lists': of each place a draw
             // names a record of, where that record is written, and of no
             // other place. A pair no draw is asked of pays none of it, and
-            // a pair with a drawn row refused leaves for the whole pass,
-            // which stamps that row from the answer and asks the host of
+            // a pair whose draws give up leaves for the whole pass, which
+            // stamps the rows asked from the answers and asks the host of
             // every other place. The refusal is written on the prefill
             // list's records, and the list's pairs behind it are told no at
             // the word. A place no draw names is not asked: where the host
@@ -1312,8 +1312,8 @@ impl<'a> PairLists<'a> {
                 asked_decodes.clear();
                 // A row a draw writes takes its host's answer of its place,
                 // asked there and once: the host is asked of the places the
-                // draws name and of no other. A refused place ends the draw,
-                // and the whole pass below reads the answers kept here.
+                // draws name and of no other. Where the draws give up, the
+                // whole pass below reads the answers kept here.
                 let mut prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);

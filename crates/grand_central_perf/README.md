@@ -1,0 +1,163 @@
+# Grand Central perf
+
+`grand-central-perf` measures what one decision of Grand Central costs, base against head.
+Its cells are each a part of a decision's road, and it runs each at 8, 64 and 512 workers.
+For each cell it reports allocation calls, resident memory and time, and instructions where `perf stat` can count them.
+
+It is the Grand Central twin of [`gateway-perf`](../gateway_perf/README.md), and it uses that crate's library for the method.
+The gateway harness measures a whole gateway under load.
+This one runs Grand Central's own bench programs: the engine in process, with the bench's loop around each decision.
+
+## Quick start
+
+```bash
+# The head's bench programs, from the checkout as it stands.
+cargo run --release -p grand-central-perf -- build
+
+# The base's, built by the same cargo lines in a detached worktree beside the checkout.
+cargo run --release -p grand-central-perf -- base origin/main
+
+# Every cell at every pool size, three interleaved repeats a side.
+cargo run --release -p grand-central-perf -- run
+```
+
+The base's worktree stands at `<checkout>.grand-central-perf-base` while it builds, and goes with the build.
+Cargo reads the configuration of every folder above the one it starts in, so under the checkout the head's `.cargo/config.toml` would build the base too.
+A checkout builds one base at a time, from whatever folder of it `base` is run.
+
+Each build goes into a folder of its own under the side's `.builds`, and the side's `current.build` names it once every program of it stands.
+A run keeps the build it opened, whatever is built meanwhile: it may name the side's folder or a build's own.
+A build holds its folder alone until the side names it: named by its own path before that, the folder is no side.
+A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
+Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
+
+A run writes `cells.json`, `results.json`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
+It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
+`numbers.md` holds the tables for a pull request's `## Numbers` section.
+`grand-central-perf report --out <folder>` prints the three pages of a finished run again, and ends with the run's code.
+Give it the `--gates` and `--bars` files the run was given.
+
+Useful switches of `run`:
+
+| Switch | What it does |
+|---|---|
+| `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
+| `--sizes 8,512` | Runs these pool sizes. |
+| `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
+| `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
+| `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
+| `--cores 2-5` | Pins every run to these cores. |
+| `--base`, `--head` | The two folders of programs. Name one folder twice to read the method's own noise. |
+
+The exit code is 0, 1 where a gated id regressed or is missing on the head or a bar is missed, or 2 where the run failed or a cell carries a warning.
+A run has no deadline of its own: the job that calls it sets one.
+
+## The cells
+
+A cell is one line of one of Grand Central's own bench programs.
+The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cell, its program and its line, and says what one turn of the line does.
+`grand-central-perf cells` prints the table.
+
+| Cell | The part of a decision's road |
+|---|---|
+| `plain` | A plain decision under a preset: no admission and no limit. |
+| `rate-limit` | A rate limit by tenant in `enforce`: looked at, charged and placed. |
+| `rate-limit-refused` | A request that a rate limit sheds. |
+| `pair` | A prefill and a decode, under a host that keeps no gate. |
+| `has-capacity` | That pair under a host that answers `has-capacity` and `has-room` by a read of each worker. |
+| `all-overloaded` | A decision over a pool whose every worker is overloaded. |
+| `admitted` | A request with room under an admission in `enforce`. |
+| `ticket` | A request that finds its load limit full, takes a ticket and gives it up. |
+| `scheduler-pass` | Such a ticket, whose give-up wakes the order over 32 tickets that stand. |
+| `turn-fifo`, `turn-first-fit`, `turn-best-fit`, `turn-smallest-first`, `turn-tenant-fair` | A queued turn under each order: a request fills the load limit, two take tickets, one is given up and the other is placed in its turn. |
+| `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
+| `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
+
+Several cells name a control, the cell they are read beside.
+`admitted` beside `plain` is what the admission adds to a decision.
+`has-capacity` beside `pair` is what the host's gate adds, and `scheduler-pass` beside `ticket` what the pass over 32 tickets adds.
+The two tickets of a `turn` cell are equal, so its order has nothing to choose: the figure is what the order costs to keep.
+Both sides read a cell beside the control that the head's table names.
+Where the head's table drops the control of a cell it keeps, the base reads the cell beside its own still: the figure is then missing on the head, and a gate on it fails.
+
+Every cell today is a line of the `in_process` bench: the engine in process, over a host's worker objects.
+Two parts have no cell yet: a controller round trip, whose bench is another program, and the speed bar's rates at 96 callers.
+
+### Changing a cell
+
+The table travels with the tree.
+`build` and `base` copy it beside the programs they build, and a run reads each side's own copy.
+So a change that renames a switch of a bench edits the cell's line in the same change, and the base still runs by its old line.
+A base from before the table runs by the harness's own.
+A cell is the same cell on both sides by its name, and both sides run it by the head's two run lengths.
+The Numbers and the gate's page name each cell whose line or program differs on the two sides: the change of such a cell is its run's as well as the code's.
+A whole run reads a cell that the head's table dropped on the base alone, and the gate fails its gated ids as missing.
+
+A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
+`sessions` states its own two lengths, 40,000 and 80,000, for that.
+The bench states every session once untimed. A bench from before that met its last session at its 37,894th counted request.
+Between the two lengths every request comes back on either bench, so the differences count one workload on both sides.
+Such a base's time still holds 1,485 first requests among the long run's 80,000: the time is reported, and judged by nothing.
+
+A unit test holds every switch of a line to an arm of the bench's reader, so a retired switch fails the crate's tests until its line is edited.
+The test holds a switch's name alone: its value, and whether the line runs, a run alone shows.
+A change that turns a word of the policy spec turns its cells' lines and sentences here too.
+The table, the bars and this page write the spec's words as they stand today.
+
+## What a cell gives
+
+Ids are `<cell>/<workers>/<metric>`.
+
+| Metric | What it is | Judged |
+|---|---|---|
+| `user_instructions_per_decision` | User instructions of the whole process, by `perf stat`. | Gate, 1 % |
+| `allocation_calls_per_decision` | Allocation calls of the callers' threads, as the bench prints them, to four decimals. | Gate, 1 % |
+| `rss_anon_peak_mb` | The largest anonymous resident set read while the long run ran. | Gate, 25 % |
+| `hwm_mb`, `rss_file_mb` | The kernel's high-water mark, and the file-backed part. | Report only |
+| `rss_anon_kb_per_10k_decisions` | What 10,000 more decisions add to the anonymous set. | Report only |
+| `ns_per_decision` | The long run's own mean time for one decision. | Report only |
+| `..._added_per_decision` | A cell less its control, on the same side in the same repeat. | Speed bar, for the time |
+
+A cell at one pool size is two plain runs of two lengths, and two counted runs more where instructions are counted.
+For instructions and allocation calls, what one decision costs is the difference of the two runs over the difference of their lengths.
+The setup and the untimed first decisions are in both runs, so they are in neither figure.
+The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
+Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.
+Only Linux has that file, so elsewhere `run` stops at once with an error that names it.
+A megabyte here is 1,024 kB, as in `gateway-perf`'s tables.
+
+`perf stat` needs a hardware counter. On a machine without one, such as most hosted runners, a run reports allocation calls, memory and time, and no instructions.
+
+## The thresholds
+
+The head is judged twice.
+
+**The gate** ([`gates.toml`](gates.toml)) judges the head against the base, by the verdict rule of the `gateway_perf` library.
+An id regresses only where its change is worse than its threshold and every repeat of the head is worse than every repeat of the base.
+A change for the worse beyond the threshold whose repeats overlap is suspect, never a failure.
+A gated id that the base has and the head has not is missing, and fails.
+
+**The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.
+Its sentences stand under "Cost" on Grand Central's `docs/admission.md` and `docs/rate-limit.md`.
+An admission adds under 1 microsecond to a request with room, a queued turn under 5, a rate limit under 1.
+A bar is missed where no repeat of the head is under it, or where a repeat of its cell gave no such figure.
+A `turn` cell does more than the bar's sentence names, so a cell under the bar keeps the sentence.
+`docs/admission.md` counts a ticket and its turn by the bench's cells under `enforced-issue` and `enforced-turn`.
+A `turn` cell is the second, less a plain decision, so a cell over the bar misses it as that page reads it.
+
+Times follow the machine's load, so read the bars on a quiet machine.
+Instructions and allocation calls do not.
+
+## What it shares with gateway-perf
+
+The harness uses these public names of the `gateway_perf` library as they are:
+the results file's shape (`cells::Results`), the interleaved order, `median`, the spread, the gate file's parser, the verdict rule and its table, and the `perf stat` reader.
+
+Six things it could not take from that library:
+
+- `base::build_base` builds the gateway's binary alone. This crate builds bench programs by its own lines.
+- The `perf stat` probe there runs on any core and reads the first row that names instructions. This crate probes on the run's own cores and reads every row, as a counted run does: a machine with two kinds of cores prints a row a kind.
+- The reader of `/proc/<pid>/status` is private there.
+- `report::numbers_table` prints the gateway's own metrics alone.
+- The gate takes relative thresholds alone. The speed bar's bounds are numbers, so they have a file of their own.
+- The reader of jemalloc's exit statistics does not fit: the bench programs' allocator is built without statistics. Allocation calls come from the bench's own count.

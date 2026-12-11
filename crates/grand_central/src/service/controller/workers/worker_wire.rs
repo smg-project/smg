@@ -1,6 +1,6 @@
-//! The one conversion between the store's worker rows and the contract's
-//! (design 5.2): a registration call's answer, a watch's page and the
-//! replication stream carry one row. One half takes the store's row to the
+//! The one conversion between the store's worker rows and the contract's:
+//! a registration call's answer, a watch's page and the replication stream
+//! carry one row. One half takes the store's row to the
 //! wire's, and a registration or a patch off the wire into the store's
 //! words; the standby's half takes the leader's rows, events and snapshot
 //! back into the store's.

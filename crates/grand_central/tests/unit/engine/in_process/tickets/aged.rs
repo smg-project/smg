@@ -286,36 +286,35 @@ fn the_room_a_ticket_leaves_goes_to_a_starved_ticket_first() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// Only the first ticket of an entry is asked its age. An older ticket of
-/// a lower band of the same entry is not starved while the entry's first
-/// one is under the threshold, and it is the entry's first that goes.
+/// Only an entry's earliest ticket, of any band, is asked its age: it
+/// goes ahead of a higher queue once starved, and the next one does not.
 #[test]
-fn only_an_entrys_first_ticket_is_asked_its_age() {
+fn an_entrys_first_ticket_is_its_earliest_whatever_band_its_request_states() {
     let spec = ageing(&[entry((-100, -90), 500)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let older = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let young = now + Duration::from_millis(400);
-    let first = held(tickets.admit(&asked(-90, 2), spec.pool(), &spec, young));
+    let later = held(tickets.admit(&asked(-90, 2), spec.pool(), &spec, young));
     let high = held(tickets.admit(&asked(-10, 3), spec.pool(), &spec, young));
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, high), Some(Wait::Now), "nobody is starved");
-    assert_eq!(stands(&tickets, older), None, "older, and not the first");
-    assert_eq!(stands(&tickets, first), None);
+    assert_eq!(
+        stands(&tickets, older),
+        Some(Wait::Now),
+        "the entry's first, starved"
+    );
+    assert_eq!(stands(&tickets, later), None, "behind it in its queue");
+    assert_eq!(stands(&tickets, high), None, "the higher queue waits");
 
     spec.pool().free.set(2);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), young + AGE);
-    assert_eq!(
-        stands(&tickets, first),
-        Some(Wait::Now),
-        "the entry's first"
-    );
-    assert_eq!(stands(&tickets, older), None, "no room is left for it");
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, high), Some(Wait::Now), "nobody is starved");
+    assert_eq!(stands(&tickets, later), None, "no room is left for it");
 }
 
-/// An entry's first ticket is the first over all its bands: one of the
-/// entry's lowest band is starved where no higher band of the entry waits.
+/// An entry's first ticket is the earliest over all its bands: one of the
+/// entry's lowest band is starved as a ticket of any band of the entry is.
 #[test]
 fn a_ticket_of_an_entrys_lowest_band_ages_where_it_is_the_entrys_first() {
     let spec = ageing(&[entry((-100, -50), 500)]);
@@ -445,7 +444,7 @@ fn a_starved_turn_taken_up_under_the_next_document_counts_as_aged() {
     assert_eq!(before.pool().booked.get(), 1, "the turn booked there");
 
     let after = ageing(&[entry((-100, -100), 500)]).later();
-    tickets.applied(&after, now + AGE);
+    tickets.pushing().applied(&after, now + AGE);
     let passed = tickets.admit(&again(-100, low), after.pool(), &after, now + AGE);
     assert_eq!(passed, Admitted::Passed { booked: None });
     assert_eq!(ended(after.pool()), [(-100, TicketEnd::Aged, AGE)]);
@@ -466,7 +465,7 @@ fn a_starved_turn_that_stood_counts_as_aged_where_the_next_document_holds_it_no_
 
     let after = Spec::default().later();
     let applied = now + AGE + Duration::from_secs(1);
-    tickets.applied(&after, applied);
+    tickets.pushing().applied(&after, applied);
     let at_the_apply = [(ADMISSION.to_owned(), -100, TicketEnd::Aged, AGE)];
     assert_eq!(by_name(&after), at_the_apply);
     tickets.give_up(low, &after, applied);
@@ -502,7 +501,7 @@ fn a_starved_turn_taken_up_ahead_of_the_apply_counts_as_aged_under_its_name() {
     assert_eq!(by_name(&after), counted);
     assert!(ended(room).is_empty(), "no room counts it");
 
-    tickets.applied(&after, now + AGE);
+    tickets.pushing().applied(&after, now + AGE);
     assert_eq!(by_name(&after), counted, "the apply finds none on file");
 }
 
@@ -549,7 +548,7 @@ fn an_arrival_lent_a_later_document_tries_no_starved_ticket() {
     assert_eq!(stands(&tickets, low), None, "the file heard no apply yet");
     assert_eq!(after.pool().booked.get(), 1, "the arrival's own part");
 
-    tickets.applied(&after, now + AGE);
+    tickets.pushing().applied(&after, now + AGE);
     assert_eq!(stands(&tickets, low), Some(Wait::Now), "at the apply");
     assert_eq!(after.pool().booked.get(), 2);
 }
@@ -565,7 +564,7 @@ fn a_later_documents_threshold_ages_the_tickets_on_file() {
 
     let after = ageing(&[entry((-100, -100), 500)]).later();
     after.pool().free.set(1);
-    tickets.applied(&after, now + AGE);
+    tickets.pushing().applied(&after, now + AGE);
     assert_eq!(stands(&tickets, low), Some(Wait::Now));
     assert_eq!(stands(&tickets, high), None);
 }

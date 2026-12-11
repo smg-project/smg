@@ -1024,15 +1024,14 @@ impl EncodeLists<'_> {
                 // The places a number counts on the labels' road: the
                 // decodes its host lent that meet the decode side's part of
                 // the demand, whatever their labels, written where the
-                // decision reads them ([`Scratch::counted_places`]). The
+                // decision reads them ([`Scratch::count_meeting`]). The
                 // pass holds them to the decodes it admits.
                 if let Some(demands) = counting {
                     let places = pair.decode_places.unwrap_or_default();
                     if demands.is_none() {
                         scratch.count_among(places);
                     } else {
-                        let list = scratch.counted_places();
-                        let _ = decode_records.meeting(demands, Some(places), list);
+                        scratch.count_meeting(decode_records, demands, places);
                     }
                 }
                 let mut placed = placed.borrow_mut();

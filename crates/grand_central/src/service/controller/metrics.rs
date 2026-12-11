@@ -1,7 +1,6 @@
 //! The controller's process series: its state, its start time, the load
 //! monitor's counts, the decide call's, the store's and the holder's count
-//! of the members outside a list (design 14 names the rest, which arrive
-//! with the scopes, the replication and the election), and the engine's
+//! of the members outside a list, and the engine's
 //! families of the panics it held and of its shadow decisions and the
 //! worker crate's count of health probes, each as a gateway names it.
 //! They live on a
@@ -56,6 +55,10 @@ pub(crate) const START_TIME_SECONDS: &str = "smg_grand_central_start_time_second
 /// `1` while this replica does not lead and its standby is synced with its
 /// leader, `0` otherwise: a leader's is `0`.
 pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
+/// `1` on a replica under a shared lease that follows no leader, so copies
+/// nothing from it; `0` on one that follows and on one alone over its own
+/// lease. Set once, at the serve's start.
+pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
@@ -95,6 +98,10 @@ pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// kept. A document that is the standing one counts as neither. Rendered
 /// with [`SPEC_GENERATION`].
 pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
+/// `1` while this replica's standby is synced, no restore that stated no generation
+/// stands, and its spec file would not stand as the generation it runs: another
+/// digest, or another `generation` line.
+pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
@@ -202,6 +209,9 @@ pub(crate) struct Metrics {
     /// The standby's sync and its lag, from the same sample as the state.
     synced: Gauge,
     lag: Gauge,
+    /// Whether this replica copies nothing from a leader, set at the
+    /// serve's start.
+    off: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
     loads: LoadCounters,
@@ -234,6 +244,7 @@ struct SpecSeries {
     generation: Gauge,
     applied: Counter,
     rejected: Counter,
+    file_differs: Gauge,
 }
 
 /// What the load monitor's polls did, how often an overload verdict of a
@@ -375,6 +386,11 @@ impl Metrics {
             "1 while this replica does not lead and its standby is synced with its leader, 0 otherwise".into(),
         );
         recorder.describe_gauge(
+            KeyName::from_const_str(REPLICATION_OFF),
+            None,
+            "1 on a replica under a shared lease that follows no leader and copies nothing from it, 0 otherwise".into(),
+        );
+        recorder.describe_gauge(
             KeyName::from_const_str(REPLICATION_LAG_SECONDS),
             None,
             "Seconds since the last frame that left this replica at its leader's head, 0 while this replica leads and before any such frame".into(),
@@ -481,6 +497,7 @@ impl Metrics {
         });
         let start = recorder.register_gauge(&Key::from_name(START_TIME_SECONDS), &metadata);
         let synced = recorder.register_gauge(&Key::from_name(REPLICATION_SYNCED), &metadata);
+        let off = recorder.register_gauge(&Key::from_name(REPLICATION_OFF), &metadata);
         let lag = recorder.register_gauge(&Key::from_name(REPLICATION_LAG_SECONDS), &metadata);
         let restores =
             recorder.register_counter(&Key::from_name(REPLICATION_RESTORES_ASKED_TOTAL), &metadata);
@@ -546,6 +563,7 @@ impl Metrics {
             state,
             synced,
             lag,
+            off,
             restores,
             loads,
             probes: Default::default(),
@@ -578,6 +596,11 @@ impl Metrics {
                 None,
                 "Policy spec documents a source handed over, by result (applied, rejected)".into(),
             );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_FILE_DIFFERS),
+                None,
+                "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
+            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -590,9 +613,18 @@ impl Metrics {
                     .register_gauge(&Key::from_name(SPEC_GENERATION), &metadata),
                 applied: result("applied"),
                 rejected: result("rejected"),
+                file_differs: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
                 generations,
             }
         });
+    }
+
+    /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
+    /// lease and follows no leader. Written once, at the serve's start.
+    pub(crate) fn replication_off(&self, off: bool) {
+        self.off.set(if off { 1.0 } else { 0.0 });
     }
 
     /// One scrape's text form: the state and the standby's lag sampled once
@@ -622,6 +654,8 @@ impl Metrics {
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
+            let differs = spec.generations.file_differs(sample.synced);
+            spec.file_differs.set(if differs { 1.0 } else { 0.0 });
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);

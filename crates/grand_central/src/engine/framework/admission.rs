@@ -858,13 +858,13 @@ pub(crate) const WAIT_BOUNDS_MICROS: [u64; 12] = [
 ];
 
 /// The requests of an admission's held bands by band and by how they were
-/// judged, and its tickets by band and by their end. They are the
+/// judged, and its tickets by the same band and by their end. They are the
 /// admission's, by its name: a later document that keeps the name goes on
 /// from them ([`Admitted::succeed`]).
 #[derive(Debug, Default)]
 struct Counts {
     judged: [[AtomicU64; RESULTS.len()]; BANDS.len() + 1],
-    /// The tickets that ended, by band and by end.
+    /// The tickets that ended, by their requests' bands and by end.
     ended: [[AtomicU64; ENDS]; BANDS.len() + 1],
     /// Those tickets' waits: one cell a bound of [`WAIT_BOUNDS_MICROS`],
     /// and one behind the last.
@@ -895,8 +895,8 @@ impl Counts {
         cell.fetch_add(1, Relaxed);
     }
 
-    /// One ticket of the band `priority` ended so, behind a wait of
-    /// `waited`.
+    /// One ticket ended so after a wait of `waited`. Its request stated
+    /// `priority`.
     fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
         self.ended[Self::band(priority)][end as usize].fetch_add(1, Relaxed);
         let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
@@ -1154,8 +1154,8 @@ impl LoadLimits {
         self.counts.count(priority, judged);
     }
 
-    /// Counts the end of a ticket of the band `priority` behind a wait of
-    /// `waited`: one end a ticket, where its waiting ended for good.
+    /// Counts the end of a ticket whose request stated `priority`, behind a
+    /// wait of `waited`: one end a ticket, where its waiting ended for good.
     pub(crate) fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
         self.counts.ended(priority, end, waited);
     }

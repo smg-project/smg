@@ -1,79 +1,33 @@
-//! The lifecycle frames of a `Session` (design 4.3 and 5.2): `Dispatched`,
-//! `Completed` and `Released`, a gateway's report of each request it sent
+//! The lifecycle frames of a `Session` (`docs/design-controller.md`, "On main, call by
+//! call"): `Dispatched`, `Completed` and `Released`, a gateway's report of each request it sent
 //! to a worker.
 //!
-//! The gateway reports every request on every worker, so no arm asks a
-//! worker's row what else reports for it. The gateway is the stream's
-//! principal: no field of a frame names one, and a lease is keyed by its
-//! gateway, so a gateway reaches no lease of another.
+//! The gateway is the stream's principal: no field of a frame names one, and a lease is keyed by
+//! its gateway, so a gateway reaches no lease of another. What a frame says of a lease is handed to
+//! the lease's file, never written by its session ([`MemoryStore::hand`]), and applied in the
+//! order the frames were read. Where the lease is on file, whoever applies the frame notifies the
+//! engine that issued it ([`lease_words::told`]) and records a completion on the served worker's
+//! circuit breaker ([`ended`]). A controller serves no request, so a gateway's report is the one
+//! outcome that breaker hears; a decision reads it in place, so a worker whose requests keep
+//! failing is held back for every gateway.
 //!
-//! A frame is read whole before its first write. One that reads wrong is
-//! refused by its field's name and writes nothing. A lease the store does
-//! not hold is no error: its dispatch deadline may have ended it. Nor is a
-//! ticket the engine's file holds no more. A ticket a `Released` names is
-//! given up there, where its gateway still holds it ([`released`]).
+//! A frame under a gateway's own id ([`own`]) is handed to no file. Only its completion may be
+//! recorded, inside its session's bound ([`ended_own`], [`OwnFailed`]); its dispatch and release
+//! say nothing a controller counts. The two paths keep no order between them: a good end under a
+//! lease can be counted behind a failed end the gateway sent later under its own id.
 //!
-//! A `Dispatched` said behind that deadline's end is not lost while the
-//! lease's file remembers the lease: for 120 seconds from that end, and
-//! the last 4,096 such leases of the file at most. The file holds the
-//! lease again, each side that waited booked, and the engine hears each
-//! side's issue again ahead of the dispatch ([`lease_words`]). A
-//! `Completed` or a `Released` that names a remembered lease finds none.
+//! # Invariants
 //!
-//! A `Dispatched` that names the encode side of a pair's lease dispatches
-//! no side: it says that the request's encode is out ahead of its pair.
-//! Met while the pair's prefill waits, it keeps the lease past its
-//! dispatch deadline until the prefill's own `Dispatched`, a `Released`,
-//! or the end of its gateway. It books nothing more, and no stage hears
-//! it. A gateway built on this crate's client says it where it places an
-//! encode request by its controller's answer.
-//!
-//! What a frame says of a lease is handed to the leases' file, never
-//! written by its session ([`MemoryStore::hand`]): the file's decider
-//! applies it where it is at work or keeps its watch over the file, and
-//! the session itself where it does neither, in the order the frames
-//! were read. A `Decide` stream hands the release of a decision it stops
-//! at its send through a hand of its own.
-//!
-//! A frame whose lease is on file tells the engine that issued it, the
-//! generation's own, what became of the decision: its dispatch, its
-//! completion or its release. Behind a later generation's start the
-//! stages that one kept are told, and no stage it built new: such a stage
-//! never saw the issue. A dispatch
-//! alone goes further: it feeds the standing generation's counts of
-//! sends, whichever generation issued the lease, where the replica's
-//! worker objects still list the worker at the rank the dispatch names.
-//!
-//! A completion goes further too: it is recorded on the circuit breaker
-//! of the worker that served it, on the replica's worker object
-//! ([`ended`]). A controller serves no request, so a gateway's report is
-//! the one outcome that breaker hears. A decision reads the breaker in
-//! place, so a worker whose requests keep failing is held back for every
-//! gateway.
-//!
-//! A frame under a gateway's own id goes another road ([`own`]). Such an
-//! id is one the gateway's own engine minted, for a request the gateway
-//! placed itself: no lease on file stands under it. The frame is read
-//! whole, as any, and handed to no file. A completion under such an id is
-//! recorded on the served worker's breaker where its session reads it
-//! ([`ended_own`]): the worker has an object here, of the role the frame's
-//! side names. Its session bounds what such ends record ([`OwnFailed`]):
-//! one gateway's failed ends alone open no breaker, and none moves a
-//! breaker that is not closed. A dispatch and a release under such an id
-//! say nothing a controller counts.
-//!
-//! The two roads keep no order between them. An end under a lease is
-//! recorded where its file applies it, and an end under an own id where
-//! its session reads it. So a gateway's good end under a lease can be
-//! counted behind a failed end it sent later under its own id.
-//!
-//! A pair's lease stands under one id: its record is the prefill side,
-//! and its decode side is filed beside the record. A frame moves the
-//! side it names: the engine is told of that side alone,
-//! with that side's lease and on that side's worker, and a `Released`
-//! that names no side tells every side that stood. A frame on a side the
-//! pair's lease does not hold, or on a side that ended, writes nothing
-//! and tells nothing. A single's lease reads no side.
+//! - A frame is read whole before its first write; one that reads wrong is refused by its field's
+//!   name and writes nothing.
+//! - A lease or a ticket no longer on file is no error. A late `Dispatched` files again a lease
+//!   its file still remembers (`store::memory::remembered`); `Completed` and `Released` find none.
+//! - A frame on a pair moves and notifies only the side it names (a `Released` naming none: every
+//!   side that stood); one on a side not held, or ended, writes and notifies nothing.
+//! - A single's lease reads no side.
+//! - A `Dispatched` on a pair's encode side moves no side or count and no stage hears it; while the
+//!   prefill waits, it keeps the lease past its dispatch deadline to the prefill's `Dispatched`, a
+//!   `Released` or the gateway's end.
 
 use std::{
     mem, ptr,
@@ -228,32 +182,20 @@ pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> boo
 /// its request ended with, and every gRPC code is below it.
 const HTTP_STATUS_MIN: u16 = 100;
 
-/// Records a request's end on the circuit breaker of the worker that
-/// served it: the replica's worker object, which a decision reads in
-/// place. The record goes by the worker's own rule
-/// ([`record_outcome`](smg_worker::identity::basic::Worker::record_outcome)):
-/// a status the worker counts as capacity pushback records nothing, and
-/// its failures in a row open the breaker as they do on a host that sends
-/// its own requests.
+/// Records a leased request's end on the served worker's circuit breaker: the class first
+/// ([`recorded_as`]), then the worker's own rule
+/// ([`record_outcome`](smg_worker::identity::basic::Worker::record_outcome)).
 ///
-/// The frame's class is read first ([`recorded_as`]): a failed connect and
-/// a cancel record nothing. And the worker the frame says served must be
-/// the one the lease books on the frame's side. A breaker closes its
-/// worker for every gateway, so one gateway's word of a worker its lease
-/// does not book moves none.
+/// # Invariants
 ///
-/// The side must be live where the frame finds it, too. A pair's file
-/// answers a frame for a side that ended before while its other side
-/// lives, with the sides as it found them. Such a frame, a resend or one
-/// behind the side's release, is no second end of the request. The
-/// engine's word of an end asks the same of the side
-/// ([`Sides::with_held_pair`]): the two rules move together.
-///
-/// Its caller holds a turn of the leases' files. The holder's table is
-/// read for the lookup alone ([`Objects::object_of`]) and is let go before
-/// the breaker is written. That write takes no lock of the store. Where
-/// it opens or closes the breaker it takes the object's own locks for its
-/// published state, each a leaf.
+/// - Only the worker the lease books on the frame's side is recorded on: a breaker holds its
+///   worker back for every gateway.
+/// - The side must be live where the frame finds it: a resend, or a frame behind the side's
+///   release, is no second end. [`Sides::with_held_pair`] asks the same; the rules move together.
+/// - Its caller holds a turn of the leases' files. The holder's table ([`Objects::object_of`]) is
+///   let go before the breaker is written, a write that takes no store lock.
+/// - Where that write opens or closes the breaker, it takes the object's own locks for its
+///   published state, each a leaf.
 fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
     let Some(status) = recorded_as(outcome) else {
         return;
@@ -268,29 +210,11 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
     }
 }
 
-/// Records the end of a request its gateway placed itself on the circuit
-/// breaker of the worker that served it: an end under a gateway's own id
-/// ([`own`]). The record goes by the rules of a leased end ([`ended`]): the
-/// frame's class is read first ([`recorded_as`]), then the worker's own
-/// rule.
-///
-/// No lease stands under such an id, so the controller did not pick the
-/// worker and books it nowhere. Two things it knows of the worker stand in
-/// the lease's place. The replica's holder has an object for the worker
-/// the frame says served: a row that left records nothing. And that
-/// object's role is the frame's side ([`recorded_role`]): a host that
-/// places over the holder's lists says a prefill side of a prefill worker
-/// alone. A frame that fails either records nothing, and is not refused.
-///
-/// The session's count stands in the place of the lease's (`said`): what
-/// such an end records is bounded there ([`OwnFailed::record`]), and the
-/// answer is that call's. An end that added a row to the count holds the
-/// count to the holder's rows behind it ([`OwnFailed::held_to`]). The
-/// count does both in one call ([`OwnFailed::record_held`]).
-///
-/// Its caller is the session that read the frame, and holds no file's
-/// turn. The holder's table is read for the lookup alone and is let go
-/// before the breaker is written, as for a leased end.
+/// Records an end under a gateway's own id ([`own`]) on the served worker's breaker: the class
+/// first ([`recorded_as`]), then the worker's own rule, inside the session's bound in `said`
+/// ([`OwnFailed::record`], whose answer this is). With no lease, it records only where the replica
+/// holds an object for the served worker whose role is the frame's side ([`recorded_role`]). Its
+/// caller holds no file's turn; the holder's table is let go before the breaker is written.
 fn ended_own(
     objects: &Objects<Members>,
     said: &mut OwnFailed,
@@ -322,10 +246,8 @@ fn ended_own(
 /// two lives of one gateway can say the failures one life may not.
 #[derive(Debug, Default)]
 pub(crate) struct OwnFailed {
-    /// A worker's failed ends in a row. A row is made where one is
-    /// recorded, so only for a worker with an object here. It leaves at
-    /// the session's good end of that worker, and once its worker left the
-    /// holder ([`Self::held_to`]).
+    /// Each worker's failed ends in a row, made at a recorded one. A row leaves at the session's
+    /// good end of that worker, and once its worker left the holder ([`Self::held_to`]).
     in_a_row: FxHashMap<WorkerId, Row>,
     /// Whether a failed end of the session met its bound before: the
     /// warning of it is written once a session.
@@ -336,24 +258,19 @@ pub(crate) struct OwnFailed {
 /// that its session recorded on one breaker.
 #[derive(Debug)]
 struct Row {
-    /// The breaker the ends were recorded on. A worker that left and came
-    /// back under its id is another object with a breaker of its own, and
-    /// this row says nothing of that one. The handle is weak: it holds the
-    /// breaker's allocation and not the breaker, so no later breaker
-    /// stands at this one's address.
+    /// The breaker the ends were recorded on, not that of a worker back under its id. Weak: it
+    /// holds the allocation and not the breaker, so no later breaker stands at this one's address.
     breaker: Weak<CircuitBreaker>,
     /// How many in a row.
     failed: u32,
 }
 
 impl Row {
-    /// Whether the row counts for another breaker than `breaker`, and that
-    /// one still lives: the session's failures stand on a breaker that may
-    /// be the worker's again. An object laid in a standing one's place
-    /// stands with a breaker of its own until it takes its predecessor's
-    /// over. An end said in between is not this row's to count, and it
-    /// starts no count again: the session records no failed end of the
-    /// worker on a second breaker while the first lives.
+    /// Whether the row counts for another breaker than `breaker` that still lives, and so may be
+    /// the worker's again: an object laid in a standing one's place has its own breaker until it
+    /// takes its predecessor's over. An end said in between is not this row's to count and starts
+    /// no count again: the session records no failed end of the worker on a second breaker while
+    /// the first lives.
     fn of_another_living(&self, breaker: &Arc<CircuitBreaker>) -> bool {
         !ptr::eq(self.breaker.as_ptr(), Arc::as_ptr(breaker)) && self.breaker.strong_count() > 0
     }
@@ -378,70 +295,23 @@ impl OwnFailed {
         named
     }
 
-    /// Records an end under an own id on the breaker of `worker`, the
-    /// object of the row `id`, under the status `status`, inside the
-    /// session's bound.
+    /// Records an end under an own id on the breaker of `worker`, the object of row `id`, inside
+    /// the session's bound. The answer is `id` at the first failed end the bound keeps from a
+    /// breaker, once a session. An object that is not a [`BasicWorker`] states no breaker and
+    /// records nothing. A row counts for one breaker ([`Row::of_another_living`]).
     ///
-    /// Under a lease one gateway says as many ends of a worker as the
-    /// controller sent it there. Under its own ids its failed ends in a row
-    /// are recorded one short of what opens the worker's breaker: four,
-    /// where five open it. That number is the breaker's own setting, read
-    /// on the object and stated nowhere here. The next is read whole and
-    /// recorded nowhere, until a good end of this session for the worker
-    /// starts its count again. So one session's ends alone open no breaker:
-    /// of the failures in a row that open one, one at least comes under a
-    /// lease, or from another gateway's session. It need not be the last.
+    /// # Invariants
     ///
-    /// The count is of what this session recorded. A status the worker
-    /// reads as capacity pushback records nothing and moves no count. A
-    /// good end under a lease starts no count again: it is applied at its
-    /// file, away from the session. And the count keeps no window, where
-    /// the breaker's own row starts again behind a quiet minute. Each of
-    /// the three errs to the side of recording less.
-    ///
-    /// A row counts for the breaker its ends were recorded on ([`Row`]). A
-    /// worker that left the holder and came back under its id stands with
-    /// another breaker, and counts from nothing once the first is gone.
-    /// While the first lives, no failed end of the worker is recorded on a
-    /// second, and no good end said there starts the count again
-    /// ([`Row::of_another_living`]): an object laid in a standing one's
-    /// place takes that one's breaker over a moment after it is seen.
-    ///
-    /// The worker's breaker is read once an end, and the row and the record
-    /// are of the one read ([`Self::record_on`]). An object that takes its
-    /// predecessor's breaker over across the end moves neither to the other
-    /// breaker.
-    ///
-    /// A breaker that is not closed hears no end under an own id, failed
-    /// or good. One failure opens a half-open breaker again, and two good
-    /// ends close it: by its own word alone one gateway would hold a worker
-    /// back at every trial, or hand a worker that fails back to all. The
-    /// way out of open is the controller's own placements'.
-    ///
-    /// So the end is told by the breaker's own record for a closed state
-    /// ([`record_outcome_while_closed`](BasicWorker::record_outcome_while_closed)),
-    /// in one step. No read of the state stands here ahead of it, behind
-    /// which another hand could open the breaker or put it on trial. A
-    /// breaker that is not closed takes nothing of the end, and the
-    /// session counts nothing. That record reads the state as it is
-    /// stored: such an end puts no open breaker on trial either.
-    ///
-    /// An object of another kind than the worker crate's own states no
-    /// breaker, and no end under an own id is recorded on it.
-    ///
-    /// The status is read once, by the worker's own two words: whether it
-    /// is a failure, and whether it is capacity pushback. The breaker is
-    /// then told the outcome itself:
-    /// [`record_outcome`](smg_worker::identity::basic::Worker::record_outcome)
-    /// would read the status a second time, to the same end.
-    ///
-    /// Two things stay open. A good end under an own id starts a closed
-    /// breaker's row of failures again, and nothing bounds how many one
-    /// gateway says. And no side is there to be live, so a frame sent twice
-    /// is counted twice, inside the bound.
-    ///
-    /// The answer is `id` at the first failed end the bound keeps from a
-    /// breaker, once a session: its session writes one warning of it.
+    /// - Failed ends in a row record to one short of the breaker's `failure_threshold`, then none
+    ///   until the session's good end of the worker or that breaker is gone: it alone opens none.
+    /// - The count errs low: capacity pushback moves no count, a good end under a lease restarts
+    ///   none, and it keeps no window where the breaker's own row restarts behind a quiet spell.
+    /// - Left open: a good end under an own id restarts a closed breaker's row, however many one
+    ///   gateway says; with no side to be live, a resent frame counts twice, inside the bound.
+    /// - A breaker that is not closed takes no own-id end, failed or good: one gateway alone would
+    ///   hold a worker back at each trial or hand a failing one back to all.
+    /// - The closed check is the record's own ([`BasicWorker::record_outcome_while_closed`]): no
+    ///   read ahead of it another hand could move, and such an end puts no open breaker on trial.
     fn record(&mut self, worker: &dyn Worker, id: WorkerId, status: u16) -> Option<WorkerId> {
         let Some(stated) = worker.as_any().downcast_ref::<BasicWorker>() else {
             debug!(
@@ -521,19 +391,11 @@ impl OwnFailed {
         None
     }
 
-    /// Holds the count to the holder's rows, behind an end that added a
-    /// row: where the count holds more rows than `objects` holds objects,
-    /// the rows of workers that left are let go. So the count never holds
-    /// more rows than the holder held objects where its last row was
-    /// added, however many workers come and go under one session.
-    ///
-    /// No frame walks the count otherwise: an end that adds no row reads
-    /// nothing here, and one that adds a row reads the holder's number
-    /// alone while the count is no larger. A worker that stays keeps its
-    /// row, and with it what the session may still record of it.
-    ///
-    /// The holder's table is read again here, behind the breaker's write:
-    /// its number, then one lookup a row, each a leaf.
+    /// Called behind an end that added a row: where the count holds more rows than `objects` holds
+    /// objects, lets go the rows of workers that left. So the count never holds more rows than the
+    /// holder held objects when its last row was added, and is walked at no other time. The
+    /// holder's table is read behind the breaker's write: its number, then one lookup a row, each
+    /// a leaf.
     fn held_to(&mut self, objects: &Objects<Members>) {
         if self.in_a_row.len() > objects.len() {
             self.in_a_row
@@ -555,18 +417,10 @@ const fn recorded_role(side: Side) -> Option<Role> {
     }
 }
 
-/// The status a request's end is recorded under on its worker's breaker;
-/// `None` for an end that says nothing of the worker.
-///
-/// The class is read first. A failed connect is a fact of one gateway's
-/// path and a cancel is a fact of the client, whatever status the gateway
-/// answered its client: neither is recorded. The controller's own probe
-/// finds a worker that is down, and the gateway's veto holds a worker back
-/// for that gateway alone.
-///
-/// Any other end is recorded under its HTTP status. A frame that states
-/// none, or a gRPC code, is read by its class: a server's error as 500, a
-/// timeout as 504 and an end the worker answered as 200.
+/// The status an end is recorded under on its worker's breaker. `None`, whatever status the gateway
+/// answered, for a cancel (the client's) and a failed connect: a fact of one gateway's path, whose
+/// veto holds the worker back for it alone, while the controller's probe finds a worker that is
+/// down. A status below [`HTTP_STATUS_MIN`] (none, or a gRPC code) is read by the class.
 fn recorded_as(outcome: &Outcome) -> Option<u16> {
     let by_class = match outcome.class {
         TransportClass::ConnectFailed | TransportClass::Cancelled => return None,

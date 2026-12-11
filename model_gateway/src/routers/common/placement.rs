@@ -9,7 +9,8 @@
 //! decides which pools it draws from and what a failure means on its wire.
 //!
 //! Distinct from [`super::worker_selection`], the least-load selector with
-//! refresh-on-miss that the provider and realtime paths use; this is the
+//! refresh-on-miss. The provider path uses it, and so does a realtime
+//! session's set-up where no engine is started. This is the
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{

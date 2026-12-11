@@ -1,0 +1,229 @@
+use std::fs;
+
+use gateway_perf::cells::SideResults;
+
+use super::*;
+
+/// One side's repeats of `ids`: each id with its value in every repeat.
+fn side(ids: &[(&str, &[f64])]) -> SideResults {
+    let repeats = ids
+        .iter()
+        .map(|(_, values)| values.len())
+        .max()
+        .unwrap_or(0);
+    let run = |repeat: usize| {
+        let of = |(id, values): &(&str, &[f64])| Some((id.to_string(), *values.get(repeat)?));
+        ids.iter().filter_map(of).collect()
+    };
+    SideResults {
+        runs: (0..repeats).map(run).collect(),
+        ..SideResults::default()
+    }
+}
+
+/// A results file of two sides' ids and their repeats.
+pub(crate) fn results(base: &[(&str, &[f64])], head: &[(&str, &[f64])]) -> Results {
+    Results {
+        base: side(base),
+        pr: side(head),
+        repeats: 3,
+        note: "a setup".to_string(),
+        unit: Some(String::new()),
+        ..Results::default()
+    }
+}
+
+#[test]
+fn an_id_is_a_cell_a_pool_size_and_a_metric() {
+    assert_eq!(
+        parts("turn-fifo/512/ns_added_per_decision"),
+        Some(("turn-fifo", 512, "ns_added_per_decision"))
+    );
+    assert_eq!(parts("turn-fifo/many/ns_per_decision"), None);
+    assert_eq!(parts("turn-fifo/512"), None);
+}
+
+#[test]
+fn a_numbers_table_is_a_metric_with_a_row_a_cell_and_a_column_a_size() {
+    let results = results(
+        &[
+            (
+                "plain/8/user_instructions_per_decision",
+                &[3000.0, 3000.0, 3003.0],
+            ),
+            (
+                "plain/64/user_instructions_per_decision",
+                &[3010.0, 3010.0, 3010.0],
+            ),
+            (
+                "plain/512/user_instructions_per_decision",
+                &[3100.0, 3100.0, 3100.0],
+            ),
+            (
+                "level/8/user_instructions_per_decision",
+                &[3000.0, 3000.0, 3000.0],
+            ),
+            ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("gone/8/allocation_calls_per_decision", &[3.0, 3.0, 3.0]),
+            ("turn/8/allocation_calls_per_decision", &[0.0, 0.0, 0.0]),
+        ],
+        &[
+            (
+                "plain/8/user_instructions_per_decision",
+                &[2700.0, 2700.0, 2700.0],
+            ),
+            (
+                "plain/64/user_instructions_per_decision",
+                &[3010.0, 3010.0, 3010.0],
+            ),
+            (
+                "plain/512/user_instructions_per_decision",
+                &[3131.0, 3131.0, 3131.0],
+            ),
+            (
+                "level/8/user_instructions_per_decision",
+                &[2999.9999, 2999.9999, 2999.9999],
+            ),
+            ("plain/8/allocation_calls_per_decision", &[2.0, 2.0, 2.0]),
+            ("admitted/8/allocation_calls_per_decision", &[4.0, 4.0, 4.0]),
+            (
+                "turn/8/allocation_calls_per_decision",
+                &[-0.00005, -0.00005, -0.00005],
+            ),
+            ("clock/8/turned_per_s", &[81000.0, 82000.0, 83000.0]),
+        ],
+    );
+    let text = numbers(&results, &["plain", "admitted"]);
+    let wanted = [
+        "## Numbers",
+        "**user instructions per decision** (before -> after)",
+        // The sizes stand by number, not by letter.
+        "| cell | 8 workers | 64 workers | 512 workers |",
+        "| plain | 3,000.0 -> 2,700.0 (-10.0 %) | 3,010.0 -> 3,010.0 (+0.0 %) | 3,100.0 -> 3,131.0 (+1.0 %) |",
+        // A change under the table's decimals prints as none, with no minus sign.
+        "| level | 3,000.0 -> 3,000.0 (+0.0 %) | - | - |",
+        "| turn | 0.00 -> 0.00 (+0.00) |",
+        // The base's 3,000 to 3,003 is the widest spread of a side in that table.
+        "Largest spread of one side's repeats in this table: 0.10 %.",
+        // A count's change is a difference, a cell of the order stands first, a new
+        // cell and one that is gone say so.
+        "| plain | 1.00 -> 2.00 (+1.00) |\n| admitted | 4.00 (new) |\n| gone | 3.00 -> - |",
+        // A word of a cell read by the clock gets a table by its own name.
+        "**turned_per_s** (before -> after)",
+        "| clock | 82,000.0 (new) |",
+        "Setup: a setup.",
+    ];
+    for line in wanted {
+        assert!(text.contains(line), "no {line:?} in:\n{text}");
+    }
+    let instructions = text.find("user instructions per decision").unwrap();
+    assert!(instructions < text.find("allocation calls per decision").unwrap());
+}
+
+#[test]
+fn the_harness_own_gate_fails_a_separated_change_of_a_count_and_a_count_that_is_gone() {
+    let results = results(
+        &[
+            (
+                "plain/64/user_instructions_per_decision",
+                &[3000.0, 3001.0, 3002.0],
+            ),
+            ("plain/64/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("plain/64/ns_per_decision", &[400.0, 410.0, 420.0]),
+            (
+                "admitted/64/user_instructions_added_per_decision",
+                &[500.0, 500.0, 500.0],
+            ),
+            ("plain/64/rss_anon_peak_mb", &[5.0, 5.0, 5.0]),
+            ("retired/64/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("retired/64/ns_per_decision", &[400.0, 410.0, 420.0]),
+        ],
+        &[
+            (
+                "plain/64/user_instructions_per_decision",
+                &[3061.0, 3062.0, 3063.0],
+            ),
+            ("plain/64/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
+            ("plain/64/ns_per_decision", &[800.0, 810.0, 820.0]),
+            (
+                "admitted/64/user_instructions_added_per_decision",
+                &[900.0, 900.0, 900.0],
+            ),
+            ("plain/64/rss_anon_peak_mb", &[5.2, 5.2, 5.2]),
+        ],
+    );
+    let (page, code) = gate_page(&results, None).unwrap();
+    assert_eq!(code, 1);
+    let verdict = |id: &str| {
+        let row = page.lines().find(|line| line.contains(id)).unwrap();
+        row.rsplit('|').nth(1).unwrap().trim().to_string()
+    };
+    assert_eq!(
+        verdict("plain/64/user_instructions_per_decision"),
+        "FAIL regression"
+    );
+    assert_eq!(verdict("plain/64/allocation_calls_per_decision"), "ok");
+    // 4 % of the anonymous set is inside its band.
+    assert_eq!(verdict("plain/64/rss_anon_peak_mb"), "ok");
+    // A time and a difference beside a control are reported, never failed.
+    assert_eq!(verdict("plain/64/ns_per_decision"), "report only");
+    assert_eq!(
+        verdict("admitted/64/user_instructions_added_per_decision"),
+        "report only"
+    );
+    // A gated count the base has and the head has not fails; a reported one does not.
+    assert_eq!(
+        verdict("retired/64/allocation_calls_per_decision"),
+        "FAIL missing"
+    );
+    assert_eq!(
+        verdict("retired/64/ns_per_decision"),
+        "missing (report only)"
+    );
+}
+
+#[test]
+fn a_gate_file_gives_a_runs_repeats_and_chooses_no_cells() {
+    assert_eq!(gates_of(None).unwrap().repeats, 3);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("gates.toml");
+    let gate = "[[gate]]\npattern = \"/ns_per_decision$\"\nthreshold = 0.5\n";
+    fs::write(&file, format!("repeats = 5\n{gate}")).unwrap();
+    let gates = gates_of(Some(&file)).unwrap();
+    assert_eq!((gates.repeats, gates.gates.len()), (5, 1));
+    for word in ["filter = \"plain\"", "bench_args = [\"--quick\"]"] {
+        fs::write(&file, format!("{word}\n{gate}")).unwrap();
+        let error = format!("{:#}", gates_of(Some(&file)).unwrap_err());
+        assert!(error.contains("are not read here"), "{error}");
+    }
+}
+
+#[test]
+fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
+    let slow = results(
+        &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
+        &[(
+            "admitted/64/ns_added_per_decision",
+            &[1400.0, 1410.0, 1420.0],
+        )],
+    );
+    let turned = ["admitted".to_string()];
+    let pages = pages(&slow, &["admitted"], &turned, None, None).unwrap();
+    assert_eq!(pages.code, 1);
+    assert!(pages.gate.contains("### Benchmark gate: PASS"));
+    assert!(pages.bars.contains("### Speed bar: FAIL"));
+    assert!(pages
+        .numbers
+        .contains("| admitted | 410.0 -> 1,410.0 (+243.9 %) |"));
+    // A cell whose line turned between the sides is named where its change is read.
+    let said = "Ran by a different line or program on the two sides: admitted.";
+    assert!(pages.numbers.contains(said) && pages.gate.contains(said));
+    assert!(!pages.bars.contains(said));
+    let level = results(
+        &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
+        &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
+    );
+    let pages = super::pages(&level, &[], &[], None, None).unwrap();
+    assert_eq!(pages.code, 0);
+    assert!(!pages.numbers.contains("different line"));
+}

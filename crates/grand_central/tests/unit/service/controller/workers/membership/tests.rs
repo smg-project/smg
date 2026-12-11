@@ -203,6 +203,10 @@ impl store::Journal for BehindAMembershipWrite {
         self.log.followed()
     }
 
+    fn led(&self) -> Option<u64> {
+        self.log.led()
+    }
+
     fn released(&self) {
         self.log.released();
         if self.owed.swap(false, Ordering::Relaxed) {
@@ -421,6 +425,10 @@ impl store::Journal for LosesTheLead {
         self.log.followed()
     }
 
+    fn led(&self) -> Option<u64> {
+        self.log.led()
+    }
+
     fn released(&self) {
         self.log.released();
     }
@@ -617,6 +625,10 @@ impl store::Journal for LeavesAtATelling {
 
     fn followed(&self) -> Option<u64> {
         self.log.followed()
+    }
+
+    fn led(&self) -> Option<u64> {
+        self.log.led()
     }
 
     fn released(&self) {

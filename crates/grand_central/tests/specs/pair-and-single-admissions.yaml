@@ -32,7 +32,7 @@ admissions:
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 500
           timeout_ms: 60000
   singles:
@@ -42,7 +42,7 @@ admissions:
     scheduler:
       retry_after_s: { min: 5, max: 15 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 100
           timeout_ms: 30000
 bindings:

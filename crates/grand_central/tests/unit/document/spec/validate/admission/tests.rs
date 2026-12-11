@@ -19,7 +19,7 @@ fn least() -> Value {
         "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }]
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
         }
     })
 }
@@ -157,8 +157,7 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     assert!(!held.holds());
     let scheduler = held.scheduler.as_ref().expect("a scheduler");
     assert_eq!(scheduler.mode, AdmissionMode::CountOnly);
-    let range = scheduler.queues[0].priority.as_ref().expect("a range");
-    assert_eq!((range.min, range.max), (None, Some(-1)));
+    assert_eq!(scheduler.queues[0].priority, Some(-1));
     assert_eq!(held.load_limits[0].pool, None);
     assert_eq!(serde_json::to_value(held).expect("JSON"), least());
     // Each default, written out, reads as the same admission.
@@ -168,7 +167,7 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
         "scheduler": {
             "mode": "count-only",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000, "reserved_share": 0.0 }]
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000, "reserved_share": 0.0 }]
         }
     });
     assert_eq!(&listing(written).admissions["held"], held);
@@ -251,16 +250,6 @@ fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
 fn each_range_of_an_admission_is_held_at_its_edge() {
     let five: Vec<Value> = vec![least()["load_limits"][0].clone(); 5];
     let outside = [
-        (
-            queued(json!({ "priority": {} })),
-            "scheduler.queues[0].priority",
-            "{}",
-        ),
-        (
-            queued(json!({ "priority": { "min": 1, "max": 0 } })),
-            "scheduler.queues[0].priority.min",
-            "1",
-        ),
         // With no load limit the admission holds no request: the scheduler
         // it writes is refused.
         (
@@ -364,8 +353,9 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
     assert_eq!(refused_field(&listing(lacking)), told);
     let four: Vec<Value> = vec![least()["load_limits"][0].clone(); 4];
     let at_the_edge = [
-        queued(json!({ "priority": { "min": -5 } })),
-        queued(json!({ "priority": { "min": 0, "max": 0 } })),
+        // A queue's priority is any whole number that a band may be.
+        queued(json!({ "priority": i32::MIN })),
+        queued(json!({ "priority": i32::MAX })),
         admission(json!({ "load_limits": four })),
         queued(json!({ "timeout_ms": 1 })),
         queued(json!({ "timeout_ms": 3_599_999 })),
@@ -1019,14 +1009,14 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
 /// An admission of the old layout with a load limit wrote its cap, its
 /// longest wait and its retry range: none had a default. It wrote no range
 /// of bands where it held the bands under 0, the old default. So every such
-/// admission meets the cap's refusal, and that sentence names the range
+/// admission meets the cap's refusal, and that sentence names the priority
 /// that holds the old bands. It names it every time, beside the new
 /// layout's words too: an old range is refused ahead of the cap, so no
 /// document that meets the cap's refusal still writes one. A queue that
-/// writes the named range holds the bands under 0, as before. A queue that
-/// leaves its range out holds band 0 and every band above it too.
+/// writes the named priority holds the bands under 0, as before. A queue
+/// that leaves its priority out holds band 0 and every band above it too.
 #[test]
-fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
+fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
     let old = json!({
         "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4 }],
         "queue_size": 8,
@@ -1034,23 +1024,24 @@ fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
         "retry_after_s": { "min": 1, "max": 2 }
     });
     let told = "admissions.held.queue_size = 8 is not left out: a queue under `scheduler.queues` \
-                states its `size` and holds the bands of its `priority`, every band where it \
-                states none; an admission of the old layout that wrote no `priority` held the \
-                bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all \
-                queues is `scheduler.size`";
+                states its `size` and holds its `priority` and every number under it, every \
+                priority where it states none; an admission of the old layout that wrote no \
+                `priority` held the bands under 0, and its queue writes `priority: -1`; the cap \
+                over all queues is `scheduler.size`";
     let beside = admission(json!({ "queue_size": 8 }));
     for document in [listing(old), listing(beside)] {
         assert_eq!(refusal(&document).to_string(), told);
     }
-    // The range between the sentence's ticks, as a queue writes it.
-    let named = "priority: { max: -1 }";
+    // The priority between the sentence's ticks, as a queue writes it.
+    let named = "priority: -1";
     assert!(told.contains(&format!("`{named}`")), "{told}");
-    let queue = |range: &str| -> AdmissionQueue {
-        let written = format!("{{ {range}size: 8, timeout_ms: 1000 }}");
+    let queue = |priority: &str| -> AdmissionQueue {
+        let written = format!("{{ {priority}size: 8, timeout_ms: 1000 }}");
         serde_yaml::from_str(&written).expect("a well-formed queue")
     };
-    assert_eq!(bands_of(&queue(&format!("{named}, "))), (i32::MIN, -1));
-    assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
+    let bands = |queue: AdmissionQueue| bands_of(std::slice::from_ref(&queue), &queue);
+    assert_eq!(bands(queue(&format!("{named}, "))), (i32::MIN, -1));
+    assert_eq!(bands(queue("")), (i32::MIN, i32::MAX));
 }
 
 /// A named admission with only rate limits needs a host that states tenants

@@ -1,4 +1,5 @@
-//! The operators' snapshot (design 5.1 and 8): the control scope's read of
+//! The operators' snapshot (`docs/design-controller.md`, "On main, call
+//! by call"): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
 //! snapshot carries. This build serves the contract's nine slices: the
 //! worker rows, their health, their load reports, the leases in flight,

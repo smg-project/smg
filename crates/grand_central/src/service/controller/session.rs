@@ -1,107 +1,39 @@
-//! The `Session` call (design 5.2 and 5.3): one stream a gateway. `Hello`
-//! comes first and `Welcome` answers it; from the `Welcome` the gateway is
-//! present ([`Gateways`]) and stays so for the
-//! grace period after the stream's end, one period more at most while a
-//! session a newer one replaced still runs.
+//! The `Session` call (`docs/design-controller.md`, "On main, call by call"): one stream a
+//! gateway. `Hello` comes first and `Welcome` answers it; from the `Welcome` the gateway is present
+//! ([`Gateways`]) and stays so for [`GRACE_PERIOD`] after the stream's end.
 //!
-//! A stream says `Hello` within [`HELLO_DEADLINE`] of its open or is ended,
-//! and while it waits it reads the election's steps: a replica that stops
-//! leading ends a stream that said nothing as it ends a `Hello`. The wait
-//! looks for a frame first, then at its deadline, and for a step last: a
-//! `Hello` that stands at the poll that finds the deadline ended is read,
-//! whenever it came, and with no frame there the stream is ended for its
-//! silence, whatever step stands beside the deadline's end.
+//! Before the `Welcome`, a stream is ended if it says no `Hello` within [`HELLO_DEADLINE`] of its
+//! open, or if the replica stops leading while it waits. A `Hello` that counts a lease or a pin on
+//! protocol 3 is followed by its pages ([`hello_pages`](super::hello_pages)), each awaited as the
+//! `Hello` is and all within [`PAGES_DEADLINES`] deadlines of it; any other frame there ends the
+//! session by name. The fence is read once the last page came, so the `Welcome` carries the term
+//! the restore then runs under. The leases are restored behind the seat and the vetoes, and the
+//! restore ends no lease that waits for its dispatch: one a decide stream of the gateway is issued
+//! meanwhile stands.
 //!
-//! The fence judges the `Hello` and every frame after it. One read of the
-//! fence gives the verdict and the term together, and a frame out carries
-//! the term that read showed: an answer made under one term never leaves
-//! under a later one.
+//! The vetoes on the `Hello` are held whole before the `Welcome` leaves, so a new leader masks for
+//! the gateway from its first decision; after it a `GatewayVeto` sets or lifts one kind's veto.
 //!
-//! A session lives under one term, its `Welcome`'s. A fence that closed
-//! ends it with a `NotLeader` naming the leader `Leader` names; a fence
-//! open under a later term ends it too, so the gateway says `Hello` again
-//! under the term that stands. An open session with no frame in flight
-//! learns either at the election's next step, as readiness does. The
-//! `NotLeader` rides the stream ahead of the status that ends it: on a
-//! stream the frame is the status's detail.
+//! The `Welcome` names the generation that stands, and the session then pushes that generation's
+//! spec, for the gateway's own engine, whatever number the `Hello` states (a controller that starts
+//! again counts generations anew). From there it pushes each generation that enters while it
+//! stands, once, under the fence's verdict at that instant ([`push`]); one whose spec the door does
+//! not hold yet is pushed once it does. A `SpecAck` is kept with the seat and ends nothing
+//! ([`acked`]); no push waits for one. Ticket turns and leases to put out go out as `Turns` and
+//! `Preempt` ([`tell_turns`], [`tell_named`]); each frame states the count of present gateways
+//! ([`Answers`]). The lifecycle's three frames are served in [`lifecycle`](super::lifecycle).
 //!
-//! A frame the stream cannot read ends the session with a status, before
-//! the `Welcome` and after it: only the gateway's own close ends a stream
-//! with none.
+//! # Invariants
 //!
-//! One arm a kind of frame. `Hello`, `GatewayVeto` and `SpecAck` are served
-//! here, and the lifecycle's three frames in
-//! [`lifecycle`](super::lifecycle).
-//!
-//! A `Hello` that counts a lease or a pin on a session of protocol 3 is
-//! followed by its pages, ahead of the `Welcome`
-//! ([`hello_pages`](super::hello_pages)). Each page is waited for as the
-//! `Hello` is, under the same deadline and the election's steps, and any
-//! other frame there ends the session by name. The pages come within
-//! [`PAGES_DEADLINES`] such deadlines of their `Hello` in all: the wait
-//! for a page ends there at the latest. The fence is read once the
-//! last page came, so the `Welcome` carries the term the restore ran
-//! under. The gateway's leases are restored behind its seat and its
-//! vetoes, and the `Welcome` counts them. A lease that a decide stream of
-//! the gateway is issued meanwhile stands: the restore ends none that
-//! waits for its dispatch. A page behind a `Welcome` is refused by name.
-//!
-//! A gateway's vetoes ride its `Hello`, whole, and are held before the
-//! `Welcome` leaves: a new leader masks for the gateway from its first
-//! decision. After it a `GatewayVeto` sets or lifts one kind's veto.
-//!
-//! The policy document is pushed on the session, for the gateway's own
-//! engine: a gateway decides by itself where no answer comes in time, and
-//! it decides under the document its controller runs. A request that
-//! states its controller's ticket is not decided so: it keeps the ticket
-//! and asks again. Nor is a first ask of a band that the document holds
-//! under `enforce`: it waits on a ticket of the gateway's own, which keeps
-//! an ask still out, and asks again where none is. The `Welcome` tells
-//! the number of the generation that stands. Behind it the session pushes
-//! that generation's document, whatever number the `Hello` states: a
-//! controller that starts again counts its generations anew, so a number
-//! names no document across two starts. From there the session pushes each
-//! generation that enters while it stands, once, under the fence's verdict
-//! at that instant ([`push`]). A generation whose document the door does
-//! not hold is pushed once the door holds it: the session is told then.
-//! A store that runs none pushes nothing. The gateway answers a push with
-//! a `SpecAck`, which the session keeps with its seat and which ends
-//! nothing ([`acked`]). The controller waits for no answer: a gateway that
-//! reads no push is pushed all the same.
-//!
-//! The turns of the tickets a gateway holds are told on its session too,
-//! as `Turns`. The engine lists each ticket whose turn came for the
-//! gateway that holds it, and the session takes the list where the engine
-//! says so ([`tell_turns`]). Only a session of protocol 3 or later is
-//! told: over an older one no ticket is issued. A session that starts is
-//! told every turn that stands for its gateway: a session before it may
-//! have taken a turn that its stream never carried. A session that a
-//! newer one replaced tells none.
-//!
-//! The leases of a gateway's requests that an arrival named to be put out
-//! are told on its session too, as `Preempt`: behind the turns, and off
-//! the same list ([`tell_named`]).
-//!
-//! Each frame states how many gateways are present here, on its envelope
-//! (`ControllerFrame.gateways`, [`Gateways::stated`]): the `Welcome`
-//! first, with its own gateway among them. A gateway's own engine parts by
-//! that count what a document's `share: auto` leaves to the gateways. A
-//! count that moved is told at the sweep's next pass, in a frame with no
-//! member, where the session's last frame stated another
-//! ([`Answers::alone`]). That frame goes only to a session whose `Hello`
-//! says that its gateway reads its counts (`Hello.reads_counts`): such a
-//! gateway reads its frames, and its engine is the one that parts by the
-//! count. A client that reads no frame behind its `Welcome` says no such
-//! word, in any build: no frame of a count fills its stream's window. A
-//! session of any version is stated the count: a build that knows no such
-//! field reads past it, and reads the term alone of a frame with no
-//! member. Every frame writes the field, 0 where the table
-//! states no count and on a `NotLeader`: so a gateway reads off its
-//! `Welcome` that this controller states its count, and awaits it.
-//!
-//! The session's loop is polled with the stream it answers on, so no task
-//! outlives its stream: a gateway that stops reading its stream stops its
-//! own frames, and a stream that is dropped ends its session.
+//! - One read of the fence gives the verdict and the term, and a frame carries the term its read
+//!   showed: an answer made under one term never leaves under a later one.
+//! - A session lives under its `Welcome`'s term. A closed fence ends it with a `NotLeader` (naming
+//!   the leader `Leader` names) ahead of the status; one open under a later term ends it too.
+//! - An open session with no frame in flight learns of either at the election's next step.
+//! - Only the gateway's own close ends a stream with no status; a frame the stream cannot read
+//!   ends it with one, before the `Welcome` and after it.
+//! - The loop is polled with its stream ([`Frames`]): no task outlives the stream, a gateway that
+//!   stops reading stops its own frames, and a dropped stream ends its session.
 
 use std::{
     future::{self, Future},
@@ -137,9 +69,8 @@ use crate::{
     tracking::lease::DISPATCH_TTL,
 };
 
-/// The stream rule's grace period (design 4.3): how long a gateway stays
-/// present after its session ended with no new `Hello`. A session a newer
-/// one replaced that still runs holds it one period more at most.
+/// How long a gateway stays present after its session ended with no new `Hello`; a session a
+/// newer one replaced that still runs holds it one period more at most.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 /// How many gateways are present at most, each with a standing session or
@@ -153,9 +84,8 @@ const RELEASE_MAX: usize = 64;
 /// ended, so a silent stream holds no listener past it.
 pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 
-/// How long the pages of a `Hello` may take in all, in that deadline's
-/// lengths: each page has the deadline whole, so a stream that drips them
-/// would else hold its listener with no end.
+/// How long a `Hello`'s pages may take in all, in [`HELLO_DEADLINE`]s: each page has that
+/// deadline whole, so a stream that drips them would else hold its listener with no end.
 const PAGES_DEADLINES: u32 = 6;
 
 /// The refusal of a `Hello` on a replica that does not lead.
@@ -164,12 +94,11 @@ const NOT_LEADING: &str = "this controller does not lead: find the leader throug
 /// How many vetoes a `Hello` lists at most: what a gateway holds.
 const LISTED_MAX: usize = VETOES_MAX;
 
-/// How often a gateway polls `Leader` for its term floor (design 5.3).
+/// How often a gateway polls `Leader` for its term floor.
 const LEADER_POLL: Duration = Duration::from_secs(1);
 
-/// The frames a session sends before its loop reads again: a `Welcome` and
-/// the document behind it, or a `NotLeader`, and the status the stream ends
-/// with. A frame past them waits for room.
+/// The frames a session sends before its loop reads again: a `Welcome` and the spec behind it, or
+/// a `NotLeader`, then the status the stream ends with. A frame past them waits for room.
 const OUT_QUEUE: usize = 4;
 
 /// The tickets one `Turns` frame names at most: eight thousand bytes of
@@ -219,18 +148,20 @@ pub(crate) fn serve(
     }
 }
 
-/// The session's side of its stream. A frame is numbered here and carries
-/// the term its caller read from the fence, and the count of gateways that
-/// the presence table states where the frame is made
-/// ([`Gateways::stated`]).
+/// The session's side of its stream. Each frame is numbered here, carries the term its caller read
+/// from the fence, and states in `ControllerFrame.gateways` the count of present gateways
+/// ([`Gateways::stated`]), its own among them. The field is always written, 0 where the table
+/// states no count and on a `NotLeader`, so a gateway reads off its `Welcome` that this controller
+/// states counts; a build that predates the field reads past it. A count other than the last frame
+/// stated goes at the sweep's next pass in a frame with no member ([`Self::alone`]), only on a
+/// session whose `Hello` sets `reads_counts`: a client that reads no frame behind its `Welcome`
+/// never sets it, so no such frame fills its stream's window.
 struct Answers {
     sender: mpsc::Sender<Out>,
     seq: u64,
     /// The table whose count each frame states.
     gateways: Arc<Gateways>,
-    /// The count that the session's last frame stated, and 0 before its
-    /// first: a session whose gateway reads its counts states the count
-    /// anew where a pass of the sweep left the table at another
+    /// The count the session's last frame stated, 0 before its first
     /// ([`Self::moved`]).
     told: u32,
 }
@@ -263,18 +194,15 @@ impl Answers {
         (gateways != self.told).then_some(gateways)
     }
 
-    /// Sends one frame with no member under `term`: its envelope tells
-    /// `gateways`, a count that moved ([`Self::moved`]). A reader of any
-    /// build takes such a frame: it reads the term, and nothing of a
-    /// member. Its caller sends it behind the session's `Welcome` alone,
-    /// which is every session's first frame.
+    /// Sends one frame with no member under `term`, stating `gateways`, a
+    /// count that moved ([`Self::moved`]). A reader of any build takes it.
+    /// Its caller sends it only behind the session's `Welcome`.
     async fn alone(&mut self, term: u64, gateways: u32) {
         self.envelope(term, gateways, None).await;
     }
 
     /// Numbers and sends one frame of `frame`, or of no member, that states
-    /// `gateways`. The field is written whatever the count, a 0 too: a
-    /// frame of a build before the field alone lacks it.
+    /// `gateways`, a 0 too.
     async fn envelope(&mut self, term: u64, gateways: u32, frame: Option<controller_frame::Frame>) {
         self.seq += 1;
         self.told = gateways;
@@ -305,22 +233,17 @@ impl Answers {
 }
 
 /// What a `Welcome` tells of the applied spec: the number of the generation
-/// the store runs, `0` where it runs none. No needs and no hashing rule are
-/// told yet.
+/// the store runs, `0` where it runs none. It tells no needs and no hashing
+/// rule.
 fn applied(shared: &Shared) -> (u64, Option<proto::NeedsSummary>, Vec<proto::ModelHashing>) {
     (shared.generations.generation(), None, Vec::new())
 }
 
-/// Pushes the standing generation's document where it is not the generation
-/// `pushed`, the one this session pushed last, and answers the generation
-/// pushed last from here. The frame leaves under `term`, the session's
-/// own: its caller read the fence.
-///
-/// The document is the door's, as its source wrote it, under the door's
-/// number and digest. The door shows the number and the bytes together, so
-/// no push names one generation over another's bytes. Where the store runs
-/// no generation, or the door does not hold the document of the one it
-/// runs, nothing is pushed.
+/// Pushes the door's spec of the standing generation, under `term` (its caller read the fence),
+/// unless that is `pushed`, the generation this session pushed last; returns the one pushed last.
+/// The door shows the number and the bytes together, so no push names one generation over
+/// another's bytes. Nothing is pushed where the store runs no generation or the door does not hold
+/// the spec of the one it runs.
 async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) -> u64 {
     match shared.generations.document(0) {
         Ok(document) if document.generation != pushed => {
@@ -333,19 +256,11 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
     }
 }
 
-/// The `SpecAck` arm: the gateway's answer to a pushed document, kept with
-/// the session's seat ([`SessionPlace::answered`]): the generation it names,
-/// whether the gateway took the document, and its reason, the first
-/// [`ANSWER_ERROR_MAX`] bytes of it, ended on a character's boundary. The
-/// spec read call lists it. One the gateway refused is logged too: the
-/// gateway's own engine keeps the document it ran before, and decides
-/// under that one where it decides by itself. The line is written only
-/// where the refusal changed the row's answer: a gateway chooses how many
-/// frames it sends, so a refusal said again writes nothing, and neither
-/// does one of a session that no longer stands. The reason is the
-/// gateway's own text: the line carries it as a field, escaped, and never
-/// as its words. The session stands behind either answer: a refusal is an
-/// answer in the stream, and no status.
+/// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
+/// to at most [`ANSWER_ERROR_MAX`] bytes on a character boundary; the spec read call lists it. A
+/// refusal is logged only where it changed the row's answer (a gateway chooses how many frames it
+/// sends): one said again, or of a session that no longer stands, writes nothing. The reason is
+/// the gateway's text, logged as an escaped field. Either answer leaves the session standing.
 fn acked(subject: &str, seat: &SessionPlace, ack: &proto::SpecAck) {
     let mut cut = ack.error.len().min(ANSWER_ERROR_MAX);
     while !ack.error.is_char_boundary(cut) {
@@ -445,11 +360,9 @@ async fn session(
     mut inbound: Streaming<proto::GatewayFrame>,
     answers: &mut Answers,
 ) -> Option<Status> {
-    // The election's steps from the stream's open on: the receiver is
-    // marked seen here, so the wait for the Hello hears the steps after
-    // the open and the loop after the Welcome hears on. Every mark of it
-    // is made before the session's read of the fence, so no step after
-    // that read is missed.
+    // The election's steps, marked seen at the stream's open: the waits before the Welcome and
+    // the loop after it hear each later step. Every mark is made before the session's read of
+    // the fence, so no step after that read is missed.
     let mut steps = shared.steps();
     steps.mark_unchanged();
     let mut election = true;
@@ -463,14 +376,9 @@ async fn session(
         tokio::pin!(deadline);
         loop {
             tokio::select! {
-                // The branches are polled in their order: the frame, the
-                // deadline, the step. A poll that comes late can find the
-                // deadline ended beside a frame or a step. The frame is
-                // read: a stream that said its Hello is not a silent one.
-                // With no frame the deadline's word is said whatever step
-                // stands there, so steps that keep coming hold no silent
-                // stream open. A frame ends the wait, so the branches behind
-                // it wait on no second frame.
+                // Polled in order: frame, deadline, step. A late poll that finds the deadline
+                // ended beside a frame reads the frame; with no frame the deadline ends the
+                // stream whatever step stands, so steps that keep coming hold no silent stream.
                 biased;
                 first = inbound.message() => match first {
                     Ok(Some(first)) => break Ok(first),
@@ -591,28 +499,14 @@ async fn session(
         })
         .collect();
     let vetoes_restored = seat.restore(&vetoes, now);
-    // The session's hand-over at the leases' file: what its pages and its
-    // frames say of a lease is handed there, and applied before the
-    // session leaves. The pages' leases are restored through it before
-    // the Welcome leaves, a step at a time: the thread is let go between
-    // two. A session a newer one replaced restores nothing from there on:
-    // it is asked ahead of each step. The pages' pins follow the leases,
-    // a step at a time too. Ahead of the first step a worker this replica
-    // lists under no id of a page is read by the key its page states, in
-    // steps of its own. The inverse rule comes first, and such a session
-    // releases nothing by it either: it is asked again behind the file's
-    // read and ahead of each release, so no lease that the newer session
-    // dispatched is ended here.
+    // The hand applies what the pages and frames say of a lease before the session leaves. Below,
+    // replacement is asked ahead of each release and each step (steps yield between them): a
+    // replaced session goes no further, so no lease the newer session dispatched is ended here.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
-    // A `Hello` that says it states all its gateway holds, and counts
-    // neither a lease nor a pin: the gateway holds nothing, so each
-    // dispatched side it left on file is released. A `Hello` that counts
-    // nothing and does not say so releases nothing: its gateway may have
-    // cut its list short, or be of a build that never says the word. A
-    // session a newer one replaced releases nothing: it is asked again
-    // behind the file's read and ahead of each release, so no lease that
-    // the newer session dispatched is ended here.
+    // A `Hello` that says it states all its gateway holds and counts no lease or pin releases each
+    // dispatched side the gateway left on file. One that counts nothing and does not say so
+    // releases nothing: its gateway may have cut its list short, or never says so in its build.
     if holds_nothing(&hello, protocol) && !seat.replaced() {
         hand.release_held(|| seat.replaced());
     }
@@ -642,10 +536,8 @@ async fn session(
     // ahead of the Welcome, which states the count first: a pass between
     // the two is told by the wake.
     let mut counts = shared.gateways.counts();
-    // A gateway that reads its counts says so in its `Hello`: its session
-    // is told each count that moves from here, whether or not a document
-    // is ever pushed to it. No other session waits on the passes: a client
-    // that reads no frame would keep each one in its stream's window.
+    // Only a session whose `Hello` says it reads counts waits on the passes, pushed a spec or
+    // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
     let (generation, needs, hashing) = applied(shared);
     let welcome = proto::Welcome {
@@ -738,12 +630,9 @@ async fn session(
                     // The table is gone with the serve: no count moves.
                     counting = false;
                 } else if let Some(gateways) = answers.moved() {
-                    // The count as the sweep's pass left it, where the
-                    // session's last frame stated another and its gateway
-                    // reads its counts: on a session of any version, in a
-                    // frame with no member. A replica that leads no more
-                    // under the session's term states none: the session
-                    // ends as at a step.
+                    // The moved count goes on a session of any version, in a frame with no
+                    // member. A replica that leads no more under the session's term states none:
+                    // the session ends as at a step.
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
@@ -799,20 +688,11 @@ fn handed_on(turns: Option<&Turned>, replaced: bool) -> bool {
     replaced
 }
 
-/// Tells the turns listed for the session's gateway, [`TURNS_MAX`] tickets
-/// a frame, in the order the turns came. The frames leave under `term`,
-/// the session's own: its caller read the fence. A list that holds no
-/// ticket tells nothing. A frame that the stream never carries is told
-/// again: the gateway's next session is told every turn that still
-/// stands.
-///
-/// `replaced` is the seat's word, asked where the list is taken and
-/// under the list's lock ([`Turned::take_unless`]). `false` where a newer
-/// session took the seat by then: this one takes nothing and writes no
-/// frame, says the list's word again for the newer session, and ends.
-/// So no order of a replacement and a wake leaves a turn on a stream
-/// that may reach no reader while the newer session finds its list
-/// empty.
+/// Tells the gateway's listed turns, [`TURNS_MAX`] tickets a frame in order, under `term` (its
+/// caller read the fence). `replaced` is asked under the list's lock ([`Turned::take_unless`]): if
+/// a newer session took the seat, this one takes and writes nothing, wakes the list and returns
+/// `false`, so no turn is left on a dead stream while the newer session finds its list empty. An
+/// uncarried frame's turn is told again to a next session while it stands.
 async fn tell_turns(
     turns: Option<&Turned>,
     replaced: impl FnOnce() -> bool,
@@ -834,23 +714,11 @@ async fn tell_turns(
     true
 }
 
-/// Tells the leases of the session's gateway that an arrival named to be
-/// put out ([`Turned::take_named`]): one `Preempt` frame a lease, in the
-/// order they were named, under `term`. The frame states the lease and no
-/// reason. The gateway's host decides: it puts the request out where no
-/// byte of its answer went, and the lease's end says which it was.
-///
-/// The list is the turns' own, so the frames go where the turns go: on a
-/// session of protocol 3 or later. A session older than that is of a build
-/// that reads no such frame.
-///
-/// Its caller told the turns first, under the seat's word
-/// ([`tell_turns`]). A session that a newer one replaces behind that word
-/// may write a frame that reaches no reader. That try is lost: the request
-/// runs on, and nothing names its lease again.
-///
-/// Each frame written counts as a try sent, in the engine's log alone
-/// ([`Shared::named_sent`]).
+/// Tells the leases an arrival named to be put out ([`Turned::take_named`]) under `term`: the
+/// gateway puts a request out only where no byte of its answer went, and the lease's end says which
+/// it was. Off the turns' list, so only on protocol 3 or later. A session replaced after
+/// [`tell_turns`] asked may write a frame no one reads: the request runs on and nothing names its
+/// lease again. Each frame counts as a try sent in the engine's log alone ([`Shared::named_sent`]).
 async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
     let Some(turns) = turns else {
         return;
@@ -885,15 +753,11 @@ async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers)
     }
 }
 
-/// A floor above the term this replica leads under: it has not noticed it
-/// lost, or its lease was wiped beside a gateway that remembers. The frame
-/// is refused, and the floor is said to the election once a rising floor
-/// (the shared state's `floors`): the leader gives the lease up and the
-/// next take is above the floor. A floor that is not believed
-/// ([`unbelieved`]) is refused by its field's name and says nothing. Past
-/// the budget of terms one process moves on such floors the frame is
-/// refused in the same words and nothing is said, and so is a floor whose
-/// take would land past the reach of every process's floors.
+/// Refuses a frame whose floor is above the term this replica leads under (it missed its loss, or
+/// its lease was wiped beside a gateway that remembers). A rising floor is said to the election
+/// (`floors`): the leader gives the lease up and the next take is above it. An [`unbelieved`] floor
+/// is refused by its field's name; one past the budget of terms a process moves on floors, or past
+/// every process's reach, in the usual words. Neither is said to the election.
 fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status> {
     if floor <= term {
         return None;
@@ -1023,12 +887,10 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     }
 }
 
-/// The `Completed` arm: the frame goes to the session's hand
-/// ([`LeaseHand::completed`]). One line is written the first time a failed
-/// end of a request the gateway placed itself meets the session's bound,
-/// with the gateway and the worker: a bound that bites in silence would
-/// hide the fault it bounds. Such an end has no answer in the stream, and
-/// each later one writes a `debug!` line alone.
+/// The `Completed` arm ([`LeaseHand::completed`]). The first failed end of a request the gateway
+/// placed itself that meets the session's bound writes one line with the gateway and the worker:
+/// such an end has no answer in the stream, and a bound that bites in silence would hide the fault
+/// it bounds. Each later one writes a `debug!` line alone.
 fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> Option<Status> {
     match hand.completed(frame) {
         Ok(None) => None,

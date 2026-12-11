@@ -21,7 +21,7 @@ use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Tic
 use crate::engine::framework::admission::Part;
 
 /// A waiting ticket's place in its model's order: its band, the higher
-/// first, then its number.
+/// first, then its number. The band is its queue's own priority.
 pub(super) type Key = (Reverse<i32>, u64);
 
 /// The most tickets of one band that one pass reads: an order's reach.
@@ -69,7 +69,8 @@ impl Starved {
 /// A ticket joins at its filing ([`Self::join`]). It leaves at its turn,
 /// or where it leaves the file ([`Self::leave`], [`Self::leave_first`]).
 /// A pushed document and the file's close take out every ticket that
-/// waits no more ([`Self::keep_waiting`]). There is no other way in or
+/// waits no more ([`Self::keep_waiting`]); a push moves one that waits
+/// to its new queue ([`Self::refiled`]). There is no other way in or
 /// out. Each one is handed the request or the ticket's record. All but
 /// [`Self::leave_first`] come through [`Self::joined`] or [`Self::left`]:
 /// an order that keeps data of its own beside the arrivals turns it in
@@ -150,7 +151,7 @@ impl Order {
     /// and `asked` is the request that filed it.
     #[inline(always)]
     fn joined(key: &Key, asked: &Asked<'_>) {
-        debug_assert_eq!(key.0, Reverse(asked.band), "another band's request");
+        debug_assert!(key.0 .0 >= asked.band, "a queue under its request");
     }
 
     /// Every way out of the order comes here: the ticket of `key` left,
@@ -213,7 +214,7 @@ impl Order {
 
     /// The rings drop every ticket that waits no more: one that the
     /// arrivals hold no more.
-    fn keep_lined(&mut self) {
+    pub(super) fn keep_lined(&mut self) {
         let arrivals = &self.arrivals;
         if let Some(rings) = self.tenants.as_deref_mut() {
             rings.keep(|band, id| arrivals.contains(&(Reverse(band), id)));
@@ -323,7 +324,7 @@ impl Order {
     /// the tickets that wait still ([`Self::keep_lined`]), and rings that
     /// then hold none go: the order keeps rings again from its next
     /// ticket that joins a line. So does an order by size that holds
-    /// none.
+    /// none. Behind a move, each line is held to its tickets' waits.
     pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
         let before = self.arrivals.len();
         let mut by_size = self.by_size.as_deref_mut();
@@ -340,8 +341,50 @@ impl Order {
         });
         self.by_size.take_if(|by_size| by_size.is_empty());
         self.keep_lined();
+        if self.tenants.as_deref_mut().is_some_and(Rings::met) {
+            self.lined_by_wait(tickets);
+        }
         self.tenants.take_if(|rings| rings.is_empty());
         before - self.arrivals.len()
+    }
+
+    /// A ticket that stands ahead of one of its band that waited longer
+    /// leaves its line, as one filed so joins none ([`Self::join_line`]).
+    /// Two queues that a push joins may bring such a ticket.
+    fn lined_by_wait(&mut self, tickets: &FxHashMap<u64, Ticket>) {
+        let Some(rings) = self.tenants.as_deref_mut() else {
+            return;
+        };
+        let mut behind: Option<(Reverse<i32>, Instant)> = None;
+        for key in self.arrivals.iter().rev() {
+            let Some(ticket) = tickets.get(&key.1) else {
+                continue;
+            };
+            let earliest = behind.filter(|(band, _)| *band == key.0).map(|(_, at)| at);
+            if earliest.is_some_and(|at| at < ticket.issued) {
+                rings.leave(key.0 .0, key.1);
+            }
+            let at = earliest.map_or(ticket.issued, |at| at.min(ticket.issued));
+            behind = Some((key.0, at));
+        }
+    }
+
+    /// The waiting ticket of `key` stands under `band` from here on: a
+    /// push gives its request's number another queue. It keeps its number,
+    /// so it stands there by its arrival, and leaves the order by size
+    /// until the push files by size again ([`Self::sized_again`]). Its
+    /// tenant's line moves with it ([`Rings::moved`]).
+    pub(super) fn refiled(&mut self, key: &Key, ticket: &Ticket, band: i32) {
+        let stood = self.arrivals.remove(key);
+        debug_assert!(stood, "a waiting ticket stands in its order");
+        Self::left(key, Some(ticket));
+        if let Some(by_size) = self.by_size.as_deref_mut() {
+            by_size.taken_out(key.0, key.1, Some(ticket));
+        }
+        if let Some(rings) = self.tenants.as_deref_mut() {
+            rings.moved(key.0 .0, key.1, band);
+        }
+        self.arrivals.insert((Reverse(band), key.1));
     }
 
     /// The ticket of `key`, whose part is `part`, is filed by its size

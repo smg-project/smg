@@ -1841,8 +1841,7 @@ pub struct Constraints<'a> {
     pub target_worker: Option<u32>,
     /// Whether a decode's number counts ([`Self::target_worker`]) more
     /// places than the side may take: the places the decision's scratch
-    /// keeps for the count
-    /// ([`Scratch::count_among`](crate::engine::Scratch::count_among)),
+    /// keeps for the count (`Scratch::count_among`),
     /// ascending, each once, with every place of [`Self::places`] among
     /// them. The number then counts the rows at those places that the
     /// side's classes keep, and reaches a row only at a place the side may

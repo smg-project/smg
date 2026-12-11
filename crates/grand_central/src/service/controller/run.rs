@@ -1,5 +1,5 @@
-//! The standalone Grand Central's command line and start-up (design 2:
-//! the `remote` mode of the engine), as one function: the stock
+//! The standalone Grand Central's command line and start-up
+//! (`docs/service.md`, "Start the service"), as one function: the stock
 //! binary calls [`run`] with the stock catalog, a host's own binary with
 //! the stages it added. A host's binary that dials its workers with a
 //! client of its own calls [`run_dialing`]: [`run`] with that client's

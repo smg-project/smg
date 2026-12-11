@@ -59,8 +59,9 @@ A host's start has these steps.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
-   The engine keeps the channel under any document.
-   Its task keeps no snapshot where the document reads no load report and no named signal, and none of its policies keeps a report.
+   The engine keeps the channel under any document, and its task keeps the channel's newest snapshot under any document.
+   Where the document reads no load report and no named signal, and none of its policies keeps a report, nothing reads that snapshot.
+   A later document that reads load reports finds the last report at hand from its first decision.
 
 6. **It puts a later document in force on the running engine**: `engine.apply(spec)`, refused where the document's generation is not above the standing one.
    The next decision runs under it, and a decision under way ends under the one it began under.

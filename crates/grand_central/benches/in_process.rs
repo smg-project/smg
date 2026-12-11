@@ -88,7 +88,9 @@
 //! through its first ticket's band. `--order W` names the order by its
 //! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
-//! keep the other bands' cap and wait. `--put-out N` has the queue of the
+//! keep the other bands' cap and wait. `--queues N` has the scheduler of a
+//! run that times a ticket list `N` queues: the ones more stand over the
+//! requests' own, an entry each. `--put-out N` has the queue of the
 //! requests' band let that band put a placed request out (`can_preempt`),
 //! or asks the call that takes a host's wait for it: the bench's `waited`
 //! file says what each `N` is. `--reserve 1` has an admission that
@@ -237,7 +239,10 @@
 //! first untimed requests take the seeds of the first caller's first
 //! turns, 4,096 of them, or eight a worker where that is more: a cell that
 //! must meet a new key at every counted decision takes two values of
-//! `--decisions` above that.
+//! `--decisions` above that. Those seeds reach about two in three of the
+//! 4,096 sessions of a cell whose sessions come back. Such a cell states
+//! each session once more behind them, untimed, so no counted request is
+//! its session's first, and the run fails where one is.
 //!
 //! `--cold-kb N` counts a decision that finds its data cold. Before each
 //! timed decision the caller reads one byte of every 64-byte line of a
@@ -2155,6 +2160,13 @@ fn session_key(seed: u64) -> &'static str {
     &sessions[(seed % sessions.len() as u64) as usize].0
 }
 
+/// A seed for each of the cell's sessions, in their order: over them
+/// [`session`] and [`session_key`] name every session once. None where the
+/// run's cell made no sessions.
+fn session_seeds() -> impl Iterator<Item = u64> {
+    0..SESSIONS.get().map_or(0, Vec::len) as u64
+}
+
 /// A routing key of a request's own (`--new-keys 1`): the sixteen
 /// hexadecimal digits of `seed`, written into `digits`. A turn whose seed
 /// no earlier turn took states its session's first request. The list's
@@ -2392,6 +2404,8 @@ struct Run {
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
+    /// How many queues a ticket run's scheduler lists (`--queues`), or 0.
+    queues: usize,
     /// Whether that other model's own list of the run's workers is asked
     /// once ahead of the run, so the workers stand in the admission's pool
     /// (`--admission elsewhere-asked`).
@@ -2524,6 +2538,7 @@ fn run() -> Run {
         first_fit: false,
         order: None,
         reserve: 0,
+        queues: 0,
         pooled: false,
         put_out: 0,
         callers: 1,
@@ -2634,6 +2649,12 @@ fn run() -> Run {
                 let stated = number();
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
                 run.put_out = stated as u8;
+            }
+            "--queues" => {
+                // Eight at the most, checked ahead of the validator.
+                let queues = number();
+                assert!((1..=8).contains(&queues), "--queues: 1 to 8");
+                run.queues = queues as usize;
             }
             "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
@@ -3357,6 +3378,18 @@ fn measure(
     for turn in 0..(run.workers as u64 * 8).max(4_096) {
         assert!(decide(mix(turn)).is_some(), "a worker takes it");
     }
+    // A cell of sessions that come back states each of its sessions once
+    // more, untimed. The seeds above reach about two of its keys in three,
+    // and a timed request of a key that none reached would be its
+    // session's first: pinned, where the cell counts a pin that is found.
+    let returning = keeps_sessions() && !run.new_keys;
+    if returning {
+        for seed in session_seeds() {
+            assert!(decide(seed).is_some(), "a worker takes it");
+        }
+    }
+    let pinned = || host.engine.spec().engine().sessions().len();
+    let pinned_before = pinned();
 
     // A run by the clock: its callers and its line are the `threads`
     // file's.
@@ -3428,6 +3461,12 @@ fn measure(
     });
     let total = run.decisions * run.callers as u64;
     assert_eq!(placed.into_inner(), total, "a worker takes it");
+    // No request of a session that comes back was its session's first: the
+    // table holds no key more than the untimed requests left it.
+    assert!(
+        !returning || pinned() <= pinned_before,
+        "a counted request pinned a session of its own"
+    );
     print!(
         "cell={} workers={} callers={} overloaded={} publish_ms={} publications={} conversions={} allocations_per_decision={:.4} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         run.cell.name,

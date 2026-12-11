@@ -1,6 +1,6 @@
-//! The order inside a band for a pair that is sized by its estimate: under
-//! a queue that says `first-fit` or `best-fit`, a pair whose estimate fits
-//! passes a waiting ticket of its band whose whole prompt does not.
+//! The order inside a queue for a pair that is sized by its estimate.
+//! Under `first-fit` or `best-fit`, a pair whose estimate fits passes a
+//! waiting ticket of the same queue whose whole prompt does not.
 
 use super::*;
 
@@ -13,7 +13,7 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     // The queue's own longest wait leaves its threshold far off: no
     // ticket of a case turns starved while the case runs.
     let mut own = json!({
-        "priority": { "min": -100, "max": -100 },
+        "priority": -100,
         "size": 8,
         "timeout_ms": 600_000,
         "starvation_threshold_ms": 599_999,
@@ -22,9 +22,9 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
         own["order"] = json!(order);
     }
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -101, "size": 8, "timeout_ms": 1000 },
         own,
-        { "priority": { "min": -99, "max": -1 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -1, "size": 8, "timeout_ms": 1000 },
     ]);
     hosted(&queued(holding(presets, 1, pair_load_limits(), 8), queues))
 }

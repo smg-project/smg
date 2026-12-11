@@ -69,7 +69,7 @@ packages_of() {
         symphony)   echo smg-symphony smg-response-template ;;
         agentic)    echo data-connector smg-mcp smg-wasm wfaas ;;
         protocols)  echo openai-protocol smg-worker smg-external-router smg-service-discovery smg-gateway-api smg-auth smg-rl smg-client openapi-gen ;;
-        engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf ;;
+        engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf grand-central-perf gateway-e2e ;;
         kv)         echo kv-index smg-mesh smg-mm-rdma smg-grand-central grand-central-example ;;
         *) shard_row "$1" >/dev/null ;;
     esac
@@ -143,7 +143,7 @@ commands_of() {
         engine)
             # `engine-port` is on for the cases of the client crate's engine port: no package of the shard
             # asks for it, so nothing else would turn it on.
-            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port" ;;
+            echo "-p smg-grpc-client -p engine-zmq-client -p engine-zmq-adapter -p engine-servicer -p mock-worker -p gateway-perf -p grand-central-perf -p gateway-e2e --features engine-zmq-client/mock-engine,smg-grpc-client/engine-port" ;;
         kv)
             # The example controller rides the Grand Central crate's invocation: it asks for the crate's
             # `controller` feature, which this line turns on already, so nothing is built twice.

@@ -14,7 +14,10 @@
 //! during a telling reads the snapshot before it, beside what the stages
 //! have kept of the new one so far. A request that gives a snapshot of its
 //! own ([`RequestMaker::loads`](crate::engine::RequestMaker::loads)) is
-//! outside that order: its decision reads what it was given.
+//! outside that order: its decision reads what it was given. So is a
+//! document that comes in force behind a snapshot the task kept
+//! ([`InProcess::apply`]): its decisions read that snapshot, and the
+//! stages it built new hear the reports at the task's next upkeep.
 //!
 //! **Which workers.** Those the task told the stages as joined, by its
 //! follow of the registry the host handed ([`InProcess::set_registry`]),
@@ -103,8 +106,12 @@
 //! **What it costs.** A document none of whose stages keeps a report looks
 //! up no report and hears no word at a snapshot, and its follow reads
 //! nothing of a worker for a telling. Under a document that reads no load
-//! report and no named signal the task keeps a snapshot for such a stage
-//! alone, and no decision under it reads the engine's snapshot. A new
+//! report and no named signal the task tells a snapshot to such a stage
+//! alone, and no decision under it reads the engine's snapshot. The task
+//! keeps the snapshot under every document, told or not: one store at a
+//! publication. While the task holds a snapshot, the host's load monitor
+//! publishes its next one as a copy and edits none in place: under every
+//! document, too. A new
 //! document owes a whole read of the registry ([`InProcess::apply`]),
 //! so each worker's report is told to its stages. Where a stage keeps reports,
 //! a snapshot is at hand for decisions behind its telling: the registry's

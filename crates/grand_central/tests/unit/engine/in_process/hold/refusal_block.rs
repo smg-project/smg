@@ -100,7 +100,7 @@ fn a_held_request_and_a_full_queues_refusal_read_the_schedulers_block() {
     assert_eq!(of_full, Some(block), "one block for both");
 }
 
-/// A scheduler that writes no block answers by its own status, 503, with
+/// A scheduler that writes no block answers by its own status, 429, with
 /// no header, under a host that says no word of blocks.
 #[test]
 fn a_scheduler_with_no_block_answers_by_its_own_status() {
@@ -110,6 +110,6 @@ fn a_scheduler_with_no_block_answers_by_its_own_status() {
     assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");
     assert!(full.is_err());
     let block = of_held.expect("the place's own answer");
-    assert_eq!(answer(&block), (503, Vec::new()));
+    assert_eq!(answer(&block), (429, Vec::new()));
     assert_eq!(of_full, Some(block));
 }

@@ -925,9 +925,9 @@ async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
     // reserve a quarter of it: the bands under them read two prompts and a
     // quarter.
     let queues = json!([
-        { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -11, "size": 8, "timeout_ms": 1000 },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": -1,
             "size": 8,
             "timeout_ms": 1000,
             "reserved_share": 0.25,
@@ -1177,7 +1177,7 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
         "admissions":{"batch":{
           "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
           "scheduler":{"retry_after_s":{"min":1,"max":2},
-            "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
+            "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
            "admission":"batch"},

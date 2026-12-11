@@ -7,7 +7,7 @@ use super::*;
 /// [`bed`] whose generations are built under `fence`, as a replica's
 /// under a shared lease: its file's start passes the document and
 /// applies none.
-fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
+pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
 }
 
@@ -75,7 +75,7 @@ async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
 
 /// `bed` follows the standing generation of a leader that applied
 /// `documents` in their order, as a stream that begins now brings it.
-fn follow(bed: &Bed, documents: &[&str]) {
+pub(super) fn follow(bed: &Bed, documents: &[&str]) {
     follow_at(&bed.generations, documents);
 }
 
@@ -754,6 +754,150 @@ fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
         }
         assert_eq!(bed.generation(), 1);
     }
+}
+
+/// A read that fails is told once under each lead. A release and a take
+/// between two looks leave the same error standing, and the look behind
+/// the take tells it again, as a leader's look tells any state it cannot
+/// run. The read that works applies the document.
+#[test]
+fn a_read_that_fails_is_told_again_under_the_next_take() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(bed.generation(), 1, "the start's document, at the take");
+    assert_eq!(file.poll(), Look::Same);
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+    for told in 1..=2 {
+        for _ in 0..2 {
+            assert_eq!(
+                file.poll_reading(look, failing(NO_DESCRIPTOR)),
+                unread(NO_DESCRIPTOR)
+            );
+            assert_eq!(bed.rejected(), told, "once under one lead");
+        }
+        // Deposed, and back by a take, with no look between the two.
+        assert!(elector.release().expect("a release"), "it held the lease");
+        elector.tick(Instant::now()).expect("a take again");
+    }
+    assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
+    assert_eq!(bed.answered().2, RANDOM.as_bytes());
+}
+
+/// A file its replica never applied is read at the take though it never
+/// moved. A read that fails there is told once and tried again at the
+/// look after, and the read that works applies the document.
+#[test]
+fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[RANDOM]);
+    assert_eq!(file.poll(), Look::Same, "nothing new to show");
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        Look::Settling
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            file.poll_reading(look, failing(NO_DESCRIPTOR)),
+            unread(NO_DESCRIPTOR)
+        );
+        assert_eq!(bed.rejected(), 1, "told once");
+    }
+    assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
+    assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
+}
+
+/// A failed read of the file last read keeps it read: no older document comes back.
+#[test]
+fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[RANDOM]);
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        Look::Settling
+    );
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+
+    assert!(elector.release().expect("a release"), "it held the lease");
+    follow(&bed, &[RANDOM, LEAST_LOAD]);
+    follow(&bed, &[RANDOM, LEAST_LOAD, RANDOM]);
+    assert_eq!(file.poll(), Look::Same, "the file as it was read");
+    elector.tick(Instant::now()).expect("a take again");
+    for _ in 0..2 {
+        assert_eq!(file.poll(), Look::Same);
+    }
+    assert_eq!(bed.generation(), 3);
+    assert_eq!(bed.answered().2, RANDOM.as_bytes());
+}
+
+/// A standby's failed read leaves its state unread: once reads work it is
+/// shown, so a mount one step behind brings nothing older back.
+#[test]
+fn a_standbys_failed_read_is_read_again_and_brings_no_older_document_back() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 0, "a standby's silence is no verdict");
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 1, "told under the lead");
+    assert!(elector.release().expect("a release"), "it held the lease");
+
+    assert_eq!(file.poll(), Look::Shown, "read again once reads work");
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    follow(&bed, &[LEAST_LOAD, RANDOM, &bound_to(1)]);
+    elector.tick(Instant::now()).expect("a take again");
+    assert_eq!(file.poll(), Look::Same, "its document stood here since");
+    assert_eq!(
+        (bed.generation(), bed.answered().2),
+        (3, bound_to(1).into())
+    );
+}
+
+/// A failed read seen between a take's new term and its count is told once.
+#[test]
+fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
+    let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    let file = Arc::new(parking_lot::Mutex::new(file));
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.lock().poll(), Look::Settling);
+    assert!(elector.release().expect("a release"), "it held the lease");
+
+    let looked = Arc::new(parking_lot::Mutex::new(None));
+    let door = Arc::clone(&bed.generations);
+    let (watched, seen) = (Arc::clone(&file), Arc::clone(&looked));
+    elector.at_take(move || {
+        let found = watched.lock().poll_reading(look, failing(NO_DESCRIPTOR));
+        *seen.lock() = Some(found);
+        door.at_take();
+    });
+    elector.tick(Instant::now()).expect("a take again");
+    assert_eq!(*looked.lock(), Some(unread(NO_DESCRIPTOR)));
+    assert_eq!(bed.rejected(), 1);
+
+    assert_eq!(
+        file.lock().poll_reading(look, failing(NO_DESCRIPTOR)),
+        unread(NO_DESCRIPTOR)
+    );
+    assert_eq!(bed.rejected(), 1, "once under one term");
+    assert_eq!(
+        file.lock().poll(),
+        Look::Read(Ok(ApplyOutcome::Generation(2)))
+    );
 }
 
 /// A take that never led publishes nothing, so its replica follows the

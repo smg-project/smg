@@ -1,4 +1,4 @@
-//! The election wired into the run loop (design 10.1): where the lease lives,
+//! The election wired into the run loop: where the lease lives,
 //! the identity this replica holds it under, the thread that steps the
 //! elector, the standing the `Leader` call answers from on a replica that
 //! does not lead, and the reader of who leads ([`Leadership`]).
@@ -149,7 +149,8 @@ impl fmt::Display for LeasePlace {
     }
 }
 
-/// The election's configuration (design 10.1). The default is one replica
+/// The election's configuration (`docs/service.md`, "Leader election").
+/// The default is one replica
 /// that leads itself over a lease in its own process.
 ///
 /// The record gains fields: code outside this crate starts from the default
@@ -172,7 +173,7 @@ pub struct ElectionConfig {
     pub advertise: Option<String>,
 }
 
-/// The holder identity (design 10.1): `controller-id@host:port`, dialable
+/// The holder identity: `controller-id@host:port`, dialable
 /// without a Service and unique per instance; the id alone when no address
 /// is known.
 pub(crate) fn identity(controller_id: &str, address: Option<&str>) -> String {
@@ -719,7 +720,7 @@ fn run_loop(
         // own time, after the period or after a step that took longer than
         // the period, fits in the deadline.
         let began = Instant::now();
-        let ticked = elector.tick(began);
+        let ticked = elector.tick_taking(began, |term| taken(store, term));
         // The standing's term is the highest this replica saw or was told,
         // read before anybody is named: the loop's one reader of a term. The
         // elector counts the term of every record a step read, whatever the
@@ -832,12 +833,12 @@ fn run_loop(
                     match left {
                         Some(left) => again = left.alone,
                         // A term that leaves none to take: the replica
-                        // leads on as it stands.
+                        // keeps the lease, and its lead stays closed.
                         None => warn!(
                             identity = elector.identity(),
                             term,
                             followed,
-                            "the election refused the term the log followed: this replica keeps the lease, its writes stand under no term and no standby follows them until a later take"
+                            "the election refused the term the log followed: this replica keeps the lease and leads nothing until a later take"
                         ),
                     }
                 }
@@ -982,11 +983,22 @@ enum Streak {
     Waiting,
 }
 
-/// One line a change of role, a gone streak or a waiting one; a take's term
-/// to the store, and the step that finds its lead open. Where that take
-/// started no term in the store's log: one warning, and the term the log
-/// followed. The loop leaves the lease for that term, or keeps it where no
-/// term is left to take above it.
+/// A take's term to the store, ahead of the fence's stamp
+/// ([`Elector::tick_taking`]): from here the store's log refuses the old
+/// leader's snapshots and events. The list the take leads with is read first
+/// ([`MemoryStore::lead_taken`]): no row is written under the term ahead of
+/// its rise, so a row the read finds is an earlier leader's. Says whether
+/// the log started the term: one it followed already starts none.
+fn taken(store: &MemoryStore, term: u64) -> bool {
+    store.lead_taken();
+    store.set_term(term);
+    store.followed().is_none()
+}
+
+/// One line a change of role, a gone streak or a waiting one, and the step
+/// that finds a lead open. Where a take started no term in the store's log:
+/// one warning, and the term the log followed. The loop leaves the lease
+/// for that term, or keeps it where no term is left to take above it.
 fn report(
     elector: &Elector,
     tick: &TickOutcome,
@@ -1005,14 +1017,6 @@ fn report(
     match tick {
         TickOutcome::Acquired { term } => {
             following.clear();
-            // The list this take leads with: the replica's first take
-            // bears it, unproven over no row in its store and proven over
-            // a row, and a later take turns nothing
-            // ([`MemoryStore::lead_taken`]). It is read ahead of the
-            // term's rise: no row is written under the term until then,
-            // so a row the first read finds is a leader's before this one.
-            store.lead_taken();
-            store.set_term(*term);
             // The take started no term in the store's log.
             followed = store.followed();
             if let Some(followed) = followed {
@@ -1076,9 +1080,8 @@ fn report(
     // with no wait to name. Such a take holds the lease and leads nothing
     // until a renewal lands under the deadline: it says so in one line.
     match tick {
-        // A take that started no term says no line of a lead: the loop
-        // leaves it in this step. Where the loop keeps the lease, the next
-        // renewal says it.
+        // A take that started no term says no line of a lead: its lead
+        // stays closed, and the loop leaves it in this step or keeps it.
         TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {

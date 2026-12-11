@@ -55,7 +55,7 @@ fn estimating(held: bool, key: &str, profile: &str) -> AppliedSpec {
         let admissions = r#""admissions": { "batch": {
             "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
             "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
-              "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }] } } },"#;
+              "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
         (admissions, r#", "admission": "batch""#)
     } else {
         ("", "")

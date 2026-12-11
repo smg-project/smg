@@ -1,0 +1,285 @@
+//! The pages of a run: the `## Numbers` tables, the gate's verdicts and the speed bar.
+//!
+//! A Numbers table is one metric: a row a cell, a column a pool size, each entry the
+//! base's middle, the head's and the change. Under a table stands the largest spread of
+//! one side's repeats in it, where a side ran a cell twice or more: a change under it
+//! is the method's own noise. The gate does not read that line: it has its thresholds.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use anyhow::{bail, Context, Result};
+use gateway_perf::{
+    cells::Results,
+    gate::{self, Gates, Row},
+    median,
+    report::{per_side, spread, thousands},
+};
+
+use crate::bars::{self, Bars};
+
+/// The gates this build of the harness carries.
+pub const GATES: &str = include_str!("../gates.toml");
+
+/// How a metric's table is titled and printed: its key in an id, its title, the
+/// decimals of a value, and whether the change prints as a percentage (else as a
+/// difference).
+pub struct Metric {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub decimals: usize,
+    pub relative: bool,
+}
+
+/// The metrics a table is made for, in the order of the tables. A metric of a results
+/// file that is not here gets a table by its own name behind these.
+pub const METRICS: [Metric; 10] = [
+    Metric {
+        key: "user_instructions_per_decision",
+        title: "user instructions per decision",
+        decimals: 1,
+        relative: true,
+    },
+    Metric {
+        key: "user_instructions_added_per_decision",
+        title: "user instructions a part adds to its control's decision",
+        decimals: 1,
+        relative: true,
+    },
+    Metric {
+        key: "allocation_calls_per_decision",
+        title: "allocation calls per decision",
+        decimals: 2,
+        relative: false,
+    },
+    Metric {
+        key: "allocation_calls_added_per_decision",
+        title: "allocation calls a part adds to its control's decision",
+        decimals: 2,
+        relative: false,
+    },
+    Metric {
+        key: "rss_anon_peak_mb",
+        title: "anonymous resident memory, MB, the largest read of the long run",
+        decimals: 2,
+        relative: true,
+    },
+    Metric {
+        key: "rss_anon_kb_per_10k_decisions",
+        title: "anonymous resident memory that 10,000 more decisions add, kB",
+        decimals: 1,
+        relative: false,
+    },
+    Metric {
+        key: "hwm_mb",
+        title: "peak resident memory (VmHWM), MB",
+        decimals: 2,
+        relative: true,
+    },
+    Metric {
+        key: "rss_file_mb",
+        title: "file-backed resident memory, MB",
+        decimals: 2,
+        relative: true,
+    },
+    Metric {
+        key: "ns_per_decision",
+        title: "nanoseconds per decision (a time: it follows the machine's load)",
+        decimals: 1,
+        relative: true,
+    },
+    Metric {
+        key: "ns_added_per_decision",
+        title: "nanoseconds a part adds to its control's decision (a time)",
+        decimals: 1,
+        relative: true,
+    },
+];
+
+/// The three parts of an id: its cell, its pool size and its metric.
+pub fn parts(id: &str) -> Option<(&str, u32, &str)> {
+    let mut words = id.splitn(3, '/');
+    let (cell, size, metric) = (words.next()?, words.next()?, words.next()?);
+    Some((cell, size.parse().ok()?, metric))
+}
+
+/// A figure as a table prints it: rounded to the table's decimals, a zero with no minus
+/// sign.
+fn shown(value: f64, decimals: usize) -> f64 {
+    let scale = 10_f64.powi(i32::try_from(decimals).unwrap_or(0));
+    (value * scale).round() / scale + 0.0
+}
+
+/// One entry of a table: the base's middle, the head's and the change, a percentage
+/// where the metric is `relative` and its base is not zero, else a difference.
+fn entry(
+    decimals: usize,
+    relative: bool,
+    base: Option<&Vec<f64>>,
+    head: Option<&Vec<f64>>,
+) -> String {
+    let show = |value: f64| thousands(shown(value, decimals), decimals, false);
+    let middle = |values: Option<&Vec<f64>>| values.and_then(|values| median(values));
+    match (middle(base), middle(head)) {
+        (Some(before), Some(after)) => {
+            let change = if relative && before != 0.0 {
+                let percent = (after - before) / before.abs() * 100.0;
+                format!("{:+.1} %", shown(percent, 1))
+            } else {
+                thousands(shown(after - before, decimals), decimals, true)
+            };
+            format!("{} -> {} ({change})", show(before), show(after))
+        }
+        (None, Some(after)) => format!("{} (new)", show(after)),
+        (Some(before), None) => format!("{} -> -", show(before)),
+        (None, None) => "-".to_string(),
+    }
+}
+
+/// The Numbers tables of a run's results. `order` is the cells' order in a table: a
+/// cell it does not name stands behind the ones it names.
+pub fn numbers(results: &Results, order: &[&str]) -> String {
+    let sides = per_side(results);
+    let empty = BTreeMap::new();
+    let base = sides.get("base").unwrap_or(&empty);
+    let head = sides.get("pr").unwrap_or(&empty);
+    // metric -> cell -> pool size -> id
+    let mut tables: BTreeMap<&str, BTreeMap<&str, BTreeMap<u32, &String>>> = BTreeMap::new();
+    for id in base.keys().chain(head.keys()) {
+        if let Some((cell, size, metric)) = parts(id) {
+            let rows = tables.entry(metric).or_default();
+            rows.entry(cell).or_default().insert(size, id);
+        }
+    }
+    let known = METRICS.iter().map(|metric| metric.key);
+    let other = tables
+        .keys()
+        .copied()
+        .filter(|key| METRICS.iter().all(|metric| metric.key != *key));
+    let keys: Vec<&str> = known.chain(other).collect();
+    let mut pages = Vec::new();
+    for key in keys {
+        let Some(rows) = tables.get(key) else {
+            continue;
+        };
+        // A word no metric names prints as a figure of one decimal under its own name.
+        let named = METRICS.iter().find(|metric| metric.key == key);
+        let (title, decimals, relative) = named.map_or((key, 1, true), |metric| {
+            (metric.title, metric.decimals, metric.relative)
+        });
+        let sizes: BTreeSet<u32> = rows
+            .values()
+            .flat_map(|sized| sized.keys().copied())
+            .collect();
+        let mut lines = vec![format!("**{title}** (before -> after)"), String::new()];
+        let heads: Vec<String> = sizes.iter().map(|size| format!("{size} workers")).collect();
+        lines.push(format!("| cell | {} |", heads.join(" | ")));
+        lines.push(format!("|---|{}", "---|".repeat(sizes.len())));
+        let first = order.iter().copied().filter(|cell| rows.contains_key(cell));
+        let rest = rows.keys().copied().filter(|cell| !order.contains(cell));
+        let mut widest: Option<f64> = None;
+        for cell in first.chain(rest) {
+            let sized = &rows[cell];
+            let mut row = format!("| {cell} |");
+            for size in &sizes {
+                let id = sized.get(size);
+                let (before, after) = (
+                    id.and_then(|id| base.get(*id)),
+                    id.and_then(|id| head.get(*id)),
+                );
+                // One repeat has no spread to say.
+                let repeated = |values: &&Vec<f64>| values.len() > 1;
+                for values in [before, after].into_iter().flatten().filter(repeated) {
+                    widest = spread(values).into_iter().chain(widest).reduce(f64::max);
+                }
+                row.push_str(&format!(" {} |", entry(decimals, relative, before, after)));
+            }
+            lines.push(row);
+        }
+        if let Some(widest) = widest {
+            lines.push(String::new());
+            lines.push(format!(
+                "Largest spread of one side's repeats in this table: {:.2} %.",
+                widest * 100.0
+            ));
+        }
+        pages.push(lines.join("\n"));
+    }
+    let setup = if results.note.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nSetup: {}.", results.note)
+    };
+    format!("## Numbers\n\n{}{setup}\n", pages.join("\n\n"))
+}
+
+/// The gates of a file, or the harness's own. Its `repeats` is a run's repeats where
+/// the run names none. Its `filter` and `bench_args` choose the gateway perf crate's
+/// runs: this harness chooses cells, so a file that states either is refused.
+pub fn gates_of(path: Option<&Path>) -> Result<Gates> {
+    let gates = match path {
+        Some(path) => gate::load_gates(path)?,
+        None => gate::parse_gates(GATES).context("the harness's own gates")?,
+    };
+    if gates.filter.is_some() || !gates.bench_args.is_empty() {
+        bail!("a gate file's `filter` and `bench_args` are not read here: `--cells` chooses the cells");
+    }
+    Ok(gates)
+}
+
+/// The gate's verdict table over a run's results, by the gates of a file or the
+/// harness's own, and the exit code the gate gives.
+pub fn gate_page(results: &Results, gates: Option<&Path>) -> Result<(String, i32)> {
+    let gates = gates_of(gates)?;
+    let rows = gate::compare(results, &gates)?;
+    let code = i32::from(rows.iter().any(Row::fails));
+    Ok((gate::markdown(results, &rows), code))
+}
+
+/// The three pages of a run, and its exit code by their verdicts.
+pub struct Pages {
+    pub numbers: String,
+    pub gate: String,
+    pub bars: String,
+    /// 1 where a gated id regressed or is missing on the head, or a bar is missed, else
+    /// 0.
+    pub code: i32,
+}
+
+/// The pages of a run's results: `gates` and `bars` name files in the place of the
+/// harness's own. `differing` names the cells that ran by a different line or program
+/// on the two sides: the Numbers and the gate's page end with them.
+pub fn pages(
+    results: &Results,
+    order: &[&str],
+    differing: &[String],
+    gates: Option<&Path>,
+    bars: Option<&Path>,
+) -> Result<Pages> {
+    let (gate, gate_code) = gate_page(results, gates)?;
+    let bars = match bars {
+        Some(path) => Bars::load(path)?,
+        None => Bars::builtin()?,
+    };
+    let (bars, bars_code) = bars::report(results, &bars);
+    let turned = if differing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nRan by a different line or program on the two sides: {}. The change of such a cell is its run's as well as the code's.\n",
+            differing.join(", ")
+        )
+    };
+    Ok(Pages {
+        numbers: numbers(results, order) + &turned,
+        gate: gate + &turned,
+        bars,
+        code: gate_code.max(bars_code),
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/report/tests.rs"]
+pub(crate) mod tests;

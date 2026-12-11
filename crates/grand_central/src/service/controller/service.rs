@@ -1,4 +1,5 @@
-//! The controller's gRPC service (design 5.2): the one implementation of
+//! The controller's gRPC service (`docs/design-controller.md`, "On main,
+//! call by call"): the one implementation of
 //! `smg.policy.v1.GrandCentral`, mounted on every listener beside the
 //! health service, one instance a listener, holding that listener's scopes.
 //!
@@ -9,19 +10,20 @@
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
 //! samples. A standby serves that watch too, while it is synced with its
-//! leader's log. The leader serves `StepDown` too: the planned hand-over
-//! of its lease. A controller given a spec source serves
+//! leader's log. The leader serves `StepDown` too (the planned hand-over
+//! of its lease), and a standby's `Replicate` on the replication scope
+//! ([`Replication`]). A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
 //! refused:
 //! `PERMISSION_DENIED` where the listener mounts none of the call's scopes
 //! (the contract: the scope does not cover the RPC), `UNAUTHENTICATED`
 //! where it does and the listener's layer placed no principal on the call
-//! ([`principal`]), `UNIMPLEMENTED` where one stands and
-//! no step serves the call yet. The step that serves a call replaces that
-//! call's one line here, behind [`Service::admit`], acts for the principal
-//! it hands back and for no other peer, and adds what it reads to
-//! [`Shared`], which [`Shared::new`] alone builds.
+//! ([`principal`]), and `UNIMPLEMENTED` where one stands, the call is a
+//! spec call and the controller was started with no spec source. A served
+//! call runs behind [`Service::admit`], acts for the principal it hands
+//! back and for no other peer, and adds what it reads to [`Shared`], which
+//! [`Shared::new`] alone builds.
 //!
 //! The leader serves `WatchRegime` on the control scope too
 //! ([`watch_regime`]): the overload word of each model and zone, for an
@@ -78,7 +80,7 @@ use super::{
             Running,
         },
         standby::{Follower, Lag, Lapse},
-        Batches, Replication,
+        Batches, Replication, Wakes,
     },
     session,
     snapshot::{self, SnapshotQuery},
@@ -331,14 +333,15 @@ impl Shared {
         deciders: usize,
     ) -> io::Result<Self> {
         // The sweep's clock carries the pass of the trees the worker objects
-        // were handed.
+        // were handed, and its read of the block sizes in their KV tables.
         let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
             elector.fence(),
             Arc::clone(&store),
         );
-        let gateways = Arc::new(gateways.keeping(objects.sent_trees()));
+        let gateways = gateways.keeping(objects.sent_trees());
+        let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // The store's word to the engine asks this replica's worker objects.
         // It is given here, ahead of the deciders' start and of any hand: a
         // word the store was given before fails a debug build.
@@ -377,6 +380,7 @@ impl Shared {
             catalog,
             Arc::clone(&objects),
             place.is_shared().then(|| elector.fence()),
+            Arc::clone(&lag),
         ));
         // The open of a watch and each step of a standby's open watch ask
         // one reader whether this replica follows its leader in sync.
@@ -402,6 +406,7 @@ impl Shared {
                 Arc::clone(&log),
                 elector.fence(),
                 objects,
+                Wakes::new(feed.moved(), role.clone()),
             )
             .telling(Arc::clone(&generations)),
             follows,

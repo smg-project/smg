@@ -824,7 +824,7 @@ fn admission() -> Admission {
         "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     serde_json::from_value(admission).expect("an admission")

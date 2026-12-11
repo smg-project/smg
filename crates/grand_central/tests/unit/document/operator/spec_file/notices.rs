@@ -11,18 +11,23 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 use super::*;
 
 /// How long a burst of notices settles, as the directory's watch lets one.
-const SETTLE: Duration = Duration::from_millis(200);
+pub(super) const SETTLE: Duration = Duration::from_millis(200);
 
 /// Notices that a case sends by hand, of a watch that stands while the
 /// case says so.
-struct ByHand {
+pub(super) struct ByHand {
     stands: Arc<AtomicBool>,
     /// Whether the next keep of the watch is told a notice, once: the
     /// case's word for a watch that is lost at that instant.
     told_at_keep: Arc<AtomicBool>,
+    /// What a case runs at each keep of the watch, where it set one.
+    at_keep: AtKeep,
     wake: Sender<()>,
     woken: Receiver<()>,
 }
+
+/// A case's own step at each keep of the watch.
+type AtKeep = Arc<parking_lot::Mutex<Option<Box<dyn FnMut() + Send>>>>;
 
 impl Notices for ByHand {
     const SLOW: Duration = SLOW_LOOK;
@@ -30,6 +35,9 @@ impl Notices for ByHand {
     fn kept(&mut self) -> bool {
         if self.told_at_keep.swap(false, Ordering::SeqCst) {
             self.wake.try_send(()).expect("room for one notice");
+        }
+        if let Some(step) = self.at_keep.lock().as_mut() {
+            step();
         }
         self.stands.load(Ordering::SeqCst)
     }
@@ -47,7 +55,7 @@ impl Notices for ByHand {
 }
 
 /// A watch of a bed's file that runs with a case's own notices.
-struct ByHandRun {
+pub(super) struct ByHandRun {
     /// The instant of each look, on the held clock, since the run began.
     seen: Arc<parking_lot::Mutex<Vec<Duration>>>,
     /// The end the case sends its notices on.
@@ -57,6 +65,7 @@ struct ByHandRun {
     /// Whether the next keep of the watch is told a notice: the case's
     /// word.
     told_at_keep: Arc<AtomicBool>,
+    at_keep: AtKeep,
     stop: watch::Sender<bool>,
     watching: JoinSet<Result<(), JoinError>>,
 }
@@ -66,6 +75,16 @@ impl ByHandRun {
     /// stands or not as `stands` says. A loop that looks without end fails
     /// at the look past the case's bound.
     fn of(bed: &Bed, stands: bool) -> Self {
+        Self::running(bed.start(), stands, |by_hand| by_hand)
+    }
+
+    /// [`ByHandRun::of`] over a watch that a case started, with the notices
+    /// that `wrap` makes of the case's own.
+    pub(super) fn running<N: Notices>(
+        file: SpecFile,
+        stands: bool,
+        wrap: impl FnOnce(ByHand) -> N,
+    ) -> Self {
         let began = tokio::time::Instant::now();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let timed = {
@@ -80,34 +99,53 @@ impl ByHandRun {
         let (wake, woken) = channel(1);
         let stands = Arc::new(AtomicBool::new(stands));
         let told_at_keep = Arc::new(AtomicBool::new(false));
+        let at_keep = AtKeep::default();
         let notices = ByHand {
             stands: Arc::clone(&stands),
             told_at_keep: Arc::clone(&told_at_keep),
+            at_keep: Arc::clone(&at_keep),
             wake: wake.clone(),
             woken,
         };
         let (stop, stopped) = watch::channel(false);
         let mut watching = JoinSet::new();
-        watching.spawn(bed.start().run_noticing(stopped, timed, notices));
+        watching.spawn(file.run_noticing(stopped, timed, wrap(notices)));
         Self {
             seen,
             wake,
             stands,
             told_at_keep,
+            at_keep,
             stop,
             watching,
         }
     }
 
-    fn seen(&self) -> Vec<Duration> {
+    /// Runs `step` at each keep of the watch from here on.
+    pub(super) fn at_keep(&self, step: impl FnMut() + Send + 'static) {
+        *self.at_keep.lock() = Some(Box::new(step));
+    }
+
+    pub(super) fn seen(&self) -> Vec<Duration> {
         self.seen.lock().clone()
     }
 
-    fn notice(&self) {
+    pub(super) fn notice(&self) {
         self.wake.try_send(()).expect("room for one notice");
     }
 
-    async fn end(mut self) {
+    /// Marks the next keep of the watch. The mark stands until a keep
+    /// takes it ([`ByHandRun::marked_at_keep`]).
+    pub(super) fn mark_at_keep(&self) {
+        self.told_at_keep.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the mark still stands: no keep of the watch came since.
+    pub(super) fn marked_at_keep(&self) -> bool {
+        self.told_at_keep.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn end(mut self) {
         self.stop.send_replace(true);
         ended(&mut self.watching)
             .await
@@ -255,7 +293,7 @@ async fn a_notice_told_while_the_watch_is_kept_wakes_the_next_look() {
 }
 
 /// The real clock's wait until `met`, ten seconds at most.
-async fn until(what: &str, met: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, met: impl Fn() -> bool) {
     for _ in 0..1_000 {
         if met() {
             return;
@@ -267,7 +305,7 @@ async fn until(what: &str, met: impl Fn() -> bool) {
 
 /// A watch of the file at `path` over `bed`'s door, with the directory's
 /// own watch, as the product runs it: the count of its looks, and its ends.
-struct Watched {
+pub(super) struct Watched {
     looks: Arc<AtomicUsize>,
     stop: watch::Sender<bool>,
     watching: JoinSet<Result<(), JoinError>>,
@@ -275,20 +313,29 @@ struct Watched {
 
 impl Watched {
     fn of(bed: &Bed, path: &Path) -> Self {
-        let looks = Arc::new(AtomicUsize::new(0));
-        let counted = {
-            let looks = Arc::clone(&looks);
-            move |path: &Path| {
-                looks.fetch_add(1, Ordering::SeqCst);
-                look(path)
-            }
-        };
         let file = SpecFile::start(path.to_path_buf(), Arc::clone(&bed.generations));
         let file = file.expect("a valid document");
         let notices = DirectoryNotices::of(path.to_path_buf());
+        Self::over(|stopped, counted| file.run_noticing(stopped, counted, notices))
+    }
+
+    /// The watch that `run` starts with the stop's end and a look that
+    /// counts itself.
+    pub(super) fn over<F>(run: impl FnOnce(watch::Receiver<bool>, CountedLook) -> F) -> Self
+    where
+        F: Future<Output = Result<(), JoinError>> + Send + 'static,
+    {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted: CountedLook = {
+            let looks = Arc::clone(&looks);
+            Box::new(move |path: &Path| {
+                looks.fetch_add(1, Ordering::SeqCst);
+                look(path)
+            })
+        };
         let (stop, stopped) = watch::channel(false);
         let mut watching = JoinSet::new();
-        watching.spawn(file.run_noticing(stopped, counted, notices));
+        watching.spawn(run(stopped, counted));
         Self {
             looks,
             stop,
@@ -296,13 +343,13 @@ impl Watched {
         }
     }
 
-    fn looks(&self) -> usize {
+    pub(super) fn looks(&self) -> usize {
         self.looks.load(Ordering::SeqCst)
     }
 
     /// Waits until the watch rests: no look comes for more than two polls.
     /// A loop with no notices looks twice in that time.
-    async fn rests(&self) {
+    pub(super) async fn rests(&self) {
         until("the first look", || self.looks() >= 1).await;
         for _ in 0..8 {
             let before = self.looks();
@@ -314,13 +361,16 @@ impl Watched {
         panic!("the watch does not rest: it looks on, poll after poll");
     }
 
-    async fn end(mut self) {
+    pub(super) async fn end(mut self) {
         self.stop.send_replace(true);
         ended(&mut self.watching)
             .await
             .expect("the loop's last join");
     }
 }
+
+/// The file system's look, counted by a [`Watched`].
+pub(super) type CountedLook = Box<dyn FnMut(&Path) -> Seen + Send>;
 
 /// A rename of a finished file over the watched one wakes the watch: the
 /// edit is in force long before the slow look could find it.
