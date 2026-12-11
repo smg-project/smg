@@ -94,7 +94,6 @@ pub use self::{
     tls::TlsError,
 };
 use self::{
-    policy::generations::Generations,
     principal::Layer,
     readiness::Phase,
     replication::{
@@ -1434,7 +1433,6 @@ impl Controller {
                     follows.is_some(),
                     &config.controller_id,
                     &store,
-                    &shared.generations,
                 ));
                 tokio::select! {
                     () = &mut shutdown => Leave::Signal,
@@ -1667,8 +1665,7 @@ fn following(listeners: &[Bound]) -> Result<u16, NoFollow> {
 /// turn once in the log: the word's one writer while the controller serves.
 /// `told` is the word the listeners hold at the call. A replica that runs
 /// no standby (`follows` false) is ready from its first look to its drain,
-/// so its word is told once. The spec door is told at each turn whether
-/// the standby is synced ([`Generations::at_sync`]). Never resolves.
+/// so its word is told once. Never resolves.
 async fn tell_readiness(
     mut role: Readiness,
     reporters: &[HealthReporter],
@@ -1676,12 +1673,10 @@ async fn tell_readiness(
     follows: bool,
     controller_id: &str,
     store: &MemoryStore,
-    generations: &Generations,
 ) -> Infallible {
     let mut said = None;
     loop {
         let (state, turn) = role.read();
-        generations.at_sync(follows && state == State::Follower);
         let ready = state.is_ready();
         if told != Some(ready) {
             let word = if ready {

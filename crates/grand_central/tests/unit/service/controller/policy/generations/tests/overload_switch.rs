@@ -5,7 +5,7 @@
 //! An admission that is on: the catalog a controller serves takes it
 //! under `count-only` and under `enforce`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     health::overload::OverloadThresholds, identity::basic::Worker, registry::WorkerRegistry,
@@ -13,7 +13,7 @@ use smg_worker::{
 };
 
 use super::{
-    super::{states_on, Generations},
+    super::{states_on, Generations, Lag},
     bind, election, enforce, followed, generations, generations_under, roll_back, sent, switched,
     switched_by, yaml, DIFFERS,
 };
@@ -187,7 +187,8 @@ fn stating_under(
     let store = Arc::new(MemoryStore::new());
     let holder = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START);
     let holder = Arc::new(holder);
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence);
+    let lag = Lag::new(Duration::ZERO).1;
+    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence, lag);
     (store, holder, door)
 }
 
@@ -287,7 +288,7 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let stock_pass = AppliedSpec::validate_digested;
     let door = DocumentManager::validating(Arc::clone(&store), stock(), Vec::new(), stock_pass);
     let entered = states_on(Arc::clone(&holder), None);
-    let door = Generations::over(door.telling(entered), None);
+    let door = Generations::over(door.telling(entered), None, Lag::new(Duration::ZERO).1);
     register(&store, &holder, a);
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
     assert_eq!(stated(&holder, a), none);

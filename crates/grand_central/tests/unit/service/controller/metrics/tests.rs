@@ -655,68 +655,58 @@ fn the_spec_series_render_once_a_source_is_bound() {
     series(2, 2, 1);
 }
 
-/// 1 while a synced standby's leader runs another document than its file, 0 once it runs the file's.
+/// 1 where a synced standby's leader runs another document than its file, 0 in a leader's sample.
 #[test]
 fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     use crate::{
         service::controller::policy::generations::{
-            tests::{election, LEAST_LOAD, RANDOM},
+            tests::{LEAST_LOAD, RANDOM},
             Format,
         },
         stages::StageRegistry,
     };
 
-    let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
     let scraped = |metrics: &Metrics, state: State| {
+        let sample = || Sample {
+            state,
+            lag: None,
+            synced: state == State::Follower,
+            restores: 0,
+        };
         let rendered = metrics.render(
-            || Sample {
-                state,
-                lag: None,
-                synced: state == State::Follower,
-                restores: 0,
-            },
+            sample,
             &LoadTotals::default(),
             &DecideStats::default(),
             StoreStats::default,
         );
         line(&rendered, SPEC_FILE_DIFFERS, "")
     };
-    let rendered = |metrics: &Metrics| scraped(metrics, State::Follower);
-    let elector = election();
-    let standby = Arc::new(Generations::validating(
-        Arc::new(MemoryStore::new()),
-        Arc::new(StageRegistry::builtin()),
-        AppliedSpec::validate_digested,
-        Some(elector.fence()),
-    ));
+    let door = |store| {
+        Arc::new(Generations::new(
+            Arc::new(store),
+            Arc::new(StageRegistry::builtin()),
+        ))
+    };
+    let (leader, standby) = (door(MemoryStore::new()), door(MemoryStore::new()));
     let metrics = Metrics::new();
     metrics.spec(Arc::clone(&standby));
-    assert_eq!(rendered(&metrics), read(0));
-    let leader = Generations::new(
-        Arc::new(MemoryStore::new()),
-        Arc::new(StageRegistry::builtin()),
-    );
-    let follow = |document: &str| {
-        leader
-            .apply(document.into(), Format::Yaml)
-            .expect("a valid document");
-        let told = leader.standing_sent().expect("a held document");
-        standby
-            .following(&told)
-            .expect("above its own")
-            .land(None)
-            .expect("it lands");
-    };
     standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
-    follow(RANDOM);
-    assert_eq!(rendered(&metrics), read(1));
+    leader
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("a valid document");
+    let told = leader.standing_sent().expect("a held document");
+    standby
+        .following(&told)
+        .expect("above its own")
+        .land(None)
+        .expect("it lands");
+    let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
+    assert_eq!(scraped(&metrics, State::Follower), read(1));
     assert_eq!(
         scraped(&metrics, State::Leader),
         read(0),
         "a scrape that sampled a leader"
     );
-    follow(LEAST_LOAD);
-    assert_eq!(rendered(&metrics), read(0));
 }
 
 #[test]

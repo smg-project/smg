@@ -178,7 +178,11 @@ impl Follower {
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
         }
-        following.map_or(Ok(()), |following| following.land(None))?;
+        match (following, &self.generations) {
+            (Some(following), _) => following.land(None)?,
+            (None, Some(generations)) => generations.restored_without_generation(),
+            (None, None) => {}
+        }
         Ok(true)
     }
 
@@ -457,12 +461,13 @@ pub(crate) struct LagWriter {
 
 impl LagWriter {
     /// A frame of the leader's stream, or the last part of its snapshot,
-    /// left this replica at the head at `at`.
-    pub(crate) fn applied(&self, at: Instant) {
+    /// left this replica at the head at `at`. `true` where it tells a turn
+    /// ([`Self::turn`]): the sync starts.
+    pub(crate) fn applied(&self, at: Instant) -> bool {
         let before = self.store(at);
         // The clock is read after the write: whoever read the frame before
         // this one read it no later.
-        self.turn(before, Instant::now());
+        self.turn(before, Instant::now())
     }
 
     /// Forgets the last frame at the head, and tells a turn where there was
@@ -503,7 +508,7 @@ impl LagWriter {
     /// reader judges the sync by the clock at its read, so one may have
     /// read it gone whatever instant the new frame carries: an apply that
     /// straddles the lapse writes a frame dated before it.
-    fn turn(&self, before: u64, wrote: Instant) {
+    fn turn(&self, before: u64, wrote: Instant) -> bool {
         let silent = before.checked_sub(1).is_none_or(|before| {
             let last = self.lag.origin + Duration::from_micros(before);
             wrote.saturating_duration_since(last) >= self.lag.within
@@ -511,6 +516,7 @@ impl LagWriter {
         if silent {
             self.lag.turns.send_modify(|turns| *turns += 1);
         }
+        silent
     }
 
     /// The standby asks its leader to be restored: an event of the
@@ -1116,8 +1122,9 @@ impl Standby {
             // term alone: a row of the standby's own stands under none,
             // and a head stated at its number is another event's.
             let place = self.follower.place();
-            if batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq) {
-                self.lag.applied(now);
+            let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
+            if at_head && self.lag.applied(now) {
+                self.shared.generations.sync_started();
             }
         }
     }

@@ -64,7 +64,7 @@
 use std::{
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -75,6 +75,7 @@ use tokio::{sync::watch, task::JoinError};
 use tracing::{debug, warn};
 
 use super::super::{
+    replication::standby::Lag,
     spec_store::{SpecStore, StoreRefused},
     wire,
     workers::worker_wire::{self, Refused as Unfollowed},
@@ -264,8 +265,10 @@ pub(crate) struct Generations {
     file: Mutex<Option<(Digest, u64)>>,
     /// The file and the generation's number its difference was last warned of.
     warned: Mutex<Option<((Digest, u64), u64)>>,
-    /// Whether this replica's standby is synced: it then runs its leader's generation.
-    synced: AtomicBool,
+    /// The standby's lag: whether this replica follows its leader in sync, read at each comparison.
+    lag: Arc<Lag>,
+    /// The number of the generation a restore left standing because its snapshot held none; 0 for none.
+    kept_by_restore: AtomicU64,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -401,6 +404,7 @@ impl Generations {
         catalog: Arc<StageRegistry>,
         holder: Arc<Objects<Members>>,
         fence: Option<Arc<Fence>>,
+        lag: Arc<Lag>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
         let states = states_on(holder, fence.clone());
@@ -415,11 +419,11 @@ impl Generations {
         });
         Self {
             entered,
-            ..Self::over(door.telling(hook), fence)
+            ..Self::over(door.telling(hook), fence, lag)
         }
     }
 
-    fn over(door: DocumentManager, fence: Option<Arc<Fence>>) -> Self {
+    fn over(door: DocumentManager, fence: Option<Arc<Fence>>, lag: Arc<Lag>) -> Self {
         Self {
             door,
             dry_turn: SerialTurn::new(DRY_RUNS_WAITING),
@@ -433,7 +437,8 @@ impl Generations {
             unfollowed: Mutex::new(None),
             file: Mutex::new(None),
             warned: Mutex::new(None),
-            synced: AtomicBool::new(false),
+            lag,
+            kept_by_restore: AtomicU64::new(0),
             entered: watch::Sender::new(0),
         }
     }
@@ -1029,23 +1034,32 @@ impl Generations {
     ) -> Option<(Digest, u64)> {
         let file = (*self.file.lock())?;
         let standing = standing?;
-        (!stood(file, (number, standing), base)).then_some(file)
+        let leaders = number != self.kept_by_restore.load(Ordering::Relaxed);
+        (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
-    /// The readiness's word at each turn: a synced standby compares its file as a look does.
-    pub(crate) fn at_sync(&self, synced: bool) {
-        self.synced.store(synced, Ordering::Relaxed);
-        if synced {
-            self.observing(|number, standing, base| self.compare_file(number, standing, base));
-        }
+    /// The standby's sync started: it compares its file as a look does.
+    pub(crate) fn sync_started(&self) {
+        self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
-    /// Warns of a new difference. The caller holds the lock of the bytes held.
+    /// A restore whose snapshot held no generation: the one standing here is not its leader's.
+    pub(crate) fn restored_without_generation(&self) {
+        self.kept_by_restore
+            .store(self.generation(), Ordering::Relaxed);
+    }
+
+    /// Warns of a new difference while this replica follows in sync. The caller holds the lock of the bytes held.
     fn compare_file(&self, number: u64, standing: Option<Digest>, base: Option<audit::Base>) {
-        let follows = self.synced.load(Ordering::Relaxed) && self.lead().is_none();
-        let differing = follows
-            .then(|| self.differing_file(number, standing, base))
-            .flatten()
+        let synced = self
+            .lag
+            .read(Instant::now())
+            .is_some_and(|(_, lapse)| lapse.synced());
+        if self.lead().is_some() || !synced {
+            return;
+        }
+        let differing = self
+            .differing_file(number, standing, base)
             .map(|file| (file, number));
         let mut warned = self.warned.lock();
         let new = differing.filter(|differing| *warned != Some(*differing));
@@ -1317,7 +1331,7 @@ impl Following<'_> {
             number,
             change,
         } = self;
-        match (change, at) {
+        let landed = match (change, at) {
             (Some((next, kept)), at) => {
                 // An audit's generation enters with its base: a file that
                 // holds the base stood.
@@ -1340,7 +1354,11 @@ impl Following<'_> {
                 Ok(())
             }
             (None, None) => Ok(()),
+        };
+        if landed.is_ok() {
+            door.kept_by_restore.store(0, Ordering::Relaxed);
         }
+        landed
     }
 }
 
