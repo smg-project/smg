@@ -77,54 +77,11 @@ fn without(lists: &Lists, prefills: bool, place: usize) -> Lists {
     }
 }
 
-/// Under rings with a bounded-load rule a pair that states a route's rule
-/// is placed as the gateway's own pair selection places it. That selection
-/// narrows each of its two lists by the route's filter ahead of that
-/// side's policy (the `admitted` test of `pair_pass`,
-/// `model_gateway/src/routers/common/placement.rs`, lines 4338 to 4343 at
-/// 92e670f989), and hands the policy the workers that are left (lines 4535
-/// to 4536 for the prefills, line 4598 for the decodes). So a side's mean,
-/// its bound and its place's owner are those workers'
-/// (`load_ok` and `find_worker_with_load_balance` in
-/// `model_gateway/src/policies/prefix_hash.rs`).
-///
-/// Three prefills and three decodes stand on the lent ring, the two lists
-/// mixed, and every prefill pairs with every decode. One list's workers
-/// hold a state's requests and the rule refuses one of them. The other
-/// list is idle and the rule takes its every worker: that side goes to its
-/// place's owner. Under the preset's rule a worker is past the bound where
-/// it holds more requests than the mean and ten more, the request counted
-/// in the mean.
-///
-/// In the first state the rule refuses the place's owner, which is idle.
-/// The next worker of the list on the ring holds 30 requests and the third
-/// none. The bound over the rule's two is 25.5: the next worker is passed
-/// over, and the third takes the request. Over all three the bound is
-/// 20.3.
-///
-/// In the second the rule refuses the third worker, which holds 60
-/// requests. The owner holds 24 and the next worker none. The bound over
-/// the rule's two is 22.5: the owner is passed over, and the next worker
-/// takes the request. Over all three the bound is 38.3, and the owner
-/// keeps the key.
-///
-/// In the third the rule refuses the third worker, which is idle. The
-/// owner holds 40 requests and the next worker 38. The bound over the
-/// rule's two is 49.5, and the owner takes the request. Over all three
-/// the bound is 36.3.
-///
-/// The last is the first with no rule: the side goes to the owner.
-///
-/// Each state that states a rule is asked a second time, over lists that
-/// hold the rule's workers alone with no rule stated. The pair goes to the
-/// same two workers there: what a state expects is the rings' own answer
-/// over those lists.
-///
-/// Each state is asked on the prefills and on the decodes, under six keys.
-/// A failure names each ask that parts, with the steps of the ring's walk
-/// to the worker each side went to.
+/// A pair's bounded ring takes its bound over the workers the rule takes.
 #[test]
 fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
+    // In each ruled state the bound over the rule's two workers and the one over
+    // all three part on which worker takes the side.
     const STATES: [Ruled; 4] = [
         ([0, 30, 0], Some(0), 2),
         ([24, 0, 60], Some(2), 1),
@@ -203,11 +160,7 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     assert!(walks.len() > 1, "every key's walk starts at one worker");
 }
 
-/// Under rings with a bounded-load rule a pair's rule is asked of every
-/// worker of its two lists ahead of the decision, the prefills' first and
-/// each list in its order, and of the decision's two picks behind that, as
-/// under a picker that takes turns. The rings with no such rule hold no
-/// pair: the rule is asked of the two picks alone.
+/// A pair's rule is asked of both lists ahead under a bounded ring alone.
 #[test]
 fn a_pairs_bounded_ring_asks_a_routes_rule_of_both_lists_ahead() {
     let lists = Lists::of(3, 3);

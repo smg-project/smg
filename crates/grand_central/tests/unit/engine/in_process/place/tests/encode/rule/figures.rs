@@ -45,14 +45,7 @@ fn asked_under(presets: [&str; 3], item: bool) -> [Vec<WorkerId>; 3] {
     [asked.into_inner(), held, pick.map(id).to_vec()]
 }
 
-/// Under a scorer that orders a side of its pair by its rows, an encode
-/// request's rule is asked of every prefill and then of every decode ahead
-/// of the first decision, and of the pick's two workers behind it, with an
-/// item or with none: whichever side's profile holds the scorer. No
-/// encoder is asked, and the encoders' profile holds no request: under
-/// `least_load` there and `random` on the pair's two sides, the rule is
-/// asked of the pick's two workers alone. So it is under `power_of_two`
-/// on the pair's two sides, whose picker draws two rows.
+/// An encode request's rule is asked of its pair's lists ahead under a scorer that orders by rows.
 #[test]
 fn an_encode_requests_rule_is_asked_of_its_pairs_lists_ahead_under_a_scorer_that_orders_a_side_by_its_rows(
 ) {

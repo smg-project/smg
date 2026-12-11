@@ -35,12 +35,7 @@ fn asked_under(ring: &str, three: &Three, item: bool) -> (Vec<WorkerId>, [usize;
     (calls, [prefill, decode])
 }
 
-/// Under rings with a bounded-load rule an encode request's rule is asked
-/// of every prefill and of every decode ahead of the first decision, each
-/// list in its order, and of the pair's two picks behind that, as under a
-/// picker that takes turns: with the item it carries, and with none. It is
-/// asked of no encoder. The rings with no such rule hold no request: the
-/// rule is asked of the two picks alone.
+/// An encode request's rule is asked of its pair's lists ahead under a bounded ring alone.
 #[test]
 fn an_encode_request_under_bounded_rings_asks_its_rule_of_its_pairs_lists_ahead() {
     for (kind, item) in [("one item", true), ("no item", false)] {
