@@ -2646,7 +2646,7 @@ impl Tickets {
         for held in file.held.values_mut() {
             held.waiting = 0;
             for order in held.orders.values_mut() {
-                order.keep_waiting(tickets, &|band| band);
+                order.keep_waiting(tickets, &Some);
             }
         }
         first.then_some(ended)
@@ -2733,8 +2733,8 @@ impl Tickets {
                 let first = records.find(|ticket| ticket.stands == Stands::Waiting);
                 let room = first.and_then(|first| rooms.room(admission, model, first.pools));
                 let queue_of = |band: i32| match &room {
-                    Some(room) => room.entries().queue_of(band),
-                    None => band,
+                    Some(room) => room.holds(band).then(|| room.entries().queue_of(band)),
+                    None => Some(band),
                 };
                 let left = order.keep_waiting(tickets, &queue_of);
                 let left = u32::try_from(left).unwrap_or(u32::MAX);

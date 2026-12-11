@@ -1890,7 +1890,11 @@ pub struct AdmissionQueue {
     /// goes to the queue above it, and a number over the highest queue is
     /// never held. Left out, the queue takes every priority, and is its
     /// scheduler's one queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "one_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub priority: Option<i32>,
     /// The most tickets of the queue's bands in one host: from 1 to 65535,
     /// and at most the scheduler's `size` where that is written. A queue
@@ -1932,6 +1936,46 @@ pub struct AdmissionQueue {
     /// could be put out. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+}
+
+/// What a queue's `priority` takes, as its read says where it refuses.
+const ONE_PRIORITY: &str = "one priority, as `priority: -1`, and no range: a queue holds its priority and every number under it, down to the next queue";
+
+/// Reads a queue's `priority`: one whole number, or none.
+fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    struct OnePriority;
+
+    impl<'de> Visitor<'de> for OnePriority {
+        type Value = Option<i32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(ONE_PRIORITY)
+        }
+
+        fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Signed(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Unsigned(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, written: D) -> Result<Self::Value, D::Error> {
+            written.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_option(OnePriority)
 }
 
 /// The scheduler of an admission's hold: whether it holds, the range of a

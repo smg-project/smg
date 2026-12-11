@@ -171,7 +171,7 @@ fn a_queue_that_states_no_priority_is_its_schedulers_one_queue() {
 }
 
 /// A queue's priority is one whole number. A range of priorities, as a
-/// match writes one, is the reader's refusal: no queue states a range.
+/// match writes one, is the reader's refusal, which names the one value.
 #[test]
 fn a_range_of_priorities_is_the_readers_refusal() {
     for range in [json!({ "max": -1 }), json!({ "min": 0, "max": 9 })] {
@@ -182,7 +182,8 @@ fn a_range_of_priorities_is_the_readers_refusal() {
             "admissions": { "held": scheduled(json!({ "queues": [queue] })) }
         });
         let refused = serde_json::from_value::<PolicySpec>(written).expect_err("a range");
-        assert!(refused.to_string().contains("i32"), "{refused}");
+        let words = refused.to_string();
+        assert!(words.contains("`priority: -1`, and no range"), "{words}");
     }
 }
 
