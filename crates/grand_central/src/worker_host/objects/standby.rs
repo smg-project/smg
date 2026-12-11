@@ -1,28 +1,28 @@
-//! The holder's follower side: a standby's applier or a gateway's watcher
-//! hands the holder a leader's membership event at its log position
-//! ([`Objects::follow_at`]) or a snapshot whole ([`Objects::restore_from`],
-//! [`Objects::watch_from`]). The leader decided, so nothing is decided here: in
-//! its turn the holder builds the object, tells the store and puts the object,
-//! in a leader's write's order ([`mod@super::write`]).
+//! A standby or gateway follows the leader's membership decisions by event
+//! at its log position ([`Objects::follow_at`]) or by whole snapshot
+//! ([`Objects::restore_from`], [`Objects::watch_from`]).
 //!
-//! - The store is told first. A row's object is put, and a removal's object
-//!   leaves, only behind the store's yes; an event the store refuses lays nothing.
-//! - The store is handed a change over a row that stands (in place, a removal, a
-//!   key's next life) with the row before it ([`Objects::row_before`]): it keeps
-//!   no row of a holder's member. With no object under the id none is handed: the
-//!   store reads the row it kept, and the change does not fit where it kept none.
-//! - The wire tells a row's age, not its admission instant: a row changed in
-//!   place, or a snapshot's row whose object stands, keeps its entry's instant.
-//! - A told status is the leader's word: a landed row or status event, and each
-//!   row of a cut the store takes, has the table's status copied onto its object
-//!   in the same turn: an object laid in another's place took that one's status,
-//!   which a probe of an ended term can have moved. A refused tell is the other
-//!   way from a table's status to an object's ([`mod@super::status`]).
-//! - A restore lays the store and the cut's rows in one turn: nothing that takes
-//!   the turn sees one history's objects beside another's rows.
-//! - Locks: the applier's log position (a mark, not a lock), the holder's turn,
-//!   the store's membership lock inside its write. A restore with a generation
-//!   takes the turn under the document door's lock, which nothing under it takes.
+//! - For a row event the holder builds the object before the store write,
+//!   as in [`mod@super::write`]. It puts or removes an object in the same
+//!   turn only if the store accepts the event, or as [`leave_whole`] unwinds.
+//! - The store keeps no row for a holder's member, so the holder supplies
+//!   the old row ([`Objects::row_before`]) for in-place changes, removals
+//!   and replacements. With no entry under that id, the store uses its own
+//!   row or refuses the change if it kept none.
+//! - The wire gives the row's age, so in-place changes and watch snapshots
+//!   keep the admission instant of a standing entry for that row id. A
+//!   restore uses the cut's `admitted_at`.
+//! - For accepted rows, status events and cuts, the holder copies the
+//!   table's status to each matching object in the same turn. A replacement
+//!   can inherit a status changed by a probe from an ended term. A refused
+//!   tell can also copy status back ([`mod@super::status`]).
+//! - A restore updates the store and objects in one turn so other turns
+//!   cannot see rows and objects from different histories.
+//! - The applier marks the event's position and releases the log lock before
+//!   the holder takes its turn. The store holds its membership lock inside
+//!   its write. That write returns first, so no store lock spans a registry
+//!   write. A restore applying a generation takes the turn under the document
+//!   door's lock. Nothing under the turn takes that lock.
 
 use std::sync::{atomic::Ordering::Release, Arc};
 
@@ -74,9 +74,6 @@ impl<G: Generation> Objects<G> {
                 if in_place {
                     self.keep_admitted(&mut row);
                 }
-                // The row before, as its object states it: the old life a
-                // key's next life takes out, or the row a change in place is
-                // laid over.
                 let mut before = match change {
                     MembershipChange::Replaced { old, .. } => self.row_before(old),
                     MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
@@ -84,9 +81,8 @@ impl<G: Generation> Objects<G> {
                     }
                     _ => None,
                 };
-                // A row changed in place with no object under it was taken by
-                // the store around the holder: the object takes the instant the
-                // store kept for that row, as the store's change does.
+                // An in-place change to a row written outside the holder
+                // must preserve the store's admission time on the new object.
                 let around = in_place && before.is_none();
                 if let Some(admitted) = around.then(|| store.admitted_at(row.id)).flatten() {
                     row.admitted_at = admitted;
@@ -118,9 +114,8 @@ impl<G: Generation> Objects<G> {
                 }
                 landed
             }
-            // The table takes a told status, then the object. A journaling
-            // store is handed the models the object serves, read in the turn:
-            // this replica's log entry names them and no row.
+            // A status journals model ids without a row. If no object is
+            // registered, a journaling store needs the row it kept.
             (MembershipChange::StatusChanged { id, from, to }, None) => {
                 let models = store.journals().then(|| self.served_by(id)).flatten();
                 let landed = store.status_followed(at, epoch, id, from, to, models);
@@ -134,19 +129,17 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    /// The models the object under row `id` serves, as a status entry's shared
-    /// list; none where no object stands. Read in the turn: on a following
-    /// replica only the turn's holder lays an object. The turn does not hold
-    /// out a second writer of an object's cards: a controller has none, and a
-    /// gateway's watcher, which has one, reads no list (its store has no journal).
+    /// The registered object's models for [`MemoryStore::status_followed`],
+    /// if any. The turn prevents replacement on a follower but permits
+    /// concurrent edits to model cards. A controller has no second card
+    /// writer. A gateway watcher has one but needs no list without a journal.
     fn served_by(&self, id: WorkerId) -> Option<Arc<[String]>> {
         let object = self.registry.get(&self.object(id)?)?;
         Some(served(object.as_ref()))
     }
 
-    /// `row` takes the instant its object's entry holds, where an object
-    /// stands under its id. The wire tells a row's age, so a row told again
-    /// comes with an instant of its own.
+    /// Use the admission instant from the entry under this row id, if any,
+    /// even for rows the gateway does not dial ([`Self::follow_as`]).
     fn keep_admitted(&self, row: &mut WorkerRow) {
         let stood = self.object(row.id);
         if let Some(stood) = stood.and_then(|object| self.remainder(&object)) {
@@ -165,18 +158,18 @@ impl<G: Generation> Objects<G> {
         self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
     }
 
-    /// A watch's snapshot whole, at its last page: [`MemoryStore::watch_from`]
-    /// laid as a restore is ([`MemoryStore::watch_handed`]), but a row whose
-    /// object stands keeps its admission instant ([`Self::keep_admitted`]).
-    /// The snapshot's rows have objects when this returns, a dropped row none.
-    /// `false`, store and objects as they were, where the store refuses it.
+    /// Apply the whole watch snapshot at its last page
+    /// ([`MemoryStore::watch_from`], [`MemoryStore::watch_handed`]). Use the
+    /// matching entry's admission instant, if any ([`Self::keep_admitted`]).
+    /// On success each snapshot row has an entry and dropped rows have none.
+    /// A refused position returns `false` with store and objects unchanged.
     ///
-    /// A restarted controller renumbers its workers, so the snapshot can name a
-    /// standing address, whose requests the host still counts, under another id.
-    /// A dialed row's object takes the standing one's place and running state
-    /// ([`OldLife::HandsOn`]); a restore ends that object first. A laid row that
-    /// reads pending as built is admitted anew ([`OldLife::HandsOnAnew`]; drain
-    /// marks: [`Self::put_beside`]). A row its object states is not laid; counts stand.
+    /// A controller restart can renumber an address with requests in flight.
+    /// A dialed replacement inherits running state ([`OldLife::HandsOn`]).
+    /// A restore ends the other row's object first. Replacements built
+    /// pending reset probe counts ([`OldLife::HandsOnAnew`], drain marks in
+    /// [`Self::put_beside`]). A differing status follows the replacement.
+    /// A matching registered object stays in place and keeps its counts.
     #[cfg_attr(
         not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
@@ -189,11 +182,11 @@ impl<G: Generation> Objects<G> {
         self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn)
     }
 
-    /// One body for a cut taken whole, in its caller's turn: `door` is the store's
-    /// entry, handed the rows the cut drops ([`Self::dropped_by`]) as their objects
-    /// state them. [`Self::reconcile`] holds each cut row, in order, against its
-    /// object and ends the dropped rows' objects (`old`: one whose address a cut row
-    /// takes). Of the table the pass reads only a row's status at its object's revision.
+    /// In the caller's turn, pass `door` the dropped rows as their objects
+    /// state them ([`Self::dropped_by`]). [`Self::reconcile`] visits cut rows
+    /// in order and ends dropped objects. `old` governs replacement of
+    /// another row at the same address. Only status at the object's revision
+    /// is read back from the table.
     fn laid_whole(
         &self,
         store: &MemoryStore,

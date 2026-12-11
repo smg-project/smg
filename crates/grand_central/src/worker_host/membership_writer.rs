@@ -47,8 +47,8 @@ pub enum MembershipWriteOutcome {
 pub enum MembershipWriteRefused {
     /// Another registrant's row, named by its registrant.
     NotRegistrant(String),
-    /// A fact past its bound, the row past its size, a key that is not the call's URL, or a fact
-    /// the door's own rules refuse (`Turn::room`: at the controller, its log and wire rules).
+    /// Bad row count, ranks or key for the URL, or a fact or row over a bound.
+    /// Controllers reject facts the log can't carry and ZMQ with no gateway.
     Past(FactPastBound),
     /// No row stands under the URL.
     Absent,
@@ -88,14 +88,14 @@ pub enum Remover<'a> {
 /// is registered, and a standing row is left, changed in place or replaced
 /// as its facts say.
 ///
-/// A lead lost between two rows of an add keeps the rows written before it. The same add tried
-/// again lays the rest where every row standing under a URL it states is its maker's with equal
-/// facts and a row is left to write: the standing rows answer unmoved, the others are registered.
+/// Losing the lead leaves an add's earlier rows in place. A retry needs at
+/// least one missing row and no retirements. Each stated row already present
+/// must belong to the same maker and compare as `Unmoved`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Precondition {
-    /// Nothing: an add. Any row it would retire, or under a URL it states but for a retried
-    /// add's own rows ([`Precondition`]), refuses it whole ([`MembershipWriteRefused::Stands`]).
+    /// An add. Any existing row it names or would retire refuses it
+    /// ([`MembershipWriteRefused::Stands`]), except as in [`Precondition`].
     Absent,
     /// The row its asker saw, at that revision: a replacement by id of that row. A missing, moved
     /// or draining row refuses it ([`MembershipWriteRefused`]); a draining row's removal wins.
@@ -154,21 +154,21 @@ pub trait MembershipWriter: Send + Sync + 'static {
         state: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused>;
 
-    /// Lay the rows one registration states of one engine (the one their facts state), each under
-    /// its worker's URL with the facts it states over the row there ([`facts`](super::facts)).
-    /// Every door reads `over`'s verb ([`Over`]): a replacement by id states its thresholds whole,
-    /// and any other write keeps the standing row's where the worker states none.
+    /// Register one engine, named by the workers' [`facts`](super::facts).
+    /// Each worker states its facts over the row at its URL. A replacement
+    /// by id clears omitted thresholds. Other writes keep them ([`Over`]).
     ///
     /// # Invariants
-    /// - Each row holds to [`found`](Self::found)'s rule, the rows together to the engine's full
-    ///   width, and the engine's rows the registration does not state leave with it.
-    /// - Rows are one a rank under its rank's URL, or one unranked row under the engine's URL: the
-    ///   engine whole at any width it states (one connection serving several engines states it).
-    /// - Every check holds before the first write: a refused row or group writes nothing.
-    /// - Where the lead can move, the term is asked before each write and removal. A lost lead
-    ///   refuses there; what was written stands, and an upsert or a retried add lays the rest.
-    /// - A guarded write ([`Precondition::AtRevision`]) states the one row its asker saw and
-    ///   changes it where it stands, by that row's own rule.
+    /// - Each row follows [`found`](Self::found). A guarded write
+    ///   ([`Precondition::AtRevision`]) states the one row its caller saw.
+    /// - Unguarded registrations cover every rank at its URL or one plain
+    ///   row at the engine URL at any width (one connection, many engines).
+    /// - An upsert retires omitted rows of that engine. An add that would
+    ///   retire any fails ([`Precondition::Absent`]).
+    /// - Row and group validation precede the first write. A failure here
+    ///   leaves all rows unchanged.
+    /// - Check the term before each write and removal if leadership can
+    ///   change. On loss, prior writes stand. Retry by upsert or the same add.
     fn found_rows(
         &self,
         maker: &Registrant,
@@ -237,11 +237,11 @@ pub(crate) trait Turn {
     /// registration.
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange>;
 
-    /// The turn's connect signal for the row `id`, read at `revision`: ready at once, unless it
-    /// drains or is ready; under a term, nothing is written where the log has left that term
-    /// ([`Objects::connect_row_under`](super::Objects::connect_row_under)). Sent to a row whose
-    /// checks are off, again by a registration of equal facts where it waits ([`awaits_connect`]),
-    /// and by a controller's writer to each row it registered for a built worker, checked or not.
+    /// Signal `id` at `revision` when probes are off, again on equal facts
+    /// if waiting ([`awaits_connect`]). The controller also signals built
+    /// workers it registers or replaces, except ZMQ, with or without probes.
+    /// Ready at once unless ready or draining. A lost term writes no status
+    /// ([`super::Objects::connect_row_under`]).
     fn connect(&self, id: WorkerId, revision: u64);
 
     /// The turn's drain of the row `id`, read at `revision`, as [`Self::connect`] writes a status
@@ -439,17 +439,15 @@ fn ready_row(
     Ok((facts, laid))
 }
 
-/// Keep the KV transfer engine id `standing` holds where the registration is silent of it and
-/// stays in the row's life. The row holds the id its engine reported last (stated by a
-/// registration that read one, or written from a probe's read), so silence keeps the label, and
-/// facts equal but for that silence write nothing. Every comparison of a registration with the
-/// standing row is made behind this call: one made without it would read silence as a change.
+/// Keep the last KV transfer engine id reported by registration or probe
+/// when a registration omits it and the row stays in the same life. Do this
+/// before deciding whether to write facts, or silence can look like a change.
+/// An explicit label wins, including an empty one, which clears the id.
 ///
-/// A registration that states the label writes it, an empty one too: an empty one names none,
-/// so stating it empty clears the id. One that starts another life takes its own labels whole:
-/// a health loop reads that object's engine where the object starts not ready. Where the kept
-/// label would pass a bound, the registration's own labels stand: no registration is refused for
-/// a label it did not state.
+/// A new life takes its own labels. If it starts out unready, the health
+/// loop reads that object's engine. If keeping the id would exceed a bound,
+/// use the registration's labels alone so an unstated label cannot cause
+/// rejection.
 pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, maker: &Registrant) {
     if facts.labels.contains_key(KV_ENGINE_ID_LABEL) {
         return;
@@ -468,10 +466,9 @@ pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, make
     }
 }
 
-/// The add's rule over the rows it states ([`Precondition`]): each standing row must be its
-/// maker's and answer unmoved, and a row must be left to write; otherwise
-/// [`MembershipWriteRefused::Stands`], whoever made the row. The rule reads what stands and
-/// nothing of a first attempt, so it holds at the next leader's door too.
+/// Check the stated rows against the retry rule in [`Precondition`].
+/// A new leader needs no record of the first attempt. A conflict or
+/// a complete set returns [`MembershipWriteRefused::Stands`].
 fn same_add(
     turn: &impl Turn,
     maker: &Registrant,
@@ -603,9 +600,9 @@ pub(crate) fn lay_ready(
         }
     }
 
-    // Every standing row of the engine the registration does not state leaves with it: ranks a
-    // narrower worker lost, a plain row now ranked, ranks now plain, a rank left above removed
-    // ones. The rows are the engine's by their own fact, whatever their keys read as.
+    // Rows are the engine's by `facts.engine`, whatever their keys. An upsert
+    // retires those it omits: ranks lost on narrowing (even above gaps), the
+    // old plain row of an engine now ranked, the old ranks of one now plain.
     let mut left: Vec<_> = turn
         .rows_of(engine)
         .into_iter()
