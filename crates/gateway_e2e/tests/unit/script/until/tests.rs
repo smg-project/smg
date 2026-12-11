@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    bed::tests::{serving, writing},
+    bed::tests::{gateway_of, metrics_of, serving, writing},
     cell::Bound,
     http,
     script::tests::{bed, held_and_gauge},
@@ -46,7 +46,7 @@ async fn a_wait_for_a_report_ends_at_its_time_whatever_is_read_later() {
         }] })
     });
     let mut bed = bed();
-    bed.gateway = gateway;
+    *gateway_of(&mut bed) = gateway;
     let client = http::client().unwrap();
     let want: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
     // The second read stands behind a pause that is longer than the step's
@@ -81,7 +81,7 @@ fn held_page(read: usize) -> String {
 #[tokio::test]
 async fn a_wait_for_a_metric_ends_when_the_series_holds_and_fails_at_its_time() {
     let mut bed = bed();
-    bed.metrics = format!("{}/metrics", writing(held_page));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(held_page));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     let want = |is: u32| -> Metric {
@@ -102,7 +102,7 @@ async fn a_wait_for_a_metric_ends_when_the_series_holds_and_fails_at_its_time() 
 #[tokio::test]
 async fn a_wait_for_a_metric_fails_at_once_where_an_open_request_failed() {
     let mut bed = bed();
-    bed.metrics = format!("{}/metrics", writing(held_page));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(held_page));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
@@ -122,7 +122,7 @@ async fn a_wait_for_a_metric_names_a_failed_open_request_while_the_page_stalls()
         std::thread::sleep(Duration::from_secs(5));
         String::new()
     });
-    bed.metrics = format!("{stalled}/metrics");
+    *metrics_of(&mut bed) = format!("{stalled}/metrics");
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
@@ -140,7 +140,7 @@ async fn a_wait_behind_a_held_send_needs_the_count_held_to_rise_by_its_requests(
     let page = "smg_held{admission=\"gate\"} 8\n\
                 smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 6\n\
                 smg_policy_admission_requests_total{admission=\"gate\",band=\"100\",result=\"held\"} 2\n";
-    bed.metrics = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     let want: Metric =
@@ -174,7 +174,7 @@ fn page_after(delay: Duration, body: &'static str) -> impl Fn(usize) -> String {
 async fn open_requests_that_end_well_do_not_restart_a_slow_read_of_the_page() {
     let mut bed = bed();
     let page = "smg_held{admission=\"gate\"} 8\n";
-    bed.metrics = format!(
+    *metrics_of(&mut bed) = format!(
         "{}/metrics",
         writing(page_after(Duration::from_millis(300), page))
     );
@@ -200,7 +200,7 @@ async fn a_wait_behind_a_held_send_counts_the_requests_held_not_the_gauge() {
     let mut bed = bed();
     let page = "smg_policy_admission_held{admission=\"gate\"} 1\n\
                 smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 2\n";
-    bed.metrics = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(page_after(Duration::ZERO, page)));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     let want: Metric = serde_yaml::from_str(
@@ -216,7 +216,7 @@ async fn a_wait_behind_a_held_send_counts_the_requests_held_not_the_gauge() {
 async fn a_wait_for_a_report_ends_at_once_where_an_open_request_failed() {
     // A worker list that never names the worker: the report never comes.
     let mut bed = bed();
-    bed.gateway = serving(|_| json!({ "workers": [] }));
+    *gateway_of(&mut bed) = serving(|_| json!({ "workers": [] }));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
@@ -240,7 +240,7 @@ async fn a_page_that_shows_the_request_held_is_not_read_for_the_wait_itself() {
             held_and_gauge(1, 1)
         }
     };
-    bed.metrics = format!("{}/metrics", writing(page));
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(page));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
     let empty: Metric = serde_yaml::from_str(

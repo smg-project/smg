@@ -3,12 +3,12 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, Bed, Load, Worker, HOST};
+use super::{rows, topology::GatewayPlace, worker::Worker, Bed, HOST};
 use crate::{
     cell::{self, ATTEMPTS, SPEC_FILE},
     http,
@@ -18,21 +18,39 @@ use crate::{
 /// a cell waits for a report to be read, so the read is frequent.
 const LOAD_READ_MS: &str = "100";
 
+/// One gateway of a bed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gateway {
+    pub(super) name: String,
+    pub(super) url: String,
+    /// The address of the gateway's metrics page.
+    pub(super) metrics: String,
+}
+
+/// What a load report counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The requests that run.
+    pub running: u64,
+    /// The requests that wait in the worker's own queue.
+    pub waiting: u64,
+}
+
 impl Bed {
-    /// Starts the gateway `program` for `cell` on loopback `ports`, its own
-    /// and its metrics page's, and waits by `deadline` until it reads every
-    /// worker of the bed as healthy.
+    /// Starts the gateway at `place` for `cell`, with its output in
+    /// `<name>.log` of the run folder, and waits by `deadline` until it
+    /// reads every worker that has started as healthy.
     pub(super) async fn start_gateway(
         &mut self,
-        program: &Path,
+        place: &GatewayPlace,
         cell: &cell::Cell,
-        dir: &Path,
-        ports: (u16, u16),
-        client: &Client,
         deadline: Instant,
     ) -> Result<()> {
-        let command = self.launch(program, cell, dir, ports);
-        self.spawn("gateway".to_string(), command, dir)?;
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+        self.spawn(place.name.clone(), command, &dir)?;
+        let (port, metrics_port) = place.ports;
+        let url = format!("http://{HOST}:{port}");
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.
         let urls: Vec<String> = self
@@ -40,9 +58,35 @@ impl Bed {
             .iter()
             .map(|worker| worker.url.clone())
             .collect();
-        let workers = format!("{}/workers", self.gateway);
-        self.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
+        let workers = format!("{url}/workers");
+        self.gateways.push(Gateway {
+            name: place.name.clone(),
+            url,
+            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+        });
+        self.until_ready(&client, &workers, deadline, |list| all_healthy(list, &urls))
             .await
+    }
+
+    /// The address of the gateway `name`, or of the bed's first gateway
+    /// where none is named.
+    pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.url)
+    }
+
+    /// The address of the metrics page of the gateway `name`, or of the
+    /// bed's first gateway where none is named.
+    pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.metrics)
+    }
+
+    fn gateway_named(&self, name: Option<&str>) -> Result<&Gateway> {
+        let mut gateways = self.gateways.iter();
+        let found = gateways.find(|gateway| name.is_none_or(|name| gateway.name == name));
+        found.ok_or_else(|| match name {
+            Some(name) => anyhow!("the bed has no gateway `{name}`"),
+            None => anyhow!("the bed has no gateway"),
+        })
     }
 
     /// The command of the gateway `program` for a cell and this bed's
@@ -75,7 +119,7 @@ impl Bed {
     /// What the gateway last read of a worker's load report, or `None`
     /// where it has read none yet.
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
-        let list = http::get_json(client, &format!("{}/workers", self.gateway)).await?;
+        let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
     }
 }
