@@ -2449,15 +2449,15 @@ impl Table {
     ///   is kept once with both counts; it took two of the cap's places, so
     ///   under a binding cap the naming can come up short.
     /// - A single request the index decides alone is named the index's
-    ///   holders only ([`Self::index_alone`]).
+    ///   holders only ([`Self::index_alone`]), but for a timed reader (below).
     /// - Under a tree index the record names nobody here, but for a reader
     ///   under an accounting time, whose record names in the room the index
-    ///   leaves (a row both name is merged, so it too can come up short).
-    ///   A lent tree reads what was sent
-    ///   ([`Self::decide_in_tree`]); a request no tree decides and no index
-    ///   names is named no holder. A reader of a tree alone does not ask the
-    ///   index ([`Self::looks_up`]) and its table rules no warming row
-    ///   ([`Self::read`]), so a warm-up stage says nothing of the request.
+    ///   leaves (a row both name is merged, so it too can come up short). A
+    ///   lent tree reads what was sent ([`Self::decide_in_tree`]); a request
+    ///   no tree decides and no index names is named no holder. A reader of a
+    ///   tree alone does not ask the index ([`Self::looks_up`]) and its table
+    ///   rules no warming row ([`Self::read`]), so a warm-up stage says
+    ///   nothing of the request.
     ///
     /// Warming rows: the table's whose warm-up has not ended at the request's
     /// instant, all within the cap, a draw of the cap past it.
@@ -3093,9 +3093,9 @@ impl Table {
     ///   it speaks for was sent, for a request of either kind: the rows the
     ///   index does not speak for, and every row where the request is hashed
     ///   by its text or `reader` reads sent prefixes alone or under an
-    ///   accounting time ([`Self::recorded`]), an entry then holding both counts. It gives
-    ///   no row of a single request the index decides alone
-    ///   ([`Self::index_alone`]).
+    ///   accounting time ([`Self::recorded`]), an entry then holding both
+    ///   counts. Else it gives no row of a single request the index decides
+    ///   alone ([`Self::index_alone`]).
     ///
     /// Returns what was read of the record, if it was read: the pick's write
     /// depends on it.
@@ -4232,9 +4232,9 @@ pub(super) fn deepest_held(
 /// index speaks for it, else by the record of sent prefixes, and by the
 /// record for every worker where the request is hashed by its text. The
 /// record is read by the side profile's own reader ([`Table::side_reader`]):
-/// under one that reads sent prefixes alone it speaks for every worker,
-/// whatever the index holds ([`Table::recorded`]). The caller hands the
-/// column only to the side it was filled for.
+/// under one that reads sent prefixes alone or under an accounting time it
+/// speaks for every worker, whatever the index holds ([`Table::recorded`]).
+/// The caller hands the column only to the side it was filled for.
 ///
 /// Returns what was read of the record, where it speaks for a worker of the
 /// list: the read keeps its reader, by which the write after the pick asks
@@ -4841,8 +4841,9 @@ impl PoolAffinity {
     /// Whether a table of the list found its side a token tree to be
     /// decided inside ([`A_TREE`]). The engine's own call reads it of a
     /// pair's two lists before the request's making, and hashes no block of
-    /// a request whose sides may both walk. It never goes back to no, so the
-    /// decision after that making reads the same yes ([`Self::sides_may_walk`]).
+    /// a request whose sides may both walk. It never goes back to no, so
+    /// the decision after that making reads the same yes
+    /// ([`Self::sides_may_walk`]).
     #[inline]
     pub(super) fn holds_a_tree(&self) -> bool {
         self.trees.load(Ordering::Relaxed) == A_TREE
@@ -5276,10 +5277,10 @@ impl Table {
         };
         // The record takes an entry for a worker it speaks for, by the reader
         // it was read by (`Self::recorded`): on a request hashed by token
-        // blocks, none where the index decides alone, else none the index
-        // holds a block for, unless the reader reads sent prefixes alone or
-        // under an accounting time. After a timed read the write states its
-        // pick's instant.
+        // blocks, every worker where the reader reads sent prefixes alone or
+        // under an accounting time; else none where the index decides alone,
+        // and none the index holds a block for. After a timed read the write
+        // states its pick's instant.
         let (kind, reader) = (facts.hash_kind, read.reader);
         let Some(target) = sent_target(&decision, sends_to) else {
             return decision;
