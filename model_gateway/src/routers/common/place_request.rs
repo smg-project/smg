@@ -114,24 +114,25 @@ impl Callers {
         self.warn_of_queue_out_of_reach(spec);
     }
 
-    /// Names each admission of `spec` with a queue above the highest band a
-    /// request reaches ([`Self::read`]): band 0 where no classes were set.
+    /// Names each admission of `spec` with a queue above the highest band a request
+    /// reaches: band 0 ([`Self::read`]) or the highest class a caller may hold.
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
         let highest = self.classes.get().map(StaticTenantPolicyResolver::highest);
-        let band = highest.map_or(0, Class::band);
-        let cut: Vec<&str> = spec.engine().queues_out_of_reach(band).collect();
+        let band = highest.map_or(0, |class| class.band().max(0));
+        let (band, cut) = spec.engine().queues_out_of_reach(band);
+        let cut: Vec<&str> = cut.collect();
         if cut.is_empty() {
             return;
         }
         let cut = cut.join("`, `");
-        match highest {
-            Some(highest) => warn!(
-                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because no caller may ask for a priority above `{}`: set --priority-scheduler-default-max-class, or a tenant's max_class under tenant_policies in --priority-scheduler-config, to the highest class callers may ask for",
-                highest.as_str()
-            ),
-            None => warn!(
-                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because the priority scheduler's settings were not read and every request is in band 0: mend --priority-scheduler-config and restart the gateway"
-            ),
+        if highest.is_some() {
+            warn!(
+                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because no request is in a band above {band}: raise the highest class callers may ask for (--priority-scheduler-default-max-class, or a tenant's max_class under tenant_policies in --priority-scheduler-config) or a tenant's max_priority in the spec, or lower the priority of the queue that takes band {band}"
+            );
+        } else {
+            warn!(
+                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because the priority scheduler's settings were not read and no request is in a band above {band}: mend the setting the warning at start names, and restart the gateway"
+            );
         }
     }
 

@@ -1651,6 +1651,12 @@ impl Engine {
         let bands = self.tenant_bands.as_deref();
         bands.map_or(band, |bands| bands.cut(tenant, band))
     }
+
+    /// The highest band a request stating at most `band` is decided in.
+    pub(crate) fn highest_cut_band(&self, band: i32) -> i32 {
+        let bands = self.tenant_bands.as_deref();
+        bands.map_or(band, |bands| bands.highest_cut(band))
+    }
 }
 
 /// The highest band of each tenant that a document's `tenants` names, and
@@ -1704,6 +1710,14 @@ impl TenantBands {
         let named = alike.find(|(named, _)| named.is(tenant));
         let highest = named.map_or(self.others, |(_, highest)| *highest);
         highest.map_or(band, |highest| band.min(highest))
+    }
+
+    /// The highest band of [`Self::cut`] over every tenant, `band` stated.
+    fn highest_cut(&self, band: i32) -> i32 {
+        let named = self.named.iter().map(|(_, highest)| *highest);
+        let cuts = named.chain([self.others]);
+        let cuts = cuts.map(|highest| highest.map_or(band, |highest| band.min(highest)));
+        cuts.max().unwrap_or(band)
     }
 }
 

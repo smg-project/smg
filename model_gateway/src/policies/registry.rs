@@ -592,10 +592,10 @@ impl PolicyRegistry {
         // band 0, and one line says so.
         if decides {
             match settings_from_config(config) {
-                Ok(settings) => {
-                    let classes = StaticTenantPolicyResolver::from_settings(&settings);
-                    registry.callers.set_classes(classes);
-                }
+                Ok(settings) => registry.callers.set_classes(StaticTenantPolicyResolver::resolvable(
+                    &settings,
+                    config.tenant_resolution.trust_tenant_header,
+                )),
                 Err(error) => warn!(
                     "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
                 ),

@@ -488,11 +488,19 @@ fn a_failed_read_of_the_schedulers_settings_is_said_in_one_line() {
     });
 }
 
-/// A spec numbered `generation` with an admission of each name in
-/// `admissions`, each named by a binding of its own, the last for every
-/// model. Each scheduler lists `queues`: each a queue's field prefix, such
-/// as `"priority":0,`, and `""` for the top queue.
+/// A spec with one admission and binding per name, the last for every model;
+/// each of `queues` is a queue's field prefix, `""` for the top queue.
 fn queued(admissions: &[&str], queues: &[&str], generation: u64) -> (PolicySpec, AppliedSpec) {
+    queued_under("", admissions, queues, generation)
+}
+
+/// [`queued`] with `tenants` as the spec's `tenants` section.
+fn queued_under(
+    tenants: &str,
+    admissions: &[&str],
+    queues: &[&str],
+    generation: u64,
+) -> (PolicySpec, AppliedSpec) {
     let queue = |priority: &&str| format!(r#"{{{priority}"size":8,"timeout_ms":1000}}"#);
     let queues = queues.iter().map(queue).collect::<Vec<_>>().join(",");
     let admission = |name: &&str| {
@@ -511,7 +519,7 @@ fn queued(admissions: &[&str], queues: &[&str], generation: u64) -> (PolicySpec,
         format!(r#"{{"match":{{"model":"{model}"}},"profile":"p","admission":"{name}"}}"#)
     };
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},"tenants":{{{tenants}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{{}}},"bindings":[{}]}}"#,
         admissions
@@ -531,8 +539,7 @@ fn queued(admissions: &[&str], queues: &[&str], generation: u64) -> (PolicySpec,
     (document, spec)
 }
 
-/// Queues of band 0 and over it: the upper one is out of reach under
-/// `default`.
+/// Queues of band 0 and over it: the upper one is out of reach under `default`.
 const CUT: [&str; 2] = [r#""priority":0,"#, ""];
 
 /// The lines of `lines` that warn that a queue is out of reach.
@@ -541,9 +548,7 @@ fn out_of_reach<'a>(lines: &'a [&'a str]) -> impl Iterator<Item = &'a &'a str> {
     lines.iter().filter(move |line| line.contains(said))
 }
 
-/// Under the flag's own `default`, a spec whose queue over band 0 no
-/// request reaches is warned at the start and at each later such spec,
-/// and a spec of one queue is not.
+/// At the start and behind each push; a spec of one queue is not warned.
 #[test]
 #[traced_test]
 fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
@@ -588,9 +593,7 @@ fn one_warning_names_every_admission_cut_off() {
     });
 }
 
-/// No warning where every queue is reached: a flag raised to
-/// `interactive`, a tenant's `max_class` raised over the flag's `default`,
-/// or queues whose upper one takes band 0. Each start read its settings.
+/// A raised flag, a raised tenant's `max_class`, or a top queue at band 0.
 #[test]
 #[traced_test]
 fn a_cap_that_reaches_every_queue_is_not_warned() {
@@ -622,8 +625,7 @@ fn a_cap_that_reaches_every_queue_is_not_warned() {
     });
 }
 
-/// A `tenant_policies` key that no request's tenant takes, as `"*"`,
-/// raises no caller's class, so it does not quiet the warning.
+/// A key no tenant resolves to, as `"*"`.
 #[test]
 #[traced_test]
 fn a_tenant_key_no_caller_holds_does_not_raise_the_cap() {
@@ -643,11 +645,7 @@ fn a_tenant_key_no_caller_holds_does_not_raise_the_cap() {
     });
 }
 
-/// Every spec that takes effect with a queue above band 0, the highest
-/// band a request reaches here, is warned by name with its reason: the
-/// settings read under `default`, or not read. The table runs the spec at
-/// the start and pushed, its lower queue under, at and above band 0. A
-/// file's edit takes effect by the push's road.
+/// Settings read or not, the spec at the start or pushed, its lower queue under, at or over 0.
 #[test]
 #[traced_test]
 fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
@@ -674,11 +672,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
                 } else {
                     engine_on(&policies, spec);
                 }
-                let why = if read {
-                    "above `default`"
-                } else {
-                    "were not read"
-                };
+                let why = if read { "above 0" } else { "were not read" };
                 rows.push((name, cut, why));
             }
         }
@@ -693,6 +687,99 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
                 (false, []) => {}
                 (true, [line]) if line.contains(why) => {}
                 _ => return Err(format!("{name} (cut: {cut}, {why}): {said:?}")),
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Band 0 or the highest class cap a caller holds, cut by the spec's `tenants`.
+#[test]
+#[traced_test]
+fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("priority-scheduler.yaml");
+    let tenants = "tenant_policies:\n  \"header:acme\":\n    max_class: interactive\n";
+    std::fs::write(&file, tenants).expect("the settings file");
+    let file = file.to_string_lossy().into_owned();
+    let every_other_at_0 = r#""*":{"max_priority":0}"#;
+    let gold_at_100 = r#""auth:gold":{"max_priority":100},"*":{"max_priority":0}"#;
+    // Name, flag, file read, header trusted, `tenants`, lower queue, warning.
+    let rows = [
+        (
+            "header_untrusted",
+            "default",
+            true,
+            false,
+            "",
+            0,
+            Some("above 0"),
+        ),
+        ("header_trusted", "default", true, true, "", 0, None),
+        (
+            "cut_by_every_other",
+            "interactive",
+            false,
+            false,
+            every_other_at_0,
+            0,
+            Some("above 0"),
+        ),
+        (
+            "cut_but_gold",
+            "interactive",
+            false,
+            false,
+            gold_at_100,
+            0,
+            None,
+        ),
+        ("bulk_no_caller", "bulk", false, false, "", -100, None),
+        ("bulk_over_0", "bulk", false, false, "", 0, Some("above 0")),
+        (
+            "system",
+            "system",
+            false,
+            false,
+            "",
+            200,
+            Some("lower the priority of the queue that takes band 200"),
+        ),
+        (
+            "flag_unread",
+            "nonsense",
+            false,
+            false,
+            "",
+            0,
+            Some("the warning at start names"),
+        ),
+    ];
+    for (name, flag, read_file, trusted, tenants, lower, _) in rows {
+        let mut config = RouterConfig {
+            grand_central: true,
+            priority_scheduler_default_max_class: flag.to_owned(),
+            priority_scheduler_config: read_file.then(|| file.clone()),
+            ..RouterConfig::default()
+        };
+        config.tenant_resolution.trust_tenant_header = trusted;
+        let policies = PolicyRegistry::of_config(&config);
+        let lower = format!(r#""priority":{lower},"#);
+        engine_on(
+            &policies,
+            queued_under(tenants, &[name], &[&lower, ""], 1).1,
+        );
+    }
+    logs_assert(|lines: &[&str]| {
+        for (name, .., said) in rows {
+            let named = format!("`{name}`");
+            let warned: Vec<_> = out_of_reach(lines)
+                .filter(|line| line.contains(&named))
+                .collect();
+            match (said, &warned[..]) {
+                (None, []) => {}
+                (Some(said), [line]) if line.contains(said) => {}
+                _ => return Err(format!("{name} ({said:?}): {warned:?}")),
             }
         }
         Ok(())

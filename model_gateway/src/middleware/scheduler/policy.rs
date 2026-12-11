@@ -6,7 +6,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{Class, SchedulerSettings};
-use crate::tenant::{is_canonical_serving_tenant_key, TenantKey};
+use crate::tenant::{is_canonical_serving_tenant_key, is_header_tenant_key, TenantKey};
 
 /// Per-tenant policy. The single field today is [`Self::max_class`]; future
 /// non-breaking additions: `weight: u32`, `slot_quota: Option<usize>`,
@@ -57,13 +57,21 @@ impl StaticTenantPolicyResolver {
         }
     }
 
-    /// The highest class a request is admitted under: the default's, or
-    /// that of a listed key a request's tenant can take.
+    /// [`Self::from_settings`] with only the keys a tenant can resolve to:
+    /// canonical, and `header:` ones only where the tenant header is trusted.
+    pub fn resolvable(settings: &SchedulerSettings, header_trusted: bool) -> Self {
+        let mut resolver = Self::from_settings(settings);
+        resolver.policies.retain(|key, _| {
+            let key = key.as_str();
+            is_canonical_serving_tenant_key(key) && (header_trusted || !is_header_tenant_key(key))
+        });
+        resolver
+    }
+
+    /// The highest class of the default and of every listed key.
     pub fn highest(&self) -> Class {
-        let held = self.policies.iter();
-        let held = held.filter(|(key, _)| is_canonical_serving_tenant_key(key.as_str()));
-        let held = held.map(|(_, policy)| policy.max_class);
-        held.fold(self.default.max_class, Class::max)
+        let listed = self.policies.values().map(|policy| policy.max_class);
+        listed.fold(self.default.max_class, Class::max)
     }
 
     /// Test-only constructor used by call sites that don't want to build
