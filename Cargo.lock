@@ -2557,6 +2557,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "reqwest 0.13.4",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "gateway-perf"
 version = "0.1.0"
 dependencies = [
