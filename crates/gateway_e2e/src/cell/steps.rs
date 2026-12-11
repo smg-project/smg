@@ -7,8 +7,11 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, first_written, kind_written, not_supported_yet, only_one, Bound};
-use crate::metrics::Metric;
+use super::{each_text, first_written, not_supported_yet, only_one, Bound};
+use crate::{
+    metrics::Metric,
+    written::{key_written, Written},
+};
 
 /// One step of the traffic script.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -72,42 +75,42 @@ impl Step {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepFile {
-    #[serde(default, deserialize_with = "kind_written")]
-    send: Option<Option<SendStep>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    wait: Option<Option<Wait>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    until: Option<Option<Until>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    state_load: Option<Option<StateLoad>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    mark: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    join: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    leave: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    restart: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    pause: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    resume: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    kill: Option<Option<Kill>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    health: Option<Option<Health>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    reports: Option<Option<Reports>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    spec: Option<Option<SpecChange>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    load: Option<Option<LoadStep>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    load_rate: Option<Option<LoadRate>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    end_load: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    together: Option<Option<Vec<TogetherSend>>>,
+    #[serde(default, deserialize_with = "key_written")]
+    send: Written<SendStep>,
+    #[serde(default, deserialize_with = "key_written")]
+    wait: Written<Wait>,
+    #[serde(default, deserialize_with = "key_written")]
+    until: Written<Until>,
+    #[serde(default, deserialize_with = "key_written")]
+    state_load: Written<StateLoad>,
+    #[serde(default, deserialize_with = "key_written")]
+    mark: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    join: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    leave: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    restart: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pause: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    resume: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    kill: Written<Kill>,
+    #[serde(default, deserialize_with = "key_written")]
+    health: Written<Health>,
+    #[serde(default, deserialize_with = "key_written")]
+    reports: Written<Reports>,
+    #[serde(default, deserialize_with = "key_written")]
+    spec: Written<SpecChange>,
+    #[serde(default, deserialize_with = "key_written")]
+    load: Written<LoadStep>,
+    #[serde(default, deserialize_with = "key_written")]
+    load_rate: Written<LoadRate>,
+    #[serde(default, deserialize_with = "key_written")]
+    end_load: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    together: Written<Vec<TogetherSend>>,
 }
 
 impl TryFrom<StepFile> for Step {
@@ -202,11 +205,14 @@ pub struct SendStep {
     #[serde(default, deserialize_with = "written")]
     pub body: Option<Value>,
     /// The gateway the requests go to, by name.
-    pub via: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub via: Written<String>,
     /// When the client drops each request.
-    pub cancel: Option<Cancel>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub cancel: Written<Cancel>,
     /// The outcomes with which an open request may end by itself.
-    pub ends: Option<Vec<Ending>>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub ends: Written<Vec<Ending>>,
 }
 
 fn one() -> u32 {
@@ -284,7 +290,8 @@ pub struct StateLoad {
     /// The fields stated, as `num_waiting_reqs: 8`.
     pub load: serde_json::Map<String, Value>,
     /// The rank whose load it is, of a worker with data-parallel ranks.
-    pub rank: Option<u32>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub rank: Written<u32>,
 }
 
 /// The fields a mock worker's `POST /admin/load/{name}` takes.
@@ -367,18 +374,18 @@ impl Condition {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntilFile {
-    #[serde(default, deserialize_with = "kind_written", alias = "gateway_reads")]
-    report_read: Option<Option<ReportRead>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    overloaded: Option<Option<u64>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    leader: Option<Option<String>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    answered: Option<Option<UntilCount>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    ended: Option<Option<UntilCount>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    metric: Option<Option<Metric>>,
+    #[serde(default, deserialize_with = "key_written", alias = "gateway_reads")]
+    report_read: Written<ReportRead>,
+    #[serde(default, deserialize_with = "key_written")]
+    overloaded: Written<u64>,
+    #[serde(default, deserialize_with = "key_written")]
+    leader: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    answered: Written<UntilCount>,
+    #[serde(default, deserialize_with = "key_written")]
+    ended: Written<UntilCount>,
+    #[serde(default, deserialize_with = "key_written")]
+    metric: Written<Metric>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }

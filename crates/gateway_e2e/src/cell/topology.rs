@@ -4,6 +4,7 @@
 use serde::Deserialize;
 
 use super::first_written;
+use crate::written::{key_written, Written};
 
 /// The gateway's own settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -37,15 +38,20 @@ pub struct Worker {
     #[serde(default)]
     pub args: Vec<String>,
     /// The wire the worker speaks.
-    pub wire: Option<Wire>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub wire: Written<Wire>,
     /// The part of a request the worker serves. Unwritten, the whole.
-    pub role: Option<Role>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub role: Written<Role>,
     /// The worker's data-parallel ranks. Unwritten, one.
-    pub ranks: Option<u32>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub ranks: Written<u32>,
     /// The external provider the worker is registered as.
-    pub provider: Option<Provider>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub provider: Written<Provider>,
     /// When the worker starts. Unwritten, with the bed.
-    pub joins: Option<Joins>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub joins: Written<Joins>,
 }
 
 impl Worker {

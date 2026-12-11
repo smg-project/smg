@@ -123,6 +123,8 @@ expect:
 A cell file that holds a word the format does not have, or a name that nothing defines, is refused before any program starts.
 The format has words the harness cannot run yet: the tables below mark each one "Not supported yet".
 A cell that writes one is refused before any program starts, by the word's name.
+One written as `null` is refused too.
+So is a cell that writes a header of `answers` or a label of `metric` twice.
 So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is refused before the copy in its run folder is replaced.
 
 ### The top of the file
@@ -298,6 +300,7 @@ A request that got no answer at all fails the cell.
 The requests that the script sent to a worker itself are left out of the count, as far as the worker counted them.
 A worker counts generation requests alone.
 `since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
+Nor are `each`, the count of each worker alone, and `fleet`, the workers' count together.
 
 **`metric`** holds one series of the gateway's metrics page, read when the script has ended.
 
@@ -310,6 +313,7 @@ A worker counts generation requests alone.
 | `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
 | `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
 
+A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.
 
 ### Counts and placeholders

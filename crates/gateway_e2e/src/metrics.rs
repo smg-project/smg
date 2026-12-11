@@ -1,9 +1,11 @@
 //! The gateway's metrics page, read as samples.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use anyhow::{ensure, Result};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
+
+use crate::written::{each_key_once, key_written, Written};
 
 /// A series of the gateway's metrics page and the value it must read: the
 /// sum of the samples that carry every label named.
@@ -13,8 +15,8 @@ pub struct Metric {
     /// The series' name.
     pub name: String,
     /// Labels a sample must carry. A value may hold a placeholder.
-    #[serde(default)]
-    pub labels: BTreeMap<String, Label>,
+    #[serde(default, deserialize_with = "label_texts")]
+    pub labels: BTreeMap<String, String>,
     /// The value itself.
     pub is: Option<f64>,
     /// The least value.
@@ -22,37 +24,47 @@ pub struct Metric {
     /// The greatest value.
     pub max: Option<f64>,
     /// The program whose page is read, or `each` gateway alone.
-    pub of: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub of: Written<String>,
     /// The mark the rise is read from.
-    pub since: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub since: Written<String>,
     /// The mark the value, or the rise, is read at.
-    pub until: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub until: Written<String>,
     /// How much the value rose between the two marks.
-    pub rose: Option<Rise>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub rose: Written<Rise>,
 }
 
-/// What a sample's label must be.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(
-    untagged,
-    deny_unknown_fields,
-    expecting = "a label's value, or a map of `not`"
-)]
-pub enum Label {
-    Is(String),
-    /// Anything but this value.
-    Not {
-        not: String,
-    },
-}
+/// A label's value: the text the file holds, a number's as it is written.
+struct LabelText(String);
 
-impl Label {
-    /// The value the label names.
-    fn value(&self) -> &str {
-        match self {
-            Self::Is(value) | Self::Not { not: value } => value,
+impl<'de> Deserialize<'de> for LabelText {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl de::Visitor<'_> for Text {
+            type Value = LabelText;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a label's value as text: the map `{ not: x }` is not supported yet")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<LabelText, E> {
+                Ok(LabelText(text.to_string()))
+            }
         }
+        from.deserialize_str(Text)
     }
+}
+
+/// Reads a series' labels: each name once, each value as text.
+fn label_texts<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let labels: BTreeMap<String, LabelText> = each_key_once(from)?;
+    Ok(labels
+        .into_iter()
+        .map(|(name, LabelText(text))| (name, text))
+        .collect())
 }
 
 /// A rise of a series: one value, or a range of `min` and `max`.
@@ -70,16 +82,11 @@ pub enum Rise {
 impl Metric {
     /// The first word of the series that the harness does not run.
     pub(crate) fn unsupported(&self) -> Option<&'static str> {
-        let not = self
-            .labels
-            .values()
-            .any(|label| matches!(label, Label::Not { .. }));
         [
             (self.of.is_some(), "`metric.of`"),
             (self.since.is_some(), "`metric.since`"),
             (self.until.is_some(), "`metric.until`"),
             (self.rose.is_some(), "`metric.rose`"),
-            (not, "`metric.labels` with `not`"),
         ]
         .into_iter()
         .find_map(|(written, word)| written.then_some(word))
@@ -98,8 +105,8 @@ impl Metric {
             values.iter().flatten().all(|value| !value.is_nan()),
             "the metric `{name}` expects a value that is no number"
         );
-        for label in self.labels.values() {
-            filled(label.value(), false)?;
+        for value in self.labels.values() {
+            filled(value, false)?;
         }
         Ok(())
     }
@@ -151,13 +158,11 @@ pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) ->
 /// One series of the metrics page against the cell's value: what breaks it,
 /// or `None` where it holds.
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
-    let mut labels = BTreeMap::new();
-    for (name, label) in &want.labels {
-        let Label::Is(value) = label else {
-            return Some(format!("the label `{name}`: `not` is not supported yet"));
-        };
-        labels.insert(name.clone(), fill(value));
-    }
+    let labels: BTreeMap<String, String> = want
+        .labels
+        .iter()
+        .map(|(name, value)| (name.clone(), fill(value)))
+        .collect();
     let series = {
         let labels: Vec<String> = labels
             .iter()

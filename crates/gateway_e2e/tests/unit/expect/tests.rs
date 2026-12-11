@@ -276,6 +276,31 @@ fn a_send_that_did_not_run_and_a_worker_with_no_count_are_findings() {
 }
 
 #[test]
+fn an_entry_with_a_word_the_harness_cannot_run_is_a_finding() {
+    for (entry, word) in [
+        ("received: { idle: 18, since: start }", "`received.since`"),
+        ("received: { idle: 18, until: end }", "`received.until`"),
+        ("received: { idle: 18, fleet: 20 }", "`received.fleet`"),
+        (
+            "metric: { name: smg_worker_requests_total, is: 20, since: start }",
+            "`metric.since`",
+        ),
+        (
+            "answers: { of: burst, status: { 200: 18, 429: 2 }, still_open: 0 }",
+            "`answers.still_open`",
+        ),
+        ("received: { idle: 18 }\n    why: A reason.", "`why`"),
+        ("peak: { idle: 18 }", "`peak`"),
+    ] {
+        assert_eq!(
+            findings(&format!("  - {entry}")),
+            [format!("{word} is not supported yet")],
+            "{entry}"
+        );
+    }
+}
+
+#[test]
 fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
     assert_eq!(
         findings("  - metric: { name: smg_worker_requests_total, labels: { worker: \"${idle}\" }, is: 20 }"),

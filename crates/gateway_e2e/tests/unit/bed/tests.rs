@@ -316,6 +316,29 @@ async fn a_marked_run_folder_that_holds_the_file_the_cells_spec_leads_to_keeps_t
     );
 }
 
+#[tokio::test]
+async fn a_cell_changed_past_its_check_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let mut only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let cell::Step::Send(send) = &mut only.cell.script[0] else {
+        panic!("the first step is a send");
+    };
+    send.at_once = cell::AtOnce::AtMost(1);
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(
+        format!("{refused:#}"),
+        "step 1 of the script: `send.at_once` as a number is not supported yet"
+    );
+    assert!(!dir.exists());
+}
+
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's
 /// text, read as the cells folder's only cell.
 fn cell_in(dir: &Path, spec: &str) -> Loaded {

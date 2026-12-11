@@ -27,6 +27,10 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
         findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
     }
     for entry in expected {
+        if let Some(word) = entry.unsupported() {
+            findings.push(format!("{word} is not supported yet"));
+            continue;
+        }
         match &entry.expectation {
             Expectation::Answers(want) => match seen.answers.get(&want.of) {
                 Some(got) => {

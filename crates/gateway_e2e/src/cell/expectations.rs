@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::{first_written, kind_written, only_one, AxisValues, Bound, Statuses};
-use crate::metrics::Metric;
+use super::{first_written, only_one, AxisValues, Bound, Statuses};
+use crate::{
+    metrics::Metric,
+    written::{each_key_once, key_written, Written},
+};
 
 /// One entry of the expected answers, and the cases that read it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -13,19 +16,25 @@ use crate::metrics::Metric;
 pub struct Entry {
     pub expectation: Expectation,
     /// The cases that read the entry. Unwritten, every case.
-    pub under: Option<AxisValues>,
+    pub under: Written<AxisValues>,
     /// Why the entry is read in those cases alone.
-    pub why: Option<String>,
+    pub why: Written<String>,
 }
 
 impl Entry {
-    /// The first word the entry writes beside its kind that the harness
-    /// does not run.
-    pub(super) fn unsupported(&self) -> Option<&'static str> {
-        first_written([
+    /// The first word the entry writes, in its kind or beside it, that the
+    /// harness does not run. The kind `peak` is refused by its readers.
+    pub(crate) fn unsupported(&self) -> Option<&'static str> {
+        let beside = first_written([
             (self.under.is_some(), "`under`"),
             (self.why.is_some(), "`why`"),
-        ])
+        ]);
+        beside.or_else(|| match &self.expectation {
+            Expectation::Answers(answers) => answers.unsupported(),
+            Expectation::Received(counts) => counts.unsupported(),
+            Expectation::Metric(metric) => metric.unsupported(),
+            Expectation::Peak(_) => None,
+        })
     }
 }
 
@@ -44,16 +53,18 @@ pub enum Expectation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EntryFile {
-    #[serde(default, deserialize_with = "kind_written")]
-    answers: Option<Option<Answers>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    received: Option<Option<WorkerCounts>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    peak: Option<Option<WorkerCounts>>,
-    #[serde(default, deserialize_with = "kind_written")]
-    metric: Option<Option<Metric>>,
-    under: Option<AxisValues>,
-    why: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    answers: Written<Answers>,
+    #[serde(default, deserialize_with = "key_written")]
+    received: Written<WorkerCounts>,
+    #[serde(default, deserialize_with = "key_written")]
+    peak: Written<WorkerCounts>,
+    #[serde(default, deserialize_with = "key_written")]
+    metric: Written<Metric>,
+    #[serde(default, deserialize_with = "key_written")]
+    under: Written<AxisValues>,
+    #[serde(default, deserialize_with = "key_written")]
+    why: Written<String>,
 }
 
 impl TryFrom<EntryFile> for Entry {
@@ -90,13 +101,27 @@ impl TryFrom<EntryFile> for Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkerCounts {
     /// The mark the counts are read from. Unwritten, the script's start.
-    pub since: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub since: Written<String>,
     /// The mark the counts are read to. Unwritten, the script's end.
-    pub until: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub until: Written<String>,
     /// A count by worker's name, or of `each` worker alone or of the
     /// `fleet` together.
     #[serde(flatten)]
     pub counts: BTreeMap<String, Bound>,
+}
+
+impl WorkerCounts {
+    /// The first word of the counts that the harness does not run.
+    fn unsupported(&self) -> Option<&'static str> {
+        first_written([
+            (self.since.is_some(), "`received.since`"),
+            (self.until.is_some(), "`received.until`"),
+            (self.counts.contains_key("each"), "`received.each`"),
+            (self.counts.contains_key("fleet"), "`received.fleet`"),
+        ])
+    }
 }
 
 /// The words a map of counts by worker holds beside the workers' names.
@@ -115,7 +140,7 @@ pub struct Answers {
     /// The code in the body of every answer.
     pub code: Option<String>,
     /// Headers of every answer, by name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "each_key_once")]
     pub headers: BTreeMap<String, HeaderRule>,
     /// How many of the answers each worker served, by the worker's name.
     #[serde(default)]
@@ -133,18 +158,22 @@ pub struct Answers {
     /// the entry holds of those answers alone.
     pub only: Option<u16>,
     /// What the client read of each streamed answer.
-    pub stream: Option<StreamRead>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub stream: Written<StreamRead>,
     /// Every answer ended before the first answer of that send ended.
-    pub ended_before: Option<EndOrder>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub ended_before: Written<EndOrder>,
     /// Every answer ended after the last answer of that send ended.
-    pub ended_after: Option<EndOrder>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub ended_after: Written<EndOrder>,
     /// How many requests of an open send stand open at the script's end.
-    pub still_open: Option<u64>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub still_open: Written<u64>,
 }
 
 impl Answers {
     /// The first word of the entry that the harness does not run.
-    pub(super) fn unsupported(&self) -> Option<&'static str> {
+    fn unsupported(&self) -> Option<&'static str> {
         let since_a_mark = |rule: &HeaderRule| matches!(rule, HeaderRule::Loose(loose) if loose.less_seconds_since.is_some());
         first_written([
             (self.stream.is_some(), "`answers.stream`"),
@@ -212,5 +241,6 @@ pub struct LooseHeader {
     /// The greatest value, read as a number.
     pub max: Option<f64>,
     /// A mark: `min` is lowered by the whole seconds since it.
-    pub less_seconds_since: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub less_seconds_since: Written<String>,
 }

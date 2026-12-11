@@ -35,7 +35,7 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::header::HeaderName;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::Value;
 
 use self::expectations::COUNT_WORDS;
@@ -54,8 +54,9 @@ pub use self::{
 };
 use crate::{
     files,
-    metrics::{Metric, COUNTED_AT_DECISION},
+    metrics::COUNTED_AT_DECISION,
     suite,
+    written::{key_written, Written},
 };
 
 /// The file of a cell's workers, script and expected answers.
@@ -79,11 +80,14 @@ pub struct Cell {
     #[serde(default)]
     pub gateway: Gateway,
     /// The controller the gateways ask for each decision.
-    pub controller: Option<Controller>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub controller: Written<Controller>,
     /// The gateways' names.
-    pub gateways: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub gateways: Written<Vec<String>>,
     /// The cases the cell is not run in.
-    pub not_under: Option<Vec<NotUnder>>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub not_under: Written<Vec<NotUnder>>,
     /// The mock workers the gateway is started with, in order.
     pub workers: Vec<Worker>,
     /// The traffic, step by step.
@@ -106,19 +110,12 @@ fn first_written<const N: usize>(words: [(bool, &'static str); N]) -> Option<&'s
 
 /// The one kind a map of kinds holds, or `refusal` where it holds none or
 /// several, a kind written as null among them.
-fn only_one<T, const N: usize>(kinds: [Option<Option<T>>; N], refusal: &str) -> Result<T, String> {
+fn only_one<T, const N: usize>(kinds: [Written<T>; N], refusal: &str) -> Result<T, String> {
     let mut written = kinds.into_iter().flatten();
     match (written.next(), written.next()) {
         (Some(Some(kind)), None) => Ok(kind),
         _ => Err(refusal.to_string()),
     }
-}
-
-/// A field of a map of kinds that is written, null included.
-fn kind_written<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    field: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(field).map(Some)
 }
 
 /// A cell read from its folder. Every file of a cell is read whole at
@@ -411,7 +408,12 @@ impl Cell {
                     Condition::ReportRead(ReportRead::Every) => {
                         return Err(not_supported_yet("`report_read: every`")).with_context(at);
                     }
-                    Condition::Metric(metric) => check_metric(metric, &filled).with_context(at)?,
+                    Condition::Metric(metric) => {
+                        if let Some(word) = metric.unsupported() {
+                            return Err(not_supported_yet(word)).with_context(at);
+                        }
+                        metric.check(&filled).with_context(at)?;
+                    }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -436,9 +438,6 @@ impl Cell {
             }
             match &entry.expectation {
                 Expectation::Answers(answers) => {
-                    if let Some(word) = answers.unsupported() {
-                        return Err(not_supported_yet(word)).with_context(at);
-                    }
                     let of = answers.of.as_str();
                     ensure!(
                         !open.contains(of),
@@ -515,13 +514,6 @@ impl Cell {
                     }
                 }
                 Expectation::Received(received) => {
-                    let unsupported = first_written([
-                        (received.since.is_some(), "`received.since`"),
-                        (received.until.is_some(), "`received.until`"),
-                    ]);
-                    if let Some(word) = unsupported {
-                        return Err(not_supported_yet(word)).with_context(at);
-                    }
                     let counts = &received.counts;
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
                     if let Some(held) = held_at {
@@ -541,7 +533,7 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    check_metric(metric, &filled).with_context(at)?;
+                    metric.check(&filled).with_context(at)?;
                     let name = metric.name.as_str();
                     if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
                         bail!(
@@ -560,14 +552,6 @@ impl Cell {
         }
         Ok(())
     }
-}
-
-/// A series held against the cell's names, once the harness can read it.
-fn check_metric(metric: &Metric, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
-    if let Some(word) = metric.unsupported() {
-        return Err(not_supported_yet(word));
-    }
-    metric.check(filled)
 }
 
 /// Calls `read` with every text of a JSON value, at any depth.
