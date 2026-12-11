@@ -1021,8 +1021,9 @@ impl MemoryStore {
     /// Applies what waits at the file at `at` where the caller finds no
     /// thread at work, and says whether it did: a hand at a file with no
     /// watch ends its half of the hand-over here, and so does a thread that
-    /// leaves its work to rest, where one that leaves to look ends it in
-    /// [`Self::looked`] (the module doc's proof). A thread at work is
+    /// leaves its work to rest or drops its place without an unwind, where
+    /// one that leaves to look ends it in [`Self::looked`] (the module
+    /// doc's proof). A thread at work is
     /// read first, with no turn held: its turn is not taken from it, and
     /// its next lock applies what waits. A thread that began work
     /// meanwhile is read under the turn, and what waits is left to it.

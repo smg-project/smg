@@ -554,8 +554,7 @@ impl InProcess {
     /// upkeep. Then it pays the fills the follow owes ([`Self::fill_owed`]),
     /// even with events still waiting: those a whole read owed, those of
     /// events heard while another still waited on the subscription, and,
-    /// where the
-    /// program handed its lists after the whole read, those of every
+    /// where the program handed its lists after the whole read, those of every
     /// current list. Last, the records of sent prefixes that no list reads
     /// again are dropped with their places. The follow's count names them:
     /// a record no table holds, under a model none of its held workers
