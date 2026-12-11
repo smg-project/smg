@@ -372,12 +372,63 @@ expect: [{ answers: { of: one, status: 200 } }]
             "apiVersion: smg.policy/v1\n",
             "{kind}"
         );
+        // The run folder's spec is a file of its own: other bytes written
+        // there leave the cell's spec as it was.
+        fs::write(&spec, "changed\n").unwrap();
         assert_eq!(
             fs::read_to_string(&source).unwrap(),
             "apiVersion: smg.policy/v1\n",
             "{kind}"
         );
     }
+}
+
+/// A cell's spec that is a link to a file in another folder, and a run
+/// folder that is another path to that folder: the run folder's spec entry
+/// is the file the cell's spec leads to. Removing it would leave the cell
+/// with no spec, so the start is refused and the file is whole.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bed_is_refused_where_the_run_folders_spec_is_the_file_the_cells_spec_leads_to() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (own, shared) = (root.path().join("cells/only"), root.path().join("shared"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(own.join(cell::CELL_FILE), cell_file).unwrap();
+    let target = shared.join(SPEC_FILE);
+    fs::write(&target, "apiVersion: smg.policy/v1\n").unwrap();
+    symlink(&target, own.join(SPEC_FILE)).unwrap();
+    let only = cell::load(&own, &own).unwrap();
+    let programs = Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    };
+    let client = http::client().unwrap();
+    let run = root.path().join("run");
+    symlink(&shared, &run).unwrap();
+    let Err(refused) = Bed::start(&only, &programs, &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(
+        format!("{refused:#}"),
+        format!(
+            "the run folder {} holds the file the spec of the cell only leads to",
+            run.display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+    assert!(!shared.join("worker-only.log").exists());
 }
 
 #[tokio::test]
