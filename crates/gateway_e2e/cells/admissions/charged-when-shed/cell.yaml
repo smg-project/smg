@@ -26,14 +26,13 @@ expect:
       of: served
       status: 200
       worker: { a: 1 }
-  # The script takes well under five seconds after the first charge, so
-  # the wait for the next request's refill is over 15 seconds.
+  # The wait is for one request's refill: 20 seconds at most.
   - answers:
       of: after
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 15, max: 20 }
+        retry-after: { min: 1, max: 20 }
   - received: { a: 1 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total

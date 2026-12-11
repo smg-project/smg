@@ -1,6 +1,6 @@
 # One budget of 3 requests a minute for the whole admission, enforced: one
-# more every 20 seconds. One worker may carry one request, and a request
-# held for room waits one second at most.
+# more every 20 seconds. One worker may carry one request. One queue holds
+# the bands under 0 alone, and a request held there waits one second at most.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
@@ -20,7 +20,8 @@ admissions:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
-        - size: 10
+        - priority: -1
+          size: 10
           timeout_ms: 1000
 bindings:
   - match: { model: "*" }
