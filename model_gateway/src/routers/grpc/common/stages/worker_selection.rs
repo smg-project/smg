@@ -681,6 +681,7 @@ impl<'a> SelectionInputs<'a> {
             tried: &[],
             hold: None,
             asked_again: false,
+            missed: None,
         }
     }
 }
@@ -1276,6 +1277,7 @@ impl WorkerSelectionStage {
                             tried: &ctx.tried,
                             hold: None,
                             asked_again: false,
+                            missed: None,
                         };
                         let ask = asking.ask(
                             &self.worker_registry,
@@ -1371,6 +1373,7 @@ impl WorkerSelectionStage {
                     tried: &ctx.tried,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1643,6 +1646,7 @@ impl WorkerSelectionStage {
             tried: request.tried,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1763,7 +1767,7 @@ impl WorkerSelectionStage {
         // gave one. A pair that waits for a slot is the gateway's own: every
         // later pass runs the selection as it stood, and says that it asks
         // the engine again.
-        let (mut held, mut ran) = (asked, false);
+        let (mut held, mut ran) = (asked, placement::Runs::default());
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1926,7 +1930,7 @@ impl WorkerSelectionStage {
             }
         }
         // A selection made again behind a wait for a slot says so.
-        let mut ran = false;
+        let mut ran = placement::Runs::default();
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -3462,6 +3466,7 @@ impl WorkerSelectionStage {
                 tried,
                 hold,
                 asked_again: false,
+                missed: None,
             },
             stated,
             answer,
@@ -4059,6 +4064,13 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        // Every ask below shares the first one's miss: the ask that places
+        // is counted under it.
+        let local = OnceLock::new();
+        let inputs = PlacementInputs {
+            missed: Some(inputs.missed.unwrap_or(&local)),
+            ..inputs
+        };
         // The three rules of this route the engine's encode pass does not
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
@@ -4111,7 +4123,6 @@ impl WorkerSelectionStage {
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
                     answer.take(),
-                    None,
                 )?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
@@ -12837,6 +12848,57 @@ mod tests {
         }
     }
 
+    /// The same request under a controller that gave no answer counts
+    /// once under `no-session` ([`doubted_pair_stage`]). The first ask,
+    /// which takes the answer, places nobody; the ask under the classic
+    /// lines' filter places the request and carries the first one's reason.
+    #[tokio::test]
+    async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() {
+        use smg_grand_central::{
+            service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+            store::MemoryStore,
+            worker_host::Objects,
+        };
+        use smg_worker::test_support::RefusedAddress;
+
+        let model = "epd-two-runtimes-unanswered";
+        let stage = doubted_pair_stage(model, true, true);
+        let unserved = RefusedAddress::reserve();
+        let address = unserved.addr().to_string();
+        let settings = WorkerFollowerSettings::of(address, None, "gateway".to_owned());
+        let objects = Arc::new(Objects::new(Arc::clone(&stage.worker_registry)));
+        let store = Arc::new(MemoryStore::new());
+        let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+        let policies = &stage.policy_registry;
+        policies.set_controller(keeper.under_controller(objects));
+        let decider = placement::OwnPlacer(policies.engine()).decider(policies);
+        let placement::Decider::Controller(asking) = &decider else {
+            panic!("the gateway is under a controller");
+        };
+        let (items, demand) = ([vec![1]], image_for_a_seeing_decode());
+        let inputs = PlacementInputs::default();
+        let ask = stage.ask_encode(asking, model, inputs, &items, demand, pictured(1));
+        let answer = ask.expect("the request is asked").await;
+        let placed = stage.placed_encode_prefill_decode_workers(
+            model,
+            inputs,
+            &items,
+            demand,
+            None,
+            || pictured(1),
+            Some(answer),
+        );
+        assert!(placed.is_ok(), "the second ask places the request");
+        let mut page = String::new();
+        policies
+            .engine()
+            .expect("an engine")
+            .render_series(&mut page);
+        let row = "smg_policy_placed_without_controller_total{reason=\"no-session\"} 1";
+        assert!(page.lines().any(|line| line == row), "{page}");
+        keeper.stop().await;
+    }
+
     /// Where the second pair's decode stands and its prefill is doubted,
     /// the request is refused for the decode side, whichever places it
     /// ([`doubted_pair_stage`], one runtime). The decode that takes images
@@ -21468,8 +21530,9 @@ mod tests {
     }
 
     /// The stage's `execute` future lives unboxed inside the pipeline's
-    /// ingress future and is held to 2,048 bytes on 64-bit targets (1,744
-    /// when the bound was set). It read 4,112 when the admission budget's
+    /// ingress future and is held to 2,112 bytes on 64-bit targets (1,744
+    /// when the bound was set; 2,096 once a pair's admission kept its first
+    /// run's miss, `placement::Runs`). It read 4,112 when the admission budget's
     /// two async wrappers each kept the admission they had moved on (three
     /// copies of a 1.1 KB future); returned as futures they hold it once. A
     /// field that grows the future past the bound needs its own read. A
@@ -21486,7 +21549,7 @@ mod tests {
         let mut ctx = prepared_ctx(registry, None);
         let future = size_of_val(&stage.execute(&mut ctx));
         assert!(
-            (17..=2048).contains(&future),
+            (17..=2112).contains(&future),
             "the stage's execute future is {future} bytes"
         );
     }

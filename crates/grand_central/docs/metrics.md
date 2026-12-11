@@ -726,6 +726,10 @@ The engine writes it with the admissions' families, under any spec.
 A gateway under a controller counts each request that its own engine placed in the controller's stead.
 
 - `smg_policy_placed_without_controller_total{reason}` counts such a request once, and a pair once for its two sides.
+  It counts when the gateway's own engine places the request, under the reason the controller's answer did not place it.
+
+- A selection that places nothing counts nothing.
+  A later selection of the same request, such as the one at the head of the prefill queue, carries the first one's reason.
 
 - `reason` has nine values:
 
@@ -742,8 +746,8 @@ A gateway under a controller counts each request that its own engine placed in t
   A pair whose picked prefill has no free slot at the gateway gives the pick up, and the gateway places the pair itself.
   So it rises with prefill queueing.
 
-- A pair whose prefills are all full counts as it starts to wait for a slot.
-  It stays counted if it then times out or is shed.
+- A pair whose prefills are all full counts when it is placed at the head of the prefill queue.
+  A pair that the queue refuses, or that times out in it, counts nothing.
 
 - A request that the controller placed, or that was refused, counts nothing.
   A pair's decode asked again counts nothing: with no answer the decode that the controller first picked is sent.

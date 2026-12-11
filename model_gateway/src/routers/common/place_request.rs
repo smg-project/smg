@@ -549,6 +549,7 @@ mod tests {
             tried: &engines,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(

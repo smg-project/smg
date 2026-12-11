@@ -175,10 +175,11 @@ async fn no_credit_counts_an_ask_on_a_stream_with_none() {
     assert!(written(&host, &["no-credit"]));
 }
 
-/// A pair whose prefills are all full counts as its host's engine takes it
-/// to wait for a slot. The engine's own call at the slot counts nothing.
+/// A pair whose prefills are all full counts nothing while it waits for a
+/// slot. The engine's own call at the slot counts it, under the reason its
+/// host states from the first ask.
 #[tokio::test(start_paused = true)]
-async fn late_counts_a_pair_that_waits_for_a_prefill_slot_once() {
+async fn late_counts_a_pair_that_waits_for_a_prefill_slot_when_it_is_placed() {
     let mut peer = Peer::new(1);
     peer.read_hello().await;
     let pair = PairHost::of(paired(), 1, 0, &peer);
@@ -191,11 +192,15 @@ async fn late_counts_a_pair_that_waits_for_a_prefill_slot_once() {
     let late = timeout(PATIENCE, pair.host.ask(&stated));
     let asked = late.await.expect("the wait ends the ask");
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+    let why = asked.by_host();
     assert_eq!(asked.place(&stated).err(), Some(Unplaced::PrefillsFull));
-    assert_eq!(by_host(&pair.host, "late"), 1, "taken to wait");
-    let at_the_slot = PairHost::request(ID, pair.lists(&Open));
+    assert_eq!(by_host(&pair.host, "late"), 0, "a wait counts nothing");
+    let at_the_slot = PlaceRequest {
+        without_controller: why,
+        ..PairHost::request(ID, pair.lists(&Open))
+    };
     assert!(pair.host.engine.place(&at_the_slot).is_ok());
-    assert_eq!(by_host(&pair.host, "late"), 1, "a pair counts once");
+    assert_eq!(by_host(&pair.host, "late"), 1, "placed at the slot");
 }
 
 /// A request its host asks of the engine again behind a miss counts under

@@ -200,7 +200,7 @@ fn selection<'a>(
 ) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
        + Send
        + 'a {
-    let mut ran = false;
+    let mut ran = Runs::default();
     move |capacity| {
         let inputs = PlacementInputs::default().at_run(&mut ran);
         let stated = Stated::nothing;

@@ -14,7 +14,13 @@
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{
-    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+    borrow::Borrow,
+    fmt,
+    future::Future,
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -217,18 +223,34 @@ pub(crate) struct PlacementInputs<'a> {
     /// then states it, and no ticket (`with_pair_request`). A single
     /// request is asked once.
     pub asked_again: bool,
+    /// Why the controller's answer did not place this request, kept across
+    /// the runs that place it: a run with no answer is counted under it.
+    pub missed: Option<&'a OnceLock<ByHost>>,
 }
 
-impl PlacementInputs<'_> {
+/// What a selection that the prefill admission runs more than once keeps
+/// across its runs ([`PlacementInputs::at_run`]).
+#[derive(Default)]
+pub(crate) struct Runs {
+    ran: bool,
+    missed: OnceLock<ByHost>,
+}
+
+impl<'a> PlacementInputs<'a> {
     /// These inputs at one run of a selection that the prefill admission
-    /// runs as its request arrives and again behind a wait for a slot.
-    /// `ran` is the selection's own word that it ran, which this call
-    /// sets: the first run states the request as it stands, and each
-    /// later one as asked again.
-    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
-        Self {
-            asked_again: std::mem::replace(ran, true) || self.asked_again,
-            ..self
+    /// runs as its request arrives and again behind a wait for a slot. The
+    /// first run states the request as it stands, and each later one as
+    /// asked again, under the first run's miss.
+    pub(crate) fn at_run<'b>(self, runs: &'b mut Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let asked_again = std::mem::replace(&mut runs.ran, true) || self.asked_again;
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            asked_again,
+            missed: Some(&runs.missed),
+            ..inputs
         }
     }
 }
@@ -2368,7 +2390,7 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
 pub(crate) struct RequestHold {
     /// The hold's parts, boxed where an admission first holds the request:
     /// nothing for a request no admission held.
-    held: std::sync::OnceLock<Box<Held>>,
+    held: OnceLock<Box<Held>>,
 }
 
 /// What a route's hold keeps for a request an admission held.
@@ -2487,7 +2509,7 @@ fn turning(mut held: Box<Held>, policies: &PolicyRegistry) -> Option<Turning> {
     Some(Box::pin(async move {
         held.hold = wait.await.map_err(hold_ended)?;
         Ok(RequestHold {
-            held: std::sync::OnceLock::from(held),
+            held: OnceLock::from(held),
         })
     }))
 }
@@ -3076,7 +3098,6 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || None,
-                None,
             ),
             Some(asked) => pair_by_engine(
                 engine,
@@ -3089,7 +3110,6 @@ pub(crate) fn select_pair(
                 inputs,
                 stated,
                 || Some(asked),
-                None,
             ),
         };
     }
@@ -3761,7 +3781,6 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-    without_controller: Option<ByHost>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
@@ -3776,7 +3795,6 @@ fn pair_by_engine<'k>(
         None::<NoEncode>,
         |_| {},
         answer(),
-        without_controller,
     )
 }
 
@@ -3833,7 +3851,6 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-    without_controller: Option<ByHost>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     let fail =
         |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
@@ -3866,8 +3883,18 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // request pays nothing for the word; under an answer it is one read of
     // the answer's state.
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
-    // The ask made once more below is counted under the first ask's miss.
-    let by_host = answer.as_ref().and_then(AskedPair::by_host);
+    // A run with an answer keeps its miss for the runs after it, which
+    // place with none and are counted under it.
+    let local = OnceLock::new();
+    let missed = inputs.missed.unwrap_or(&local);
+    let inputs = PlacementInputs {
+        missed: Some(missed),
+        ..inputs
+    };
+    if let Some(why) = answer.as_ref().and_then(AskedPair::by_host) {
+        let _ = missed.set(why);
+    }
+    let carried = answer.is_none().then(|| missed.get().copied()).flatten();
     let placed = with_pair_request(
         engine,
         registry,
@@ -3894,10 +3921,16 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             // the route's hold. Under its handler's watch the request may be
             // put out whole ([`consenting`]), by a call that takes its words
             // by value.
-            request.without_controller = without_controller;
+            request.without_controller = carried;
             let request = &*request;
             let answered = consenting(engine, move || match answer {
-                Some(asked) => engine.place_by(request, Some(*asked.0)).0,
+                Some(asked) => {
+                    let (placed, given_up) = engine.place_by(request, Some(*asked.0));
+                    if let Some(given_up) = given_up {
+                        let _ = missed.set(given_up.into());
+                    }
+                    placed
+                }
                 None => place_named(engine, request, headers),
             });
             let answered = answered.inspect_err(|miss| {
@@ -4014,7 +4047,6 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     inputs,
                     stated_before(stated),
                     no_answer,
-                    by_host,
                 );
             }
             return Err(pair_unplaced(

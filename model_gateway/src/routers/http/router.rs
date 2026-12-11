@@ -1401,6 +1401,7 @@ impl Router {
                     tried: &tried,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 place(inputs, view.request)
             })
@@ -2227,6 +2228,7 @@ impl Router {
                 tried: &tried,
                 hold: None,
                 asked_again: false,
+                missed: None,
             })
         })
     }

@@ -1139,6 +1139,7 @@ impl PDRouter {
                     tried: &tried_before,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 },
                 sticky_key,
                 // The body's output limit and the request's caller, for
@@ -1434,6 +1435,7 @@ impl PDRouter {
                     tried: &tried_before,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -3114,7 +3116,7 @@ impl PDRouter {
                 Some(ask) => Some(ask.await),
                 None => None,
             };
-            let mut ran = false;
+            let mut ran = placement::Runs::default();
             let acquired = acquire_prefill(
                 self.prefill_admission.as_deref(),
                 sticky_key,
@@ -4248,6 +4250,7 @@ impl RouterTrait for PDRouter {
                     tried: &[],
                     hold: Some(&hold),
                     asked_again: false,
+                    missed: None,
                 },
                 placement::stating(
                     &self.policy_registry,

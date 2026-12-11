@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "follower")]
 use super::request::PlaceRequest;
 #[cfg(feature = "follower")]
-use super::unplaced::Unplaced;
+use super::unplaced::{GivenUp, Unplaced};
 use super::InProcess;
 use crate::engine::{
     framework::{render_hosts, render_spec},
@@ -58,6 +58,16 @@ pub enum ByHost {
 }
 
 #[cfg(feature = "follower")]
+impl From<GivenUp> for ByHost {
+    fn from(given_up: GivenUp) -> Self {
+        match given_up {
+            GivenUp::PastDeadline => Self::PastDeadline,
+            GivenUp::NoTargetHeld => Self::NoTargetHeld,
+        }
+    }
+}
+
+#[cfg(feature = "follower")]
 impl ByHost {
     const ALL: [Self; 9] = [
         Self::NotAsked,
@@ -105,10 +115,11 @@ const _: () = assert!(size_of::<PlacedByHost>() == ByHost::ALL.len() * size_of::
 
 #[cfg(feature = "follower")]
 impl PlacedByHost {
-    /// Counts a placement, or a pair taken to wait for a prefill slot.
+    /// Counts a placement; a miss, a wait for a prefill slot among them,
+    /// counts nothing.
     #[inline(always)]
     pub(super) fn count<T>(&self, why: ByHost, answer: &Result<T, Unplaced>) {
-        if matches!(answer, Ok(_) | Err(Unplaced::PrefillsFull)) {
+        if answer.is_ok() {
             self.of(why).fetch_add(1, Ordering::Relaxed);
         }
     }
