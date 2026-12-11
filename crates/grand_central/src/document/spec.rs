@@ -1961,7 +1961,7 @@ pub struct AdmissionScheduler {
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_ADMISSION_QUEUES))]
     pub queues: Vec<AdmissionQueue>,
     /// How a request is answered that a full queue refuses, or that waited
-    /// its queue's `timeout_ms`: the status, 503 where none is written,
+    /// its queue's `timeout_ms`: the status, 429 where none is written,
     /// and the headers added to the answer.
     #[serde(default, skip_serializing_if = "is_default")]
     pub refusal: RefusalSpec,

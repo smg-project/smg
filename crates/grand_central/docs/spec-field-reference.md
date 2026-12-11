@@ -220,7 +220,7 @@ Every other load limit refuses it.
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
 | `queues` | list of queues | 1 to 4 | Required | The queues, each for a range of priority bands. |
-| `refusal` | map | See [below](#refusal) | Status 503 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
+| `refusal` | map | See [below](#refusal) | Status 429 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
 
 ### `admissions.<name>.scheduler.queues[]`
 
@@ -258,7 +258,7 @@ A rate limit and a scheduler each take the block, with the same two keys.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `status` | integer | 400 to 599 | 429 in a rate limit, 503 in a scheduler | The status of the answer to a request that the place refuses. |
+| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler | The status of the answer to a request that the place refuses. |
 | `headers` | map of names to texts | At most 64, and 8192 bytes of names and texts; a lowercase header name, written once, outside those below; a text of printable ASCII with no space at either end | `{}` | The headers added to that answer, as written: none is computed from a budget. |
 
 No block names a header that the answer's host writes itself:

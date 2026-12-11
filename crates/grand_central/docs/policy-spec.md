@@ -627,7 +627,7 @@ A scheduler holds requests for the admission's load limits:
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `queues` | The queues, from 1 to 4, each for a range of priority bands. | Required |
-| `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 503, no header |
+| `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
 A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
 

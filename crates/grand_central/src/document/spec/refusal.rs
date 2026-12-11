@@ -26,8 +26,8 @@ use super::{MAX_KEY_BYTES, MAX_LABELS};
 #[non_exhaustive]
 pub struct RefusalSpec {
     /// The answer's status: a client's error or a server's, from 400 to
-    /// 599. Left out, it is the place's own: 429 for a rate limit, and
-    /// 503 for a scheduler.
+    /// 599. Left out, it is the place's own: 429 for a rate limit and
+    /// for a scheduler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = RefusalSpec::LEAST_STATUS, "maximum" = RefusalSpec::MOST_STATUS))]
     pub status: Option<u16>,
@@ -66,8 +66,8 @@ impl RefusalSpec {
     /// caller sent too much.
     pub(crate) const RATE_LIMIT_STATUS: u16 = 429;
 
-    /// The status of a scheduler's refusal whose block states none: the
-    /// workers cannot take the request now.
+    /// The status of a scheduler's refusal whose block states none: as for
+    /// a rate limit, the caller may try again later.
     #[cfg_attr(
         all(not(test), not(feature = "in-process")),
         expect(
@@ -75,7 +75,7 @@ impl RefusalSpec {
             reason = "the engine over worker lists hands a scheduler's block, and no other build has one"
         )
     )]
-    pub(crate) const SCHEDULER_STATUS: u16 = 503;
+    pub(crate) const SCHEDULER_STATUS: u16 = 429;
 
     /// The header names that no block states, because the answer's host
     /// writes each itself: the retry hint, which the engine counts at the
