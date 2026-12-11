@@ -2,6 +2,7 @@ use super::*;
 
 mod claims;
 mod expiry;
+#[cfg(debug_assertions)]
 mod invariants;
 mod membership;
 mod room_back;

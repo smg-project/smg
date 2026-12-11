@@ -963,7 +963,7 @@ impl SessionTable {
             if target == WorkerId(0) {
                 if self.gives_back(entry, at) {
                     shard.remove(&key);
-                    self.uncount(1, shard.len());
+                    self.uncount(1, &shard);
                 } else {
                     entry.outlasts_its_claim();
                 }
@@ -988,15 +988,15 @@ impl SessionTable {
             .is_some_and(|entry| self.gives_back(entry, now_micros))
         {
             shard.remove(&key);
-            self.uncount(1, shard.len());
+            self.uncount(1, &shard);
         }
     }
 
-    /// Lowers the key count by the `removed` keys a shard dropped, under its lock; `kept` stay.
-    fn uncount(&self, removed: usize, kept: usize) {
+    /// Lowers the key count by the `removed` keys `shard` dropped; its keys left are still counted.
+    fn uncount(&self, removed: usize, shard: &FxHashMap<u64, Entry>) {
         let counted = self.held.keys.fetch_sub(removed, Ordering::Relaxed);
         debug_assert!(
-            counted >= removed + kept,
+            counted >= removed + shard.len(),
             "the key count is never below the keys held"
         );
     }
@@ -1223,8 +1223,8 @@ impl SessionTable {
         if left != 0 {
             // Under the shard's lock: a give-back of one of its keys reads it after this store.
             self.held.instant.fetch_max(left_micros, Ordering::Relaxed);
+            self.uncount(left, &keys);
             let kept = keys.len();
-            self.uncount(left, kept);
             if kept < keys.capacity() / 4 {
                 keys.shrink_to(2 * kept);
             }
