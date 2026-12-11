@@ -1,9 +1,11 @@
 # The tenant capped is decided in no band above 0, whatever band it asks
-# for. Requests in band 100 and over use the profile high, those in band 0
-# use zero, and every other request uses rest.
+# for; every other tenant may ask up to band 100. Requests in band 100 and
+# over use the profile high, those in band 0 use zero, and every other
+# request uses rest.
 apiVersion: smg.policy/v1
 tenants:
   "header:capped": { max_priority: 0 }
+  "*": { max_priority: 100 }
 profiles:
   high:
     pick: round-robin
