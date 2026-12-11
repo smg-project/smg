@@ -907,16 +907,9 @@ fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
             row.health.stalled = veto == Filter::Healthy;
             row.health.overloaded = veto == Filter::NotOverloaded;
         }
-        let busier_costs_less = Scorer::LeastCost {
-            weight: 1.0,
-            terms: vec![(Term::InFlight, -1.0)],
-            absolute_margin: 0.0,
-            relative_margin: 0.0,
-            unreported: Unreported::MissingAsZero,
-        };
         let profile = Profile {
             filters: vec![veto],
-            scorers: vec![busier_costs_less],
+            scorers: vec![busier_costs_less()],
             picker,
         };
         let mut case = Case::of(number as u64, profile, pool);
@@ -953,6 +946,30 @@ fn the_two_draw_rule_names_both_draws_the_better_first() {
             let verdict = profile.keeps_the_two_draw_rule(&pool, survivors, targets);
             assert_eq!(verdict, keeps, "{picker:?} {targets:?} of {survivors:?}");
         }
+    }
+    // Scored busier first, the lead `power-of-two` wants is the one count-first refuses.
+    for (picker, keeps) in [
+        (Picker::PowerOfTwo, true),
+        (Picker::PowerOfTwoCountFirst, false),
+    ] {
+        let profile = Profile {
+            filters: Vec::new(),
+            scorers: vec![busier_costs_less()],
+            picker,
+        };
+        let verdict = profile.keeps_the_two_draw_rule(&pool, &[0, 1, 2], &[1, 0]);
+        assert_eq!(verdict, keeps, "{picker:?} [1, 0] scored busier first");
+    }
+}
+
+/// A `least-cost` scorer that ranks the row with more requests in flight first.
+fn busier_costs_less() -> Scorer {
+    Scorer::LeastCost {
+        weight: 1.0,
+        terms: vec![(Term::InFlight, -1.0)],
+        absolute_margin: 0.0,
+        relative_margin: 0.0,
+        unreported: Unreported::MissingAsZero,
     }
 }
 
