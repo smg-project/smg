@@ -1,0 +1,23 @@
+//! Fault tests of controllers, gateways and mock workers run as processes on
+//! Linux. Build `smg` and `mock-worker` first, then run with `--ignored`.
+#![cfg(all(target_os = "linux", feature = "controller"))]
+#![expect(
+    clippy::expect_used,
+    reason = "the cases' helpers run inside the test; a failure there is the test's failure"
+)]
+
+#[expect(dead_code, reason = "the cases read metrics pages alone")]
+#[path = "../common/net.rs"]
+mod net;
+#[path = "../common/pair.rs"]
+mod pair;
+#[expect(
+    dead_code,
+    reason = "the bed starts its replicas on addresses of their own over a lease file"
+)]
+#[path = "../common/replicas.rs"]
+mod replicas;
+
+mod bed;
+mod leader_killed;
+mod load;

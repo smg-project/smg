@@ -1,0 +1,370 @@
+//! The leader killed under a load above the fleet's room (#11396): the
+//! takeover's times, the requests failed and decided alone, and each
+//! worker's peak of requests under the spec's limit.
+
+use std::{
+    io::Write,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime},
+};
+
+use smg_grand_central::service::elector::ElectionSettings;
+
+use crate::{
+    bed::{Arrivals, Controllers, Decisions, Gateway, KillAt, MockWorker, Programs, PACE},
+    load::Load,
+    replicas::ROOM,
+};
+
+/// The dead leader renewed within one renew period of the kill, and a
+/// standby times the lease from its own first sight of that renewal, at a
+/// look once a renew period: it leads within the duration and one look of
+/// the kill, and no sooner than the duration less one renew period (#11743).
+fn leads_between(lease: ElectionSettings, copies: bool) -> (Duration, Duration) {
+    let periods = if copies {
+        1
+    } else {
+        1 + UNSYNCED_EXTRA_PERIODS
+    };
+    (
+        lease.duration - lease.renew_period - EARLY_ROOM,
+        lease.duration + lease.renew_period * periods,
+    )
+}
+
+/// None today: #11600 will make a standby that copies nothing wait two
+/// renew periods more.
+const UNSYNCED_EXTRA_PERIODS: u32 = 0;
+
+/// The lower bound's room: the dead leader's loop woken late, and its last
+/// renewal's lock, write and rename.
+const EARLY_ROOM: Duration = Duration::from_millis(100);
+
+/// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
+const REDIALS_WITHIN: Duration = Duration::from_secs(2);
+
+/// A new leader with no copied list answers `Busy` until its rows stood
+/// still 5 s, at a look once a second (`SETTLE` and `LOOK`,
+/// `watch_workers.rs`); a gateway's watch then reads the list within a
+/// redial.
+const PROVEN_WITHIN: Duration = Duration::from_secs(5 + 1);
+
+/// A gateway holds a request of a held band while it has no leader, and
+/// places by itself one whose pick names a worker it has not read: a new
+/// leader that copied nothing picks so before the gateway's watch reaches
+/// it ("Late, gone, or a new leader", `docs/admission.md`).
+const ALONE_HELD_ALLOWED: u64 = 0;
+const FAILED_ALLOWED: usize = 0;
+
+/// After the takeover: each gateway's requests past the 5 ms wait, and the
+/// new leader's least share of them.
+const ALONE_AFTER_ALLOWED: u64 = 10;
+const LEADER_SHARE_AFTER: f64 = 0.95;
+
+/// The requests one worker may hold: its room in the spec's filter and in
+/// its load limit, which holds the rest in a queue.
+const LIMIT: usize = 4;
+const WORKERS: usize = 4;
+const GATEWAYS: usize = 2;
+/// The fleet answers `LIMIT * WORKERS / HOLD`, 40 a second: the load sends
+/// half that, then one and a half times it across the kill.
+const HOLD: Duration = Duration::from_millis(400);
+const STEADY_RATE: u32 = 20;
+const OVER_RATE: u32 = 60;
+
+const STEADY: usize = 2 * STEADY_RATE as usize;
+/// Answers above the fleet's room: two seconds' worth before the kill, one after.
+const OVER_BEFORE: usize = 80;
+const OVER_AFTER: usize = 40;
+
+/// A queue that holds every request of the gap and of its backlog.
+const HELD: usize = 2000;
+const HELD_WAIT_MS: u64 = 60_000;
+
+const CASE: Duration = Duration::from_secs(240);
+
+fn spec_text() -> String {
+    format!(
+        r#"apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-room:
+          used: {{ candidate.in_flight: 1 }}
+          capacity_per_worker: {LIMIT}
+    score: [least-requests]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      - used: {{ load.running: 1, sent.requests: 1 }}
+        capacity_per_worker: {LIMIT}
+    scheduler:
+      mode: enforce
+      retry_after_s: {{ min: 1, max: 5 }}
+      queues:
+        - size: {HELD}
+          timeout_ms: {HELD_WAIT_MS}
+bindings:
+  - match: {{ model: "*" }}
+    profile: default
+    admission: gate
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn a_synced_standby_takes_over_a_leader_killed_just_after_a_renewal() {
+    killed_under_load(true, KillAt::AfterRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn a_synced_standby_takes_over_a_leader_killed_just_before_a_renewal() {
+    killed_under_load(true, KillAt::BeforeRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_after_a_renewal() {
+    killed_under_load(false, KillAt::AfterRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_before_a_renewal() {
+    killed_under_load(false, KillAt::BeforeRenewal).await;
+}
+
+/// A standby that copies nothing leads with no worker: the fleet registers again.
+async fn killed_under_load(copies: bool, at: KillAt) {
+    let case = async {
+        let programs = Programs::find().expect("the programs");
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let log = |name: String| -> PathBuf { dir.path().join(format!("{name}.log")) };
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, spec_text()).expect("the spec file");
+
+        let mut controllers = Controllers::start(&spec, copies)
+            .await
+            .expect("the controllers start");
+        let mut workers = Vec::with_capacity(WORKERS);
+        for n in 0..WORKERS {
+            let worker = MockWorker::start(&programs, HOLD, &log(format!("worker-{n}")))
+                .await
+                .expect("a mock worker");
+            workers.push(worker);
+        }
+        let fleet: Vec<&str> = workers.iter().map(MockWorker::url).collect();
+        let ids = controllers
+            .register(&fleet)
+            .await
+            .expect("the registrations");
+        if copies {
+            controllers
+                .caught_up(&ids)
+                .await
+                .expect("the standby holds the fleet");
+        }
+        let mut gateways = Vec::with_capacity(GATEWAYS);
+        for n in 0..GATEWAYS {
+            let at = controllers.standby_address();
+            let gateway = Gateway::start(&programs, at, &fleet, &log(format!("gateway-{n}")))
+                .await
+                .expect("a gateway");
+            gateways.push(gateway);
+        }
+        let load = Load::start(gateways.iter().map(Gateway::address).collect(), STEADY_RATE);
+        let started = Instant::now();
+        while !decisions(&gateways)
+            .await
+            .iter()
+            .all(|decided| decided.by_controller() > 0)
+        {
+            assert!(
+                started.elapsed() < ROOM,
+                "the leader decides for every gateway"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        load.until_answered(STEADY).await.expect("the steady load");
+        let over_from = SystemTime::now();
+        load.set_rate(OVER_RATE);
+        load.until_answered(OVER_BEFORE)
+            .await
+            .expect("the load above the fleet's room");
+
+        let (earliest, latest) = leads_between(controllers.election(), copies);
+        let before = decisions(&gateways).await;
+        let killed = controllers.kill_leader(at).await.expect("the kill");
+        let killed_wall = SystemTime::now() - killed.elapsed();
+        let led_after = controllers
+            .promoted(latest + ROOM)
+            .await
+            .expect("the standby leads")
+            - killed;
+        // The old leader is dead: the controller's placements are the new one's.
+        let at_promotion = decisions(&gateways).await;
+        let answered_within = if copies {
+            latest + REDIALS_WITHIN
+        } else {
+            controllers
+                .register(&fleet)
+                .await
+                .expect("the registrations at the new leader");
+            killed.elapsed() + PROVEN_WITHIN + REDIALS_WITHIN
+        };
+        let mut answered_after: Vec<Option<Duration>> = vec![None; GATEWAYS];
+        let mut alone_during = vec![0; GATEWAYS];
+        while answered_after.iter().any(Option::is_none) {
+            let now = decisions(&gateways).await;
+            for (n, now) in now.iter().enumerate() {
+                if answered_after[n].is_none() && now.since(at_promotion[n]).by_controller() > 0 {
+                    answered_after[n] = Some(killed.elapsed());
+                    alone_during[n] = now.since(before[n]).alone();
+                }
+            }
+            assert!(
+                killed.elapsed() < answered_within + ROOM,
+                "the new leader decides for every gateway: {answered_after:?}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let answered_wall = SystemTime::now();
+        let at_answered = decisions(&gateways).await;
+        load.until_answered(OVER_AFTER)
+            .await
+            .expect("the load above the fleet's room");
+        let outcomes = load.stop().await;
+        let ended_wall = SystemTime::now();
+        let after: Vec<Decisions> = decisions(&gateways)
+            .await
+            .iter()
+            .zip(&at_answered)
+            .map(|(now, then)| now.since(*then))
+            .collect();
+        let mut arrivals = Vec::with_capacity(WORKERS);
+        for worker in &workers {
+            arrivals.push(worker.arrivals().await.expect("a worker's arrivals"));
+        }
+        let peak = |from, to| {
+            arrivals
+                .iter()
+                .map(|worker| worker.peak(from, to))
+                .max()
+                .unwrap_or(0)
+        };
+        let peak_before = peak(over_from, killed_wall);
+        let peak_during = peak(killed_wall, answered_wall);
+        let peak_after = peak(answered_wall, ended_wall);
+        let every_worker = Arrivals::of_fleet(arrivals);
+        let fleet_before = every_worker.peak(over_from, killed_wall);
+        let fleet_from_kill = every_worker.peak(killed_wall, ended_wall);
+
+        let alone_held: Vec<u64> = if copies {
+            alone_during.clone()
+        } else {
+            at_promotion
+                .iter()
+                .zip(&before)
+                .map(|(now, then)| now.since(*then).alone())
+                .collect()
+        };
+        let failed = outcomes.failed();
+        let alone_after: Vec<u64> = after.iter().map(|decided| decided.alone()).collect();
+        writeln!(
+            std::io::stdout().lock(),
+            "LEADER_KILLED copies={copies} at={at:?} led_ms={} answered_ms={:?} requests={} \
+             failed={} alone_held={alone_held:?} alone_during={alone_during:?} \
+             alone_after={alone_after:?} \
+             peak_before={peak_before} peak_during={peak_during} peak_after={peak_after} \
+             fleet_before={fleet_before} fleet_from_kill={fleet_from_kill}",
+            led_after.as_millis(),
+            answered_after
+                .iter()
+                .flatten()
+                .map(Duration::as_millis)
+                .collect::<Vec<_>>(),
+            outcomes.len(),
+            failed.len(),
+        )
+        .expect("stdout");
+
+        assert!(
+            (earliest..=latest).contains(&led_after),
+            "the standby leads {earliest:?} to {latest:?} after the kill: {led_after:?}"
+        );
+        for answered in answered_after.iter().flatten() {
+            assert!(
+                *answered <= answered_within,
+                "each gateway is answered by the new leader within {answered_within:?} of the kill: {answered:?}"
+            );
+        }
+        assert!(
+            failed.len() == FAILED_ALLOWED,
+            "{} requests failed: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(5)]
+        );
+        let unnamed = outcomes.unnamed(&fleet);
+        assert!(
+            unnamed.is_empty(),
+            "every answer names a worker of the fleet: {:?}",
+            &unnamed[..unnamed.len().min(5)]
+        );
+        assert!(
+            alone_held.iter().all(|alone| *alone == ALONE_HELD_ALLOWED),
+            "no gateway placed a held request by itself while it had no leader's pick: {alone_held:?}"
+        );
+        for decided in &after {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "counts of a few thousand requests"
+            )]
+            let share =
+                decided.by_controller() as f64 / (decided.by_controller() + decided.alone()) as f64;
+            assert!(
+                decided.alone() <= ALONE_AFTER_ALLOWED && share >= LEADER_SHARE_AFTER,
+                "the new leader decides each gateway's requests after the takeover: {decided:?}"
+            );
+        }
+        // A request a gateway places by itself is outside the leader's count:
+        // it adds one to a worker and to the fleet at the most.
+        let placed_alone = alone_during.iter().chain(&alone_after).sum::<u64>();
+        let placed_alone = usize::try_from(placed_alone).expect("a count of requests");
+        let fleet_limit = WORKERS * LIMIT;
+        assert!(
+            peak_before <= LIMIT && fleet_before <= fleet_limit,
+            "before the kill no worker holds more than {LIMIT} requests, nor the fleet more \
+             than {fleet_limit}: {peak_before} and {fleet_before}"
+        );
+        assert!(
+            peak_during.max(peak_after) <= LIMIT + placed_alone
+                && fleet_from_kill <= fleet_limit + placed_alone,
+            "from the kill no worker holds more than {LIMIT} requests, nor the fleet more than \
+             {fleet_limit}, but for the {placed_alone} placed alone: {peak_during} in the gap, \
+             {peak_after} after it, {fleet_from_kill} in the fleet"
+        );
+        assert!(
+            peak_before == LIMIT && peak_after >= LIMIT,
+            "a worker holds {LIMIT} requests before the kill and after the gap: \
+             {peak_before} and {peak_after}"
+        );
+        controllers.check().expect("one leader at a time");
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+async fn decisions(gateways: &[Gateway]) -> Vec<Decisions> {
+    let mut read = Vec::with_capacity(gateways.len());
+    for gateway in gateways {
+        read.push(gateway.decisions().await.expect("a gateway's metrics"));
+    }
+    read
+}
