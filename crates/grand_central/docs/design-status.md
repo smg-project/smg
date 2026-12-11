@@ -138,7 +138,7 @@ The record writer and its tests are 3,354 more.
   open: the differences from classic that section 3.3 names
 
 - The engine over worker lists (`InProcess`): refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state;
-  of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and `ruled_pair_turns` (196), and 31 lines of `prefix_hash`, replay through it
+  of the recorded lines only the four hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and `ruled_pair_turns` (201), and 31 lines of `prefix_hash`, replay through it
 
 - `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine: no sheet (section 13.1) over a healthy pool for three of them, `random`, `passthrough` and `least_load`: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines), and so do a pair's and an encode request's (`ruled_pair_turns`, 15 lines).
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.

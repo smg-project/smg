@@ -9,7 +9,9 @@
 //! the gateway's readings a row records and none of the labels beside them.
 
 use serde::Deserialize;
-use smg_grand_central::engine::{Constraints, DemandFacts, Demands, ShedReason};
+use smg_grand_central::engine::{
+    Constraints, DemandFacts, Demands, ShedReason, BINDING, PROFILE_OVERRIDE,
+};
 
 use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, State,
@@ -57,13 +59,18 @@ impl Deciders {
     }
 }
 
-/// The gateway's words for a shed. It judges overload over the pool's ready
-/// workers, whatever their decoding class and whatever the engine's reason:
-/// `pool_shed` is shedding on, a ready worker, and every ready worker over.
-/// Short of that, a saturated shed finds no worker available, and any other
-/// shed is the pool's ([`pool_refusal`]).
+/// The gateway's words for a shed. It answers the engine's decline of the
+/// request's binding or profile first. Then it judges overload over the
+/// pool's ready workers, whatever their decoding class: `pool_shed` is
+/// shedding on, a ready worker, and every ready worker over. Short of that,
+/// a saturated shed finds no worker available, and any other shed is the
+/// pool's ([`pool_refusal`]).
 fn refusal(pool_shed: bool, reason: ShedReason, emptied_by: &str) -> Refusal {
-    if pool_shed {
+    if reason == ShedReason::PolicyDeclined && emptied_by == BINDING {
+        Refusal::of(501, "no_policy_plan_for_model")
+    } else if reason == ShedReason::PolicyDeclined && emptied_by == PROFILE_OVERRIDE {
+        Refusal::of(400, "unknown_policy_profile")
+    } else if pool_shed {
         Refusal::of(503, "worker_overload_protection_shed")
     } else if reason == ShedReason::Saturated {
         Refusal::of(503, "no_available_workers")
@@ -275,4 +282,32 @@ fn a_retry_whose_decider_is_down_is_shed_with_an_over_pool() {
     let (rows, defects) = replay_rows(sheet, "the row");
     assert_eq!(rows, 1);
     assert!(defects.is_empty(), "{defects:#?}");
+}
+
+/// Each shed in the gateway's words, on a pool shed as over and on one not.
+#[test]
+fn a_shed_takes_the_gateways_words_in_the_gateways_order() {
+    use ShedReason::{NoEndpoints, PolicyDeclined, Saturated};
+    const OVERLOADED: (u16, &str) = (503, "worker_overload_protection_shed");
+    const UNAVAILABLE: (u16, &str) = (503, "no_available_workers");
+    const NO_MODEL: (u16, &str) = (404, "model_not_found");
+    const NO_PLAN: (u16, &str) = (501, "no_policy_plan_for_model");
+    const UNKNOWN_PROFILE: (u16, &str) = (400, "unknown_policy_profile");
+    let table = [
+        (true, Saturated, "overload", OVERLOADED),
+        (true, NoEndpoints, "constraints", OVERLOADED),
+        (true, PolicyDeclined, BINDING, NO_PLAN),
+        (true, PolicyDeclined, PROFILE_OVERRIDE, UNKNOWN_PROFILE),
+        (false, Saturated, "overload", UNAVAILABLE),
+        (false, NoEndpoints, "constraints", UNAVAILABLE),
+        (false, NoEndpoints, "none", NO_MODEL),
+        (false, PolicyDeclined, BINDING, NO_PLAN),
+    ];
+    for (pool_shed, reason, emptied_by, (status, code)) in table {
+        assert_eq!(
+            refusal(pool_shed, reason, emptied_by),
+            Refusal::of(status, code),
+            "{reason:?} under {emptied_by}, pool shed {pool_shed}"
+        );
+    }
 }
