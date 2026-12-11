@@ -14,6 +14,7 @@ use axum::{
 };
 use openai_protocol::{
     chat::ChatCompletionRequest,
+    generate::GenerateRequest,
     model_card::ModelCard,
     realtime_session::RealtimeSessionCreateRequest,
     worker::{ProviderType, WorkerStatus},
@@ -60,6 +61,16 @@ impl RouterTrait for TagRouter {
         _model_id: &str,
     ) -> Response {
         (StatusCode::OK, self.0).into_response()
+    }
+
+    async fn route_generate(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _tenant_meta: &TenantRequestMeta,
+        _body: GenerateRequest,
+        model_id: &str,
+    ) -> Response {
+        (StatusCode::OK, format!("{}/{model_id}", self.0)).into_response()
     }
 }
 
@@ -202,6 +213,71 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
         extract_error_code_from_response(&resp),
         "inference_pool_unavailable"
     );
+}
+
+/// A model-less `/generate` in a pool takes the one model that pool serves, and
+/// a refusal names no model of another pool.
+#[tokio::test]
+async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
+    let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
+    let rows = [
+        (
+            Some("outside-model"),
+            "pool-http",
+            StatusCode::OK,
+            "http/llama-3",
+        ),
+        (None, "pool-empty", StatusCode::BAD_REQUEST, "missing_model"),
+    ];
+    for (outside_model, pool, status, answer) in rows {
+        let registry = Arc::new(WorkerRegistry::new());
+        registry
+            .register(pool_worker(
+                "http://10.0.0.1:8000",
+                ConnectionMode::Http,
+                Some("ml/pool-http"),
+            ))
+            .unwrap();
+        if let Some(model) = outside_model {
+            let outside = BasicWorkerBuilder::new("http://10.0.0.2:8000")
+                .model(ModelCard::new(model))
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build();
+            registry.register(Arc::new(outside)).unwrap();
+        }
+        let scope = Arc::new(InferencePoolScope::new(
+            InferencePoolKey::new("ml", pool).unwrap(),
+            None,
+        ));
+
+        let resp = igw_gateway(registry)
+            .route_generate(
+                None,
+                &meta_with_scope(scope),
+                model_less.clone(),
+                &model_less.model,
+            )
+            .await;
+
+        let got_status = resp.status();
+        let code = extract_error_code_from_response(&resp).to_string();
+        let body = body_text(resp).await;
+        let got = if got_status.is_success() {
+            body.clone()
+        } else {
+            code
+        };
+        assert_eq!(
+            (got_status, got.as_str()),
+            (status, answer),
+            "{pool}: {body}"
+        );
+        assert!(
+            got_status.is_success() || !body.contains(MODEL),
+            "{pool}: {body}"
+        );
+    }
 }
 
 #[tokio::test]

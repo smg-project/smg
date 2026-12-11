@@ -47,7 +47,7 @@ use openai_protocol::{
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
 use smg_grand_central::engine::{LentList, Phase};
-use smg_worker::identity::basic::ConnectionMode;
+use smg_worker::{identity::basic::ConnectionMode, registry::worker_model_ids};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -713,14 +713,25 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
-    /// The one model the registry serves; `None` where none or several are.
-    fn sole_served_model(&self) -> Option<String> {
-        if self.worker_registry.model_count() != 1 {
-            return None;
-        }
-        // A model may come or go between the count and the list.
-        let [model] = <[String; 1]>::try_from(self.worker_registry.get_models()).ok()?;
-        Some(model)
+    /// The one model the workers in reach serve: those of `scope` where the
+    /// request has one, else every worker. An untagged worker serves no model.
+    /// `None` where none or several are.
+    fn sole_served_model(&self, scope: Option<&InferencePoolScope>) -> Option<String> {
+        let served = match scope {
+            // Of the index's keys only the wildcard is no model.
+            None if self.worker_registry.model_count() > 2 => return None,
+            None => self.worker_registry.get_models(),
+            Some(scope) => self
+                .worker_registry
+                .get_all()
+                .iter()
+                .filter(|worker| scope.accepts(worker.as_ref()))
+                .flat_map(worker_model_ids)
+                .collect(),
+        };
+        let mut models = served.into_iter().filter(|model| model != UNKNOWN_MODEL_ID);
+        let model = models.next()?;
+        models.all(|other| other == model).then_some(model)
     }
 
     /// Selects the router serving `model_id` strictly within `scope`.
@@ -1025,23 +1036,26 @@ impl RouterTrait for Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: GenerateRequest,
+        mut body: GenerateRequest,
         model_id: &str,
     ) -> Response {
+        let scope = scope_of_meta(Some(tenant_meta));
         let sole_model;
         let model_id = if self.requires_explicit_generate_model(model_id) {
-            let Some(model) = self.sole_served_model() else {
+            let Some(model) = self.sole_served_model(scope) else {
                 return route_error::bad_request(
                     "missing_model",
                     "/generate requests must include a model unless IGW serves exactly one",
                 );
             };
+            // The worker reads the model from the body, so it names the one routed to.
+            body.model.clone_from(&model);
             sole_model = model;
             sole_model.as_str()
         } else {
             model_id
         };
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+        if let Some(scope) = scope {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
                     router
@@ -2797,7 +2811,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap()
     }
 
-    /// Answers a generate request with the model it was handed.
+    /// Answers a generate request with the model it was handed and the one its body names.
     #[derive(Debug)]
     struct GenerateModelEchoRouter;
 
@@ -2811,10 +2825,10 @@ mod tests {
             &self,
             _headers: Option<&HeaderMap>,
             _tenant_meta: &TenantRequestMeta,
-            _body: GenerateRequest,
+            body: GenerateRequest,
             model_id: &str,
         ) -> Response {
-            (StatusCode::OK, model_id.to_string()).into_response()
+            (StatusCode::OK, format!("{model_id}/{}", body.model)).into_response()
         }
 
         fn router_type(&self) -> &'static str {
@@ -2823,40 +2837,69 @@ mod tests {
     }
 
     /// Under IGW a model-less `/generate` takes the sole model, else `missing_model`.
+    /// `None` is an untagged worker, which serves no model.
     #[tokio::test]
     async fn igw_generate_without_a_model_takes_the_one_model_served() {
-        let cases: [(&[&str], StatusCode, &str); 3] = [
-            (&[], StatusCode::BAD_REQUEST, "missing_model"),
-            (&["m"], StatusCode::OK, "m"),
-            (&["m", "n"], StatusCode::BAD_REQUEST, "missing_model"),
+        let cases: [(&[Option<&str>], &str, StatusCode, &str); 7] = [
+            (
+                &[],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/m"),
+            (&[Some("m")], " ", StatusCode::OK, "m/m"),
+            (
+                &[Some("m"), Some("n")],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (
+                &[None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (&[Some("m"), None], UNKNOWN_MODEL_ID, StatusCode::OK, "m/m"),
+            (
+                &[Some("m"), Some("n"), None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
         ];
-        for (models, status, answer) in cases {
+        for (models, asked, status, answer) in cases {
             let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
             gateway.enable_igw = true;
             gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(GenerateModelEchoRouter));
             for (index, model) in models.iter().enumerate() {
-                let worker = BasicWorkerBuilder::new(format!("http://worker-{index}:8080"))
+                let mut worker = BasicWorkerBuilder::new(format!("http://worker-{index}:8080"))
                     .connection_mode(ConnectionMode::Http)
-                    .model(ModelCard::new(*model))
-                    .status(WorkerStatus::Ready)
-                    .build();
-                gateway.worker_registry.register(Arc::new(worker)).unwrap();
+                    .status(WorkerStatus::Ready);
+                if let Some(model) = model {
+                    worker = worker.model(ModelCard::new(*model));
+                }
+                gateway
+                    .worker_registry
+                    .register(Arc::new(worker.build()))
+                    .unwrap();
             }
-            let request = generate_request_without_model();
-            assert_eq!(request.model, UNKNOWN_MODEL_ID);
+            let mut request = generate_request_without_model();
+            request.model = asked.to_string();
 
             let response = gateway
                 .route_generate(None, &test_tenant_meta(), request.clone(), &request.model)
                 .await;
 
-            // A refusal answers with its code, a routed request with its model.
+            // A refusal answers with its code, a routed request with its models.
             let code = route_error::extract_error_code_from_response(&response).to_string();
             let (got_status, body) = answered_by(response).await;
             let got = if got_status.is_success() { body } else { code };
             assert_eq!(
                 (got_status, got.as_str()),
                 (status, answer),
-                "served: {models:?}"
+                "served: {models:?}, asked: {asked:?}"
             );
         }
     }
