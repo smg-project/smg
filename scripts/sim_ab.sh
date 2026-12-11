@@ -69,7 +69,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$MODE" in grpc|http) ;; *) echo "--mode must be grpc|http" >&2; exit 2 ;; esac
+case "$MODE" in
+  grpc) MOCK_BASE=$GRPC_BASE ;;
+  http) MOCK_BASE=$HTTP_BASE ;;
+  *) echo "--mode must be grpc|http" >&2; exit 2 ;;
+esac
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
@@ -81,12 +85,6 @@ fi
 SMG="$CARGO_TARGET_DIR/release/smg"
 MOCK="$CARGO_TARGET_DIR/release/mock-worker"
 [[ -x "$SMG" && -x "$MOCK" ]] || { echo "binaries missing (drop --no-build)" >&2; exit 1; }
-
-LOGDIR="${TMPDIR:-/tmp}/smg-sim"
-RESULTS="${TMPDIR:-/tmp}/smg-sim/results"
-mkdir -p "$LOGDIR" "$RESULTS"
-rm -f "$RESULTS"/*.json
-echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
 
 # True while $1 is a child this shell has not reaped. Once reaped, its id can
 # go to another process, which a check by id alone (kill -0) cannot tell apart.
@@ -139,9 +137,9 @@ require_running() {
 }
 
 wait_for_gateway() {
-  local log="$1" ready=""
-  for _ in $(seq 1 60); do
-    if curl -sf "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
+  local log="$1" ready="" deadline=$((SECONDS + 60))
+  while ((SECONDS < deadline)); do
+    if curl -sf --max-time 2 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
     require_running "$GW_PID" "$log"
     if [[ -n "$ready" ]]; then return 0; fi
     sleep 1
@@ -161,17 +159,23 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# Each run writes to its own folder, so a run never touches another's files.
+refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-sim.XXXXXX")
+RESULTS="$LOGDIR/results"
+mkdir "$RESULTS"
+echo "==> logs: $LOGDIR  results: $RESULTS  mode: $MODE  workers: $WORKERS"
+
 start_fleet() {
   # Fresh fleet per policy → a clean prefix cache (no cross-policy carryover).
   local args=(--model "$MODEL" --engine realistic
     --prefill-tps "$PREFILL_TPS" --decode-base-ms "$DECODE_BASE_MS"
     --decode-per-req-ms "$DECODE_PER_REQ_MS" --max-running "$MAX_RUNNING"
     --kv-tokens "$KV_TOKENS" --block-size "$BLOCK_SIZE" --output-tokens "$OUTPUT_TOKENS")
+  refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
   if [[ "$MODE" == grpc ]]; then
-    refuse_busy_ports "$GW_PORT" $(seq "$GRPC_BASE" $((GRPC_BASE + WORKERS - 1)))
     args+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$WORKERS")
   else
-    refuse_busy_ports "$GW_PORT" $(seq "$HTTP_BASE" $((HTTP_BASE + WORKERS - 1)))
     args+=(--http-base-port "$HTTP_BASE" --http-count "$WORKERS")
   fi
   "$MOCK" "${args[@]}" >"$LOGDIR/mock.log" 2>&1 &

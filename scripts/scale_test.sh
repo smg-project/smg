@@ -101,9 +101,9 @@ require_running() {
 }
 
 wait_for_gateway() {
-  local log="$1" ready=""
-  for _ in $(seq 1 60); do
-    if curl -sf "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
+  local log="$1" ready="" deadline=$((SECONDS + 60))
+  while ((SECONDS < deadline)); do
+    if curl -sf --max-time 2 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ready=1; fi
     require_running "$GW_PID" "$log"
     if [[ -n "$ready" ]]; then return 0; fi
     sleep 1
@@ -143,15 +143,14 @@ echo "    smg=$SMG"
 # Redirect both processes to log files. If they inherited this script's stdout
 # (often an unread pipe), their heavy logging would fill the pipe buffer and
 # block the process — stalling the gateway before it serves.
-LOGDIR="${TMPDIR:-/tmp}/smg-scale"
-mkdir -p "$LOGDIR"
+refuse_busy_ports "$GW_PORT"
+[[ "$HTTP" -gt 0 ]] && refuse_busy_ports $(seq "$HTTP_BASE" $((HTTP_BASE + HTTP - 1)))
+[[ "$GRPC" -gt 0 ]] && refuse_busy_ports $(seq "$GRPC_BASE" $((GRPC_BASE + GRPC - 1)))
+LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-scale.XXXXXX")
 echo "==> logs: $LOGDIR/{mock,gateway}.log"
 
 # ---- start mock workers (one process, many ports) ----
 echo "==> starting mock workers: $HTTP http, $GRPC grpc"
-refuse_busy_ports "$GW_PORT"
-[[ "$HTTP" -gt 0 ]] && refuse_busy_ports $(seq "$HTTP_BASE" $((HTTP_BASE + HTTP - 1)))
-[[ "$GRPC" -gt 0 ]] && refuse_busy_ports $(seq "$GRPC_BASE" $((GRPC_BASE + GRPC - 1)))
 MOCK_ARGS=(--model "$MODEL" --gen-ms "$GEN_MS")
 [[ "$HTTP" -gt 0 ]] && MOCK_ARGS+=(--http-base-port "$HTTP_BASE" --http-count "$HTTP")
 [[ "$GRPC" -gt 0 ]] && MOCK_ARGS+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$GRPC")
@@ -194,7 +193,8 @@ fi
 echo "==> waiting for workers to become Ready"
 EXPECT=$((HTTP + GRPC))
 n=0
-for _ in $(seq 1 120); do
+deadline=$((SECONDS + 120))
+while ((SECONDS < deadline)); do
   body=$(curl -sf --max-time 20 "http://127.0.0.1:$GW_PORT/workers" 2>/dev/null || true)
   n=$(printf '%s' "$body" | grep -o '"url"' | wc -l | tr -d ' ' || true)
   n=${n:-0}
@@ -211,7 +211,7 @@ sample() {
   for _ in $(seq 1 "$secs"); do
     cpu=$(ps -p "$GW_PID" -o pcpu= 2>/dev/null | tr -d ' ' || true)
     rss=$(ps -p "$GW_PID" -o rss= 2>/dev/null | tr -d ' ' || true)
-    hl=$(curl -so /dev/null -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null || echo NA)
+    hl=$(curl -so /dev/null --max-time 2 -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null || echo NA)
     echo "    [$label] cpu=${cpu:-NA}% rss_kb=${rss:-NA} health_s=${hl}"
     sleep 1
   done
