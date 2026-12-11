@@ -39,9 +39,8 @@ pub enum DiscoverySettings {}
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Scope {
-    /// `Session`, `Decide` and `WatchWorkers`: the gateways' calls. Mutual
-    /// TLS, or a per-gateway bearer whose verified subject is the gateway id
-    /// that keys its leases.
+    /// `Session`, `Decide` and `WatchWorkers`: the gateways' calls. Mutual TLS, or a
+    /// per-gateway bearer whose verified subject is the gateway id that keys its leases.
     Gateway,
     /// The unary operator calls and `WatchRegime`: the control-plane keys and
     /// roles, `user` reads and `admin` writes, every call audited.
@@ -81,11 +80,8 @@ pub struct Tls {
     pub cert: PathBuf,
     /// The chain's private key, PEM.
     pub key: PathBuf,
-    /// The authority the clients' certificates chain to. With it the
-    /// listener is mutual TLS: every client presents a certificate the
-    /// authority signed, and the verified subject is the scope's principal
-    /// (the principal is transport metadata, never a message
-    /// field). Without it the scope's credential rides the call metadata.
+    /// The clients' authority. With it the listener is mutual TLS and the verified subject is the
+    /// scope's principal (never a message field); without it the credential rides the call metadata.
     pub client_ca: Option<PathBuf>,
 }
 
@@ -117,10 +113,8 @@ pub struct Listener {
     /// The listener's name in log lines and refusals; the binary names each
     /// after its flag (`gateway`, `control`, `replication`).
     pub name: String,
-    /// The address it binds. Port `0` takes an ephemeral port, reported by
-    /// [`Controller::addresses`](super::Controller::addresses). A replica
-    /// that follows a leader names its replication listener's port
-    /// ([`ConfigError::ReplicationPortUnnamed`]).
+    /// The bind address; port `0` takes an ephemeral one ([`Controller::addresses`](super::Controller::addresses)).
+    /// A following replica's replication listener names its port ([`ConfigError::ReplicationPortUnnamed`]).
     pub addr: SocketAddr,
     /// The scopes it serves; every scope is mounted once across the
     /// listeners.
@@ -157,58 +151,34 @@ impl Listener {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
-    /// This controller's identity: the holder of the leases it takes
-    /// (`controller-id@host:port`) and the name on its log lines.
-    /// One token of letters, digits, `.`, `_` and `-`.
+    /// The holder of the leases this controller takes (`controller-id@host:port`) and its name on
+    /// log lines: one token of letters, digits, `.`, `_` and `-`.
     pub controller_id: String,
     /// The gRPC listeners. The binary mounts each scope on a listener of
     /// its own.
     pub listeners: Vec<Listener>,
     /// The HTTP admin listener: the probes, the version and the metrics.
     pub admin: SocketAddr,
-    /// How long the listeners keep accepting after readiness fails, so the
-    /// probes and the gateways' `Leader` polls see the change before a
-    /// connection is refused. At most half the grace period.
+    /// How long the listeners keep accepting after readiness fails, so probes and the gateways'
+    /// `Leader` polls see it before a connection is refused. At most half the grace period.
     pub shutdown_settle: Duration,
-    /// The bound on a shutdown, the settle window included: when it runs
-    /// out the listeners are closed with their streams. The controller's
-    /// streams reconnect on a drain, so the default is far below the
-    /// gateway's, which waits for generations to finish. A period the clock
-    /// cannot add to the present is no bound. A start on a spec store that
-    /// another controller holds waits this long for that one to stop
-    /// ([`Controller::spec_store`](super::Controller::spec_store)).
+    /// The bound on a shutdown, settle included, after which the listeners close with their streams
+    /// (no bound if the clock cannot add it to now). [`Controller::spec_store`](super::Controller::spec_store) waits as long for another holder to stop.
     pub shutdown_grace: Duration,
-    /// How often the load monitor, whose reports a decision reads, polls a
-    /// worker whose stream is not serving it, and the freshness bound a
-    /// pushed record must meet to stand in for the poll: the gateway's
-    /// `--load-monitor-interval`, or its `--load-monitor-interval-ms`. The
-    /// monitor polls at the interval as it is stated, a part of a second
-    /// too: 100 milliseconds at the least, the worker crate's own floor,
-    /// and a shorter one is refused ([`Self::validate`]). A WatchRegime
-    /// stream is told no faster than once a second, whatever the interval.
+    /// How often a worker whose stream is not serving its load is polled, and how fresh a pushed
+    /// record must be to stand in for the poll. At least 100 ms; a shorter one is refused.
     pub load_poll_interval: Duration,
-    /// The overload thresholds the object of an engine's worker states for
-    /// each signal its registration names none for (design, decision 10):
-    /// the gateway's `--worker-overload-waiting-requests` and
-    /// `--worker-overload-token-usage`. A registration's own threshold
-    /// stands over each, and an external worker's object takes none of
-    /// them. A worker at or above a threshold is vetoed: a count is from 1
-    /// to `i64::MAX`, the most a load report states, and a usage is above 0
-    /// and at most 1. A signal that states none has no default: a worker
-    /// that registers none for it is not judged by it.
+    /// Thresholds for each signal an engine worker's registration names none for; its own stands over each,
+    /// and an external worker takes none. A `None` here is no default: a worker naming none is not judged by that signal.
     pub worker_overload: OverloadThresholds,
-    /// How many threads decide (`docs/service.md`,
-    /// "Shutdown, threads and logs"): a model's decisions all run on
-    /// one of them, behind one bounded queue. From 1 to
-    /// [`Config::MAX_DECIDE_SHARDS`].
+    /// How many threads decide; a model's decisions all run on one, behind one bounded queue.
+    /// From 1 to [`Config::MAX_DECIDE_SHARDS`] (`docs/service.md`, "Shutdown, threads and logs").
     pub decide_shards: usize,
-    /// The election (`docs/service.md`, "Leader election"): where the lease
-    /// lives, its timing and this replica's dialable address. The default is
-    /// one replica that leads itself over a lease in its own process.
+    /// The election (`docs/service.md`, "Leader election"): where the lease lives, its timing and
+    /// this replica's dialable address. The default is one replica leading itself over an in-process lease.
     pub election: ElectionConfig,
-    /// The worker discovery provider to run while this replica leads. A
-    /// build without the `discovery` feature runs none: the type has no
-    /// value there, and the field is always `None`.
+    /// The worker discovery provider to run while this replica leads; always `None` in a build
+    /// without the `discovery` feature.
     pub discovery: Option<DiscoverySettings>,
 }
 
@@ -225,27 +195,20 @@ fn addresses_overlap(first: SocketAddr, second: SocketAddr) -> bool {
         || (a.is_ipv4() && b.is_ipv4() && (a == b || a.is_unspecified() || b.is_unspecified()))
 }
 
-/// The number of [`Config::MAX_DECIDE_SHARDS`], named by the refusal too:
-/// the refusal reads it here, not through `Config`, so `ConfigError` does
-/// not know the record whose check returns it.
+/// The value of [`Config::MAX_DECIDE_SHARDS`], here so the refusal reads it without
+/// `ConfigError` knowing `Config`.
 const DECIDE_SHARDS_CEILING: usize = 256;
 
 impl Config {
     /// The default settle window, the gateway's.
     pub const DEFAULT_SHUTDOWN_SETTLE: Duration = Duration::from_secs(5);
-    /// The default grace period.
+    /// The default grace period: far below the gateway's, which waits for generations to finish,
+    /// since the controller's streams reconnect on a drain.
     pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
     /// The default load poll interval, the gateway's.
     pub const DEFAULT_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(10);
-    /// The default overload thresholds, those of the gateway's two flags:
-    /// the worker crate's two numbers, 8 queued requests and a usage of
-    /// 0.8. The count is this crate's own default too, by which the store
-    /// judges under a binding whose block is on
-    /// ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS)):
-    /// no document names a threshold.
-    ///
-    /// The usage is the worker crate's 64-bit number, as an engine reports
-    /// it.
+    /// The gateway's: the worker crate's 8 queued requests and usage of 0.8. The count is also the
+    /// store's under an overload block ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS)).
     pub const DEFAULT_WORKER_OVERLOAD: OverloadThresholds = OverloadThresholds {
         waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
         token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
@@ -260,10 +223,8 @@ impl Config {
         thread::available_parallelism().map_or(1, |cpus| cpus.get().min(8))
     }
 
-    /// A configuration of `controller_id`, `listeners` and `admin`: the
-    /// three fields a host must state. Each of the seven
-    /// others takes the value the crate states once, which the command
-    /// line's flag takes too:
+    /// A configuration of `controller_id`, `listeners` and `admin`, the three fields a host must
+    /// state. The seven others take the crate's defaults, which the command line's flags take too:
     ///
     /// - `shutdown_settle`: [`Self::DEFAULT_SHUTDOWN_SETTLE`]
     /// - `shutdown_grace`: [`Self::DEFAULT_SHUTDOWN_GRACE`]
@@ -273,10 +234,7 @@ impl Config {
     /// - `election`: its own default, one replica that leads itself
     /// - `discovery`: `None`, no provider
     ///
-    /// The deciding threads are the machine's number, so this is no
-    /// constant function. It checks nothing: [`Self::validate`] is the
-    /// check. Code outside this crate starts here: the record gains
-    /// fields, so no literal of it builds there.
+    /// Not `const`: the deciding threads are the machine's count. Checks nothing ([`Self::validate`]).
     #[must_use]
     pub fn of(controller_id: String, listeners: Vec<Listener>, admin: SocketAddr) -> Self {
         Self {
@@ -298,11 +256,9 @@ impl Config {
     /// [`Self::worker_overload`], and the command line of the value each of
     /// its two flags is typed with.
     pub(super) fn overload_in_bounds(overload: OverloadThresholds) -> Result<(), ConfigError> {
-        // A worker at or above a threshold is vetoed: a count or a usage of
-        // zero would veto a worker with nothing queued and nothing in use.
-        // So would a count over the most a report states, which the
-        // comparison reads as a negative one. A usage is a fraction, at most
-        // one, and one that is no number compares with none.
+        // A worker at or above a threshold is vetoed: a count or usage of zero, or a count over the
+        // most a report states (compared as a negative one), would veto an idle worker. A usage is
+        // at most one, and one that is no number compares with none.
         let out_of_count = |count: &usize| *count == 0 || i64::try_from(*count).is_err();
         if let Some(count) = overload.waiting_requests.filter(out_of_count) {
             return Err(ConfigError::OverloadWaitingRequests(count));
@@ -482,13 +438,10 @@ impl ElectionConfig {
     }
 }
 
-/// The dialable `host:port` of an advertised address: an address or a name,
-/// alone (it takes `port`) or with its own port. An IPv6 address alone is
-/// bracketed here, so a deployment passes a pod's address as it reads it.
-/// An address has one spelling here, the standard one: the wildcard is
-/// refused by name, and so is any other host that ends in a number, which a
-/// resolver would read as an address of its own making. Every other name is
-/// taken as given.
+/// The dialable `host:port` of an advertised address or name, alone (it takes `port`) or with its
+/// own port. A lone IPv6 address is bracketed here, so a pod's address passes as read. The
+/// wildcard is refused, and so is any other host that ends in a number, which a resolver would
+/// read as an address of its own making. Every other name is taken as given.
 fn dialable(advertise: &str, port: u16) -> Result<String, ConfigError> {
     let malformed = || ConfigError::MalformedAdvertiseAddress(advertise.to_owned());
     let dialed = |ip: IpAddr| {
@@ -544,12 +497,10 @@ fn is_wildcard(ip: IpAddr) -> bool {
     ip.to_canonical().is_unspecified()
 }
 
-/// Whether a host's last label is a number: digits alone, or `0x` in either
-/// case and then hexadecimal digits, none included; one closing dot is
-/// dropped first. This is the URL standard's check of a host that ends in a
-/// number. A resolver reads such a host as an address, whatever the labels
-/// before it, and not always the one that was meant: `0` is the wildcard,
-/// `010.0.0.1` is `8.0.0.1`, `8080` is `0.0.31.144`.
+/// Whether a host's last label, after one closing dot is dropped, is a number (the URL standard's
+/// check): digits alone, or `0x`/`0X` then hexadecimal digits, none included. A resolver reads such
+/// a host as an address whatever the labels before, not always the one meant: `0` is the
+/// wildcard, `010.0.0.1` is `8.0.0.1`, `8080` is `0.0.31.144`.
 fn ends_in_a_number(host: &str) -> bool {
     let last = host
         .strip_suffix('.')
@@ -623,16 +574,12 @@ pub enum ConfigError {
     /// does not hold.
     #[error("no listener is named {0:?}: identities are taken as told on a listener of the configuration")]
     UnknownListener(String),
-    /// A listener named to take identities as told that verifies its
-    /// callers against a client CA: the verified subject is the principal,
-    /// and a listener has one credential rule.
+    /// A listener named to take identities as told that verifies its callers against a client CA:
+    /// the verified subject is the principal, and a listener has one credential rule.
     #[error("listener {0} verifies its callers against a client CA: it takes no identity as told")]
     AsToldBesideClientCa(String),
-    /// The replication listener of a replica that follows a leader, on
-    /// port `0`. Replicas are configured alike, and a standby dials its
-    /// leader at the port of its own replication listener: a number the
-    /// host drew for one replica is no other's. Refused at the serve's
-    /// start.
+    /// A following replica's replication listener on port `0`, refused at the serve's start: a
+    /// standby dials its leader at its own replication port, and a drawn port is no other's.
     #[error("listener {0} serves the replication scope on port 0, and this replica follows a leader: a standby dials its leader at its own replication port, so name this listener's port")]
     ReplicationPortUnnamed(String),
     /// A grace period of zero: a drain needs a bound above zero.
@@ -641,15 +588,12 @@ pub enum ConfigError {
     /// The load poll interval is zero.
     #[error("the load poll interval is zero")]
     ZeroLoadPollInterval,
-    /// A load poll interval that is not zero and is under the least the
-    /// load monitor polls at: the monitor would poll at its floor, and not
-    /// at the interval stated.
+    /// A nonzero load poll interval under the monitor's floor, which the monitor would poll at
+    /// instead of the interval stated.
     #[error("the load poll interval of {0:?} is under {least:?}, the least a worker is polled at", least = LEAST_POLL_INTERVAL)]
     LoadPollIntervalUnderLeast(Duration),
-    /// A default overload threshold of queued requests outside its range:
-    /// zero, or over the most a load report states. A worker at or above a
-    /// threshold is vetoed, and a count over a report's is read as a
-    /// negative one: either would veto a worker with nothing queued.
+    /// A default queued-requests threshold of zero, or over the most a load report states (read as
+    /// a negative one): either would veto a worker with nothing queued.
     #[error("a default overload threshold of {0} queued requests: the count is from 1 to {max}, the most a load report states", max = i64::MAX)]
     OverloadWaitingRequests(usize),
     /// The default overload threshold of usage is no ratio above 0 and at
@@ -671,9 +615,8 @@ pub enum ConfigError {
     /// renew deadline longer than it, a duration longer than the deadline.
     #[error("the election's settings: {0}")]
     ElectionSettings(&'static str),
-    /// A shared lease, a gateway listener on the wildcard address and no
-    /// advertised address: the holder identity would name an address no
-    /// client can dial.
+    /// A shared lease, a gateway listener on the wildcard address and no advertised address: the
+    /// holder identity would name an address no client can dial.
     #[error("a shared lease needs an advertised address: the gateway listener binds every address, and the holder identity is what a client dials")]
     AdvertiseAddressRequired,
     /// An advertised address that is neither a host nor a `host:port`.

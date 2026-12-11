@@ -14,12 +14,9 @@ use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
 
-// A file imports what it reads from its home, and the home of these names
-// is `service::protocol::told_rows`: the gateway's watcher reads them too.
-// This line names them here, where they stood. The controller's files and
-// the cases read them by this module, and changes in flight stand on many
-// of those files. One change turns every reader to the home, and this line
-// leaves with it.
+// These names live in `service::protocol::told_rows` (the gateway's watcher
+// reads them too); re-exported here because the controller's files and the
+// cases read them by this module.
 pub(crate) use crate::service::protocol::told_rows::{
     demand_facts, narrow, offer, refused, told_change, told_row, Refused,
 };
@@ -64,8 +61,7 @@ pub(crate) fn of_a_new_row(refusal: &Refused) -> bool {
 }
 
 /// The bounds of what a row states (contract: `WorkerSpec`). A replacement's
-/// answer carries two rows and a snapshot pages at 128 rows. Both fit a
-/// frame of 4 MiB.
+/// two-row answer and a 128-row snapshot page both fit a 4 MiB frame.
 const URL_BYTES: usize = WorkerFacts::URL_BYTES;
 const NAME_BYTES: usize = WorkerFacts::NAME_BYTES;
 const KEY_BYTES: usize = WorkerFacts::LABEL_KEY_BYTES;
@@ -264,12 +260,11 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
     (block != proto::DemandFacts::default()).then_some(block)
 }
 
-/// The contract's block of a worker's end of the encode handoff: its
-/// numbers ([`offer_numbers`]) with its two texts laid over them, the
-/// connector and the contract. An offer that states nothing tells no block,
-/// so its row is the row a build before the block told, byte for byte. An
-/// offer that states a role, a text or references tells its block, also
-/// where it names no form.
+/// The contract's encode-offer block: [`offer_numbers`] with the connector
+/// and contract texts laid over them. An offer that states nothing tells no
+/// block, so its row is byte for byte the row a build before the block told;
+/// one that states a role, a text or references tells its block, also where
+/// it names no form.
 fn stated_offer(offer: &EncodeOffer) -> Option<proto::EncodeOffer> {
     (*offer != EncodeOffer::default()).then(|| proto::EncodeOffer {
         connector: offer.connector.clone().unwrap_or_default(),
@@ -383,18 +378,11 @@ pub(crate) fn event(
     }
 }
 
-/// The bytes the wire's row of these facts takes, with the numbers the
-/// controller gives a row (its id, incarnation, revision and status) and
-/// the overload block a patch may state at their widest: a status change,
-/// a later revision or a patched block adds no byte. Summed with no row
-/// built and nothing allocated: the numbers as [`numbers`] tells them, then
-/// each text as the wire frames it, under the contract's field numbers.
-/// `labels` are the row's own, or the ones a patch would leave: nothing is
-/// copied to weigh the row it would make.
-///
-/// This sum and [`told`] tell one contract twice, and the pin over the
-/// cases' full row holds them together: a text the row gains later is
-/// stated in that row first.
+/// The wire bytes of these facts' row under `labels` (its own, or those a
+/// patch would leave), with its id, incarnation, revision, status and a
+/// patch's overload block at their widest: a status change, a later revision
+/// or a patched block adds no byte. Must agree with [`told`], held by the pin
+/// over the cases' full row: a text the row gains is stated in that row first.
 fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
     use prost::encoding::{btree_map, encoded_len_varint, key_len, string};
     // A length's own bytes, and a text under its tag: nothing when empty.
@@ -772,32 +760,11 @@ pub(crate) fn rank_registration(
     Ok((facts, standing))
 }
 
-/// The facts of the row a registration states, laid over `standing` (the
-/// facts of the key's standing row, which keep what the registration leaves
-/// unsaid) or over the store's defaults, where a new row names its wire and
-/// its role itself. Two facts are the registration's,
-/// whole, whatever stood: the labels, and the health policy, so nobody's
-/// "do not check" outlives the registration that said it. Two facts of a
-/// new row are read off the registration's own words where it states
-/// neither, as a found worker's row is read: whether the worker takes
-/// images, off those labels ([`takes_images`]), and its end of the encode
-/// handoff, off its runtime, its role and those labels ([`unstated_end`]).
-/// The incarnation is the caller's to number.
-///
-/// A name is taken as written, so one that holds a blank or a control
-/// character is refused, never mended: the URL, the runtime and each model
-/// id key the store's rows, its pools and its classes. One reading stands
-/// apart, the runtime as the worker crate reads a name it knows. A pair's
-/// classes and the encode classes key it, the controller's store counts
-/// the members outside a list of engine families by it, and a scrape's
-/// family is held to it below.
-///
-/// A registration of one rank makes the row under its URL. One that states
-/// more is laid a rank at a time ([`rank_registration`]): `rank` is that
-/// rank's URL, its place and the width. A width above one with no rank
-/// named is refused: the build lays no ranks.
-///
-/// The URL's own rules are [`key`]'s, held before this is called.
+/// The facts a registration states, laid over `standing` (the key's row, which
+/// keeps what the registration leaves unsaid) or, for a new row naming its wire
+/// and role, the store's defaults. A URL, runtime or model id holding a blank or
+/// control character is refused, never mended: they key the store's rows, pools
+/// and classes. The caller numbers the incarnation and held the URL to [`key`].
 fn over(
     spec: &proto::WorkerSpec,
     standing: Option<&WorkerFacts>,
@@ -923,10 +890,9 @@ fn over(
     if let Some(block) = &spec.demand_facts {
         facts.demand_facts = demand_facts(block, "spec.demand_facts.decoding")?;
     }
-    // Whether the worker takes images is the registration's where it states
-    // it. One that states none keeps the row's, and a new row then takes
-    // them as a found worker's row does: by the registration's own
-    // `supports_vision` label, none where that label says `false`.
+    // Whether the worker takes images is the registration's where stated, else
+    // the row's; a new row reads it as a found worker's row does: by the
+    // registration's own `supports_vision` label, none where it says `false`.
     match spec.vision {
         Some(vision) => facts.vision = vision,
         None if standing.is_none() => {
@@ -934,13 +900,9 @@ fn over(
         }
         None => {}
     }
-    // The worker's end of the encode handoff is the block's, whole: an
-    // empty one states nothing. Its connector is read as the store holds
-    // it, past the blanks around it, so a registration that states the
-    // row's offer again finds it unmoved. A block left out keeps the row's,
-    // and a new row then takes its end as a found worker's row does: by the
-    // registration's own runtime, its role and its labels. A new row that
-    // names no role is refused below, and takes no end here.
+    // A stated encode block is the row's end whole, its connector trimmed as the
+    // store holds it so a restated offer is unmoved. Left out, the row's stays; a new
+    // row reads its end as a found worker's row does, one naming no role is refused below.
     match (&spec.encode, role) {
         (Some(block), _) => facts.encode = offer(block, "spec.encode.handoff")?.normalized(),
         (None, Some(role)) if standing.is_none() => {
@@ -957,8 +919,9 @@ fn over(
     if let Some(window) = spec.drain_settle_secs {
         facts.drain_settle_secs = Some(window);
     }
-    // The health policy of record is the registration's, whole: one that
-    // states none is checked under the defaults.
+    // The health policy of record is the registration's, whole, so no "do not
+    // check" outlives the registration that said it: one that states none is
+    // checked under the defaults.
     let default = HealthPolicy::default();
     facts.health = spec
         .health_policy
