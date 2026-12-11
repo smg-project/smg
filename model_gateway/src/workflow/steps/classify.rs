@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use openai_protocol::worker::{ProviderType, WorkerSpec};
 use reqwest::Client;
 use smg_worker::{
-    identity::{basic::RuntimeType, endpoint::Endpoint},
+    identity::{basic::RuntimeType, endpoint::Endpoint, url_door::ONLY_GRPCS_WORKERS},
     inference_pool::is_inference_pool_spec,
     workflow::{http_base_url, try_grpc_reachable, try_http_reachable, WorkerKind, WorkflowHost},
 };
@@ -72,7 +72,8 @@ async fn probe_models_owned_by(
 
 /// The kind a spec states with no probe: an explicit runtime says it, a
 /// discovery-owned `InferencePool` worker is always a cluster-local backend,
-/// and a spec that names no runtime at a known provider's URL is external.
+/// a spec that names no runtime at a known provider's URL is external, and
+/// a `grpcs://` worker is local.
 /// `None` for a spec the probes classify: it ends local whatever they answer.
 fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     if config.runtime_type.is_specified() {
@@ -85,7 +86,16 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     if is_inference_pool_spec(config) {
         return Some(WorkerKind::Local);
     }
-    ProviderType::from_url(&config.url).map(|_| WorkerKind::External)
+    if ProviderType::from_url(&config.url).is_some() {
+        return Some(WorkerKind::External);
+    }
+    // No external API speaks gRPC, and the probes ask over plain HTTP: the
+    // last of them sends the worker's API key. A worker dialled under TLS
+    // alone is asked nothing that way.
+    config
+        .url
+        .starts_with("grpcs://")
+        .then_some(WorkerKind::Local)
 }
 
 /// Step 0: Classify the worker as Local or External.
@@ -93,10 +103,15 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
 /// Detection logic:
 /// 1. Any explicit runtime → classify immediately (External or Local)
 /// 2. URL matches known cloud provider (OpenAI, Anthropic, xAI, Gemini) → External
-/// 3. `/health` responds → Local (only local backends expose `/health`)
-/// 4. gRPC health responds → Local (external APIs never use gRPC)
-/// 5. `/v1/models` responds with `owned_by` matching a local backend → Local
-/// 6. Nothing conclusive → default Local (backend may still be starting)
+/// 3. A `grpcs://` URL → Local, with no probe (the probes ask in plaintext)
+/// 4. `/health` responds → Local (only local backends expose `/health`)
+/// 5. gRPC health responds → Local (external APIs never use gRPC)
+/// 6. `/v1/models` responds with `owned_by` matching a local backend → Local
+/// 7. Nothing conclusive → default Local (backend may still be starting)
+///
+/// A host that requires TLS to its workers probes none: a worker it would
+/// probe is not a `grpcs://` worker, and is refused here, ahead of the
+/// probes, as the detection step refuses it.
 ///
 /// Note: external providers on private IPs (e.g., a proxy to OpenAI) must set
 /// `runtime_type: external` explicitly — URL-based detection cannot identify them.
@@ -142,6 +157,18 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
 
         // Unspecified + unknown URL — probe the endpoint
         let app_context = require_app_context(context.data.host.as_ref())?;
+        // The probes dial in plaintext, and the last sends the worker's API
+        // key. A host that requires TLS to its workers takes `grpcs://`
+        // workers and no other, and a `grpcs://` worker never comes this far.
+        if app_context.registration_settings().tls_only {
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new("classify_worker_type"),
+                message: format!(
+                    "worker {}: {ONLY_GRPCS_WORKERS}",
+                    Endpoint::redacted_str(&config.url)
+                ),
+            });
+        }
         let timeout = CLASSIFY_PROBE_TIMEOUT_SECS;
         let client = app_context.current_client();
 

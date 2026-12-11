@@ -144,10 +144,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     ) -> WorkflowResult<StepResult> {
         let host = require_host(context.data.host.as_ref())?.clone();
         // A host that requires TLS to its workers registers `grpcs://`
-        // workers and no other. This step is the first of every
-        // registration, so the refusal stands behind every way an address
-        // arrives (a way that writes the address itself, a discovered
-        // pod's, passes no worker URL door) and before any dial.
+        // workers and no other. This step runs in every registration, so
+        // the refusal stands behind every way an address arrives (a way
+        // that writes the address itself, a discovered pod's, passes no
+        // worker URL door) and before any dial of this crate's steps. A
+        // host that puts a step of its own ahead of this one, and dials
+        // there, refuses there as well.
         if host.registration_settings().tls_only && !context.data.config.url.starts_with("grpcs://")
         {
             return Err(WorkflowError::StepFailed {
