@@ -11,7 +11,10 @@
 //! it under TLS and refused by one that cannot. And a host that requires
 //! TLS to its workers takes `grpcs://` workers and no other.
 
-use std::{net::IpAddr, sync::OnceLock};
+use std::{
+    net::IpAddr,
+    sync::{PoisonError, RwLock},
+};
 
 use super::{
     endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme},
@@ -53,13 +56,33 @@ pub struct DoorSettings {
 }
 
 /// The settings of the process's host.
-static SETTINGS: OnceLock<DoorSettings> = OnceLock::new();
+static SETTINGS: RwLock<Option<DoorSettings>> = RwLock::new(None);
 
 /// States the host's settings to the door every way of this process asks
 /// at. They are stated once, before the first address is asked of; a second
 /// statement is refused with the settings it brought, and the first stays.
 pub fn set_door_settings(settings: DoorSettings) -> Result<(), DoorSettings> {
-    SETTINGS.set(settings)
+    let mut stated = SETTINGS.write().unwrap_or_else(PoisonError::into_inner);
+    if stated.is_some() {
+        return Err(settings);
+    }
+    *stated = Some(settings);
+    Ok(())
+}
+
+/// Takes the host's settings back from the door: for a host that has
+/// ended, or whose start failed after it stated them. The door stands as
+/// the door of a host with none until the next statement.
+pub fn unset_door_settings() {
+    *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The settings the door stands under.
+fn door_settings() -> DoorSettings {
+    SETTINGS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_default()
 }
 
 /// Why a `grpcs://` worker is refused by a host without the settings to
@@ -77,7 +100,7 @@ pub const GRPCS_NEEDS_TLS_SETTINGS: &str =
 /// type every line names by), as written and in the form routes are joined
 /// to. It stands under the settings the process's host stated.
 pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
-    worker_url_refusal_under(url, SETTINGS.get().copied().unwrap_or_default())
+    worker_url_refusal_under(url, door_settings())
 }
 
 /// Why a worker of any scheme but `grpcs://` is refused by a host that

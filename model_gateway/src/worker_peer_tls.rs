@@ -29,9 +29,12 @@ use std::{
 };
 
 use openai_protocol::worker::WorkerStatus;
-use smg_grpc_client::{require_tls, set_tls_dial, TLS_ALPN};
+use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
-use smg_worker::{identity::url_door::set_door_settings, registry::WorkerId};
+use smg_worker::{
+    identity::url_door::{set_door_settings, unset_door_settings},
+    registry::WorkerId,
+};
 use tokio::{runtime::Handle, sync::Notify, time::sleep};
 use tracing::{info, warn};
 
@@ -39,10 +42,22 @@ use crate::{config::RouterConfig, routers::common::snapshot::WorkerRegistry};
 
 /// The gateway's rules for `grpcs://` workers, for as long as it serves:
 /// the files as they were last read, and the watch that reads them again.
+///
+/// The dial, the worker URL door's settings and the requirement of TLS are
+/// the process's, and [`Self::start`] sets them. They go when this value
+/// does: a start that failed after this one passed, or a server that
+/// stopped, leaves a process that can start a gateway again.
 #[derive(Debug)]
 pub struct WorkerPeerRules {
     trust: PeerTrust,
     _watch: Watch,
+}
+
+impl Drop for WorkerPeerRules {
+    fn drop(&mut self) {
+        unset_tls_dial();
+        unset_door_settings();
+    }
 }
 
 impl WorkerPeerRules {
@@ -69,6 +84,13 @@ impl WorkerPeerRules {
             .connector(names, TLS_ALPN)
             .map_err(|error| format!("the TLS dial of grpcs:// workers: {error}"))?;
         set_tls_dial(dial).map_err(|error| format!("grpcs:// workers: {error}"))?;
+        // From here on the process's settings are this value's to take
+        // back, whichever way the start goes on.
+        let watch = trust.watch();
+        let rules = Self {
+            trust,
+            _watch: watch,
+        };
         // Every way a worker's address arrives takes `grpcs://` from here
         // on, and under `--require-peer-tls` no other: the door refuses the
         // rest, and the dial refuses a plain engine that came past it. A
@@ -77,7 +99,6 @@ impl WorkerPeerRules {
         if config.require_peer_tls {
             require_tls();
         }
-        let watch = trust.watch();
         info!(
             names = ?settings.names,
             plain_workers_refused = config.require_peer_tls,
@@ -85,10 +106,7 @@ impl WorkerPeerRules {
             "grpcs:// workers are on: TLS 1.3 with the gateway's certificate, each worker's \
              checked by the trust roots, its name and the serial lists"
         );
-        Ok(Some(Self {
-            trust,
-            _watch: watch,
-        }))
+        Ok(Some(rules))
     }
 
     /// Has the workers of `registry` follow these rules ([`follow`]).

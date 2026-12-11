@@ -38,7 +38,7 @@ pub use channel::{
     connect_channel, connect_channel_with_timeout, connect_channel_with_tls,
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     keep_alive_timeout_status, normalize_grpc_endpoint, peer_refusal, require_tls, set_tls_dial,
-    Channel, TlsDialAlreadySet, ALPN_H2, DEFAULT_CONNECT_TIMEOUT, TLS_ALPN,
+    unset_tls_dial, Channel, TlsDialAlreadySet, ALPN_H2, DEFAULT_CONNECT_TIMEOUT, TLS_ALPN,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,

@@ -44,7 +44,7 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError, RwLock,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -219,7 +219,15 @@ pub const ALPN_H2: &[u8] = b"h2";
 pub const TLS_ALPN: &[&[u8]] = &[ALPN_H2];
 
 /// The process's dial for `https://` and `grpcs://` endpoints.
-static TLS_DIAL: OnceLock<Connector> = OnceLock::new();
+static TLS_DIAL: RwLock<Option<Connector>> = RwLock::new(None);
+
+/// The process's dial, as it stands.
+fn tls_dial() -> Option<Connector> {
+    TLS_DIAL
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
 
 /// Whether the process dials under TLS alone ([`require_tls`]).
 static TLS_ONLY: AtomicBool = AtomicBool::new(false);
@@ -228,7 +236,8 @@ static TLS_ONLY: AtomicBool = AtomicBool::new(false);
 /// endpoint that is not `grpcs://` (`https://`) is refused where its
 /// channel is made, before any dial. For a host that requires TLS to its
 /// engines, as the last of its checks: the address of a plain engine that
-/// came past every other is still not dialled. It is not undone.
+/// came past every other is still not dialled. It stands until the host
+/// takes its dial back ([`unset_tls_dial`]).
 pub fn require_tls() {
     TLS_ONLY.store(true, Ordering::Release);
 }
@@ -236,8 +245,9 @@ pub fn require_tls() {
 /// Sets the dial of every `https://` and `grpcs://` endpoint of the process:
 /// this side's certificate and the rules an engine's certificate passes by.
 /// The files behind `tls` may change later, and each handshake reads them as
-/// they are then; the dial itself is set once, before the first worker is
-/// dialled.
+/// they are then; the dial itself is set once by the host that serves,
+/// before the first worker is dialled, and taken back when that host ends
+/// ([`unset_tls_dial`]).
 ///
 /// The engine clients are made in many places and each dials by its
 /// endpoint alone, so the dial is the process's rather than an argument of
@@ -248,7 +258,22 @@ pub fn require_tls() {
 /// [`TlsDialAlreadySet`] when the process has a dial already. That dial
 /// stays.
 pub fn set_tls_dial(tls: Connector) -> Result<(), TlsDialAlreadySet> {
-    TLS_DIAL.set(tls).map_err(|_| TlsDialAlreadySet)
+    let mut dial = TLS_DIAL.write().unwrap_or_else(PoisonError::into_inner);
+    if dial.is_some() {
+        return Err(TlsDialAlreadySet);
+    }
+    *dial = Some(tls);
+    Ok(())
+}
+
+/// Takes back the process's dial ([`set_tls_dial`]) and its requirement of
+/// TLS ([`require_tls`]): for the host that set them, once it has ended, or
+/// once its start failed after it set them. The process may then start a
+/// host again, which sets its own. A channel made before keeps the dial it
+/// was made with.
+pub fn unset_tls_dial() {
+    *TLS_DIAL.write().unwrap_or_else(PoisonError::into_inner) = None;
+    TLS_ONLY.store(false, Ordering::Release);
 }
 
 /// [`set_tls_dial`] was called a second time.
@@ -396,7 +421,7 @@ impl Channel {
     /// A channel to `endpoint` that dials on its first call, a TLS endpoint
     /// by the process's dial.
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
-        Self::unconnected_with(endpoint, connect_timeout, TLS_DIAL.get())
+        Self::unconnected_with(endpoint, connect_timeout, tls_dial().as_ref())
     }
 
     /// A channel to `endpoint` that dials on its first call, a TLS endpoint
