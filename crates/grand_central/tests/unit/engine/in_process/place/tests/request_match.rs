@@ -934,6 +934,7 @@ fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
     let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let ruled = PlaceRequest {
         admits: Some(&admits),
+        made: Default::default(),
         ..plain
     };
     let placed = |request: &PlaceRequest<'_>| {
