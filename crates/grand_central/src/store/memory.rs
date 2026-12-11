@@ -4197,9 +4197,9 @@ impl MemoryStore {
     /// ([`Self::expire`]) until the prefill's dispatch, a release, or its gateway's end. A lease
     /// the deadline's end took off its file, or a pair it left on file by a side in flight, is
     /// remembered within `REMEMBERED_FOR` and `REMEMBERED` ends, unless another word released a
-    /// side of it as abandoned (`Leases::abandon_due`): a dispatch within both on its first side
-    /// that waited files it again, or on the side the pass ended takes it up
-    /// (`Leases::filed_again`). A release or completion naming it forgets it.
+    /// side as abandoned (`Leases::abandon_due`): a dispatch within both on its first side that
+    /// waited files it again, or on the side the pass ended takes it up (`Leases::filed_again`). A
+    /// release or completion finding it off file, or on the side the pass ended, forgets it.
     pub fn dispatched(
         &self,
         gateway: GatewayId,
