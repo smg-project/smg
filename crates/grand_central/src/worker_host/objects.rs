@@ -116,11 +116,11 @@ fn say_no_host_client(cause: &str) {
 /// A row and its standing object, as four shared pointers: a copy names the
 /// same remainder, object, count and status time.
 ///
-/// An entry laid in another object's place (the holder's, or one left under the
-/// URL) answers that object's count until the registry's write returns, then
-/// its own ([`Objects::put_beside`]). Where that write unwinds the standing
-/// count stays, and where the registry handed no running state on (its warning
-/// line), a lease booked between the two writes stays on it.
+/// An entry laid in another object's place (the holder's, or one left under the URL)
+/// answers that object's count until the registry's write returns, then its own
+/// ([`Objects::put_beside`]): an earlier lease on its own count would lose its step.
+/// Where that write unwinds the standing count stays; where the registry handed no
+/// running state on (its warning line), a lease booked between the writes stays on it.
 #[derive(Clone)]
 struct Laid {
     /// What of the row the object does not hold as stated, with the row's
@@ -363,7 +363,7 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 ///
 /// # Invariants
 /// - Lock order: a door's turn or a document door's lock, the holder's turn, a
-///   turn of the leases' files, an object's mutation lock, the store's.
+///   turn of the leases' files, an object's mutation lock, the store's membership lock.
 /// - No store lock is held over a registry write, and the entries are written
 ///   only in the turn.
 /// - Under the entries' lock only the KV tables' or the sent trees' own lock is
@@ -1584,11 +1584,11 @@ impl<G: Generation> Objects<G> {
         self.held.write().replace(row.id, Some((id, laid)));
     }
 
-    /// After the swap, release the overload verdict `laid` took from `standing`
-    /// where `standing` states a threshold and `laid` none: no report would
-    /// clear it. First a write through `standing` of the value its flag lacks
-    /// takes the overload writers' lock (the registry drops the write), to wait
-    /// out a writer from before the swap: the release is the flag's last write.
+    /// Release the overload verdict `laid` took from `standing` where only `standing`
+    /// states a threshold: no report would clear it. A write through `standing` of the
+    /// value its flag lacks takes the overload writers' lock and is dropped (one of the
+    /// held value returns before it, [`WorkerRegistry::set_worker_overloaded`]), to
+    /// wait out a writer from before the swap; then the release is the flag's last write.
     fn release_verdict(&self, standing: &Arc<dyn Worker>, laid: &Arc<dyn Worker>) {
         let judged = |object: &Arc<dyn Worker>| object.metadata().overload.is_enabled();
         if !judged(standing) || judged(laid) {
