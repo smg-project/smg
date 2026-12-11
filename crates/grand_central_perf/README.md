@@ -42,6 +42,7 @@ Useful switches of `run`:
 | Switch | What it does |
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
+| `--set pull-request` | Runs the cells of one set of the head's table, `pull-request` or `nightly`, in the place of `--cells`. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
@@ -72,6 +73,28 @@ The harness writes no cell of its own: [`cells.toml`](cells.toml) names each cel
 | `turn-fifo`, `turn-first-fit`, `turn-best-fit`, `turn-smallest-first`, `turn-tenant-fair` | A queued turn under each order: a request fills the load limit, two take tickets, one is given up and the other is placed in its turn. |
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
+
+The cost map is the rest of the table: what a profile a user composes costs, one stage at a time.
+Its cells run the bench's `composed` cell, whose line states the profile as a document writes it.
+
+| Cells | What each isolates |
+|---|---|
+| `pick-...` | One picker alone, with no filter, and `least-load` where the picker needs a scorer. |
+| `filter-...`, `score-...` | One built-in filter or scorer alone, under the `best` picker, beside `pick-best`. |
+| `plugins-1`, `plugins-4`, `plugins-16` | That many host filters that keep every worker and scorers that score one: the framework's cost a stage. |
+| `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
+| `compose-...` | A profile a user writes, beside the preset it differs from. |
+| `limit-...`, `tenants-...` | Each amount of a rate limit, and a limit by tenant over 1, 1,000 and 100,000 tenants. |
+| `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and the match of a request among many bindings. |
+| `decide-at`, `spec-validate`, `spec-apply`, `list-new` | A document validated or applied, or a list published, ahead of each decision. |
+
+Memory per thing is a cell's growth (`rss_anon_kb_per_10k_decisions`) where each counted decision adds one thing.
+`sessions-first` adds a session, `tenants-new` a tenant's counter, and `sessions-million` a million sessions.
+Memory per worker is the slope of `rss_anon_peak_mb` between two pool sizes.
+
+A cell's `set` says when it runs: every pull request, or `nightly` alone.
+`spec-apply` and `sessions-million` are nightly: together they take about two minutes, and `spec-apply` holds 1.6 GB at 512 workers.
+A run of one set (`--set`) reads no cell the head's table dropped, as a run of named cells reads none.
 
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.

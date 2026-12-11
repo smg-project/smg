@@ -78,6 +78,20 @@ pub struct Cell {
     /// The cell's own two run lengths, where the table's do not fit it: the lengths a
     /// run is asked take the table's place, and not these.
     pub counts: Option<[u64; 2]>,
+    /// The set the cell runs in: every pull request's, or the nightly run's alone.
+    #[serde(default)]
+    pub set: CellSet,
+}
+
+/// The set a cell runs in (`set` in the table, `--set` on a run).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CellSet {
+    /// Run for every pull request.
+    #[default]
+    PullRequest,
+    /// Run by the nightly job alone: a pull request's run would take too long with it.
+    Nightly,
 }
 
 impl Cell {
@@ -155,6 +169,12 @@ impl Table {
 
     pub fn cell(&self, name: &str) -> Option<&Cell> {
         self.cells.iter().find(|cell| cell.name == name)
+    }
+
+    /// The names of the cells of a set, in the table's order.
+    pub fn of_set(&self, set: CellSet) -> Vec<String> {
+        let cells = self.cells.iter().filter(|cell| cell.set == set);
+        cells.map(|cell| cell.name.clone()).collect()
     }
 
     /// The two run lengths of a cell: its own, else the lengths a run is `asked`, else

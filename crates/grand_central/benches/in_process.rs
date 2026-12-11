@@ -213,7 +213,7 @@
 //! run's two stretches ends `S` seconds behind the callers' common start,
 //! and the line says the middle and the 99th percentile of one decision's
 //! time beside the decisions a second. `--tenants N` has the requests of
-//! such a run under a limit by tenant take turns among `N` tenants, and
+//! any run under a limit by tenant take turns among `N` tenants, and
 //! `--admission enforced-mix` has the callers take the tickets of one load
 //! limit (the bench's `threads` file). `--admission enforced-queue` has
 //! every request of the callers take one: its load limit holds `--room N`
@@ -222,6 +222,9 @@
 //! under a load limit that counts tokens, and `--tenants K` has them state
 //! `K` tenants: its tickets then differ, as an order by size, by fit or by
 //! tenant needs them to (the bench's `admitted` file).
+//!
+//! The cell `composed` and `--rebuild`: the files
+//! `in_process/profile/composed.rs` and `in_process/runs/rebuilt.rs`.
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
@@ -266,39 +269,43 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
-#[path = "in_process/admitted.rs"]
+#[path = "in_process/admission/admitted.rs"]
 mod admitted;
-#[path = "in_process/by_answer.rs"]
+#[path = "in_process/entry/by_answer.rs"]
 mod by_answer;
-#[path = "in_process/conversations.rs"]
+#[path = "in_process/profile/composed.rs"]
+mod composed;
+#[path = "in_process/cache/conversations.rs"]
 mod conversations;
 #[path = "../tests/common/counting_alloc.rs"]
 mod counting_alloc;
-#[path = "in_process/encode.rs"]
+#[path = "in_process/lists/encode.rs"]
 mod encode;
-#[path = "in_process/handed.rs"]
+#[path = "in_process/entry/handed.rs"]
 mod handed;
-#[path = "in_process/host.rs"]
+#[path = "in_process/profile/host.rs"]
 mod host;
-#[path = "in_process/indexed.rs"]
+#[path = "in_process/cache/indexed.rs"]
 mod indexed;
-#[path = "in_process/labelled.rs"]
+#[path = "in_process/profile/labelled.rs"]
 mod labelled;
-#[path = "in_process/pair.rs"]
+#[path = "in_process/lists/pair.rs"]
 mod pair;
-#[path = "in_process/place.rs"]
+#[path = "in_process/entry/place.rs"]
 mod place;
-#[path = "in_process/ruled.rs"]
+#[path = "in_process/runs/rebuilt.rs"]
+mod rebuilt;
+#[path = "in_process/entry/ruled.rs"]
 mod ruled;
-#[path = "in_process/signals.rs"]
+#[path = "in_process/profile/signals.rs"]
 mod signals;
 #[path = "../tests/common/spans.rs"]
 mod spans;
-#[path = "in_process/threads.rs"]
+#[path = "in_process/runs/threads.rs"]
 mod threads;
-#[path = "in_process/waited.rs"]
+#[path = "in_process/admission/waited.rs"]
 mod waited;
-#[path = "in_process/worded.rs"]
+#[path = "in_process/entry/worded.rs"]
 mod worded;
 
 #[cfg(any(target_env = "msvc", target_env = "musl"))]
@@ -688,6 +695,14 @@ const CELLS: &[Cell] = &[
         document: || sessions_over("cache_aware", RulePlaced::Told),
         behind: sessions,
         request: session,
+        ..Cell::PLAIN
+    },
+    // A profile a user writes, the run's `--profile`.
+    Cell {
+        name: "composed",
+        document: composed::document,
+        validated: composed::validated,
+        words: composed::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -2645,6 +2660,7 @@ fn run() -> Run {
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
             "--publish-ms" => run.publish_ms = number(),
+            "--rebuild" => rebuilt::named(&value),
             "--put-out" => {
                 let stated = number();
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
@@ -2689,6 +2705,10 @@ fn run() -> Run {
             "--unready" => run.unready = number() as usize,
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
             "--workers" => run.workers = number() as usize,
+            "--profile" => composed::switch("--profile", &value),
+            "--keep-all" => composed::switch("--keep-all", &value),
+            "--constant" => composed::switch("--constant", &value),
+            "--plain-stages" => composed::switch("--plain-stages", &value),
             other => panic!("no switch {other}"),
         }
     }
@@ -3122,6 +3142,11 @@ fn main() {
     // workers in the admission's pool.
     let _pooled = admitted::pooled(&run, engine, || published(&workers));
     let (publish, converted) = (|| feed.publish(&loads), || host.conversions());
+    let Some(upkeep) =
+        rebuilt::measured(&run, &host, upkeep, publish, &document, validated, &workers)
+    else {
+        return;
+    };
     // The one call a host makes for a request, where the run asks it.
     if place::asked(&run, &host) {
         assert!(
@@ -3523,7 +3548,7 @@ fn measure(
         print!(" unready={}", run.unready);
     }
     // A run under `--put-out` says which.
-    print!("{}", waited::word(run));
+    print!("{}{}", waited::word(run), rebuilt::word());
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}{}", admitted::word(run), place::word());
     println!("{}", (run.cell.words)());

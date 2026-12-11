@@ -9,6 +9,9 @@
 #
 # In a line, `{workers}` is the pool's size and `{count}` the run's length. A line names
 # each once, and no switch twice.
+#
+# A cell's `set` says when it runs: `pull-request`, the default, for every pull request,
+# and `nightly` for the nightly run alone. `run --set <set>` runs the cells of one set.
 
 # The pool sizes every cell runs at.
 sizes = [8, 64, 512]
@@ -149,3 +152,345 @@ part = "A session's first request: each request states a key of its own, and is 
 program = "in_process"
 args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --new-keys 1"
 counts = [20000, 60000]
+
+# The cost map: what a profile a user composes costs, stage by stage. Each cell of the
+# `composed` cell's line states its profile as a document writes it; its control is the
+# cell it adds one thing to.
+[[cell]]
+name = "pick-random"
+part = "The `random` picker alone: no filter and no scorer. The floor of every profile the `composed` cell runs."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"random"}'
+
+[[cell]]
+name = "pick-round-robin"
+part = "The `round-robin` picker alone."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"round-robin"}'
+control = "pick-random"
+
+[[cell]]
+name = "pick-passthrough"
+part = "The `passthrough` picker alone."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"passthrough"}'
+control = "pick-random"
+
+[[cell]]
+name = "pick-best"
+part = "The `best` picker alone, over no scorer: every worker is a row of the pass."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"}'
+control = "pick-random"
+
+[[cell]]
+name = "pick-best-sample"
+part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
+control = "pick-best"
+
+[[cell]]
+name = "pick-best-with-temperature"
+part = "The `best-with-temperature` picker alone, at a temperature of 0.3."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best-with-temperature":{"temperature":0.3}}}'
+control = "pick-best"
+
+[[cell]]
+name = "pick-count-first"
+part = "The `count-first` picker alone."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"count-first"}'
+control = "pick-best"
+
+[[cell]]
+name = "pick-power-of-two"
+part = "The `power-of-two` picker over `least-load`, its one scorer: the preset with no filter."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["least-load"],"pick":"power-of-two"}'
+control = "pick-random"
+
+[[cell]]
+name = "pick-power-of-two-count-first"
+part = "The `power-of-two-count-first` picker over `least-load`."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["least-load"],"pick":"power-of-two-count-first"}'
+control = "pick-power-of-two"
+
+[[cell]]
+name = "filter-healthy"
+part = "The `healthy` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "filter-not-overloaded"
+part = "The `not-overloaded` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["not-overloaded"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "filter-has-capacity"
+part = "The `has-capacity` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["has-capacity"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "filter-has-room"
+part = "The `has-room` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["has-room"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "filter-not-tried"
+part = "The `not-tried` filter alone, under the `best` picker: it is asked of every worker the pass reads."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["not-tried"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-least-load"
+part = "The `least-load` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["least-load"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-least-requests"
+part = "The `least-requests` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["least-requests"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-fewest-sessions"
+part = "The `fewest-sessions` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["fewest-sessions"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-session-affinity"
+part = "The `session-affinity` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["session-affinity"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-prefix-affinity"
+part = "The `prefix-affinity` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["prefix-affinity"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-kv-pressure"
+part = "The `kv-pressure` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["kv-pressure"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-warmup-slice"
+part = "The `warmup-slice` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["warmup-slice"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-bucket"
+part = "The `bucket` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["bucket"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-consistent-hash"
+part = "The `consistent-hash` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":["consistent-hash"],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-resident-work"
+part = "The `resident-work` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":[{"resident-work":{"request_tokens":1024}}],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "score-least-cost"
+part = "The `least-cost` scorer alone, under the `best` picker, over a plain request: a stage that reads a key, a ring or a holder finds none."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":"missing-as-zero"}}],"pick":"best"}'
+control = "pick-best"
+
+[[cell]]
+name = "plugins-1"
+part = "1 filters of the host's own that keep every worker and 1 scorers that score one, each saying that it reads each row alone, under `best`: the framework's cost a stage."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"} --keep-all 1 --constant 1'
+control = "pick-best"
+
+[[cell]]
+name = "plugins-4"
+part = "4 filters of the host's own that keep every worker and 4 scorers that score one, each saying that it reads each row alone, under `best`: the framework's cost a stage."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"} --keep-all 4 --constant 4'
+control = "pick-best"
+
+[[cell]]
+name = "plugins-16"
+part = "16 filters of the host's own that keep every worker and 16 scorers that score one, each saying that it reads each row alone, under `best`: the framework's cost a stage."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"} --keep-all 16 --constant 16'
+control = "pick-best"
+
+[[cell]]
+name = "filters-16"
+part = "The 16 filters of `plugins-16` alone, under `best`: its share of the filters."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"} --keep-all 16'
+control = "pick-best"
+
+[[cell]]
+name = "plugins-16-plain-stages"
+part = "`plugins-16` with stages that leave every word of their trait at its default, as a first plugin is written."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":"best"} --keep-all 16 --constant 16 --plain-stages 1'
+control = "plugins-16"
+
+[[cell]]
+name = "compose-prefix-least-load-sample"
+part = "A profile a user writes: the two standard filters, `prefix-affinity` at weight 4 and `least-load`, and `best` with a sample of 16, over a request whose host names no holder."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":[{"prefix-affinity":{"weight":4}},"least-load"],"pick":{"best":{"sample":16}}}'
+control = "plain"
+
+[[cell]]
+name = "limit-requests"
+part = "A limit by admission in `enforce` that counts requests alone."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit admission --limit-mode enforce --limit-tokens 0'
+control = "plain"
+
+[[cell]]
+name = "limit-tokens"
+part = "A limit by admission in `enforce` that counts requests and tokens, trued up at each end."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit admission --limit-mode enforce'
+control = "limit-requests"
+
+[[cell]]
+name = "limit-kinds"
+part = "That limit with a budget for each kind of token too: a counter of five numbers."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit admission --limit-mode enforce --limit-kinds 1'
+control = "limit-tokens"
+
+[[cell]]
+name = "limit-both"
+part = "Two limits in `enforce`, by admission and by tenant, over 1,024 tenants."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit both --limit-mode enforce'
+control = "plain"
+
+[[cell]]
+name = "tenants-1"
+part = "A limit by tenant in `count-only`, over requests of 1 tenants: past the untimed requests most tenants have a counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 1'
+control = "plain"
+
+[[cell]]
+name = "tenants-1000"
+part = "A limit by tenant in `count-only`, over requests of 1,000 tenants: past the untimed requests most tenants have a counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 1000'
+control = "plain"
+
+[[cell]]
+name = "tenants-100000"
+part = "A limit by tenant in `count-only`, over requests of 100,000 tenants: past the untimed requests most tenants have a counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 100000'
+control = "plain"
+
+[[cell]]
+name = "tenants-new"
+part = "A limit by tenant in `count-only` where each counted request is its tenant's first: what the memory grows by is the bytes of a tenant's counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --tenants 4000000000'
+control = "tenants-1"
+
+[[cell]]
+name = "canary-half"
+part = "A copy of the profile as the binding's canary for 50 requests in 100, at the engine's own entry: the share is drawn from the run's seeds."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --canary 50'
+control = "decide-at"
+
+[[cell]]
+name = "shadow-twin"
+part = "A copy of the profile as the binding's shadow: each decision is followed by the shadow's."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --shadow twin'
+control = "plain"
+
+[[cell]]
+name = "bindings-16"
+part = "The cell's binding behind 15 bindings of other models: the cost of matching a request to its binding."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --other-models 15'
+control = "plain"
+
+[[cell]]
+name = "bindings-256"
+part = "The cell's binding behind 255 bindings of other models."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --other-models 255'
+control = "bindings-16"
+
+[[cell]]
+name = "decide-at"
+part = "A plain decision under the `power_of_two` preset by the engine's own entry: the control of the cells that build again."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0'
+
+[[cell]]
+name = "spec-validate"
+part = "The cell's document validated again ahead of each decision, and not applied."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild validate'
+control = "decide-at"
+counts = [5000, 15000]
+
+[[cell]]
+name = "spec-apply"
+part = "The cell's document validated and applied again ahead of each decision: less `spec-validate`, an apply and what the decision behind it builds."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
+control = "spec-validate"
+counts = [5000, 15000]
+set = "nightly"
+
+[[cell]]
+name = "list-new"
+part = "The workers published as a new list ahead of each decision: less `decide-at`, what a list's first decision builds from its workers."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild list'
+control = "decide-at"
+counts = [5000, 15000]
+
+[[cell]]
+name = "sessions-million"
+part = "A session's first request, as `sessions-first`, over a million sessions: what the memory grows by is the bytes of a session's pin."
+program = "in_process"
+args = '--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --new-keys 1'
+counts = [200000, 1000000]
+set = "nightly"
