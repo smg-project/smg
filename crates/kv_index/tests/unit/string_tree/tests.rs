@@ -3050,3 +3050,174 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
 }
+
+/// A stop lands inside a pass, not only between passes: `keep_going` is asked
+/// every `CANCEL_CHECK_EVERY` nodes walked, so one pass over a large tree
+/// stops early, evicting nothing.
+#[test]
+fn test_eviction_stops_inside_a_pass() {
+    let tree = Tree::new();
+    for t in 0..(3 * CANCEL_CHECK_EVERY) as u32 {
+        tree.insert_text(
+            &format!(
+                "{}{t:05}",
+                char::from_u32(0x20000 + t).expect("a CJK ideograph")
+            ),
+            "tenant",
+        );
+    }
+    let full = tree.total_char_size();
+    let asked = std::cell::Cell::new(0usize);
+    let stop_on_second = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(tree.evict_tenant_by_size_until(0, &stop_on_second));
+    assert_eq!(
+        asked.get(),
+        2,
+        "asked at entry, then at the walk's first check"
+    );
+    assert_eq!(
+        tree.total_char_size(),
+        full,
+        "the walk stopped, evicting nothing"
+    );
+    assert!(!tree.evict_tenant_by_size_until(0, &|| true));
+    assert_eq!(tree.total_char_size(), 0);
+}
+
+/// A stop lands while the pass evicts too, not only while it walks:
+/// `keep_going` is asked every `CANCEL_CHECK_EVERY` entries taken off the
+/// heap, so an eviction the walk let through stops within that many entries.
+#[test]
+fn test_eviction_stops_while_it_evicts() {
+    let tree = Tree::new();
+    for t in 0..(3 * CANCEL_CHECK_EVERY) as u32 {
+        tree.insert_text(
+            &format!(
+                "{}{t:05}",
+                char::from_u32(0x20000 + t).expect("a CJK ideograph")
+            ),
+            "tenant",
+        );
+    }
+    let full = tree.total_char_size();
+    // True at entry and through the walk's checks (3 × CANCEL_CHECK_EVERY
+    // nodes walked, asked 3 times), false from the first check of the
+    // evicting loop.
+    let asked = std::cell::Cell::new(0usize);
+    let walk_only = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 4
+    };
+    assert!(tree.evict_tenant_by_size_until(0, &walk_only));
+    let left = tree.total_char_size();
+    assert!(left < full, "the walk finished and eviction began");
+    assert!(left > 0, "the stop landed while evicting, not after");
+    let per_leaf = full / (3 * CANCEL_CHECK_EVERY);
+    assert!(
+        full - left <= CANCEL_CHECK_EVERY * per_leaf,
+        "stopped within {CANCEL_CHECK_EVERY} entries: {} of {full} evicted",
+        full - left
+    );
+}
+
+/// A debt an earlier stop left is paid by the next eviction call even when
+/// that call finds the tree under budget, and a cleared tree owes nothing.
+#[test]
+fn an_under_budget_eviction_pays_only_a_debt() {
+    let tree = Tree::new();
+    for t in 0..(3 * CANCEL_CHECK_EVERY) as u32 {
+        tree.insert_text(
+            &format!(
+                "{}{t:05}",
+                char::from_u32(0x20000 + t).expect("a CJK ideograph")
+            ),
+            "tenant",
+        );
+    }
+    tree.hashed.insert(u64::MAX, Weak::new());
+    let asked = std::cell::Cell::new(0usize);
+    let stop_at_once = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(tree.evict_tenant_by_size_until(0, &stop_at_once));
+    assert!(
+        tree.hashed.contains_key(&u64::MAX),
+        "the stop puts the sweep off"
+    );
+
+    // Under budget: nothing to evict, and the debt is paid all the same.
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(
+        !tree.hashed.contains_key(&u64::MAX),
+        "the call paid the debt"
+    );
+
+    // No debt: an under-budget call leaves the map alone.
+    tree.hashed.insert(u64::MAX, Weak::new());
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(tree.hashed.contains_key(&u64::MAX), "no debt, no sweep");
+
+    // A cleared tree owes nothing, whatever it owed before.
+    tree.hashed.insert(u64::MAX, Weak::new());
+    let stop_again = std::cell::Cell::new(0usize);
+    let stop = || {
+        stop_again.set(stop_again.get() + 1);
+        stop_again.get() < 2
+    };
+    tree.insert_text("zz", "tenant");
+    assert!(tree.evict_tenant_by_size_until(0, &stop));
+    tree.clear();
+    tree.hashed.insert(u64::MAX, Weak::new());
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(
+        tree.hashed.contains_key(&u64::MAX),
+        "clear() forgot the debt, so this call pays none"
+    );
+}
+
+/// A stop is asked for before the eviction starts, so a tree smaller than
+/// one check's worth of nodes stops too, untouched.
+#[test]
+fn test_eviction_stops_before_it_starts() {
+    let tree = Tree::new();
+    tree.insert_text("aaaa", "t");
+    let full = tree.total_char_size();
+    assert!(tree.evict_tenant_by_size_until(0, &|| false));
+    assert_eq!(tree.total_char_size(), full);
+}
+
+/// A stopped eviction puts the hash sweep off, one in a row at most: after
+/// a second stop in a row, an entry whose node is gone has left the map.
+#[test]
+fn test_a_second_stop_in_a_row_sweeps_the_hash_map() {
+    let tree = Tree::new();
+    for t in 0..(3 * CANCEL_CHECK_EVERY) as u32 {
+        tree.insert_text(
+            &format!(
+                "{}{t:05}",
+                char::from_u32(0x20000 + t).expect("a CJK ideograph")
+            ),
+            "tenant",
+        );
+    }
+    // An entry naming no live node, as one that crossed its node's detach.
+    tree.hashed.insert(u64::MAX, Weak::new());
+    let asked = std::cell::Cell::new(0usize);
+    let stop_on_second = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(tree.evict_tenant_by_size_until(0, &stop_on_second));
+    assert!(
+        tree.hashed.contains_key(&u64::MAX),
+        "the first stop puts it off"
+    );
+    asked.set(0);
+    assert!(tree.evict_tenant_by_size_until(0, &stop_on_second));
+    assert!(!tree.hashed.contains_key(&u64::MAX), "the second sweeps");
+    assert!(tree.total_char_size() > 0, "both stopped inside the walk");
+}

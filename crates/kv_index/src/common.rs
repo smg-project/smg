@@ -1,6 +1,9 @@
 //! Common types shared between radix tree implementations.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
 
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -53,6 +56,65 @@ pub(super) fn ensure_tenant_row<V: Default>(
         #[cfg(test)]
         TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
         rows.entry(Arc::clone(tenant)).or_default();
+    }
+}
+/// How often an eviction asks its `keep_going`: every this many nodes walked
+/// or entries taken off its heap, so a stop lands within a fraction of a pass
+/// (a pass over a memory-sized tree walks for seconds). The value may change
+/// between releases.
+pub const CANCEL_CHECK_EVERY: usize = 4096;
+
+/// Drop the `hashed` records of nodes that are gone: the backstop for a
+/// record whose node left without passing `forget_hash`.
+pub(super) fn sweep_hashed_nodes<N>(hashed: &DashMap<u64, Weak<N>, FxBuildHasher>) {
+    hashed.retain(|_, node| node.strong_count() > 0);
+}
+
+/// An eviction that ran to its end: sweep, and clear any debt a stopped one
+/// left.
+pub(super) fn sweep_after_eviction<N>(
+    hashed: &DashMap<u64, Weak<N>, FxBuildHasher>,
+    owed: &AtomicBool,
+) {
+    owed.store(false, Ordering::Relaxed);
+    sweep_hashed_nodes(hashed);
+}
+
+/// A stopped eviction: defer the sweep (a pass over the whole map) so the
+/// stop lands at once when no debt stands, and pay the debt when one does.
+/// One compare-exchange claims the debt, so two stopped evictions running at
+/// once cannot both read the same debt as owed and sweep beside each other;
+/// the loser of the exchange decides again from the value it found.
+pub(super) fn defer_or_pay_sweep<N>(
+    hashed: &DashMap<u64, Weak<N>, FxBuildHasher>,
+    owed: &AtomicBool,
+) {
+    loop {
+        if owed
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        if owed
+            .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            sweep_hashed_nodes(hashed);
+            return;
+        }
+    }
+}
+
+/// Pay a debt an earlier stopped eviction left, if one stands. An eviction
+/// call that finds the tree under budget pays it too, so a debt waits for at
+/// most the next eviction call, not for the next over-budget one.
+pub(super) fn pay_owed_sweep<N>(hashed: &DashMap<u64, Weak<N>, FxBuildHasher>, owed: &AtomicBool) {
+    if owed
+        .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        sweep_hashed_nodes(hashed);
     }
 }
 
