@@ -29,15 +29,24 @@ MODEL="mock-model"
 BUILD=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Set variable $1 to the value $3 of flag $2, read as a whole number in base ten.
+set_number() {
+  if [[ ! "$3" =~ ^[0-9]+$ ]]; then
+    echo "$2 takes a whole number, not '$3'" >&2
+    exit 2
+  fi
+  printf -v "$1" '%d' "$((10#$3))"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --http) HTTP="$2"; shift 2 ;;
-    --grpc) GRPC="$2"; shift 2 ;;
+    --http) set_number HTTP "$1" "$2"; shift 2 ;;
+    --grpc) set_number GRPC "$1" "$2"; shift 2 ;;
     --policy) POLICY="$2"; shift 2 ;;
-    --rps) RPS="$2"; shift 2 ;;
-    --duration) DURATION="$2"; shift 2 ;;
-    --gen-ms) GEN_MS="$2"; shift 2 ;;
-    --gw-port) GW_PORT="$2"; shift 2 ;;
+    --rps) set_number RPS "$1" "$2"; shift 2 ;;
+    --duration) set_number DURATION "$1" "$2"; shift 2 ;;
+    --gen-ms) set_number GEN_MS "$1" "$2"; shift 2 ;;
+    --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -45,6 +54,12 @@ done
 
 if [[ "$HTTP" -eq 0 && "$GRPC" -eq 0 ]]; then
   echo "pass --http N and/or --grpc N" >&2; exit 2
+fi
+if ((GW_PORT < 1 || GW_PORT > 65535 || HTTP_BASE + HTTP > 65536 || GRPC_BASE + GRPC > 65536)); then
+  echo "--gw-port, --http and --grpc must keep every port within 1-65535" >&2; exit 2
+fi
+if ((RPS > 0 && DURATION < 1)); then
+  echo "--duration must be at least 1 with --rps" >&2; exit 2
 fi
 
 # Thousands of mock ports + gateway connections need plenty of file descriptors.
@@ -227,7 +242,7 @@ fi
 echo "    registered $n / $EXPECT workers"
 
 # ---- sample gateway CPU + /health latency ----
-# About once a second until $2 seconds from now; a probe gets only the time left.
+# About once a second until $2 seconds from now; a probe gets at most 10 s and the time left.
 sample() {
   local label="$1" end=$((SECONDS + $2)) left
   echo "==> [$label] sampling gateway PID $GW_PID for ${2}s"
@@ -235,7 +250,7 @@ sample() {
     require_children
     cpu=$(ps -p "$GW_PID" -o pcpu= 2>/dev/null | tr -d ' ' || true)
     rss=$(ps -p "$GW_PID" -o rss= 2>/dev/null | tr -d ' ' || true)
-    hl=$(curl -so /dev/null --max-time "$left" -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null) || hl="${hl}(failed)"
+    hl=$(curl -so /dev/null --max-time $((left < 10 ? left : 10)) -w '%{time_total}' "http://127.0.0.1:$GW_PORT/health" 2>/dev/null) || hl="${hl}(failed)"
     echo "    [$label] cpu=${cpu:-NA}% rss_kb=${rss:-NA} health_s=${hl}"
     sleep 1
   done

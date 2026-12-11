@@ -50,20 +50,29 @@ KV_TOKENS=524288
 BLOCK_SIZE=16
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Set variable $1 to the value $3 of flag $2, read as a whole number in base ten.
+set_number() {
+  if [[ ! "$3" =~ ^[0-9]+$ ]]; then
+    echo "$2 takes a whole number, not '$3'" >&2
+    exit 2
+  fi
+  printf -v "$1" '%d' "$((10#$3))"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
-    --workers) WORKERS="$2"; shift 2 ;;
+    --workers) set_number WORKERS "$1" "$2"; shift 2 ;;
     --policies) POLICIES="$2"; shift 2 ;;
     --rps) RPS="$2"; shift 2 ;;
-    --duration) DURATION="$2"; shift 2 ;;
-    --output-tokens) OUTPUT_TOKENS="$2"; shift 2 ;;
+    --duration) set_number DURATION "$1" "$2"; shift 2 ;;
+    --output-tokens) set_number OUTPUT_TOKENS "$1" "$2"; shift 2 ;;
     --tokenizer) TOKENIZER="$2"; shift 2 ;;
     --shared-prefix-frac) SHARED_PREFIX_FRAC="$2"; shift 2 ;;
-    --kv-tokens) KV_TOKENS="$2"; shift 2 ;;
-    --max-running) MAX_RUNNING="$2"; shift 2 ;;
+    --kv-tokens) set_number KV_TOKENS "$1" "$2"; shift 2 ;;
+    --max-running) set_number MAX_RUNNING "$1" "$2"; shift 2 ;;
     --decode-per-req-ms) DECODE_PER_REQ_MS="$2"; shift 2 ;;
-    --gw-port) GW_PORT="$2"; shift 2 ;;
+    --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -74,6 +83,12 @@ case "$MODE" in
   http) MOCK_BASE=$HTTP_BASE ;;
   *) echo "--mode must be grpc|http" >&2; exit 2 ;;
 esac
+if ((WORKERS < 1 || DURATION < 1)); then
+  echo "--workers and --duration must be at least 1" >&2; exit 2
+fi
+if ((GW_PORT < 1 || GW_PORT > 65535 || MOCK_BASE + WORKERS > 65536)); then
+  echo "--gw-port and --workers must keep every port within 1-65535" >&2; exit 2
+fi
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
