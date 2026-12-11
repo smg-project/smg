@@ -43,7 +43,7 @@ use smg_grand_central::{
         WorkerStatus,
     },
 };
-use tokio::sync::{watch, Notify};
+use tokio::sync::Notify;
 
 const SIZES: [usize; 3] = [8, 64, 512];
 const MODEL: &str = "m";
@@ -161,13 +161,10 @@ fn status_write(c: &mut Criterion) {
     group.finish();
 }
 
-/// A log with a controller's listener.
+/// A log with a controller's listener: one wake of the watch feed's task.
 fn told() -> Log {
-    let (landed, moved) = (Notify::new(), watch::channel(()).0);
-    Log::new(WATCHED).on_watched(move || {
-        landed.notify_one();
-        moved.send_replace(());
-    })
+    let landed = Notify::new();
+    Log::new(WATCHED).on_watched(move || landed.notify_one())
 }
 
 /// One status flip of the pool's middle member: no world is published.

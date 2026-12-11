@@ -196,11 +196,11 @@ impl Feed {
     /// busy or not started the wake is kept, once. The log's listener is
     /// made where the log is, beside the store that journals to it
     /// ([`journaled_at`](super::super::replication::journaled_at)).
-    pub(crate) fn of(log: Arc<Log>, landed: Arc<Notify>, moved: Arc<watch::Sender<()>>) -> Self {
+    pub(crate) fn of(log: Arc<Log>, landed: Arc<Notify>) -> Self {
         Self {
             log,
             landed,
-            moved,
+            moved: Arc::default(),
             parked: Arc::default(),
             teller: Arc::default(),
             unwired: Arc::default(),
@@ -208,6 +208,7 @@ impl Feed {
         }
     }
 
+    /// Told by the feed's task at each watched write, off the writer's thread.
     pub(crate) fn moved(&self) -> watch::Receiver<()> {
         self.moved.subscribe()
     }
@@ -258,6 +259,7 @@ impl Feed {
             return;
         }
         let (landed, parked) = (Arc::clone(&self.landed), Arc::clone(&self.parked));
+        let moved = Arc::clone(&self.moved);
         teller.spawn(async move {
             // The wakers of one turn, and whether the role is told still.
             let (mut woken, mut told) = (Vec::new(), true);
@@ -273,7 +275,9 @@ impl Feed {
                 // behind this task's last wake is woken by it.
                 let unproven = store.list_owes_a_look();
                 tokio::select! {
-                    () = landed.notified() => {}
+                    () = landed.notified() => {
+                        moved.send_replace(());
+                    }
                     word = role.changed(), if told => told = word.is_ok(),
                     () = time::sleep(LOOK), if unproven => looks.look(&store, now()),
                 }

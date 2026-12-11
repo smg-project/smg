@@ -47,7 +47,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use prost::Message as _;
 use tokio::{
     sync::{oneshot, watch, Notify},
@@ -131,15 +131,11 @@ pub(super) fn journaled_at(
     deciders: usize,
 ) -> (Arc<MemoryStore>, Arc<Log>, watch_workers::Feed) {
     let landed = Arc::new(Notify::new());
-    let moved = Arc::new(watch::channel(()).0);
     let log = {
-        let (landed, moved) = (Arc::clone(&landed), Arc::clone(&moved));
+        let landed = Arc::clone(&landed);
         Log::new(WATCHED_EVENTS)
             .starting_after(first)
-            .on_watched(move || {
-                landed.notify_one();
-                moved.send_replace(());
-            })
+            .on_watched(move || landed.notify_one())
     };
     let log = if place.is_shared() {
         log
@@ -147,7 +143,7 @@ pub(super) fn journaled_at(
         log.kept_alone()
     };
     let log = Arc::new(log);
-    let feed = watch_workers::Feed::of(Arc::clone(&log), landed, moved);
+    let feed = watch_workers::Feed::of(Arc::clone(&log), landed);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
     let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
     (Arc::new(store), log, feed)
@@ -187,16 +183,20 @@ impl Replication {
         objects: Arc<Objects<Members>>,
         wakes: Wakes,
     ) -> Self {
+        let cuts = Arc::<Kept>::default();
         Self {
             store,
             objects,
             log,
             fence,
-            cuts: Arc::default(),
+            wakes: Wakes {
+                freed: cuts.freed.subscribe(),
+                ..wakes
+            },
+            cuts,
             documents: None,
             standing: Arc::default(),
             leave: Arc::default(),
-            wakes,
         }
     }
 
@@ -464,24 +464,26 @@ impl Replication {
     }
 }
 
+/// What wakes an idle stream besides its clock: a watched write, the role's word, a restore's end.
 #[derive(Clone, Debug)]
 pub(crate) struct Wakes {
     moved: watch::Receiver<()>,
     role: watch::Receiver<Option<u64>>,
+    freed: watch::Receiver<()>,
 }
 
 impl Wakes {
-    pub(crate) const fn new(
-        moved: watch::Receiver<()>,
-        role: watch::Receiver<Option<u64>>,
-    ) -> Self {
-        Self { moved, role }
+    pub(crate) fn new(moved: watch::Receiver<()>, role: watch::Receiver<Option<u64>>) -> Self {
+        let freed = watch::Sender::default().subscribe();
+        Self { moved, role, freed }
     }
 
+    /// Run ahead of the look it guards: a word told after that look wakes the stream.
     fn seen(&self) -> Self {
         let mut wakes = self.clone();
         wakes.moved.mark_unchanged();
         wakes.role.mark_unchanged();
+        wakes.freed.mark_unchanged();
         wakes
     }
 
@@ -489,11 +491,13 @@ impl Wakes {
         tokio::select! {
             () = next_change(&mut self.moved) => {}
             () = next_change(&mut self.role) => {}
+            () = next_change(&mut self.freed) => {}
         }
         self
     }
 }
 
+/// A closed sender never resolves: resolved, it would spin the stream's poll.
 async fn next_change<T>(receiver: &mut watch::Receiver<T>) {
     if receiver.changed().await.is_err() {
         future::pending::<()>().await;
@@ -637,6 +641,8 @@ struct Kept {
     head: Mutex<Weak<StoreCheckpoint>>,
     /// The restores under way: each stream's hold of its cut.
     holds: Mutex<Vec<Arc<Hold>>>,
+    /// Told where a restore's room is freed: a stream that waits for it wakes.
+    freed: watch::Sender<()>,
 }
 
 /// How many restores a leader holds at once: each holds a cut of the whole
@@ -655,7 +661,10 @@ const STALLED: Duration = Duration::from_secs(60);
 /// [`STALLED`], whether the transport still polls that stream or not: its
 /// next look, if one comes, ends it.
 #[derive(Debug, Default)]
-struct Hold(Mutex<Held>);
+struct Hold {
+    held: Mutex<Held>,
+    freed: watch::Sender<()>,
+}
 
 /// What a hold holds: room among the restores while its cut is made, then
 /// the cut and the instant its stream last took a part, then nothing.
@@ -670,13 +679,13 @@ enum Held {
 impl Hold {
     /// The cut made for the room taken, held from `now`.
     fn fill(&self, cut: Arc<StoreCheckpoint>, now: Instant) {
-        *self.0.lock() = Held::Cut(cut, now);
+        *self.held.lock() = Held::Cut(cut, now);
     }
 
     /// The cut for one more part, taken at `now`; `None` once it was let
     /// go.
     fn take(&self, now: Instant) -> Option<Arc<StoreCheckpoint>> {
-        match &mut *self.0.lock() {
+        match &mut *self.held.lock() {
             Held::Cut(cut, taken) => {
                 *taken = now;
                 Some(Arc::clone(cut))
@@ -687,28 +696,39 @@ impl Hold {
 
     /// Lets the cut go, and its room with it.
     fn end(&self) {
-        *self.0.lock() = Held::Gone;
+        self.let_go(self.held.lock());
     }
 
     /// Gives the room back where no cut was made for it. A hold that got
     /// its cut is its stream's by then, and stands.
     fn leave(&self) {
-        let mut held = self.0.lock();
+        let held = self.held.lock();
         if matches!(*held, Held::Room) {
-            *held = Held::Gone;
+            self.let_go(held);
         }
     }
 
     /// Lets the cut go where its stream took no part for [`STALLED`] at
     /// `now`, and says whether the leader still keeps the hold.
     fn keeps(&self, now: Instant) -> bool {
-        let mut held = self.0.lock();
-        if let Held::Cut(_, taken) = &*held {
-            if now.saturating_duration_since(*taken) >= STALLED {
-                *held = Held::Gone;
+        let held = self.held.lock();
+        match &*held {
+            Held::Cut(_, taken) if now.saturating_duration_since(*taken) >= STALLED => {
+                self.let_go(held);
+                false
             }
+            Held::Gone => false,
+            Held::Room | Held::Cut(..) => true,
         }
-        !matches!(*held, Held::Gone)
+    }
+
+    /// Ends `held` once, and tells the room freed with the lock let go.
+    fn let_go(&self, mut held: MutexGuard<'_, Held>) {
+        if !matches!(*held, Held::Gone) {
+            *held = Held::Gone;
+            drop(held);
+            self.freed.send_replace(());
+        }
     }
 }
 
@@ -729,7 +749,10 @@ impl Kept {
         if holds.len() >= RESTORES {
             return None;
         }
-        let hold = Arc::new(Hold::default());
+        let hold = Arc::new(Hold {
+            held: Mutex::default(),
+            freed: self.freed.clone(),
+        });
         holds.push(Arc::clone(&hold));
         Some(Reservation(hold))
     }

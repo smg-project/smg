@@ -64,7 +64,10 @@ impl Wakes {
 impl Hold {
     /// A hold of `cut` from `now`, with no room taken first: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
-        Self(Mutex::new(Held::Cut(cut, now)))
+        Self {
+            held: Mutex::new(Held::Cut(cut, now)),
+            freed: watch::Sender::default(),
+        }
     }
 }
 

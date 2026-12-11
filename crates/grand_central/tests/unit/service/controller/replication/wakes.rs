@@ -31,7 +31,7 @@ struct Driven {
 }
 
 impl Driven {
-    async fn open(leader: &Leader, place: Position) -> Self {
+    async fn open(leader: &Leader, source: &Replication, place: Position) -> Self {
         let (frames, sent) = mpsc::channel(1);
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
@@ -55,8 +55,11 @@ impl Driven {
             None,
             None,
         );
-        let batches = leader
-            .replication()
+        leader
+            .feed
+            .start(leader.role.subscribe(), Arc::clone(&leader.store));
+        tokio::task::yield_now().await;
+        let batches = source
             .replicate(&Floors::default(), leader.term, STANDBY, inbound)
             .await
             .expect("the stream opens");
@@ -94,15 +97,24 @@ impl Driven {
     }
 }
 
+/// The paused clock moved to the first whole millisecond past the take.
+async fn to_the_take(leader: &Leader) {
+    let gap = leader
+        .at
+        .saturating_duration_since(tokio::time::Instant::now().into_std());
+    let whole = Duration::from_secs(gap.as_secs())
+        + Duration::from_millis(u64::from(gap.subsec_millis()) + 1);
+    tokio::time::advance(whole).await;
+}
+
 /// No wake between writes and heartbeats; a burst is one wake and one batch.
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     let leader = Leader::leading();
     leader.writes(1);
-    // Past the take: the paused clock starts where the runtime was built.
-    tokio::time::advance(Duration::from_millis(50)).await;
+    to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -123,6 +135,7 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
             ..WorkerFacts::default()
         });
     }
+    tokio::task::yield_now().await;
     assert_eq!(stream.woken(), 1, "a burst is one wake");
     let sent = match stream.poll() {
         Poll::Ready(Some(Ok(batch))) => batch,
@@ -155,9 +168,9 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     let mut leader = Leader::leading();
-    tokio::time::advance(Duration::from_millis(50)).await;
+    to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -169,5 +182,34 @@ async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     match stream.poll() {
         Poll::Ready(Some(Err(ended))) => assert_eq!(ended.code(), Code::Aborted),
         other => panic!("the stream's end, not {other:?}"),
+    }
+}
+
+/// A stream waiting for restore room is woken when a restore ends.
+#[tokio::test(start_paused = true)]
+async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    to_the_take(&leader).await;
+    let source = leader.replication();
+    let mut held: Vec<_> = (0..4)
+        .map(|_| {
+            source
+                .restore(leader.term, leader.at)
+                .expect("the term is served")
+        })
+        .collect();
+    assert!(held.iter().all(Option::is_some));
+    let mut stream = Driven::open(&leader, &source, past_the_head(&leader)).await;
+    match stream.poll() {
+        Poll::Ready(Some(Ok(word))) => assert!(word.resync_required),
+        other => panic!("the word to re-sync, not {other:?}"),
+    }
+    assert!(stream.poll().is_pending(), "no room for the cut");
+    drop(held.pop());
+    assert_eq!(stream.woken(), 1, "a restore's end wakes the stream");
+    match stream.poll() {
+        Poll::Ready(Some(Ok(part))) => assert!(part.snapshot.is_some()),
+        other => panic!("the snapshot's first part, not {other:?}"),
     }
 }
