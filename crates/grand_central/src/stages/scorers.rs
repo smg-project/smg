@@ -178,6 +178,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.dispatch_credit()
     }
 
+    fn reads_outstanding_sends(&self) -> bool {
+        self.stage.reads_outstanding_sends()
+    }
+
     fn row_wise(&self) -> bool {
         self.stage.row_wise()
     }

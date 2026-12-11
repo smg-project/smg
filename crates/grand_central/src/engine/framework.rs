@@ -46,7 +46,7 @@ use crate::{
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             spill_cutoff, spill_stats_with, with_spill_sends, AffinityRows, Candidate, Constraints,
-            LoadReportCutoff, Phase, PoolFacts, RequestFacts, Session, WorkerId,
+            LoadReportCutoff, Phase, PoolFacts, RequestFacts, Session, SpillStats, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -653,6 +653,13 @@ pub trait Scorer: Lifecycle + Debug {
     /// dynamic scan over scorers on every decision.
     fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
         None
+    }
+
+    /// Whether this scorer reads outstanding (still in-flight) post-sample
+    /// dispatches from its profile's `DispatchCredit` and therefore requires
+    /// request completions to be forwarded to the engine's dispatch credits.
+    fn reads_outstanding_sends(&self) -> bool {
+        false
     }
 
     /// What the host must feed for this scorer to mean anything. A scorer
@@ -2437,8 +2444,7 @@ impl Buffers {
     }
 
     /// The rows a host named join the rows kept, which a picker drew
-    /// ([`join_named_with_cutoff`]): the drawn rows' mean effective load and
-    /// minimum waiting backlog come back.
+    /// ([`join_named_with_cutoff`]): the drawn rows' spill baselines come back.
     #[inline(always)]
     fn join_named(
         &mut self,
@@ -2448,7 +2454,7 @@ impl Buffers {
         keep: &mut dyn FnMut(&Candidate) -> bool,
         cutoff: LoadReportCutoff,
         sent: Option<&DispatchCredit>,
-    ) -> (f32, u64) {
+    ) -> SpillStats {
         join_named_with_cutoff(facts, named, candidates, keep, &mut self.kept, cutoff, sent)
     }
 
@@ -2463,7 +2469,7 @@ impl Buffers {
         keep: &mut dyn FnMut(&Candidate) -> bool,
         cutoff: LoadReportCutoff,
         sent: Option<&DispatchCredit>,
-    ) -> Option<(f32, u64)> {
+    ) -> Option<SpillStats> {
         join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff, sent)
     }
 
@@ -5564,7 +5570,7 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> (f32, u64) {
+) -> SpillStats {
     join_named_with_cutoff(
         facts,
         named,
@@ -5577,7 +5583,7 @@ fn join_named(
 }
 
 /// Joins the host-named rows behind the drawn rows in `kept`, returning the
-/// drawn rows' `(mean_effective_load, min_backlog)` under `cutoff` and `sent`.
+/// drawn rows' [`SpillStats`] under `cutoff` and `sent`.
 fn join_named_with_cutoff(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
@@ -5586,7 +5592,7 @@ fn join_named_with_cutoff(
     kept: &mut Vec<u32>,
     cutoff: LoadReportCutoff,
     sent: Option<&DispatchCredit>,
-) -> (f32, u64) {
+) -> SpillStats {
     let stats = with_spill_sends!(sent, facts, |sends| {
         spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
@@ -5617,7 +5623,7 @@ fn join_or_none(
     kept: &mut Vec<u32>,
     cutoff: LoadReportCutoff,
     sent: Option<&DispatchCredit>,
-) -> Option<(f32, u64)> {
+) -> Option<SpillStats> {
     let stats = with_spill_sends!(sent, facts, |sends| {
         spill_stats_with(facts, candidates, kept, |c| cutoff.load(c), sends)
     });
@@ -5710,18 +5716,6 @@ fn taken_up(
     (again && left.of == DrawOf::of(profile, facts, fixed)).then_some(left)
 }
 
-/// The picker's order of a draw the rows a host named join
-/// ([`Picker::joined_by_named`]): the named rows join the rows drawn
-/// ([`join_named_with_cutoff`]) and the stages are handed the drawn rows' mean
-/// effective load and minimum waiting backlog. Out of line: a draw nothing
-/// joins keeps the code it had.
-///
-/// `AGAIN` is the word of a draw whose host may ask to be asked again
-/// ([`AffinityRows::asks_again`]). The rows then join by
-/// [`join_or_none`], and where it answers none no stage is asked and no
-/// target handed out: the filters kept no holder of a full naming. The
-/// word is a parameter of the type, so the order of any other draw is the
-/// code it was.
 /// Precomputed per-profile spill-gate inputs read behind a draw so
 /// [`order_joined`] never scans `profile.scorers` on the hot path.
 #[derive(Debug, Clone, Copy)]
@@ -5749,6 +5743,18 @@ impl SpillMeta {
     }
 }
 
+/// The picker's order of a draw the rows a host named join
+/// ([`Picker::joined_by_named`]): the named rows join the rows drawn
+/// ([`join_named_with_cutoff`]) and the stages are handed the drawn rows'
+/// spill baselines (`mean_in_flight` and `drawn_spill`). Out of line: a draw
+/// nothing joins keeps the code it had.
+///
+/// `AGAIN` is the word of a draw whose host may ask to be asked again
+/// ([`AffinityRows::asks_again`]). The rows then join by
+/// [`join_or_none`], and where it answers none no stage is asked and no
+/// target handed out: the filters kept no holder of a full naming. The
+/// word is a parameter of the type, so the order of any other draw is the
+/// code it was.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal draw-join helper receiving the profile, precomputed spill metadata, named rows and decision scratch"
@@ -5769,7 +5775,7 @@ fn order_joined<const AGAIN: bool>(
         .sent_scorer
         .and_then(|i| profile.scorers[i].scorer.dispatch_credit())
         .map(Arc::as_ref);
-    let (mean, min_backlog) = if AGAIN {
+    let stats = if AGAIN {
         let Some(stats) = buf.join_or_none(after, &named, candidates, keep, cutoff, sent) else {
             return;
         };
@@ -5778,11 +5784,7 @@ fn order_joined<const AGAIN: bool>(
         buf.join_named(after, &named, candidates, keep, cutoff, sent)
     };
     let joined = RequestFacts {
-        named: Some(AffinityRows {
-            mean_in_flight: Some(mean),
-            drawn_min_backlog: u32::try_from(min_backlog).unwrap_or(u32::MAX),
-            ..named
-        }),
+        named: Some(named.with_drawn_spill(stats)),
         ..*after
     };
     let band = buf.combine(profile, &joined, candidates);
@@ -7755,6 +7757,10 @@ pub struct Engine {
     /// Per profile, precomputed spill-gate report cutoff and dispatch credit
     /// read behind draws ([`SpillMeta`]).
     spill_meta: Vec<SpillMeta>,
+    /// Whether any profile's spill gate reads outstanding post-sample
+    /// dispatches from a dispatch credit and therefore needs request
+    /// completions delivered to the engine's dispatch credits.
+    spill_ends_sends: bool,
     /// Whether a sessions rule of some binding can stand over a picker that
     /// picks by itself ([`Self::a_rule_overrides`]): said once at the build.
     #[cfg(feature = "in-process")]
@@ -9569,6 +9575,12 @@ impl Engine {
             .map(|(profile, &order)| Marks::of(profile, order))
             .collect();
         let spill_meta: Vec<SpillMeta> = profiles.iter().map(SpillMeta::of).collect();
+        let spill_ends_sends = profiles.iter().any(|profile| {
+            profile
+                .scorers
+                .iter()
+                .any(|s| s.scorer.reads_outstanding_sends())
+        });
         // The stages say it themselves: a name can be answered by a
         // host's stage that reads a request. A filter is held by the test
         // of a place's filters, where the table is read.
@@ -10104,6 +10116,7 @@ impl Engine {
             assignment: AssignmentStages::default(),
             marks,
             spill_meta,
+            spill_ends_sends,
             #[cfg(feature = "in-process")]
             rule_overrides,
             #[cfg(feature = "in-process")]
@@ -11419,18 +11432,18 @@ impl Engine {
         if self.sent_credits.is_empty() {
             return hears;
         }
-        let hears = hears.with(EventKind::Dispatched);
+        let mut hears = hears.with(EventKind::Dispatched);
+        if self.spill_ends_sends {
+            hears = hears.with(EventKind::Completed);
+        }
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
-            let hears = if admitted.has_load_limits() {
-                hears.with(EventKind::Completed)
-            } else {
-                hears
-            };
+            if admitted.has_load_limits() {
+                hears = hears.with(EventKind::Completed);
+            }
             if admitted.holds() {
                 return hears.with(EventKind::Released);
             }
-            return hears;
         }
         hears
     }

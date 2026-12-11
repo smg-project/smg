@@ -581,14 +581,19 @@ impl Engine {
         }
     }
 
-    /// Whether an admission of the document states a load limit: its load
-    /// limits count each send ([`Self::credit_admitted`]), and its counts
-    /// of sends take each send's end ([`Self::send_ended`]). One byte of
-    /// the engine, which the rule of a lease's words reads at an end.
-    #[cfg(feature = "in-process")]
+    /// Whether this engine's dispatch credits track completed sends: true when
+    /// an admission states a load limit (under `in-process`) OR when a profile
+    /// spill gate reads outstanding post-sample dispatches.
     #[inline(always)]
     pub(crate) fn ends_sends(&self) -> bool {
-        self.seat_flags & super::ADMISSIONS != 0
+        #[cfg(feature = "in-process")]
+        {
+            self.seat_flags & super::ADMISSIONS != 0 || self.spill_ends_sends
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            self.spill_ends_sends
+        }
     }
 
     /// Whether an end states what its send's worker held of the prompt:
@@ -1270,6 +1275,18 @@ impl Lifecycle for Engine {
     }
 
     fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
+        if self.ends_sends() {
+            let (worker, side) = if outcome.served == WorkerId(0) {
+                (lease.booked, lease.side)
+            } else {
+                (outcome.served, outcome.side)
+            };
+            if worker != WorkerId(0) {
+                for credit in &self.sent_credits {
+                    credit.send_ended_worker(self.generation, worker, lease, side, 0);
+                }
+            }
+        }
         let stages = self.stages(self.taking(EventKind::Completed));
         tell_completed(stages, lease, outcome);
     }

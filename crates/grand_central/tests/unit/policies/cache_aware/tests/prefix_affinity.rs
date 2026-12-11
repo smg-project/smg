@@ -1151,3 +1151,152 @@ fn said_respects_load_report_age_limit_and_queue_gate() {
         "holder kept by priced margin must report margin_held"
     );
 }
+
+/// Completed post-sample dispatches must drop out of the spill gate's credit
+/// even while older pre-sample local requests stay active on the holder.
+#[test]
+fn completed_post_sample_dispatches_do_not_inflate_spill_load() {
+    use crate::{
+        engine::Target,
+        tracking::{
+            dispatch_credit::{DispatchCredit, SentSettings},
+            lease::{Lease, Side},
+        },
+    };
+
+    let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let stage = PrefixAffinity::new(&PrefixAffinityParams::default(), Gates::default())
+        .with_sent(Arc::clone(&credit));
+
+    // Twelve workers each report 10 running requests sampled at t=9.9s; holder
+    // 0 has 10 active pre-sample local requests.
+    let mut pool: Vec<(Candidate, AffinityFacts)> = (0..12)
+        .map(|i| {
+            let mut row = candidate(i, if i == 0 { 10 } else { 0 }, if i == 0 { 16 } else { 0 });
+            row.0.load_sampled_at_micros = 9_900_000;
+            row.0.load = Some(LoadRow {
+                running: 10,
+                ..LoadRow::default()
+            });
+            row
+        })
+        .collect();
+
+    // Eight short requests dispatch after the sample and complete before the
+    // next load report arrives.
+    let target = Target {
+        id: pool[0].0.id,
+        dp_rank: pool[0].0.dp_rank,
+        ..Target::default()
+    };
+    for k in 0..8u64 {
+        let lease = Lease {
+            issued_micros: 9_910_000 + k * 1_000,
+            tokens: 256,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target, Side::Single, 0, || true);
+        credit.send_ended(0, (target.id, target.dp_rank), &lease, Side::Single, 0);
+    }
+
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        ..facts(16)
+    };
+    let s = scores(&stage, &req, &pool);
+    assert_eq!(
+        s[0], 1.0,
+        "completed post-sample dispatches must not inflate holder concurrency past the spill gate"
+    );
+
+    // By contrast, 10 still-outstanding post-sample dispatches DO spill the
+    // holder when all 10 are still in flight locally.
+    pool[0].0.in_flight = 10;
+    for k in 0..10u64 {
+        let lease = Lease {
+            issued_micros: 9_950_000 + k * 1_000,
+            tokens: 256,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target, Side::Single, 0, || true);
+    }
+    let s = scores(&stage, &req, &pool);
+    assert_eq!(
+        s[0], 0.0,
+        "10 still-outstanding post-sample dispatches must stack on reported concurrency and spill"
+    );
+}
+
+/// When one peer's report expires on an equally loaded two-worker pool, the
+/// fresh holder is compared against fresh reporters alone instead of letting
+/// the expired peer drag the reported mean down by half.
+#[test]
+fn an_expired_peer_report_does_not_drag_down_reported_mean() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 0, 16), candidate(1, 0, 0)];
+    pool[0].0.load_sampled_at_micros = 9_900_000;
+    pool[0].0.load = Some(LoadRow {
+        running: 32,
+        ..LoadRow::default()
+    });
+    pool[1].0.load_sampled_at_micros = 4_000_000;
+    pool[1].0.load = Some(LoadRow {
+        running: 32,
+        ..LoadRow::default()
+    });
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        [1.0, 0.5],
+        "an expired peer report must not halve the fresh-reporter mean and spill the holder"
+    );
+}
+
+/// Behind a draw where none of the sampled rows carried a fresh report, a
+/// holder outside the sample that does carry a fresh report must not be judged
+/// against a fabricated zero backlog or zero reported mean.
+#[test]
+fn a_drawn_sample_without_fresh_reports_does_not_spill_a_reporting_holder() {
+    use crate::engine::view::{AffinityHolder, AffinityRows, SpillStats};
+
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 0, 16), candidate(1, 0, 0)];
+    pool[0].0.load_sampled_at_micros = 9_900_000;
+    pool[0].0.load = Some(LoadRow {
+        running: 10,
+        queued: 2,
+        waiting_uncached_tokens: 32_768,
+        ..LoadRow::default()
+    });
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 16,
+        predicted_blocks: 0,
+    }];
+    let named = AffinityRows {
+        holders: &holders,
+        ..AffinityRows::default()
+    }
+    .with_drawn_spill(SpillStats {
+        avg_local: 0.0,
+        avg_reported: None,
+        all_reported: false,
+        min_backlog: None,
+    });
+    let cands = rows(&pool);
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        named: Some(named),
+        ..facts(16)
+    };
+    let mut out = [0.0; 2];
+    stage.score(&req, &cands, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [1.0, 0.5],
+        "a drawn sample with no fresh reports must not spill a reporting holder outside the sample"
+    );
+}

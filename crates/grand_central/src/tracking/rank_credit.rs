@@ -189,7 +189,6 @@ impl SendSize {
     /// The tokens a document's `sent.` terms read of the dispatch: the
     /// ones it stated, or its estimate where it stated none. What a row
     /// took of the send, and what the send's end gives back.
-    #[cfg(feature = "in-process")]
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
@@ -1060,6 +1059,44 @@ impl RankCredit {
         (self.sent_behind(&held), self.estimated_behind(&held))
     }
 
+    /// Lock-free outstanding post-sample `(tokens, requests)` for a row with a
+    /// report sampled at `through_micros`: releases dispatches at or before
+    /// `through_micros`, then reads `ended_so_far` ahead of and behind
+    /// `held_word` and takes the lower ended read so a concurrent send/end
+    /// race never undercounts an in-flight request.
+    #[inline(always)]
+    pub(crate) fn flying_sent_through(
+        &self,
+        through_micros: u64,
+        mean_prefill_tokens: u32,
+    ) -> (u64, u32) {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let ahead = self.ended_so_far();
+        let held = self.held_word();
+        let counts = self.counts_behind(&held);
+        let unsized_reqs = u32::from(self.unsized_held.load(Ordering::Relaxed));
+        let behind = self.ended_so_far();
+        let ended_reqs = ahead.0.min(behind.0);
+        let ended_tokens = ahead.1.min(behind.1);
+        let requests = u32::try_from((i128::from(counts.requests) - i128::from(ended_reqs)).max(0))
+            .unwrap_or(u32::MAX);
+        if requests == 0 {
+            return (0, 0);
+        }
+        let mut tokens =
+            u64::try_from((i128::from(counts.tokens) - i128::from(ended_tokens)).max(0))
+                .unwrap_or(u64::MAX);
+        // A textless dispatch with zero stated and zero estimated tokens still
+        // represents real prefill work while in flight: price any remaining
+        // unsized requests at `mean_prefill_tokens`.
+        if tokens == 0 && unsized_reqs > 0 {
+            tokens = u64::from(requests.min(unsized_reqs)) * u64::from(mean_prefill_tokens);
+        }
+        (tokens, requests)
+    }
+
     /// The first step of a read: the held word, loaded with `SeqCst`
     /// against the `Release` of a release's and a settle's
     /// subtraction. A read hands the value to the loads of the row's other
@@ -1358,22 +1395,28 @@ impl RankCredit {
     /// behind the cutoff's store ([`Self::end_held`]): the end finds
     /// the cutoff that stands for the row, or that read counts its
     /// part among the others.
-    #[cfg(feature = "in-process")]
     pub(crate) fn send_ended(
         &self,
         tokens: u32,
         sent_micros: u64,
         takes: impl FnOnce() -> bool,
-        marked: &AtomicU64,
+        #[cfg(feature = "in-process")] marked: &AtomicU64,
     ) -> u64 {
         let _first = self.lanes[0].dispatches.lock();
         if takes() && sent_micros > self.ended().since.load(Ordering::SeqCst) {
             self.end(1, i64::from(tokens));
         }
-        if marked.load(Ordering::Relaxed) == 0 {
-            return 0;
+        #[cfg(feature = "in-process")]
+        {
+            if marked.load(Ordering::Relaxed) == 0 {
+                return 0;
+            }
+            self.copied().load(Ordering::Relaxed)
         }
-        self.copied().load(Ordering::Relaxed)
+        #[cfg(not(feature = "in-process"))]
+        {
+            0
+        }
     }
 
     /// Adds `requests` and `tokens` to the row's ended sends, of either
@@ -1385,9 +1428,8 @@ impl RankCredit {
     }
 
     /// The row's ended sends as they stand, their requests and their
-    /// tokens. A load limit reads them ahead of the row's sends and behind
-    /// them ([`Self::flying_through`]).
-    #[cfg(feature = "in-process")]
+    /// tokens. A load limit or spill gate reads them ahead of the row's sends
+    /// and behind them ([`Self::flying_through`], [`Self::flying_sent_through`]).
     #[inline]
     pub(crate) fn ended_so_far(&self) -> (i64, i64) {
         let ended = self.ended();

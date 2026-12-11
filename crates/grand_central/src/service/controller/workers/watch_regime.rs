@@ -289,8 +289,9 @@ pub(crate) fn read(
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
-                let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-                let age = now.saturating_duration_since(sampled_at).as_millis();
+                let oldest = report.oldest_rank_sampled_at(sampled_at);
+                let row = load_row(report, role, oldest, oldest, SignalSource::Poll);
+                let age = now.saturating_duration_since(oldest).as_millis();
                 (row, u32::try_from(age).unwrap_or(u32::MAX))
             })
         });

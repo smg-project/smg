@@ -102,7 +102,11 @@ fn the_stock_documents_name_the_words_they_take() {
     assert_eq!(hears("bucket"), booked);
     for name in PRESETS {
         let heard = hears(name);
-        assert!(!heard.contains(EventKind::Completed), "{name}");
+        assert_eq!(
+            heard.contains(EventKind::Completed),
+            name == "cache_aware",
+            "{name}"
+        );
         let released = heard.contains(EventKind::Released);
         assert_eq!(released, name == "manual", "{name}");
     }

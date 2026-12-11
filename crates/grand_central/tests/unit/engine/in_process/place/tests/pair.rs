@@ -1491,9 +1491,9 @@ async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_
         let reports: HashMap<_, _> = (0..3)
             .map(|at| {
                 let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                    (2_000, 100_000.0)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (1_000, 1_000.0)
                 } else {
                     (50_000, 1_000.0)
                 };

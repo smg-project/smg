@@ -397,8 +397,10 @@ impl Credits {
         for (rank, _) in held.iter() {
             laid.insert(*rank, Arc::new(RankCredit::default()));
         }
+        let non_empty = !laid.is_empty();
         let laid = Arc::new(laid);
         copy.tally.store(Arc::clone(&laid));
+        copy.has_entries.store(non_empty, Ordering::Release);
         self.copied.store(generation, Ordering::Relaxed);
         for (rank, row) in held.iter() {
             if let Some(copy) = laid.get(rank) {
@@ -449,7 +451,6 @@ impl Credits {
     /// One send of `row`, a row of this tally, ended
     /// ([`RankCredit::send_ended`]): the row reads this tally's mark, and
     /// the row's own mark comes back. Built into each caller.
-    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(in crate::tracking) fn send_ended(
         &self,
@@ -458,15 +459,28 @@ impl Credits {
         sent_micros: u64,
         takes: impl FnOnce() -> bool,
     ) -> u64 {
-        row.send_ended(tokens, sent_micros, takes, &self.copied)
+        #[cfg(feature = "in-process")]
+        {
+            row.send_ended(tokens, sent_micros, takes, &self.copied)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            row.send_ended(tokens, sent_micros, takes)
+        }
     }
 
     /// Whether no count took a copy of this tally that is told its later
     /// words ([`Self::copy_told`]): the tally's mark stands at zero.
-    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(in crate::tracking) fn unmarked(&self) -> bool {
-        self.copied.load(Ordering::Relaxed) == 0
+        #[cfg(feature = "in-process")]
+        {
+            self.copied.load(Ordering::Relaxed) == 0
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            true
+        }
     }
 
     /// The longest of `reads`, as it was read: of two as long, the

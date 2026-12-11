@@ -403,3 +403,30 @@ fn a_send_that_a_document_with_no_line_tells_reads_as_ended_in_a_copy() {
     told(0, &copy, 0, START);
     assert_eq!(in_flight(&copy), 0, "as it does where it is told the send");
 }
+
+/// `copy_told` must publish `has_entries = true` when copying a non-empty
+/// table so the spill gate reads both copied dispatches and later sends to
+/// those existing ranks.
+#[cfg(feature = "in-process")]
+#[test]
+fn copy_told_marks_has_entries_for_copied_and_subsequent_sends() {
+    let standing = lined(60_000);
+    let copy = lined(60_000);
+    told(1, &standing, 1, START);
+    assert!(standing.has_entries());
+    assert!(!copy.has_entries());
+
+    standing.copy_told(&copy, 2);
+    assert!(
+        copy.has_entries(),
+        "copy_told must mark has_entries when copying existing ranks"
+    );
+    assert_eq!(in_flight(&copy), 1);
+
+    // A subsequent send to the already-copied rank hits the fast path in
+    // `entry()` without creating a new table, so `has_entries` must already be
+    // set from `copy_told`.
+    told(2, &copy, 2, START + 1);
+    assert!(copy.has_entries());
+    assert_eq!(in_flight(&copy), 2);
+}

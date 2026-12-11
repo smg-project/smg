@@ -607,19 +607,60 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
-    /// The minimum estimated waiting backlog in tokens across the drawn rows
-    /// behind a draw: set by the engine alongside [`Self::mean_in_flight`]
-    /// (meaningful only when `mean_in_flight` is `Some`), clamped to `u32::MAX`.
+    /// Mean effective load across freshly reporting drawn rows (meaningful
+    /// when `drawn_flags` carries `DRAWN_SPILL | DRAWN_HAS_REPORTED`). Stored
+    /// as flat scalars beside [`Self::drawn_min_backlog`] and
+    /// [`Self::drawn_flags`] so [`AffinityRows`] stays 64 bytes and
+    /// [`RequestFacts`] stays pinned at 336 bytes.
+    pub(crate) drawn_reported_mean: f32,
+    /// Minimum estimated waiting backlog across freshly reporting drawn rows
+    /// (clamped to `u32::MAX`; meaningful when `drawn_flags` carries
+    /// `DRAWN_SPILL | DRAWN_HAS_REPORTED`).
     pub(crate) drawn_min_backlog: u32,
+    /// Bitmask for drawn spill baselines: bit 0 = set by engine, bit 1 = at
+    /// least one drawn row had a fresh report, bit 2 = every drawn row had a
+    /// fresh report.
+    pub(crate) drawn_flags: u8,
 }
 
+const DRAWN_SPILL: u8 = 1;
+const DRAWN_HAS_REPORTED: u8 = 2;
+const DRAWN_ALL_REPORTED: u8 = 4;
+
 impl AffinityRows<'_> {
-    /// The minimum estimated waiting backlog in tokens set behind a draw,
-    /// present whenever [`Self::mean_in_flight`] is set.
+    /// Attach drawn spill baselines computed over the sampled rows behind a
+    /// draw, keeping [`AffinityRows`] compact.
     #[inline(always)]
-    pub(crate) fn drawn_min_backlog(self) -> Option<u64> {
-        self.mean_in_flight
-            .map(|_| u64::from(self.drawn_min_backlog))
+    pub(crate) fn with_drawn_spill(mut self, stats: SpillStats) -> Self {
+        self.mean_in_flight = Some(stats.avg_local);
+        let mut flags = DRAWN_SPILL;
+        if let Some(avg_reported) = stats.avg_reported {
+            flags |= DRAWN_HAS_REPORTED;
+            self.drawn_reported_mean = avg_reported;
+        }
+        if stats.all_reported {
+            flags |= DRAWN_ALL_REPORTED;
+        }
+        if let Some(min_backlog) = stats.min_backlog {
+            self.drawn_min_backlog = u32::try_from(min_backlog).unwrap_or(u32::MAX);
+        }
+        self.drawn_flags = flags;
+        self
+    }
+
+    /// Drawn spill baselines set by the engine behind a draw, if present.
+    #[inline(always)]
+    pub(crate) fn drawn_spill(self) -> Option<SpillStats> {
+        if self.drawn_flags & DRAWN_SPILL == 0 {
+            return None;
+        }
+        let has_reported = self.drawn_flags & DRAWN_HAS_REPORTED != 0;
+        Some(SpillStats {
+            avg_local: self.mean_in_flight.unwrap_or(0.0),
+            avg_reported: has_reported.then_some(self.drawn_reported_mean),
+            all_reported: self.drawn_flags & DRAWN_ALL_REPORTED != 0,
+            min_backlog: has_reported.then_some(u64::from(self.drawn_min_backlog)),
+        })
     }
 }
 
@@ -1090,15 +1131,16 @@ impl LoadReportCutoff {
         Self(now_micros.saturating_sub(max_age_ms * 1_000))
     }
 
+    #[inline(always)]
     pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
         row.load
             .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
+            .filter(|_| self.0 == 0 || row.load_sampled_at_micros >= self.0)
     }
 
     #[inline(always)]
     pub(crate) fn keeps(self, row: &Candidate) -> bool {
-        row.load_sampled_at_micros >= self.0
+        self.0 == 0 || row.load_sampled_at_micros >= self.0
     }
 }
 
@@ -1201,11 +1243,7 @@ impl<R: ReportedSends> SpillSends for ActiveSpillSends<'_, R> {
 
     #[inline(always)]
     fn sends(self, row: &Candidate) -> (u64, u32) {
-        let credit = self.0.reported(row);
-        let tokens = credit.tokens.saturating_add(
-            u64::from(credit.unsized_requests) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
-        );
-        (tokens, credit.requests)
+        self.0.outstanding(row, DEFAULT_MEAN_PREFILL_TOKENS)
     }
 }
 
@@ -1313,9 +1351,22 @@ pub(crate) fn spill_backlog(
         .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
 }
 
-/// The mean effective request load across `rows` and the minimum estimated
-/// waiting backlog across the rows that carry a fresh report, in one pass.
-/// Returns `(0.0, 0)` over no row, and `min_backlog = 0` when no row reports.
+/// Pool-level spill-gate baselines gathered once over the kept or drawn rows:
+/// `avg_local` over all rows, `avg_reported` over freshly reporting rows alone,
+/// `all_reported` indicating whether every row carried a fresh report, and
+/// `min_backlog` across fresh reporters (`None` when no row reported).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SpillStats {
+    pub(crate) avg_local: f32,
+    pub(crate) avg_reported: Option<f32>,
+    pub(crate) all_reported: bool,
+    pub(crate) min_backlog: Option<u64>,
+}
+
+/// Pool-level spill baselines over `rows` in one pass: mean local in-flight
+/// across all rows, mean effective request load across freshly reporting rows,
+/// whether every row reported freshly, and the minimum estimated waiting
+/// backlog across fresh reporters (`None` when no row reports).
 #[inline(always)]
 pub(crate) fn spill_stats_with<S: SpillSends>(
     facts: &RequestFacts<'_>,
@@ -1323,28 +1374,30 @@ pub(crate) fn spill_stats_with<S: SpillSends>(
     rows: &[u32],
     load: impl Fn(&Candidate) -> Option<&LoadRow>,
     sends: S,
-) -> (f32, u64) {
+) -> SpillStats {
     if rows.is_empty() {
-        return (0.0, 0);
+        return SpillStats::default();
     }
-    let mut sum = 0u64;
+    let mut local_sum = 0u64;
+    let mut reported_sum = 0u64;
+    let mut reported_count = 0usize;
     let mut min_backlog = u64::MAX;
-    let mut any_reported = false;
     for &i in rows {
         let candidate = &candidates[i as usize];
+        let local = facts.in_flight(candidate);
+        local_sum += u64::from(local);
         if let Some(report) = load(candidate) {
             if S::EMPTY {
-                let local = facts.in_flight(candidate);
                 let rep = report.running.saturating_add(report.queued);
                 let queued = reported_queued_tokens_of(report);
                 let unaccounted = u64::from(local.saturating_sub(rep));
-                sum += u64::from(local.max(rep));
+                reported_sum += u64::from(local.max(rep));
                 min_backlog = min_backlog.min(
                     queued.saturating_add(unaccounted * u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
                 );
             } else {
                 let (since_tokens, since_reqs) = sends.sends(candidate);
-                sum += u64::from(spill_load(facts, candidate, Some(report), since_reqs));
+                reported_sum += u64::from(spill_load(facts, candidate, Some(report), since_reqs));
                 min_backlog = min_backlog.min(spill_backlog(
                     facts,
                     candidate,
@@ -1353,15 +1406,15 @@ pub(crate) fn spill_stats_with<S: SpillSends>(
                     since_reqs,
                 ));
             }
-            any_reported = true;
-        } else {
-            sum += u64::from(facts.in_flight(candidate));
+            reported_count += 1;
         }
     }
-    (
-        sum as f32 / rows.len() as f32,
-        if any_reported { min_backlog } else { 0 },
-    )
+    SpillStats {
+        avg_local: local_sum as f32 / rows.len() as f32,
+        avg_reported: (reported_count > 0).then(|| reported_sum as f32 / reported_count as f32),
+        all_reported: reported_count == rows.len(),
+        min_backlog: (reported_count > 0).then_some(min_backlog),
+    }
 }
 
 /// The mean effective request load of `rows` of `candidates`; zero over no row.
@@ -1375,7 +1428,12 @@ pub(crate) fn mean_in_flight(
     rows: &[u32],
 ) -> f32 {
     let cut = spill_cutoff(facts.now_micros, None);
-    spill_stats_with(facts, candidates, rows, |c| cut.load(c), NoSpillSends).0
+    let stats = spill_stats_with(facts, candidates, rows, |c| cut.load(c), NoSpillSends);
+    if stats.all_reported {
+        stats.avg_reported.unwrap_or(stats.avg_local)
+    } else {
+        stats.avg_local
+    }
 }
 
 /// Where a worker's object counts the requests of a request's session

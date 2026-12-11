@@ -1,13 +1,13 @@
 //! Dispatches to a candidate since its last report, counted per profile.
 
 #[cfg(feature = "in-process")]
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Weak,
-};
+use std::sync::Weak;
 use std::{
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
 
 use arc_swap::Guard;
@@ -15,11 +15,9 @@ use arc_swap::Guard;
 use parking_lot::Mutex;
 
 #[cfg(feature = "in-process")]
-use crate::engine::view::WorkerId;
-#[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
-    engine::{Candidate, RequestFacts, Target},
+    engine::{view::WorkerId, Candidate, RequestFacts, Target},
     tracking::{
         rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
         Lease, Membership, Side,
@@ -185,7 +183,6 @@ pub struct DispatchCredit {
     /// ([`Self::send_ended`]): zero for a count that took the end of
     /// every send it holds. An engine moves it where the count's rows
     /// took no end until then ([`Self::ends_from`]).
-    #[cfg(feature = "in-process")]
     ends_since: AtomicU64,
     /// The heirs of this count and of each count of its family
     /// ([`Self::copy_told`]): one list, set where the count first takes
@@ -216,7 +213,6 @@ impl DispatchCredit {
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
             settings,
-            #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             heirs: OnceLock::new(),
@@ -466,7 +462,6 @@ impl DispatchCredit {
     /// between two reports, by that limit, where nothing starts a row's
     /// ended sends anew: an end there would be taken out of sends the
     /// count holds no more. Its load limits read each send to the limit.
-    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn takes_ends(&self) -> bool {
         self.ttl_micros == u64::MAX
@@ -477,7 +472,6 @@ impl DispatchCredit {
     /// reads a push's generation here reads what that push and each
     /// earlier one stored ahead of it: the mark of a copy taken by
     /// then ([`Self::send_ended`]).
-    #[cfg(feature = "in-process")]
     pub(crate) fn ends_since(&self) -> u64 {
         self.ends_since.load(Ordering::Acquire)
     }
@@ -536,7 +530,6 @@ impl DispatchCredit {
     /// term reads it ([`Self::dispatched_holding`]). A count that credits
     /// a send's remainder took the remainder. An end gives back what its
     /// send put in, and no more.
-    #[cfg(feature = "in-process")]
     #[inline]
     fn took(&self, lease: &Lease, side: Side, held: u32) -> u32 {
         self.remainder(side, SendSize::of(lease), held).read()
@@ -746,7 +739,6 @@ impl DispatchCredit {
     /// heard of runs it in line, as it did with that one caller. The
     /// end of a send the admissions' own counts took runs it out of
     /// line, with its caller.
-    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn send_ended(
         &self,
@@ -758,6 +750,39 @@ impl DispatchCredit {
     ) {
         let decided = (lease.generation, lease.issued_micros);
         self.ended_under(teller, rank, decided, || self.took(lease, side, held));
+    }
+
+    /// [`Self::send_ended`] when the caller knows the worker id but not its DP
+    /// rank (direct [`Lifecycle::on_completed`](crate::stages::Lifecycle::on_completed)):
+    /// resolves `(worker, 0)` first, else the unique rank held for `worker`.
+    pub(crate) fn send_ended_worker(
+        &self,
+        teller: u64,
+        worker: WorkerId,
+        lease: &Lease,
+        side: Side,
+        held: u32,
+    ) {
+        let rank = {
+            let tally = self.credits().tally.load();
+            if tally.contains_key(&(worker, 0)) {
+                Some((worker, 0))
+            } else {
+                let mut found = None;
+                for &(id, dp_rank) in tally.keys() {
+                    if id == worker {
+                        if found.is_some() {
+                            return;
+                        }
+                        found = Some((id, dp_rank));
+                    }
+                }
+                found
+            }
+        };
+        if let Some(rank) = rank {
+            self.send_ended(teller, rank, lease, side, held);
+        }
     }
 
     /// [`Self::send_ended`] for a send that no lease states
@@ -778,7 +803,6 @@ impl DispatchCredit {
     /// or the one that counted a send no lease states, and the instant of
     /// the send's issue. `took` reads the tokens this count took of it,
     /// asked where the count takes the end. Built into each caller.
-    #[cfg(feature = "in-process")]
     #[inline(always)]
     fn ended_under(
         &self,
@@ -798,12 +822,15 @@ impl DispatchCredit {
         let copied = tally.get(&rank).map_or(0, |row| {
             credits.send_ended(row, took, issued, || takes(self))
         });
+        #[cfg(feature = "in-process")]
         if copied > teller {
             let word = move |heir: &Self, row: &RankCredit| {
                 heir.credits.send_ended(row, took, issued, || takes(heir))
             };
             self.forward((teller, copied), rank, false, &word);
         }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (teller, copied);
     }
 
     /// Whether the profile sets a time limit or a report delay on its
@@ -1022,6 +1049,11 @@ pub(crate) struct UnlimitedPass<'a> {
 /// between the reads it may differ by that send.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
+
+    /// Outstanding (still in-flight) post-sample `(tokens, requests)` for
+    /// `row`, subtracting ended sends recorded on this rank since its last
+    /// release. Lock-free on the hot path.
+    fn outstanding(&self, row: &Candidate, mean_prefill_tokens: u32) -> (u64, u32);
 }
 
 impl DispatchCreditPass<'_> {
@@ -1065,6 +1097,19 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .get(&(row.id, row.dp_rank))
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
+            })
+    }
+
+    #[inline(always)]
+    fn outstanding(&self, row: &Candidate, mean_prefill_tokens: u32) -> (u64, u32) {
+        debug_assert!(row.load.is_some(), "the row holds a report");
+        self.ranks
+            .get(&(row.id, row.dp_rank))
+            .map_or((0, 0), |since| {
+                since.flying_sent_through(
+                    (self.through)(row.load_sampled_at_micros),
+                    mean_prefill_tokens,
+                )
             })
     }
 }

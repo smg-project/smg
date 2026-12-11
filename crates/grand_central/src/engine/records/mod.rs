@@ -822,9 +822,11 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // The conversion is asked the age of a report at its own sample.
-    let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-    (row, clock.micros(sampled_at))
+    // Date the aggregated row by the oldest contributing DP-rank sample so a
+    // fresh heartbeat on one rank cannot keep another rank's stale queue alive.
+    let oldest = report.oldest_rank_sampled_at(sampled_at);
+    let row = load_row(report, role, oldest, oldest, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// A report's named values as a record states them, written into the row

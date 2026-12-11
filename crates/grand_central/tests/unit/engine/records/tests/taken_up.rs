@@ -29,7 +29,9 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         mean_in_flight: None,
         tree: None,
         cap,
+        drawn_reported_mean: 0.0,
         drawn_min_backlog: 0,
+        drawn_flags: 0,
     }
 }
 
@@ -268,4 +270,53 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     };
     let fresh = over(&mut Scratch::default());
     assert_eq!(over(&mut scratch), fresh, "another list's draw");
+}
+
+/// `stated_report` dates a multi-rank report by the oldest contributing rank's
+/// sample so a fresh heartbeat on rank 0 cannot keep rank 1's stale waiting
+/// queue within the spill gate's 2 s freshness cutoff.
+#[test]
+fn stated_report_dates_multi_rank_row_by_oldest_rank_sample() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::engine::view::{spill_cutoff, Role};
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let stale_at = now - Duration::from_secs(5);
+    let report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 4,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 32_768,
+                sampled_at: Some(stale_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (row, sampled_at_micros) = stated_report(&report, now, Role::Prefill, &clock);
+    assert_eq!(row.waiting_uncached_tokens, 32_768);
+    let cutoff = spill_cutoff(clock.micros(now), None);
+    let candidate = Candidate {
+        load: Some(row),
+        load_sampled_at_micros: sampled_at_micros,
+        ..Candidate::default()
+    };
+    assert!(
+        cutoff.load(&candidate).is_none(),
+        "a stale DP rank sample must fail the spill cutoff even when another rank pushed freshly"
+    );
 }

@@ -2219,6 +2219,20 @@ impl WorkerLoadResponse {
         self.loads.iter().map(|l| l.num_waiting_reqs as i64).sum()
     }
 
+    /// Oldest sample instant among the contributing DP-rank entries, falling
+    /// back to `fallback` for entries without a per-rank stamp or when
+    /// `loads` is empty. Multi-rank pushed reports update
+    /// [`Self::sampled_at`] on any rank's push, so callers that aggregate
+    /// across ranks should check freshness against this instant rather than
+    /// the report's latest-push stamp alone.
+    pub fn oldest_rank_sampled_at(&self, fallback: std::time::Instant) -> std::time::Instant {
+        self.loads
+            .iter()
+            .map(|rank| rank.sampled_at.unwrap_or(fallback))
+            .min()
+            .map_or(fallback, |oldest| oldest.min(fallback))
+    }
+
     /// Total generation throughput (tokens/s) summed across all DP ranks.
     pub fn total_gen_throughput(&self) -> f64 {
         self.loads.iter().map(|l| l.gen_throughput).sum()

@@ -6600,8 +6600,10 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
         SpillPoolContext {
             loads: None,
             now: None,
-            avg_load: 0.0,
-            min_backlog: 0,
+            avg_local_load: 0.0,
+            avg_reported_load: None,
+            all_reported: false,
+            min_backlog: None,
         },
     );
     let grown_behind = case.workers[2].warmup_growth(thin);
@@ -7292,4 +7294,201 @@ fn a_stale_backend_report_is_ignored_by_the_spill_gate() {
         Some(0),
         "stale backend reports must not spill hits off an idle holder"
     );
+}
+
+#[test]
+fn completed_post_sample_requests_do_not_inflate_effective_load() {
+    // Twelve workers each report 10 running requests. Holder 0 already has 10
+    // local requests active from before the sample. Eight short requests start
+    // and finish after the sample before the next report arrives: completed
+    // requests must drop out of the post-sample credit so holder 0 stays at 10
+    // instead of spiking to 18 and falsely spilling.
+    let urls: Vec<String> = (0..12).map(|i| format!("http://p{i}:8000")).collect();
+    let workers: Vec<Arc<dyn Worker>> = urls
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let holder = policy.select_worker(&workers, &info).unwrap();
+    for _ in 0..10 {
+        workers[holder].increment_load();
+    }
+
+    std::thread::sleep(Duration::from_millis(2));
+    let loads: HashMap<String, WorkerLoadResponse> = urls
+        .iter()
+        .map(|u| (u.clone(), backend_queue_load(10, 0, 0)))
+        .collect();
+    feed.publish(&loads);
+
+    for _ in 0..8 {
+        let picked = policy.select_worker(&workers, &info).unwrap();
+        assert_eq!(
+            picked, holder,
+            "completed post-sample short requests must not push holder over the spill gate"
+        );
+        workers[picked].increment_load();
+        workers[picked].decrement_load();
+    }
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(holder),
+        "holder concurrency remained 10 so the 9th hit must still stay on holder"
+    );
+}
+
+#[test]
+fn an_expired_peer_report_does_not_drag_down_the_reported_pool_mean() {
+    // Two workers each hold 32 running requests from other gateways (local=0).
+    // When worker 1's report expires, comparing worker 0 against fresh
+    // reporters alone keeps the reported mean at 32 instead of dropping to 16
+    // and spilling worker 0 onto the equally busy expired peer.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    std::thread::sleep(Duration::from_millis(2));
+    let mut fresh = backend_queue_load(32, 0, 0);
+    fresh.sampled_at = Some(Instant::now());
+    let mut expired = backend_queue_load(32, 0, 0);
+    expired.sampled_at = Some(Instant::now() - Duration::from_secs(5));
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), fresh),
+        (workers[1].url().to_string(), expired),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "an expired peer report must not drag the fresh-reporter mean down and spill the holder"
+    );
+}
+
+#[test]
+fn a_stale_dp_rank_sample_expires_the_whole_workers_aggregate_report() {
+    // A fresh heartbeat from DP rank 0 updates report.sampled_at, while DP rank
+    // 1 still carries a stale 32,768-token queue from 5s ago. The spill gate
+    // must apply the freshness cutoff to the oldest contributing rank sample
+    // instead of keeping rank 1's stale queue alive.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    workers[1].increment_load();
+    let prompt: Vec<u32> = (0..512).collect();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    workers[1].decrement_load();
+
+    let now = Instant::now();
+    let stale_at = now - Duration::from_secs(5);
+    let multi_rank_with_stale = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 4,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 32_768,
+                sampled_at: Some(stale_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut idle = backend_queue_load(0, 0, 0);
+    idle.sampled_at = Some(now);
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), multi_rank_with_stale),
+        (workers[1].url().to_string(), idle),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "a stale DP rank sample must expire the aggregate report even when another rank pushed freshly"
+    );
+}
+
+#[test]
+fn a_sampled_pool_without_fresh_reports_does_not_spill_a_reporting_holder() {
+    // Pool larger than 2 * FLEET_SAMPLE (32) exercises select_worker_sampled.
+    // Only holder 0 carries a fresh report (running=10, waiting=2, 32,768
+    // tokens); every other worker lacks a fresh report. When the sample
+    // contains no fresh reporter, the gate must not assume min_backlog == 0 or
+    // spill holder 0 onto unmeasured peers.
+    let urls: Vec<String> = (0..40).map(|i| format!("http://p{i}:8000")).collect();
+    let workers: Vec<Arc<dyn Worker>> = urls
+        .iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..launcher_defaults()
+    });
+    let model = normalize_model_key(workers[0].model_id()).to_string();
+    let tokens: Vec<u32> = (0..1_024).collect();
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = Arc::new(KvIndex::chain());
+    let holder = indexer.intern_worker(&urls[0]).unwrap();
+    store_blocks(&indexer, holder, &tokens, 16, 1);
+    monitor.indexers.insert(model, indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+    feed.publish(&HashMap::from([(
+        urls[0].clone(),
+        backend_queue_load(10, 2, 32_768),
+    )]));
+
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    for _ in 0..8 {
+        assert_eq!(
+            policy.select_worker(&workers, &info),
+            Some(0),
+            "a sample with no fresh peer reports must not fabricate an empty queue baseline"
+        );
+    }
 }

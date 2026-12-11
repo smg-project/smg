@@ -211,13 +211,14 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         .collect();
     let facts = RequestFacts::default();
     let mut kept = vec![0, 1];
-    let (mean, _) = join_named(
+    let mean = join_named(
         &facts,
         &AffinityRows::default(),
         &pool,
         &mut |_: &Candidate| true,
         &mut kept,
-    );
+    )
+    .avg_local;
     assert_eq!(mean, 4.0);
 }
 
