@@ -42,6 +42,7 @@ use smg_grand_central::{
     },
 };
 use smg_worker::identity::basic::{Worker, WorkerType};
+use tracing::warn;
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
@@ -110,6 +111,28 @@ impl Callers {
         let bands = if bands { Self::BANDS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
         self.asked.store(tenants | bands | sizes, Ordering::Release);
+        self.warn_of_queue_out_of_reach(spec);
+    }
+
+    /// Names each admission of `spec` with a queue above the highest band a
+    /// request reaches ([`Self::read`]): band 0 where no classes were set.
+    fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
+        let highest = self.classes.get().map(StaticTenantPolicyResolver::highest);
+        let band = highest.map_or(0, Class::band);
+        let cut: Vec<&str> = spec.engine().queues_out_of_reach(band).collect();
+        if cut.is_empty() {
+            return;
+        }
+        let cut = cut.join("`, `");
+        match highest {
+            Some(highest) => warn!(
+                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because no caller may ask for a priority above `{}`: set --priority-scheduler-default-max-class, or a tenant's max_class under tenant_policies in --priority-scheduler-config, to the highest class callers may ask for",
+                highest.as_str()
+            ),
+            None => warn!(
+                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because the priority scheduler's settings were not read and every request is in band 0: mend --priority-scheduler-config and restart the gateway"
+            ),
+        }
     }
 
     /// Takes the priority scheduler's word of each tenant's highest class,

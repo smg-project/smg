@@ -3085,6 +3085,15 @@ impl Engine {
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
     }
 
+    /// The names of the admissions that are on with a queue above the one
+    /// that takes band `highest`: no request reaches it while no band
+    /// stands over `highest`.
+    pub fn queues_out_of_reach(&self, highest: i32) -> impl Iterator<Item = &str> {
+        let admissions = self.admitted.iter().flat_map(|on| &on.admissions);
+        let cut = admissions.filter(move |of| of.hold.entries.queues_from(highest) > 1);
+        cut.map(|of| &*of.name)
+    }
+
     /// Whether an admission that is on states a limit by tenant: the
     /// limit counts a request by its tenant, so the document reads one
     /// ([`Self::asks_of_callers`]).

@@ -6,7 +6,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{Class, SchedulerSettings};
-use crate::tenant::TenantKey;
+use crate::tenant::{is_canonical_serving_tenant_key, TenantKey};
 
 /// Per-tenant policy. The single field today is [`Self::max_class`]; future
 /// non-breaking additions: `weight: u32`, `slot_quota: Option<usize>`,
@@ -55,6 +55,15 @@ impl StaticTenantPolicyResolver {
                 max_class: settings.default_max_class,
             },
         }
+    }
+
+    /// The highest class a request is admitted under: the default's, or
+    /// that of a listed key a request's tenant can take.
+    pub fn highest(&self) -> Class {
+        let held = self.policies.iter();
+        let held = held.filter(|(key, _)| is_canonical_serving_tenant_key(key.as_str()));
+        let held = held.map(|(_, policy)| policy.max_class);
+        held.fold(self.default.max_class, Class::max)
     }
 
     /// Test-only constructor used by call sites that don't want to build
