@@ -2000,8 +2000,9 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
 
 The word runs in a host that issues ids.
 An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
-A gateway with no controller issues ids under the spec it starts with.
-No path of the gateway puts a later spec in force there today.
+A gateway with no controller issues ids under the spec it starts with, and under an edit of its spec file that it takes, with no restart.
+It refuses an edit whose bindings issue ids while no binding of the spec in force issues them and that spec keeps no sample.
+[Edit the file while the gateway runs](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) lists the edits that take a restart.
 
 A realtime session's set-up is issued none: no response of the gateway bears its answer.
 A background Responses request that does not stream, on the gRPC route, is issued an id its client never sees.

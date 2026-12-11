@@ -138,7 +138,7 @@ reservation, 27 its end, 46 a pin and a generation its document (a few KB).
 
 ## The checks
 
-`cargo test -p smg-grand-central --test contracts` runs four tests: the
+`cargo test -p smg-grand-central --test contracts` runs these checks and more: the
 protocol compiles through `protoc` (on the path or named by `PROTOC`) and its
 view, decision and lifecycle messages are the crate's records; the world
 resolves and its records and enums are the crate's (by field and case names,
