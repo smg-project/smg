@@ -178,6 +178,10 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
 fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     let dir = tempfile::tempdir().unwrap();
     // The base's tree runs `plain` by an older line and `turn` by lengths of its own,
@@ -428,6 +432,10 @@ fn a_cell_that_moved_to_another_program_is_named_beside_one_whose_line_turned() 
 /// missing on the head, and a gate of a user's on that id fails. A control that the
 /// head's table adds is read on both sides, and the id has a figure on each.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
 fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
     const ID: &str = "has-capacity/4/allocation_calls_added_per_decision";
     let pair = cell("pair", "", "");

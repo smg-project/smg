@@ -157,6 +157,26 @@ impl Memory {
     }
 }
 
+/// Whether a run's memory can be read here, by a read of `status` (this process's
+/// `/proc/self/status`) as a run's is read.
+pub fn memory_readable(status: &Path) -> Result<()> {
+    let text = fs::read_to_string(status).with_context(|| {
+        format!(
+            "a run's memory is read from /proc/<pid>/status, which only Linux has: cannot read {}",
+            status.display()
+        )
+    })?;
+    let mut memory = Memory::default();
+    memory.take(&text);
+    if memory.samples == 0 {
+        bail!(
+            "a run's memory is read from the VmRSS and RssAnon lines of /proc/<pid>/status (Linux 4.5 or later): {} has none",
+            status.display()
+        );
+    }
+    Ok(())
+}
+
 /// What a run printed, and what was read of it from outside.
 #[derive(Clone, Debug, Default)]
 pub struct Ran {

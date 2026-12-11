@@ -47,6 +47,29 @@ fn a_read_keeps_the_largest_sets_and_the_last_file_part() {
 }
 
 #[test]
+fn a_system_whose_status_file_has_no_memory_lines_is_refused_by_name() {
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("status");
+    let error = format!("{:#}", memory_readable(&missing).unwrap_err());
+    assert!(
+        error.contains("/proc/<pid>/status") && error.contains("Linux"),
+        "{error}"
+    );
+    fs::write(&missing, "Name:\tsh\nVmRSS:\t    9100 kB\n").unwrap();
+    let error = format!("{:#}", memory_readable(&missing).unwrap_err());
+    assert!(
+        error.contains("RssAnon") && error.contains("Linux"),
+        "{error}"
+    );
+    fs::write(&missing, STATUS).unwrap();
+    memory_readable(&missing).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
 fn a_plain_run_gives_its_words_and_its_memory() {
     let scratch = tempfile::tempdir().unwrap();
     // The shell lives a fifth of a second, so that its memory is read.

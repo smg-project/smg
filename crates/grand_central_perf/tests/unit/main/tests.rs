@@ -111,6 +111,13 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
 }
 
 #[test]
+#[cfg(not(target_os = "linux"))]
+fn a_run_elsewhere_than_linux_is_refused_by_what_it_lacks() {
+    let error = format!("{:#}", run_settings(&run_of(&[])).unwrap_err());
+    assert!(error.contains("/proc/<pid>/status"), "{error}");
+}
+
+#[test]
 fn a_base_takes_a_revision_and_folders_of_its_own() {
     let line = [
         "grand-central-perf",

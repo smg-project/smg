@@ -20,7 +20,7 @@ use grand_central_perf::{
     cells::{finished, run_cells, Settings, CELLS_FILE},
     programs::{build_base, build_head, Side},
     report,
-    run::{choose, Counters},
+    run::{choose, memory_readable, Counters},
     table::Table,
 };
 
@@ -158,6 +158,7 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         [short, long] if 0 < short && short < long => Some([short, long]),
         _ => bail!("--counts: two run lengths, the shorter first"),
     };
+    memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
     // A run that names no repeats takes its gate file's.
     let repeats = match cmd.repeats {

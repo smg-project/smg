@@ -123,6 +123,7 @@ For instructions and allocation calls, what one decision costs is the difference
 The setup and the untimed first decisions are in both runs, so they are in neither figure.
 The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
 Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.
+Only Linux has that file, so elsewhere `run` stops at once with an error that names it.
 A megabyte here is 1,024 kB, as in `gateway-perf`'s tables.
 
 `perf stat` needs a hardware counter. On a machine without one, such as most hosted runners, a run reports allocation calls, memory and time, and no instructions.
