@@ -27,4 +27,9 @@ impl SpareWaiters {
         }
         Arc::new(waiter)
     }
+
+    #[cfg(test)]
+    pub(super) fn count(&self) -> usize {
+        self.0.len()
+    }
 }
