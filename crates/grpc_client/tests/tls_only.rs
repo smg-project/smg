@@ -1,11 +1,6 @@
 //! A process that dials its engines under TLS alone refuses a plain
 //! endpoint where its channel is made, before any dial. The setting is the
 //! process's and is not undone, so this case has a test program to itself.
-#![expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "a test program: a fixture that cannot be made is the test's failure"
-)]
 
 use std::time::Duration;
 

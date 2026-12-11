@@ -1,5 +1,7 @@
 //! The connection detection's cases.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wfaas::WorkflowInstanceId;
@@ -336,10 +338,10 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
 /// local is refused as well, though the step has nothing to detect for it.
 #[tokio::test]
 async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none() {
-    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
     let health = move || {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        counted.fetch_add(1, Ordering::SeqCst);
         async { "ok" }
     };
     let served = serve(axum::Router::new().route("/health", axum::routing::get(health))).await;
@@ -388,7 +390,7 @@ async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none()
             assert_eq!(ctx.data.connection_mode, None, "{url}");
         }
     }
-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
 
     // A grpcs:// worker passes the rule and is dialled: with no engine that
     // answers, the step fails for its health check.

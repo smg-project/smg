@@ -2860,6 +2860,10 @@ async fn an_orchestrator_that_refuses_servers_dials_none() {
     let url = format!("http://{}/sse", listener.local_addr().unwrap());
     let dialled = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&dialled);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the listener's task; the test aborts it at its end"
+    )]
     let accepting = tokio::spawn(async move {
         while listener.accept().await.is_ok() {
             counted.fetch_add(1, Ordering::SeqCst);
