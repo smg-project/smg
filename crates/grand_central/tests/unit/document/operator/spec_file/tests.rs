@@ -132,6 +132,19 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
     }
 }
 
+/// The error of an open that finds no descriptor left.
+const NO_DESCRIPTOR: &str = "Too many open files (os error 24)";
+
+/// A read that fails with `error`, whatever the file holds.
+fn failing(error: &'static str) -> impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>> {
+    move |_| Some(Err(SpecRejected::Unreadable(error.to_owned())))
+}
+
+/// The look of a leader whose read failed with `error`.
+fn unread(error: &str) -> Look {
+    Look::Unread(SpecRejected::Unreadable(error.to_owned()))
+}
+
 /// Reads through the descriptor seam and counts attempts to take bytes
 /// from a descriptor other than the looked file.
 fn read_counting_unexpected(
