@@ -1563,7 +1563,16 @@ impl InProcess {
     /// ([`Self::run`]). A stage that keeps load reports is told each
     /// worker's report then, as behind a start. Until then a decision
     /// under a document that reads load reports reads the snapshot the
-    /// task kept last, and none behind a document that read none. The
+    /// task kept last, whatever the document before it read: the task
+    /// keeps one under every document. A call that lands while the task
+    /// tells a newer snapshot reads the one before until the task has
+    /// kept the newer one, and its document's load limits read the newest
+    /// at the task's next step: the monitor's next publication, or that
+    /// upkeep. A list of workers first asked while the task tells a
+    /// snapshot, at that upkeep too, enters its load limits with the
+    /// reports of the snapshot before, and keeps them until the task's
+    /// next telling: that upkeep, where the list was asked ahead of it,
+    /// else the monitor's next publication. The
     /// task fills the cells of the program's lists under the new document
     /// at that upkeep too ([`Self::set_lists`]): a request that asks a
     /// list ahead of it makes the list's value itself.

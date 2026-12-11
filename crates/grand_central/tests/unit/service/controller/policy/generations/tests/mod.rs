@@ -10,6 +10,7 @@ mod start;
 
 use std::{
     path::Path,
+    sync::atomic::AtomicU64,
     thread,
     time::{Duration, Instant},
 };

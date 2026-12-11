@@ -284,7 +284,6 @@ def launcher(config):
 
     class ManagedLauncher(SglangLauncher):
         ipc_prefix = "sglang-managed-servicer"
-        warmup_env = ""
 
         def server_extras(self, args, tokenizer_dir):
             """Validate P/D CLI flags and attach serialized ``managed_config`` JSON."""
@@ -299,6 +298,12 @@ def launcher(config):
                     {**config, "disable_routing_labels": not supports_routing_labels()}
                 )
             }
+
+        def warmup_inputs(self, args, facts):
+            """Plan text-only stand-in warmup; managed P/D has no frontend encoder dispatch."""
+            from smg_grpc_servicer.sglang.warmup import warmup_inputs as sglang_warmup_inputs
+
+            return sglang_warmup_inputs(args, facts)
 
         def launch(self, args, handshake_port, facts):
             """Attach the managed Prefill bootstrap listener, then delegate to ``SglangLauncher.launch``."""
