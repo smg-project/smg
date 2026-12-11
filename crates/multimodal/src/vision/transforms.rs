@@ -4651,7 +4651,13 @@ pub(crate) fn resize_bicubic_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
-    resize_torch_aa_in(image, out_w, out_h, PilResizeFilter::Bicubic, Buffers::Fresh)
+    resize_torch_aa_in(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bicubic,
+        Buffers::Fresh,
+    )
 }
 
 /// [`resize_bicubic_torch_aa`] with the result and the passes' band buffers
@@ -4662,7 +4668,13 @@ pub(crate) fn resize_bicubic_torch_aa_pooled(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
-    resize_torch_aa_in(image, out_w, out_h, PilResizeFilter::Bicubic, Buffers::Pooled)
+    resize_torch_aa_in(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bicubic,
+        Buffers::Pooled,
+    )
 }
 
 /// The torchvision `uint8` BILINEAR resize of
@@ -4673,7 +4685,13 @@ pub(crate) fn resize_bilinear_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
-    resize_torch_aa_in(image, out_w, out_h, PilResizeFilter::Bilinear, Buffers::Fresh)
+    resize_torch_aa_in(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Fresh,
+    )
 }
 
 /// The torchvision `uint8` resize of a decoded image's RGB bytes by

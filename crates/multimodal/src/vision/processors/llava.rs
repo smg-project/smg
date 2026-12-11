@@ -433,14 +433,12 @@ impl LlavaProcessor {
                     // filters keep the pixel layout of the source; with the crop off
                     // the float tensor of the whole resize is built too. The
                     // largest of these buffers is the one held.
-                    let resize_pixel_bytes = if matches!(
-                        filter,
-                        FilterType::CatmullRom | FilterType::Triangle
-                    ) {
-                        RGB_PIXEL_BYTES
-                    } else {
-                        u64::from(image.color().bytes_per_pixel())
-                    };
+                    let resize_pixel_bytes =
+                        if matches!(filter, FilterType::CatmullRom | FilterType::Triangle) {
+                            RGB_PIXEL_BYTES
+                        } else {
+                            u64::from(image.color().bytes_per_pixel())
+                        };
                     let pixel_bytes = if transforms.do_center_crop {
                         resize_pixel_bytes
                     } else {
