@@ -275,6 +275,14 @@ impl Take {
     pub(crate) fn counts_for(&self, lease: &Self) -> bool {
         self == lease || (self.stamp == 0 && self.holder == lease.holder)
     }
+
+    /// The take a leader states on the wire beside its term, where it states
+    /// the three whole: a part of one binds no name and counts for no take.
+    #[cfg(feature = "controller")]
+    pub(crate) fn stated(holder: String, stamp: u64, term: u64) -> Option<(Self, u64)> {
+        let whole = !holder.is_empty() && stamp != 0 && term != 0;
+        whole.then_some((Self { holder, stamp }, term))
+    }
 }
 
 impl LeaseRecord {
@@ -365,6 +373,8 @@ pub enum ElectError {
     Malformed { place: String, detail: String },
     #[error("election term: the next term {0} is not below the ceiling {ceiling}", ceiling = TERM_CEILING)]
     Term(u64),
+    #[error("election stamp: {0} is the last a record counts, and no write moves past it")]
+    Stamp(u64),
 }
 
 /// What one [`Elector::tick`] did.
@@ -635,9 +645,9 @@ pub struct Elector {
     unsynced: Option<Box<dyn Fn(Instant) -> bool + Send>>,
     /// Where each read tells the take the lease records ([`Elector::tells_take`]).
     tell: Option<Teller>,
-    /// Whether a read of the lease failed since this run last saw a take
-    /// held.
-    read_failed: bool,
+    /// Whether the take this run saw held last may not be the lease's last:
+    /// since that sight a read failed, or a release kept another stamp.
+    take_in_doubt: bool,
     /// Whether this run's last take waited for its sync, set at the attempt.
     took_unsynced: bool,
     /// Whether this run's last step waited out a release for its sync alone.
@@ -695,7 +705,7 @@ impl Elector {
             at_take: None,
             unsynced: None,
             tell: None,
-            read_failed: false,
+            take_in_doubt: false,
             took_unsynced: false,
             waits_out_of_sync: false,
         })
@@ -747,8 +757,8 @@ impl Elector {
 
     /// Hands where each read of the lease tells the take it records: a
     /// held record's, or for a release or a record gone the take this run
-    /// saw held last, where no read failed since; a release must also
-    /// agree with it on the stamp.
+    /// saw held last, where no read failed and every release agreed with
+    /// it on the stamp since.
     ///
     /// The gap: another take between two reads, unseen, is not told apart
     /// where its release has the same stamp, or where its record is lost
@@ -763,9 +773,10 @@ impl Elector {
     /// recording, as [`Elector::tells_take`] says it.
     fn lease_take(&self, current: Option<&LeaseRecord>) -> Option<Take> {
         let seen = self.held_take.as_ref().map(|(take, ..)| take.clone());
-        let seen = seen.filter(|_| !self.read_failed);
-        match current {
-            Some(record) => seen.filter(|take| take.stamp == record.acquired_at_micros),
+        let seen = seen.filter(|_| !self.take_in_doubt);
+        // A record gone by no release ([`Self::gone`]) keeps no take's stamp.
+        match current.filter(|_| self.gone(current).is_none()) {
+            Some(release) => seen.filter(|take| take.stamp == release.acquired_at_micros),
             None => seen,
         }
     }
@@ -783,7 +794,7 @@ impl Elector {
     /// record without a holder until it sees a take held again.
     fn read_lease(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
         let read = self.backend.read();
-        self.read_failed |= read.is_err();
+        self.take_in_doubt |= read.is_err();
         read
     }
 
@@ -1067,7 +1078,7 @@ impl Elector {
             holder: String::new(),
             term: self.highest_term.max(mine.term),
             duration_ms: whole_millis_up(self.owed().max(self.stated))?,
-            renewed_at_micros: next_wall_micros(mine.renewed_at_micros),
+            renewed_at_micros: next_wall_micros(mine.renewed_at_micros)?,
             ..mine.clone()
         };
         let written = match self.write(Some(&mine), &released) {
@@ -1204,7 +1215,7 @@ impl Elector {
         }
         let raised = LeaseRecord {
             term,
-            renewed_at_micros: next_wall_micros(seen.renewed_at_micros),
+            renewed_at_micros: next_wall_micros(seen.renewed_at_micros)?,
             ..seen.clone()
         };
         if self.write(Some(&seen), &raised)? == ConditionalWriteOutcome::Done {
@@ -1295,9 +1306,12 @@ impl Elector {
             };
             self.hold_take(take, alone, now);
             self.last_held = Some((record.term, record.duration()));
-            self.read_failed = false;
+            self.take_in_doubt = false;
         } else if let Some(tell) = &self.tell {
-            tell(self.lease_take(current).as_ref());
+            let told = self.lease_take(current);
+            // A release of another stamp: a take this run never saw held.
+            self.take_in_doubt |= current.is_some() && told.is_none();
+            tell(told.as_ref());
         }
         // An absent record keeps the attempted write: an initial take whose
         // answer was lost may still land, and the record it leaves is this
@@ -1368,7 +1382,7 @@ impl Elector {
             }
         }
         let renewed = LeaseRecord {
-            renewed_at_micros: next_wall_micros(mine.renewed_at_micros),
+            renewed_at_micros: next_wall_micros(mine.renewed_at_micros)?,
             ..mine.clone()
         };
         let written = match self.write(Some(&mine), &renewed) {
@@ -1638,7 +1652,7 @@ impl Elector {
         if term >= TERM_CEILING {
             return Err(ElectError::Term(term));
         }
-        let wall = next_wall_micros(self.highest_stamp);
+        let wall = next_wall_micros(self.highest_stamp)?;
         let record = LeaseRecord {
             holder: self.identity.clone(),
             term,
@@ -1750,13 +1764,15 @@ fn whole_millis_up(duration: Duration) -> Result<u64, ElectError> {
 }
 
 /// The wall clock in microseconds since the Unix epoch, and at least one
-/// past `previous`: every write moves the record.
-fn next_wall_micros(previous: u64) -> u64 {
+/// past `previous`: every write moves the record. The last stamp leaves
+/// none past it, and is the stamp error, as a term at its ceiling is.
+fn next_wall_micros(previous: u64) -> Result<u64, ElectError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_micros()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    now.max(previous.saturating_add(1))
+    let past = previous.checked_add(1).ok_or(ElectError::Stamp(previous))?;
+    Ok(now.max(past))
 }
 
 /// The one-replica backend: a record in this process, shared by every clone

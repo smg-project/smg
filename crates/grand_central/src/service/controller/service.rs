@@ -1150,14 +1150,8 @@ pub(crate) fn nomination(ended: &Status) -> Option<(String, Option<(Take, u64)>)
         return Some((successor, None));
     };
     let left = proto::TakeLeft::decode(left.as_slice()).ok()?;
-    if left.holder.is_empty() || left.acquired_at_micros == 0 || left.term == 0 {
-        return None;
-    }
-    let take = Take {
-        holder: left.holder,
-        stamp: left.acquired_at_micros,
-    };
-    Some((successor, Some((take, left.term))))
+    let left = Take::stated(left.holder, left.acquired_at_micros, left.term)?;
+    Some((successor, Some(left)))
 }
 
 /// The bytes of the detail of type `url` in `ended`'s details.

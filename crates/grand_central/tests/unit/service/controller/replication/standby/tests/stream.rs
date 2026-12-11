@@ -354,7 +354,7 @@ fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, 
     )
 }
 
-fn resync() -> proto::ReplicationBatch {
+pub(super) fn resync() -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         resync_required: true,
         ..proto::ReplicationBatch::default()
@@ -363,7 +363,7 @@ fn resync() -> proto::ReplicationBatch {
 
 /// What `carries` holds, a part or events, in a batch that says the word
 /// too: no leader's code makes one.
-fn worded(carries: &proto::ReplicationBatch) -> proto::ReplicationBatch {
+pub(super) fn worded(carries: &proto::ReplicationBatch) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         resync_required: true,
         ..carries.clone()
@@ -372,7 +372,7 @@ fn worded(carries: &proto::ReplicationBatch) -> proto::ReplicationBatch {
 
 /// A leader's heartbeat to a standby that stands at `place`, the leader's
 /// head: the position after it, its term, and the head.
-fn heartbeat(place: Position) -> proto::ReplicationBatch {
+pub(super) fn heartbeat(place: Position) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         first_seq: place.seq + 1,
         term: place.term,
@@ -923,74 +923,6 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
     }
 }
 
-/// A stream that ends on a frame that did not land ends the sync: an event
-/// past a gap, and each value this build cannot read that a frame reaches.
-#[tokio::test]
-async fn a_stream_that_ends_on_a_frame_that_did_not_land_ends_the_sync() {
-    for case in [
-        "past a gap",
-        "unread event",
-        "events beside the word",
-        "part beside the word",
-        "no part behind the word",
-    ] {
-        let mut bed = Bed::new().await;
-        let (_elector, standing, standby) = standing_by(&bed, FIVE);
-        let leader = led();
-        let now = Instant::now();
-        follow(&standby.follower, &leader.1, now);
-        let place = standby.follower.place();
-        // The leader's event after the next: past a gap, it does not land.
-        leader.0.upsert(facts("http://b:8000", 1));
-        leader.0.upsert(facts("http://c:8000", 1));
-        let past = batch(&entries(&leader.1, place).pop().expect("the leader wrote"));
-        let (refused, next) = match case {
-            "past a gap" => (vec![past], Next::Join),
-            "unread event" => {
-                let event = proto::ReplicationBatch {
-                    events: vec![proto::ReplicationEvent::default()],
-                    ..heartbeat(place)
-                };
-                (vec![event], Next::Wait)
-            }
-            "events beside the word" => (vec![worded(&past)], Next::Wait),
-            "part beside the word" => {
-                let part = proto::ReplicationBatch {
-                    snapshot: Some(proto::ReplicationSnapshot::default()),
-                    ..resync()
-                };
-                (vec![part], Next::Wait)
-            }
-            _ => (vec![resync(), heartbeat(place)], Next::Wait),
-        };
-        standing.send_replace(bed.holds("leader-1", 1));
-        let named = standby.shared.leader_elsewhere();
-        let applied = AtomicBool::new(false);
-        let mut turns = standby.lag.lag().turns();
-        let held = || standby.shared.sync(Instant::now()).is_some();
-        let script = async {
-            let mut opened = bed.opened().await;
-            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-            // A heartbeat that states no head: the standby reads synced.
-            let _ = turns.borrow_and_update();
-            opened.says(proto::ReplicationBatch::default()).await;
-            let turned = timeout(FIVE, turns.changed()).await;
-            assert!(matches!(turned, Ok(Ok(()))), "the heartbeat's turn");
-            assert!(held(), "at the heartbeat");
-            for frame in refused {
-                opened.says(frame).await;
-            }
-            opened
-        };
-        let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-        assert_eq!(ended.next, next, "{case}");
-        assert!(
-            !held(),
-            "the sync outlived a frame that did not land: {case}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_streak_apart() {
     let mut bed = Bed::new().await;
@@ -1418,9 +1350,12 @@ async fn a_standby_keeps_its_sync_through_its_leaders_release_and_takes_at_its_n
     assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
     let _ = turns.borrow_and_update();
     // The frame states a's take, as a's stream would.
+    let (term, held) = take_of(&lease);
     opened
         .says(proto::ReplicationBatch {
-            acquired_at_micros: take_of(&lease).1.stamp,
+            acquired_at_micros: held.stamp,
+            acquired_by: held.holder,
+            acquired_term: term,
             ..proto::ReplicationBatch::default()
         })
         .await;
@@ -1621,6 +1556,7 @@ async fn a_frame_from_another_holder_at_the_dialed_address_counts_for_that_holde
         .says(proto::ReplicationBatch {
             acquired_at_micros: served.stamp,
             acquired_by: served.holder.clone(),
+            acquired_term: 1,
             ..proto::ReplicationBatch::default()
         })
         .await;

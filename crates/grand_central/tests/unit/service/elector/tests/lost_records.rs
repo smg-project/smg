@@ -742,6 +742,36 @@ fn a_take_past_a_lost_record_stamps_above_every_stamp_the_run_saw() {
     assert!(took > ahead, "{took} not above {ahead}");
 }
 
+/// A run that saw the last stamp a record counts takes no lease: no renewal would move its record.
+#[test]
+fn a_take_past_the_last_stamp_is_an_error() {
+    let mut lease = MemoryLease::new();
+    let last = LeaseRecord {
+        acquired_at_micros: u64::MAX,
+        renewed_at_micros: u64::MAX,
+        ..held_by("x@host:8", 1, 3_000)
+    };
+    assert_eq!(
+        lease.write(None, &last).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut b = candidate(&lease, "b@host:2");
+    let t0 = Instant::now() + AHEAD;
+    assert!(matches!(
+        b.tick(t0).expect("follow"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    // The record is removed by hand: the run still counts the stamp it saw.
+    lease.lose();
+    let took = (1..10u32)
+        .map(|k| b.tick(t0 + k * S))
+        .find(|step| !matches!(step, Ok(TickOutcome::Gone { .. })));
+    assert!(
+        matches!(took, Some(Err(ElectError::Stamp(u64::MAX)))),
+        "{took:?}"
+    );
+}
+
 /// Every stamp a run writes counts toward the floor its next take's stamp
 /// stands above, before any read of it: a take, a renewal, a release, and
 /// a release written again under a higher term.

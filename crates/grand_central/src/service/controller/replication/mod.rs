@@ -900,7 +900,12 @@ fn said(floors: &Floors, standby: &str, seen: u64, term: u64) {
 fn leads(fence: &Fence, term: u64, now: Instant) -> Result<Take, Status> {
     fence
         .take_under(term, now)
-        .ok_or_else(|| Status::aborted(format!("this replica no longer leads term {term}")))
+        .ok_or_else(|| no_longer_leads(term))
+}
+
+/// The end of a stream whose replica does not lead `term`.
+fn no_longer_leads(term: u64) -> Status {
+    Status::aborted(format!("this replica no longer leads term {term}"))
 }
 
 /// Why a standby starts again from a snapshot.
@@ -1195,7 +1200,9 @@ impl Feed {
 
     /// The step of [`Self::look`], its batch not yet stating the take.
     fn unstamped(&mut self, now: Instant) -> Step {
-        if let Err(status) = leads(&self.source.fence, self.term, now) {
+        // The term alone is read: a look copies no take.
+        if self.source.fence.leader_term(now) != Some(self.term) {
+            let status = no_longer_leads(self.term);
             return match self.source.leave.successor(self.term) {
                 None => self.idle_until(now + RECHECK),
                 Some(successor) if successor.is_empty() => Step::Close(status),

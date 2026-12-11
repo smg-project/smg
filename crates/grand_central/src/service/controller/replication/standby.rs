@@ -89,6 +89,12 @@ const EVENTS_BESIDE_THE_WORD: Refused = Refused {
     why: "an event in a batch that says resync_required",
 };
 
+/// A first frame's refusal where it states a part of its sender's take.
+const A_PART_OF_A_TAKE: Refused = Refused {
+    path: "batch.acquired_by",
+    why: "a part of a take, where holder, stamp and term come whole or not at all",
+};
+
 /// The standby's applier over one store, the log it journals to and the
 /// holder of the replica's worker objects.
 pub(crate) struct Follower {
@@ -371,8 +377,7 @@ pub(crate) struct Lag {
     /// The lag this replica reads synced under ([`synced_within`]).
     within: Duration,
     /// The last frame at the head, in microseconds past the origin plus one;
-    /// `0` before any, once a frame of another take came, and once an event
-    /// of the leader's did not land ([`Standby::lost`]).
+    /// `0` before any, and once forgotten ([`LagWriter::forget`]).
     frame: AtomicU64,
     /// The frame the last forget took, in the same word; `0` before any.
     /// The sync reads no such frame. Its one reader is the seed of this
@@ -544,16 +549,13 @@ impl Lag {
 /// The take a stream serves and its term, as its first frame states them:
 /// what this replica records of its sync with the leader. Before that
 /// frame no sync is recorded. A leader of an older build states none of
-/// them ([`as_dialed`]).
-fn served(batch: &proto::ReplicationBatch, leader: &Leader) -> (Take, u64) {
-    if batch.acquired_by.is_empty() {
-        return as_dialed(leader);
+/// them ([`as_dialed`]); a part of them is `None` ([`Take::stated`]).
+fn served(batch: &proto::ReplicationBatch, leader: &Leader) -> Option<(Take, u64)> {
+    let (at, term) = (batch.acquired_at_micros, batch.acquired_term);
+    if batch.acquired_by.is_empty() && at == 0 && term == 0 {
+        return Some(as_dialed(leader));
     }
-    let take = Take {
-        holder: batch.acquired_by.clone(),
-        stamp: batch.acquired_at_micros,
-    };
-    (take, batch.acquired_term)
+    Take::stated(batch.acquired_by.clone(), at, term)
 }
 
 /// What stands for the take of a leader of an older build, which states
@@ -592,8 +594,8 @@ impl LagWriter {
 
     /// Forgets the last frame at the head, and tells a turn where there was
     /// one: the first frame of another take does ([`Self::follow_take`]),
-    /// an event of the leader's that did not land ([`Standby::lost`]), and a
-    /// value of its stream this build cannot read ([`Standby::unread`]).
+    /// and the first batch of a stream that shows this standby holds less
+    /// than its leader ([`Standby::stream`]).
     ///
     /// The instant it takes is kept for [`Lag::heard`], and written there
     /// first: a reader between the two writes finds it in one word or the
@@ -1082,11 +1084,12 @@ impl Standby {
     /// An event that does not land, refused by the standby's log or its
     /// tables, ends the stream, and the next one asks to be restored
     /// ([`Standby::lost`]). A value this build cannot read ends the stream
-    /// for a wait, and the sync ([`Standby::unread`]), and raises no ask of
-    /// its own. `applied` is set once a frame of the stream landed: the
-    /// loop reads it where it leaves the stream itself. A leader that opens
-    /// no stream, or sends no frame, within the quiet bound is left and
-    /// asked again.
+    /// for a wait ([`Standby::unread`]), and raises no ask of its own. Each
+    /// shows, as the word does, that the standby holds less than its leader:
+    /// the sync ends there, until a frame leaves the standby at the head.
+    /// `applied` is set once a frame of the stream landed: the loop reads it
+    /// where it leaves the stream itself. A leader that opens no stream, or
+    /// sends no frame, within the quiet bound is left and asked again.
     ///
     /// A leader that left for a named successor says the name where it
     /// ends a stream that stood. The election is told whether the name is
@@ -1159,9 +1162,21 @@ impl Standby {
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
             let now = Instant::now();
-            let (take, term) = serving.get_or_insert_with(|| served(&batch, leader));
+            let first = serving.is_none();
+            if first {
+                serving = served(&batch, leader);
+            }
+            let Some((take, term)) = &serving else {
+                return self.unread(A_PART_OF_A_TAKE, landed);
+            };
+            if first {
+                // Another take's frame is forgotten here, at the head or not.
+                self.lag.follow_take(take);
+            }
             let term = *term;
             if batch.resync_required {
+                // The leader's log does not continue this standby: its sync ends.
+                self.lag.forget();
                 // The leader's snapshot follows its word, a part a batch,
                 // and its log follows the snapshot. No leader of this build
                 // sends a part or an event beside the word, where nothing
@@ -1248,7 +1263,6 @@ impl Standby {
             let place = self.follower.place();
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
-                self.lag.follow_take(take);
                 self.follower.at_head(&self.lag, term, now);
             }
         }
@@ -1261,10 +1275,9 @@ impl Standby {
     /// under no term. The next stream opens at once, unless this event
     /// follows a restore with no event landed between: two in a row are
     /// two restores a streak's wait apart, never a loop at the stream's
-    /// speed. The sync is forgotten here: a standby an event did not land
-    /// on holds less than its leader does, whatever its last frame said.
-    /// The restore's last part sets it again, or the frame that brings the
-    /// restore's tail.
+    /// speed. The sync ends here ([`Standby::stream`]): a standby an event
+    /// did not land on holds less than its leader does, whatever its last
+    /// frame said.
     fn lost(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
         self.asks.store(true, Ordering::Relaxed);
         self.lag.asked();

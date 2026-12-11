@@ -352,11 +352,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   After a lost record, it is the take this standby last read held.
   After a release, it is that take where the release keeps its stamp, and none otherwise.
 
+- A record with no holder, under a term below the one last read held, is a lost record, not a release.
+
 - That frame must also be within the sync bound of its first sight of the record.
   The bound is the load poll interval, and never under 2 seconds.
 
+- The leader's word to restore from a snapshot ends a standby's sync at once, as an event that does not land and a value it cannot read do.
+  A standby inside a restore is not synced until a frame leaves it at its leader's head.
+
 - A release keeps its take's stamp, so a release under a higher term it was told still counts.
   A frame of another take proves nothing: an earlier holder's, or the same holder's before it took the lease again.
+
+- The first frame of a stream from another take forgets the kept frame, at the head or not.
 
 - A take read held since the frame's take ends the frame's count, even one of the same stamp.
   A release whose stamp differs from the take last read held counts no frame.
@@ -364,7 +371,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The gap: a take unseen between two reads is not told apart where its release keeps the stamp read last, or where its record is lost (#11642).
   Such a take leads only a renew deadline after its write, past the next read, while reads succeed.
 
-- After a failed read of the lease, a release or a lost record counts no frame until a take is read held again.
+- After a failed read of the lease, or a release that keeps another stamp, no release or lost record counts a frame until a take is read held again.
   So a synced standby waits the two renew periods, 2 seconds at the default timings.
 
 - A leader that takes again and releases between two of a standby's reads leaves its new take unread.
@@ -372,6 +379,9 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A frame that states no take, from a leader of an older build, counts for every take of its holder.
   After such a leader takes again, its earlier take's frame counts until the sync bound lapses.
+
+- A frame states its take whole: holder, stamp and term.
+  One that states a part of them is a value the standby cannot read, and ends its sync.
 
 - The frame is the one the standby holds at each read.
   A frame of the recorded take counts whether it came before that read or after it.

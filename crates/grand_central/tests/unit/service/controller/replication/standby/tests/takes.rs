@@ -193,17 +193,34 @@ impl LeaseBackend for FailsReads {
     }
 }
 
-/// A standby whose last lease read failed does not lead first on the
-/// release it reads next: the take it last read held may have been
-/// replaced unseen, so its frame counts for no release.
-#[test]
-fn a_release_read_after_a_failed_lease_read_counts_no_frame() {
+/// What a standby read since it last read a take held.
+#[derive(Clone, Copy, Debug)]
+enum Since {
+    Nothing,
+    AFailedRead,
+    /// A release that keeps another take's stamp: a take never read held.
+    AnotherTakesRelease,
+}
+
+/// The record with no holder the standby reads next.
+#[derive(Clone, Copy, Debug)]
+enum Reads {
+    /// A release that keeps the stamp of the take read held.
+    ThatTakesRelease,
+    NoRecord,
+    /// A record emptied in place: no holder, term or stamp, as no release leaves it.
+    AnEmptiedRecord,
+}
+
+/// The renew periods from that read to the standby's take, and whether it waited for its sync.
+fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
     let p = Duration::from_secs(1);
     let lease = MemoryLease::new();
     let settings = ElectionSettings::default();
     let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
     let t0 = Instant::now() + Duration::from_secs(3_600);
     a.lead_at(t0);
+    let held = take_of(&lease).1;
     let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
     writer.follow();
     let fails = Arc::new(AtomicBool::new(false));
@@ -213,16 +230,30 @@ fn a_release_read_after_a_failed_lease_read_counts_no_frame() {
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid");
     elect_synced_first(&mut b, &lag);
-    writer.follow_take(&take_of(&lease).1);
+    writer.follow_take(&held);
     writer.applied(t0);
     assert!(matches!(
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    fails.store(true, Relaxed);
-    assert!(b.tick(t0 + p).is_err(), "the read fails");
-    fails.store(false, Relaxed);
-    assert!(a.release().expect("the release"));
+    match since {
+        Since::Nothing => {}
+        Since::AFailedRead => {
+            fails.store(true, Relaxed);
+            assert!(b.tick(t0 + p).is_err(), "the read fails");
+            fails.store(false, Relaxed);
+        }
+        Since::AnotherTakesRelease => {
+            write(&lease, "", 2, held.stamp + 1);
+            let waits = b.tick(t0 + p).expect("a look");
+            assert!(!matches!(waits, TickOutcome::Acquired { .. }), "{waits:?}");
+        }
+    }
+    match reads {
+        Reads::ThatTakesRelease => write(&lease, "", 2, held.stamp),
+        Reads::NoRecord => lease.lose(),
+        Reads::AnEmptiedRecord => write(&lease, "", 0, 0),
+    }
     let sight = t0 + 2 * p;
     let took = (0..10).find(|&k| {
         matches!(
@@ -230,7 +261,34 @@ fn a_release_read_after_a_failed_lease_read_counts_no_frame() {
             TickOutcome::Acquired { .. }
         )
     });
-    assert_eq!((took, b.took_unsynced()), (Some(2), true));
+    (took, b.took_unsynced())
+}
+
+/// A failed read or another take's release: no later record with no holder counts a frame.
+#[test]
+fn a_record_with_no_holder_counts_a_frame_while_nothing_doubts_the_take_read_held() {
+    use Reads::*;
+    use Since::*;
+    let (on_time, late) = (false, true);
+    let table = [
+        (Nothing, ThatTakesRelease, (Some(0), on_time)),
+        (Nothing, NoRecord, (Some(3), on_time)),
+        (Nothing, AnEmptiedRecord, (Some(3), on_time)),
+        (AFailedRead, ThatTakesRelease, (Some(2), late)),
+        (AFailedRead, NoRecord, (Some(5), late)),
+        (AFailedRead, AnEmptiedRecord, (Some(5), late)),
+        (AnotherTakesRelease, ThatTakesRelease, (Some(2), late)),
+        (AnotherTakesRelease, NoRecord, (Some(5), late)),
+        (AnotherTakesRelease, AnEmptiedRecord, (Some(5), late)),
+    ];
+    let mut wrong = Vec::new();
+    for (since, reads, want) in table {
+        let got = takes_behind(since, reads);
+        if got != want {
+            wrong.push(format!("{since:?}, {reads:?}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "(periods, waited): {wrong:#?}");
 }
 
 /// A record written straight to the lease.

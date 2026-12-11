@@ -35,6 +35,7 @@ mod apply;
 mod ends;
 mod lag;
 mod stream;
+mod sync_ends;
 mod takes;
 
 impl Lag {

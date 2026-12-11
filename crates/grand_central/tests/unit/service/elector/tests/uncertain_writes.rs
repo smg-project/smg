@@ -1269,3 +1269,56 @@ fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
     );
     assert!(b.took_unsynced());
 }
+
+/// A take whose answer and record were both lost, unread, still stands under the next take's stamp.
+#[test]
+fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
+    let mut lease = MemoryLease::new();
+    let ahead = u64::try_from(
+        (SystemTime::now() + Duration::from_secs(3_600))
+            .duration_since(UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_micros(),
+    )
+    .expect("a stamp");
+    let held = LeaseRecord {
+        acquired_at_micros: ahead,
+        renewed_at_micros: ahead,
+        ..held_by("x@host:8", 1, 3_000)
+    };
+    assert_eq!(
+        lease.write(None, &held).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let fails = Arc::new(AtomicU32::new(0));
+    let backend = LandsThenErrors {
+        lease: lease.clone(),
+        fails: Arc::clone(&fails),
+    };
+    let mut b = Elector::new(Box::new(backend), "b@host:2", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    assert!(matches!(
+        b.tick(t0).expect("follow"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    lease.lose();
+    assert_eq!(b.tick(t0 + S).expect("look"), TickOutcome::Gone { term: 1 });
+    fails.store(1, Ordering::Relaxed);
+    b.tick(t0 + 4 * S).expect_err("the answer was lost");
+    let in_doubt = lease
+        .clone()
+        .read()
+        .expect("a read")
+        .expect("the take landed")
+        .acquired_at_micros;
+    lease.lose();
+    let mut took = None;
+    for step in 5..20 {
+        if let TickOutcome::Acquired { .. } = b.tick(t0 + step * S).expect("a step") {
+            took = b.observed().map(|record| record.acquired_at_micros);
+            break;
+        }
+    }
+    let took = took.expect("a take past the lost one");
+    assert!(took > in_doubt, "{took} not above {in_doubt}");
+}
