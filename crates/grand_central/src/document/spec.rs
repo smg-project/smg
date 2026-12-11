@@ -2926,9 +2926,9 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
-    /// A binding whose overload block is on, and a profile its requests can
-    /// be decided by that lists no `not-overloaded` filter.
-    #[error("bindings[{index}].overload is on, and profiles.{profile}.filter lists no `not-overloaded`: the overload veto runs in that filter alone")]
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
     OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },

@@ -1279,12 +1279,18 @@ impl<'a> Reached<'a> {
 fn own_names(binding: &BindingSpec) -> Vec<&str> {
     let own = binding.profile.iter().flat_map(ProfileNames::names);
     let mut names: Vec<&str> = own.collect();
-    match &binding.shadow {
-        Some(ShadowSpec::Profile(name)) => names.push(name),
-        Some(ShadowSpec::Sides(sides)) => names.extend(sides.values().map(String::as_str)),
-        None => {}
-    }
+    names.extend(shadow_names(binding));
     names
+}
+
+/// The profiles of `binding`'s shadow, by name: its one profile, or its
+/// profiles by side.
+fn shadow_names(binding: &BindingSpec) -> Vec<&str> {
+    match &binding.shadow {
+        Some(ShadowSpec::Profile(name)) => vec![name],
+        Some(ShadowSpec::Sides(sides)) => sides.values().map(String::as_str).collect(),
+        None => Vec::new(),
+    }
 }
 
 /// The profiles of `binding`'s canary, by name: its one profile, or its
@@ -2954,10 +2960,10 @@ impl PolicySpec {
                 bindings.push(built);
             }
         }
-        check_overload_filters(&self.bindings, &self.profiles)?;
         if let Some(missing) = deferred.0 {
             return Err(missing);
         }
+        check_overload_filters(&self.bindings, &self.profiles)?;
         debug_assert_eq!(
             build.len(),
             self.profiles.len(),

@@ -1710,9 +1710,17 @@ It also says what a decision does when the overload veto refuses every usable wo
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
 **The block needs the filter.**
-The veto runs only in the `not-overloaded` filter.
-A spec is refused where a binding's block is on and a profile that can decide its requests lists no such filter.
-Those profiles are the binding's own and its canary's, and every profile under `override: allowed`.
+The decision's overload veto runs only in the `not-overloaded` filter.
+A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
+Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
+
+Those profiles are the binding's own and its canary's.
+Under `override: allowed` they are every profile that no binding names as its shadow, since a request may not name a shadow.
+So `overload: {}` needs the filter, while a binding with no block does not, though the engine treats the two alike.
+
+Fix such specs before upgrading: a gateway refuses to start from one, and a controller refuses a store whose newest generation holds one.
+A standby on the new build stops following a leader's generation that holds one.
+An older gateway under such a spec with `shed_when_all_vetoed: true` still shed a request at dispatch when its picked worker was overloaded.
 
 **No threshold in a spec.**
 The block names no threshold.
