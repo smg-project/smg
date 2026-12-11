@@ -92,9 +92,7 @@ pub(crate) fn stop_rest(
     if !streamed || constrained {
         return None;
     }
-    let Some(Reading(format, _)) = reading else {
-        return None;
-    };
+    let Reading(format, _) = reading?;
     let (open, close) = format.thought_opener_and_close()?;
     if stops
         .iter()
