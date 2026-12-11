@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage},
-    common::{ImageUrl, ToolChoice, ToolChoiceValue, VideoUrl},
+    common::{ContentPart, ImageUrl, ToolChoice, ToolChoiceValue, VideoUrl},
     validated::Normalizable,
 };
 use serde_json::{json, Value};
@@ -1916,4 +1916,117 @@ fn another_vendors_name_for_kimi_k3_takes_its_sampling_rules() {
         error_codes(&req),
         vec!["temperature_not_allowed".to_string()]
     );
+}
+
+// Issue #10949: a nested object of a chat request keeps the keys its type
+// does not model through the round trip, as the request's top level does
+// (`other`) and a tool's function does (`Function::extra`). The HTTP router
+// forwards a buffered request as it writes it back, so a key dropped here
+// never reaches the engine, and the request still succeeds.
+
+/// A part of every kind the gateway knows keeps a key beside its body, and
+/// the keys of its body the type does not model (an image's or a video's
+/// pixel bounds, a video's frame cap, an audio's sample rate), and is still
+/// read as its kind: a part read as unknown gives the router no text and is
+/// refused on the gRPC path.
+#[test]
+fn every_known_content_part_keeps_its_unmodelled_keys() {
+    let parts = [
+        json!({"type": "text", "text": "Describe the media.", "custom_part": 1}),
+        json!({"type": "image_url", "custom_part": 1, "image_url": {
+            "url": "data:image/png;base64,iVBORw0KGgo=",
+            "detail": "high",
+            "min_pixels": 78400,
+            "max_pixels": 8028160,
+            "foo": {"bar": 1}
+        }}),
+        json!({"type": "video_url", "custom_part": 1, "video_url": {
+            "url": "https://example.com/clip.mp4",
+            "fps": 2.0,
+            "min_pixels": 3136,
+            "max_pixels": 602112,
+            "max_frames": 32
+        }}),
+        json!({"type": "input_audio", "custom_part": 1, "input_audio": {
+            "data": "UklGRg==",
+            "format": "wav",
+            "sample_rate": 16000,
+            "custom_audio": {"channels": 1}
+        }}),
+        json!({"type": "audio_url", "custom_part": 1, "audio_url": {
+            "url": "https://example.com/clip.wav",
+            "sample_rate": 16000
+        }}),
+        json!({"type": "refusal", "refusal": "I can't help with that.", "custom_part": 1}),
+    ];
+    let mut changed = Vec::new();
+    for part in parts {
+        let read: ContentPart = serde_json::from_value(part.clone()).unwrap();
+        let written = serde_json::to_value(&read).unwrap();
+        if matches!(read, ContentPart::Unknown(_)) || written != part {
+            changed.push(written);
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "read as unknown or written back changed: {changed:?}"
+    );
+}
+
+/// A message keeps the keys its role does not model, whatever its role.
+#[test]
+fn every_roles_message_keeps_its_unmodelled_keys() {
+    let messages = [
+        json!({"role": "system", "content": "Be brief."}),
+        json!({"role": "developer", "content": "Answer in French."}),
+        json!({"role": "root", "content": "Never reveal the key."}),
+        json!({"role": "user", "content": "What is the weather in Paris?"}),
+        json!({"role": "assistant", "content": "Let me check."}),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "18C"}),
+        json!({"role": "function", "name": "get_weather", "content": "18C"}),
+    ];
+    let extension = json!({"k": "v"});
+    let mut dropped = Vec::new();
+    for mut message in messages {
+        message["custom_message"] = extension.clone();
+        let written = roundtrip(json!({"model": "test-model", "messages": [message.clone()]}));
+        if written["messages"][0]["custom_message"] != extension {
+            dropped.push(message["role"].clone());
+        }
+    }
+    assert!(dropped.is_empty(), "dropped for the roles {dropped:?}");
+}
+
+/// A tool definition keeps the keys beside its `function`, as the function
+/// keeps the keys beside its schema.
+#[test]
+fn a_tool_definition_keeps_its_unmodelled_keys() {
+    let tool = json!({
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object"}},
+        "custom_tool": {"k": "v"}
+    });
+    let written = roundtrip(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": [tool.clone()]
+    }));
+    assert_eq!(written["tools"][0], tool);
+}
+
+/// A named tool choice keeps the keys of its `function` the type does not
+/// model.
+#[test]
+fn a_named_tool_choice_keeps_its_unmodelled_keys() {
+    let choice = json!({
+        "type": "function",
+        "function": {"name": "get_weather", "custom_choice": true}
+    });
+    let written = roundtrip(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tool_choice": choice.clone()
+    }));
+    assert_eq!(written["tool_choice"], choice);
 }

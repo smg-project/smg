@@ -591,3 +591,126 @@ async fn oversized_streamed_body_is_rejected_with_413() {
     assert!(captured.lock().await.is_empty());
     ctx.shutdown().await;
 }
+
+/// Issue #10949: a chat request with a key its types do not model at each
+/// nested object the issue names (an image's `min_pixels` and `max_pixels`,
+/// a video's `max_frames`, an audio's `sample_rate`, a message's, a part's,
+/// a tool's and a tool choice's vendor key). Streamed, it reaches the worker
+/// as it came (the issue's workaround, `--max-buffered-request-bytes 0`);
+/// buffered, the worker is sent the typed request as it is written back.
+fn chat_with_nested_extensions() -> Value {
+    json!({
+        "model": "mock-model",
+        "messages": [{
+            "role": "user",
+            "custom_message": {"k": "v"},
+            "content": [
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,iVBORw0KGgo=",
+                    "detail": "high",
+                    "min_pixels": 78400,
+                    "max_pixels": 8028160
+                }},
+                {"type": "video_url", "video_url": {
+                    "url": "https://example.com/clip.mp4",
+                    "fps": 2.0,
+                    "max_frames": 32
+                }},
+                {"type": "input_audio", "input_audio": {
+                    "data": "UklGRg==",
+                    "format": "wav",
+                    "sample_rate": 16000
+                }},
+                {"type": "text", "text": "Describe the media.", "custom_part": 1}
+            ]
+        }],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}},
+            "custom_tool": {"k": "v"}
+        }],
+        "tool_choice": {
+            "type": "function",
+            "function": {"name": "get_weather", "custom_choice": true}
+        },
+        "max_tokens": 1,
+        "stream": false
+    })
+}
+
+/// The body the worker received for `chat_with_nested_extensions`, relayed
+/// on the buffered path under `policy` with a retry buffer of
+/// `max_buffered_request_bytes`.
+#[expect(
+    clippy::unwrap_used,
+    reason = "test infrastructure - panicking on failure is intentional"
+)]
+async fn relay_buffered_chat_with_nested_extensions(
+    policy: PolicyConfig,
+    max_buffered_request_bytes: u64,
+) -> Value {
+    let (app, captured, ctx) =
+        streaming_app(policy, max_buffered_request_bytes, 64 * 1024 * 1024).await;
+    let payload = serde_json::to_vec(&chat_with_nested_extensions()).unwrap();
+
+    let req = chunked_json_request(
+        "/v1/chat/completions",
+        payload.clone(),
+        Some(payload.len() as u64),
+    );
+    let resp = app.oneshot(req).await.unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (headers, body) = captured.lock().await.first().cloned().unwrap();
+    assert!(
+        headers.get(CONTENT_LENGTH).is_some(),
+        "the request must take the buffered path"
+    );
+    ctx.shutdown().await;
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The places of `chat_with_nested_extensions` whose value the worker
+/// received dropped or changed.
+fn changed_nested_extensions(forwarded: &Value) -> Vec<&'static str> {
+    let sent = chat_with_nested_extensions();
+    [
+        "/messages/0/custom_message",
+        "/messages/0/content/0/image_url",
+        "/messages/0/content/1/video_url",
+        "/messages/0/content/2/input_audio",
+        "/messages/0/content/3/custom_part",
+        "/tools/0",
+        "/tool_choice",
+    ]
+    .into_iter()
+    .filter(|path| forwarded.pointer(path) != sent.pointer(path))
+    .collect()
+}
+
+/// A policy that reads the request's text keeps the body here at any size,
+/// and the typed request it reads is what the worker is sent: the nested
+/// objects must reach it whole.
+#[tokio::test]
+async fn a_text_needing_policy_forwards_the_nested_extension_fields() {
+    let forwarded = relay_buffered_chat_with_nested_extensions(cache_aware_policy(), 0).await;
+    assert_eq!(
+        changed_nested_extensions(&forwarded),
+        Vec::<&str>::new(),
+        "{forwarded}"
+    );
+}
+
+/// Under a policy that reads no text, a body under the retry buffer is kept
+/// here so it can be sent again: the default configuration's path for a
+/// small request.
+#[tokio::test]
+async fn a_body_kept_for_retry_forwards_the_nested_extension_fields() {
+    let forwarded =
+        relay_buffered_chat_with_nested_extensions(PolicyConfig::RoundRobin, 64 * 1024).await;
+    assert_eq!(
+        changed_nested_extensions(&forwarded),
+        Vec::<&str>::new(),
+        "{forwarded}"
+    );
+}
