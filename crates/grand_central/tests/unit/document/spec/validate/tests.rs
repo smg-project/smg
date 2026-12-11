@@ -623,7 +623,8 @@ fn a_catalog_that_leaves_the_word_out_answers_as_it_did() {
     };
     // A build without `in-process` refuses a match by priority.
     let by_band = |bindings: &&String| bindings.contains("priority");
-    for bindings in named.iter().filter(|b| cfg!(feature = "in-process") || !by_band(b)) {
+    let taken = named.iter().filter(|b| cfg!(feature = "in-process") || !by_band(b));
+    for bindings in taken {
         assert_eq!(over(&stating(), bindings), None, "{bindings}");
     }
     // The stock table opens no field of a caller.

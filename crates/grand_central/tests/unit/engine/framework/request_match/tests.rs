@@ -8,7 +8,7 @@ use super::{
     HeaderAsked, RequestMatch, Tenant,
 };
 use crate::{
-    document::spec::{PolicySpec, ProfileSpec, SpecError, TenantSpec},
+    document::spec::{PolicySpec, ProfileSpec, SpecError},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -70,16 +70,16 @@ fn engine_stating(bindings: &str) -> Engine {
 
 /// `document` with every tenant's cap at the highest band, so that a
 /// request keeps the band its facts state: a document that writes no cap
-/// holds each request at the table's default. A build without the engine
-/// over worker lists makes no band and takes no `tenants`.
+/// holds each request at the table's default.
+#[cfg(feature = "in-process")]
 fn uncapped(mut document: PolicySpec) -> PolicySpec {
-    if cfg!(feature = "in-process") {
-        let highest = TenantSpec {
-            max_priority: Some(i32::MAX),
-            ..Default::default()
-        };
-        document.tenants.insert("*".to_owned(), highest);
-    }
+    use crate::document::spec::TenantSpec;
+
+    let highest = TenantSpec {
+        max_priority: Some(i32::MAX),
+        ..Default::default()
+    };
+    document.tenants.insert("*".to_owned(), highest);
     document
 }
 
