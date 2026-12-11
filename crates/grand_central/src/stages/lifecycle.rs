@@ -25,7 +25,7 @@ use crate::{
 ///   no issue or dispatch of a single request or pair side the sessions rule placed alone.
 /// - Such a request's or side's completion and release are told as any request's.
 ///
-/// # Panics
+/// # Panics in a hook
 /// - Controller: a hook's panic at a frame's dispatch, completion or release, a dispatch deadline's
 ///   end, or the release of a lease its decision gives up is held; the event stands as applied.
 /// - Controller: a panic at the issue a dispatch or decode call brings is held, the event stands
@@ -135,8 +135,8 @@ pub trait Lifecycle: Send + Sync {
     ///   answers) only where its build's stage there answered here and [`Self::keeps_loads`] alike.
     /// - Membership changes and signals reach every stage whatever it names here; the engine
     ///   over a host's worker lists tells a load report only to stages that keep reports.
-    /// - A plugin's stage (`plugins::shared::stages`) names its fallback's kinds and those it
-    ///   forwards; the fallback hears each event too, after any plugin call, unless it panics.
+    /// - A plugin's stage names its fallback's kinds and those it forwards. After any plugin call,
+    ///   it tells the fallback each event, even one the fallback omits; none if that call panics.
     fn hears(&self) -> EventSet {
         if self.needs_lifecycle() {
             EventSet::LEASE
