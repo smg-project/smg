@@ -429,8 +429,8 @@ pub(crate) fn taken(
 
 /// The sessions slice: one row for each pin a decision at `now` finds for a key asked, preferred
 /// worker first, in the keys' order and whatever models are asked; a key with no pin tells none.
-/// The caller's limit cuts the rows (the bool says so); no key asked takes no lock. Each key holds
-/// its shard's lock for one lookup that writes nothing, no renewal, entry or sweep
+/// The caller's limit cuts the rows (the bool says so); with no key asked, no lock is taken. Each
+/// key holds its shard's lock for one lookup that writes nothing, no renewal, entry or sweep
 /// ([`told_at`](crate::engine::SessionTable::told_at)); a decision of a key there waits for it.
 fn session_rows(
     asked: &SnapshotQuery,
@@ -479,7 +479,8 @@ fn session_row(
 
 /// The cache index's summary of the models asked, every index where none is asked: five counts
 /// and no row, so no bound cuts it and it never says `truncated`. A holder that was handed no KV
-/// tables tells five zeros, as an index that holds nothing does. The locks are
+/// tables tells five zeros, as an index that holds nothing does: the one empty answer not refused,
+/// since the stock controller always hands its holder the tables. The locks are
 /// `KvTables::summary`'s: never a lane's lock under the table's.
 fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
     let tables = held.objects.kv_tables();
