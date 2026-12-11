@@ -1,6 +1,5 @@
 use std::{
     cell::{Cell, RefCell},
-    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -21,8 +20,8 @@ use crate::{
     service::{
         controller::policy::generations::{
             tests::{
-                bound_to, election, election_under, faulting, long_text_under_aliases, padded,
-                with_line, LEAST_LOAD, RANDOM,
+                bound_to, candidate_under, election, election_under, faulting,
+                long_text_under_aliases, padded, with_line, LEAST_LOAD, RANDOM,
             },
             Generations,
         },
@@ -39,6 +38,7 @@ mod read_whole;
 mod shared_lease;
 mod start;
 mod watch_loop;
+mod with_role;
 
 impl SpecFile {
     /// [`SpecFile::poll_looking`] with the file system's own look: a case's
@@ -130,6 +130,19 @@ fn settle(file: &mut SpecFile) -> Result<ApplyOutcome, SpecRejected> {
         Look::Read(outcome) => outcome,
         other => panic!("the file stood still and the look was {other:?}"),
     }
+}
+
+/// The error of an open that finds no descriptor left.
+const NO_DESCRIPTOR: &str = "Too many open files (os error 24)";
+
+/// A read that fails with `error`, whatever the file holds.
+fn failing(error: &'static str) -> impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>> {
+    move |_| Some(Err(SpecRejected::Unreadable(error.to_owned())))
+}
+
+/// The look of a leader whose read failed with `error`.
+fn unread(error: &str) -> Look {
+    Look::Unread(SpecRejected::Unreadable(error.to_owned()))
 }
 
 /// Reads through the descriptor seam and counts attempts to take bytes
@@ -247,7 +260,7 @@ fn a_device_is_refused_by_its_kind_unread() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_open_takes_no_terminal() {
-    use std::{env, ffi::OsStr, mem::ManuallyDrop, os::unix::ffi::OsStrExt};
+    use std::{env, ffi::OsStr, mem::ManuallyDrop, os::unix::ffi::OsStrExt, process::Command};
 
     use rustix::{
         io::Errno,

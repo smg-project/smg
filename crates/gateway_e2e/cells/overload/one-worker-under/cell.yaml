@@ -1,0 +1,28 @@
+shows: A worker over the overload thresholds is left out while another worker is under them, so the worker under them takes every request.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: `a` states it is overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: a, running: 1, waiting: 8 }
+  - until:
+      gateway_reads: { worker: b, running: 0 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # Round robin alone would send three of the six to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 6

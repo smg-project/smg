@@ -369,7 +369,12 @@ async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
 
     host.replace(RANDOM.as_bytes());
     sleep(SLOW_LOOK + POLL * 9 / 4).await;
-    assert_eq!(runs(engine), (1, digest_of(RANDOM)));
+    assert_eq!(
+        runs(engine),
+        (1, digest_of(RANDOM)),
+        "applied, unchanged, rejected: {:?}",
+        counted(engine)
+    );
 
     drop(watch);
     tokio::task::yield_now().await;

@@ -30,7 +30,10 @@ use std::{
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
-use super::records::RowWords;
+use super::{
+    demands::Demands,
+    records::{PoolRecords, RowWords},
+};
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::lease::Membership;
@@ -1867,8 +1870,8 @@ struct Buffers {
     /// The places a decode's number counts where they are more than the
     /// side may take, for the decision whose constraints say so
     /// ([`Constraints::counted`]): the word the door of a pair or of an
-    /// encode request states to the scratch ([`Scratch::count_among`],
-    /// [`Scratch::counted_places`]). No other decision reads them.
+    /// encode request states to the scratch (`Scratch::count_among`,
+    /// `Scratch::count_meeting`). No other decision reads them.
     counted: Vec<u32>,
     /// The draw behind which a decision made with these buffers answered a
     /// host that it asks to be asked again ([`run_drawn_written`]): that
@@ -2102,6 +2105,25 @@ impl Buffers {
     fn count_among(&mut self, places: &[u32]) {
         self.counted.clear();
         self.counted.extend_from_slice(places);
+    }
+
+    /// Takes the places a decode's number counts as those of `places`
+    /// whose worker meets `demands`, judged by the decodes' own `records`
+    /// ([`Scratch::count_meeting`]): the list is written where it stands,
+    /// and the list held before leaves. The demand's own answer is not
+    /// asked for here.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn count_meeting(&mut self, records: &PoolRecords, demands: Demands, places: &[u32]) {
+        let _ = records.meeting(demands, Some(places), &mut self.counted);
+    }
+
+    /// Holds the places a decode's number counts to the decodes that take
+    /// images ([`Scratch::hold_counted_to_vision`]), by the encode pass's
+    /// own cut ([`encode::hold_to_vision`]).
+    #[inline(always)]
+    fn hold_counted_to_vision(&mut self, decodes: &[Candidate]) {
+        encode::hold_to_vision(&mut self.counted, decodes);
     }
 
     /// Whether no row is kept.
@@ -2725,22 +2747,38 @@ impl Scratch {
     /// it, for a request that names its decode by a number, and so pay
     /// one copy of the list there. An encode request whose demand cuts
     /// its decodes writes the list in place instead
-    /// ([`Self::counted_places`]).
+    /// (`Self::count_meeting`).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn count_among(&mut self, places: &[u32]) {
         self.decode.count_among(places);
     }
 
-    /// The list of the places a decode's number counts
-    /// ([`Self::count_among`]), where it stands: for a writer that makes or
-    /// cuts it in place and pays no copy. An encode request's door writes
-    /// it there, the places its host lent that meet the request's demand.
-    /// The encode pass then holds it to the decodes it admits, as it holds
-    /// the side's own places: the number counts no decode that the pass
-    /// turns away. Every writer leaves the places ascending, each once,
-    /// with every place of the side among them.
-    pub(crate) fn counted_places(&mut self) -> &mut Vec<u32> {
-        &mut self.decode.counted
+    /// States the places a decode's number counts ([`Self::count_among`])
+    /// as those of `places` whose worker meets `demands`, judged by the
+    /// decodes' own `records`: the list is made where it stands, and its
+    /// writer pays no copy. An encode request's door states it so, of the
+    /// places its host lent, under a demand that cuts its decodes. The
+    /// places stand ascending, each once, as `places` states them, with
+    /// every place of the side among them.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn count_meeting(
+        &mut self,
+        records: &PoolRecords,
+        demands: Demands,
+        places: &[u32],
+    ) {
+        self.decode.count_meeting(records, demands, places);
+    }
+
+    /// Holds the places a decode's number counts (`Self::count_among`,
+    /// `Self::count_meeting`) to the `decodes` that take images, where
+    /// the list stands. The encode pass holds it so to the decodes it
+    /// admits, as it holds the side's own places: the number counts no
+    /// decode that the pass turns away. What stays keeps its order.
+    #[inline(always)]
+    pub(crate) fn hold_counted_to_vision(&mut self, decodes: &[Candidate]) {
+        self.decode.hold_counted_to_vision(decodes);
     }
 
     /// States whether nobody reads the best rows of a trace made with this
@@ -5735,8 +5773,9 @@ fn order_joined<const AGAIN: bool>(
 /// lands on either sends the pass's first draw to kept place 1, 3 or 5,
 /// and never to 0, 2 or 4. It is paid only between a list's answer that
 /// every row stands and the row's write, and each pick is still a kept
-/// row. A pair's side that picks of two is drawn so at every size
-/// (`run_side_drawn_written`), and pays it there. The trace
+/// row. A pair's side that picks of two draws so at every size
+/// (`run_side_drawn_written`); from [`DRAW_FROM`] rows it pays the skew
+/// only behind draws that give up. The trace
 /// keeps the request's seed, from which the whole decision replays.
 ///
 /// Out of line, so a decision that draws nothing keeps the engine's decision
@@ -6197,13 +6236,13 @@ fn draws_its_pass(profile: &Profile, from: usize) -> bool {
 
 /// One side of a pair asked by its draw: the
 /// fixed rows of its list, the buffer a record is written into, and the
-/// writer of one record, which says whether the pair's host admits the
+/// writer of one record, which stamps the pair's host's answer of the
 /// record's place.
 #[cfg(feature = "in-process")]
 pub(crate) type DrawnSide<'a> = (
     &'a [Candidate],
     &'a mut [Candidate],
-    &'a mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    &'a mut dyn FnMut(&Candidate, &mut Candidate),
 );
 
 /// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
@@ -6749,12 +6788,13 @@ fn pick_drawn_admitted(
 /// (`write`) and put to the profile's tests, then scored and ordered as
 /// [`run_drawn_written`] orders a single's.
 ///
-/// The whole pass decides a pair's side at every pool size, so the draw
-/// keeps the pass's rule at every size, as a single's does under
-/// [`DRAW_FROM`] rows alone: the request's seed is read as it came, so two
-/// rows that tie are ordered by it, and the first row a test refuses ends
-/// the draw. `None` where the draw names no pick: the caller decides the
-/// pair whole, by a stream nothing was drawn from.
+/// Where no row is refused, two rows that tie are ordered by the seed as
+/// it came, as the whole pass orders them. From [`DRAW_FROM`] rows a pick
+/// of two draws again past a refused row, as a single's draw does, and
+/// orders a tie by its stream past the draws. A side whose draw is its
+/// pass's would hand out fewer alternates behind a refused row, so a
+/// refused row leaves it no pick. `None` where the draw names no pick: the
+/// caller decides the pair whole, by a stream nothing was drawn from.
 ///
 /// The pick is made in `room`, which the caller lends, and answered where
 /// it stands there: the picker pushes its targets there and the trace is
@@ -6783,7 +6823,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool,
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     room: &'r mut Decision,
@@ -6802,26 +6842,22 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     buf.reserve_empty(fixed.len());
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let mut refused = false;
-    // The row a draw lands on, written at its place: the written record
-    // is the one the tests are asked about. Its writer asks the pair's
-    // host of that place, and a place the host refuses is kept by no test.
+    // The row a draw lands on, written at its place with its host's answer:
+    // the written record is the one the tests are asked about, as in the pass.
     let mut ask = |fixed: &Candidate| {
         let kept = rows.get_mut(fixed.position as usize).is_some_and(|row| {
-            let admitted = write(fixed, row);
+            write(fixed, row);
             let row = &*row;
-            admitted
-                && match tests {
-                    Some(tests) => {
-                        tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
-                    }
-                    None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-                }
+            match tests {
+                Some(tests) => tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position)),
+                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            }
         });
         refused |= !kept;
         kept
     };
     // The stream is the draw's own: the order below reads the seed of
-    // `facts`, which no draw moved.
+    // `facts` unless a row was refused.
     let mut draw = Draw::new(facts.seed);
     let picker = &*profile.picker;
     let drew = if ONE {
@@ -6839,13 +6875,24 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         buf.draw_first(picker, facts, pool, fixed, &mut ask, &mut draw)
     };
-    if !drew || refused {
+    if !drew || (PASS && refused) {
         return None;
     }
     if ONE {
         buf.keep_front(1);
     }
-    let band = buf.combine(profile, facts, rows);
+    // Behind a refused row the draws read the values the pass's order reads.
+    let resumed;
+    let order = if refused {
+        resumed = RequestFacts {
+            seed: draw.state(),
+            ..*facts
+        };
+        &resumed
+    } else {
+        facts
+    };
+    let band = buf.combine(profile, order, rows);
     *room = Decision::Pick(Pick {
         targets: Targets::new(),
         trace: Trace::default(),
@@ -6856,7 +6903,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     };
     profile.picker.order_drawn(
-        facts,
+        order,
         rows,
         &buf.kept,
         buf.scores(),
@@ -6875,6 +6922,12 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         trace_ordered(index, facts, pool, first)
     } else {
         trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
+    };
+    // A draw that refused no row counts every row; one that refused counts none.
+    pick.trace.survivors = if refused {
+        Survivors::NOT_COUNTED
+    } else {
+        Survivors::counted(fixed.len() as u32)
     };
     Some(pick)
 }
@@ -9204,7 +9257,7 @@ fn carries_a_column(facts: &RequestFacts<'_>) -> bool {
 /// What reads the rows a decode's number counts where its host counts it
 /// over more places than the side may take ([`Constraints::counted`]): the
 /// side's list, and the classes its chosen prefill pairs with. The places
-/// themselves stand in the pass's buffers ([`Scratch::count_among`]).
+/// themselves stand in the pass's buffers (`Scratch::count_among`).
 type Counted<'a> = (&'a [Candidate], &'a [u32]);
 
 /// The one row `number` reaches among `kept`, left as the set's one row:

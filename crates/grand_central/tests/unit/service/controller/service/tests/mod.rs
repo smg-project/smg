@@ -234,8 +234,12 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
 /// worker objects was handed: the ones a row that leaves is told to, and
 /// the ones the engine is lent. A sweep that kept none, or others, would
 /// leave a worker that left in the trees its decisions read.
+///
+/// The sweep's read of the block sizes rides it too, over the KV tables
+/// of the same holder: the ones a model's workers write their block size
+/// to. A sweep that read none, or others, would warn of no model.
 #[tokio::test]
-async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
+async fn the_services_sweep_keeps_the_trees_and_reads_the_tables_of_its_holder() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
@@ -253,6 +257,12 @@ async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
     let told = objects.sent_trees().expect("the holder keeps trees");
     let kept = shared.gateways.kept_trees().expect("the sweep keeps trees");
     assert!(Arc::ptr_eq(kept, &told));
+    let written = objects.kv_tables().expect("the holder keeps tables");
+    let read = shared
+        .gateways
+        .read_tables()
+        .expect("the sweep reads tables");
+    assert!(Arc::ptr_eq(read, &written));
 }
 
 /// The service's own calls object writes the worker objects its

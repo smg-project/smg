@@ -1,0 +1,52 @@
+# The gate of `grand-central-perf`: the head against the base, by the verdict rule of
+# the gateway perf crate's library, which follows scripts/bench_gate.py. An id regresses
+# only where its change is worse than its threshold AND every repeat of the head is worse
+# than every repeat of the base. A change for the worse beyond the threshold whose
+# repeats overlap is suspect, never a failure. A gated id that the base has and the head
+# has not is missing, and fails. An id no pattern matches is reported, never failed.
+#
+# Ids are `<cell>/<workers>/<metric>`, and lower is better for each.
+#
+# The thresholds, and what each follows:
+#
+#   metric                           identical build              threshold
+#   user_instructions_per_decision   0.01 %, at most 0.30 %       1 %
+#   allocation_calls_per_decision    0.00 %, at most 0.10 %       1 %
+#   rss_anon_peak_mb                 0.38 %, at most 10.9 %       25 %
+#
+# "Identical build" is the method's own noise: one program on both sides, every cell at
+# its three sizes, three interleaved repeats a side, pinned to a fixed set of cores. Each
+# of the 102 samples is the spread of one side's three repeats of one id, (highest -
+# lowest) / middle: the table says the middle sample and the largest.
+#
+# The 1 % of the two counts is the project's bar for a decision's road: a change that
+# makes a cell 1 percent slower is looked at before it merges. It stands over the
+# method's noise. With no admission and no limit on, the bar is no instruction more: the
+# `plain` cell's count shows it, and this gate judges it at 1 %, not at one instruction.
+# The allocation calls come from the bench's own print of four decimals: the figure is
+# good to a thousandth of a call a decision, which is the 0.10 %, and a change under
+# that is not seen.
+#
+# The anonymous set of a bench process is 1 to 16 MB, and up to 0.27 MB of it moves from
+# run to run with the allocator's caches. A quarter of the smallest set bounds that, and
+# stands over twice the largest spread read. The time, the file-backed part, the
+# high-water mark, the growth and every difference beside a control are reported and not
+# gated.
+
+# The repeats a side of a run that names none.
+repeats = 3
+
+[[gate]]
+pattern = "/user_instructions_per_decision$"
+threshold = 0.01
+note = "the project's bar: 1 percent of a cell; present where perf stat counts instructions"
+
+[[gate]]
+pattern = "/allocation_calls_per_decision$"
+threshold = 0.01
+note = "the bench's own count to a thousandth of a call, by the difference of two run lengths"
+
+[[gate]]
+pattern = "/rss_anon_peak_mb$"
+threshold = 0.25
+note = "a quarter of the set: over twice the largest identical-build spread; the whole set and the file part are report only"

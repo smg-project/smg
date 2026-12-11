@@ -37,7 +37,7 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
-            "queues": [{ "priority": { "max": -1 }, "size": queue_size, "timeout_ms": wait_ms }],
+            "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": wait_ms }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");

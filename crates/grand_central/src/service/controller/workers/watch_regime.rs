@@ -1,5 +1,5 @@
 //! `WatchRegime`: the overload word of each model and zone, told to an
-//! autoscaler at an interval (design 5.2).
+//! autoscaler at an interval.
 //!
 //! A frame is one pair, a model and a zone, as this leader holds it: the
 //! word, and the numbers beside it. The word counts the overload verdicts

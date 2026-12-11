@@ -5802,3 +5802,108 @@ async fn prepared_prefill_refuses_a_request_the_road_does_not_carry_before_the_e
     wait_until(|| server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
 }
+
+/// Managed P/D admits stand-in bootstrap text warmup while readiness is held,
+/// forwards `FAKE_BOOTSTRAP_HOST` without managed control or media dispatch,
+/// releases registration on completion, and still fences raw media and client traffic.
+#[tokio::test]
+async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
+    use engine_zmq_client::protocol::handshake::ManagedSglangHandshake;
+    use smg_grpc_client::sglang_managed::LAYOUT;
+
+    for role in ["prefill", "decode"] {
+        let dir = tempfile::tempdir().unwrap();
+        let handshake = handshake_address(dir.path());
+        let mut managed = managed_test_config(role);
+        if role == "prefill" {
+            managed.metadata_endpoint =
+                Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
+        }
+        let mut ready = default_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: managed.capabilities.role.clone(),
+            layout: LAYOUT.into(),
+        });
+        let mut model = model_info();
+        model.server_args_json = format!(r#"{{"disaggregation_mode": "{role}"}}"#);
+        let mut cfg = config(dir.path(), &handshake, model);
+        cfg.servicer.warmup_nonce = Some("abcd1234".into());
+        let server = SglangServicerServer::start_managed(cfg, managed).unwrap();
+        server.set_ready(false);
+        let (mut engine_in, mut engine_out) =
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+                .await
+                .unwrap()
+                .split();
+        wait_until(|| server.engine_ready()).await;
+        let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+        // Ordinary client text is refused while warming up.
+        let refused_client = client
+            .generate(generate_request("client-during-warmup", false, Vec::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused_client.code(), Code::Unavailable);
+        assert!(refused_client.message().contains("warming up"));
+
+        // Managed prepared_control traffic is also refused while warming up.
+        if role == "prefill" {
+            let refused_managed = client
+                .generate(prefill_request("p-during-warmup", PrefillStart::default()))
+                .await
+                .unwrap_err();
+            assert_eq!(refused_managed.code(), Code::Unavailable);
+            assert!(refused_managed.message().contains("warming up"));
+        }
+
+        // Raw media warmup (without prepared_control) is refused by the managed fence.
+        let mut media_warmup = generate_request("smg-warmup-abcd1234-99", false, Vec::new());
+        media_warmup.mm_inputs = Some(Box::new(sg::MultimodalInputs {
+            image_urls: vec!["data:image/png;base64,AAAA".into()],
+            modalities: vec!["image".into()],
+            ..Default::default()
+        }));
+        let refused_media = client.generate(media_warmup).await.unwrap_err();
+        assert_eq!(refused_media.code(), Code::FailedPrecondition);
+        assert_eq!(
+            refused_media.message(),
+            "prepared-input metadata is required"
+        );
+        assert_scheduler_idle(&mut engine_in).await;
+
+        // Text stand-in bootstrap warmup is admitted, carries FAKE_BOOTSTRAP_HOST,
+        // skips managed control/encoder dispatch, and releases active count on completion.
+        let mut warmup = generate_request("smg-warmup-abcd1234-0", false, Vec::new());
+        warmup.disaggregated_params = Some(sg::DisaggregatedParams {
+            bootstrap_host: "2.2.2.2".into(),
+            bootstrap_port: 0,
+            bootstrap_room: 0,
+        });
+        let mut stream = client.generate(warmup).await.unwrap().into_inner();
+        let add = recv_add(&mut engine_in).bounded().await;
+        assert_eq!(add.rid, "smg-warmup-abcd1234-0");
+        assert_eq!(add.bootstrap_host.as_deref(), Some("2.2.2.2"));
+        assert_eq!(add.bootstrap_port, None);
+        assert_eq!(add.bootstrap_room, Some(0));
+        assert!(add.mm_inputs.is_none());
+        assert_eq!(add.need_wait_for_mm_inputs, None);
+        assert_eq!(add.encoder_urls, None);
+        assert!(add.sampling_params.custom_params.is_none());
+
+        send(
+            &mut engine_out,
+            &batch("smg-warmup-abcd1234-0", vec![42], 3, Some("length"), None),
+        )
+        .await;
+        assert_eq!(
+            complete(stream.message().bounded().await.unwrap().unwrap()).output_ids,
+            vec![42]
+        );
+        wait_until(|| server.state.shared.registry.active() == 0).await;
+        assert!(server.state.prepared.get().unwrap().ready());
+
+        server.set_ready(true);
+        server.stop(Duration::from_secs(5)).unwrap();
+    }
+}

@@ -602,6 +602,18 @@ The `client` feature turns on `follower` and `controller` together.
   Set that field to the size of your workers' cache blocks.
   With another size no block of a prompt matches the service's index of cache events, for any stage.
 
+- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
+  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+
+- A model's size of record is the widest that its workers' stored blocks stated.
+  It is dropped when the model's last cache-event stream at the service ends.
+  Until a first block is stored, it is the widest size that a worker registered with.
+
+- So the warning names a size that some worker of the model stated, not one that every worker stores by.
+
+- The check reads the spec whole.
+  Where any profile reads blocks, a model whose own binding reads none is warned too.
+
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load.
   A parent gateway that registered it as a worker counts each load poll of it as failed.
 
@@ -1529,6 +1541,9 @@ Automatic following uses the advertised leader host and the same fixed replicati
 A replica that follows refuses port 0 on its replication listener.
 It runs in cleartext with `--identity-as-told replication`.
 
+A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
+It starts a takeover with no worker list and no spec generations from its old leader.
+
 A standby leaves its stream at once when its lease names another leader or another term.
 While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
 
@@ -2015,7 +2030,7 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
   Its registry replaces the object and removes nothing, so every model keeps its workers through the snapshot of a controller started anew.
 
 - The object laid so takes the standing one's running state: a request in flight at the address still counts on its worker.
-  Its status is of that state: where the snapshot tells another, the registry tells the change behind the replacement.
+  Its status is of that state: where the snapshot tells another that is not `Pending`, the registry tells the change behind the replacement.
 
 - A drain's mark that the snapshot does not tell does not pass on: the object laid so starts `Pending`, and no event tells that.
 
@@ -2026,6 +2041,13 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - A next life that starts pending reads pending in the replacement that the registry tells, with its probes counted anew, and no status is told ahead of it.
   Another worker's next life starts so, and one behind a drain.
+
+- A watcher's snapshot starts every row that it lays and tells `Pending` so too, under another id or under its own.
+
+- A drain's mark stands where the standing object is the row's own, or one that another writer of the registry left.
+  The replacement then reads `Draining`, and the `Pending` status follows it.
+
+- A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

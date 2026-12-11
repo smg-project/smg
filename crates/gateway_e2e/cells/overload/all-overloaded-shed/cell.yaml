@@ -1,0 +1,31 @@
+shows: With shed_when_all_vetoed, a request that finds every worker overloaded is refused with 503 worker_overload_protection_shed and a Retry-After, on the buffered body path.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: each worker states it is overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: a, running: 1, waiting: 8 }
+  - until:
+      gateway_reads: { worker: b, running: 1, waiting: 8 }
+  - send: { as: over }
+
+expect:
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  - received: { a: 0, b: 0 }
+  # No request stays open, so the gateway reads the body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 1

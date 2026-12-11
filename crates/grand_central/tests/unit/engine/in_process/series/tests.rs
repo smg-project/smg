@@ -44,7 +44,7 @@ fn engine(admitting: bool) -> &'static InProcess {
             "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
-                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
         });
         let admission: Admission = serde_json::from_value(written).expect("a well-formed one");
@@ -64,7 +64,7 @@ fn engine(admitting: bool) -> &'static InProcess {
 /// `mode`, holding every band under zero by one load limit, one send a worker,
 /// and at most eight tickets.
 fn admitted_under(number: u64, mode: &str) -> AppliedSpec {
-    let every = json!([{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }]);
+    let every = json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }]);
     banded_under(number, mode, every)
 }
 
@@ -360,14 +360,14 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     // The queue of band -100 ages. The two beside it hold the other bands
     // under zero, and neither ages.
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -101, "size": 8, "timeout_ms": 1000 },
         {
-            "priority": { "min": -100, "max": -100 },
+            "priority": -100,
             "size": 8,
             "timeout_ms": 1000,
             "starvation_threshold_ms": 1,
         },
-        { "priority": { "min": -99, "max": -1 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -1, "size": 8, "timeout_ms": 1000 },
     ]);
     let ageing = banded_under(1, "enforce", queues);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(ageing)));

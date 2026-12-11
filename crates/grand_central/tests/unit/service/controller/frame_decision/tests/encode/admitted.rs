@@ -65,8 +65,8 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
 }
 
 /// A document of generation 1 whose `epd` binding names the admission
-/// `batch`: on under `enforce`, holding band 0 alone, with one load limit a
-/// side of the pair, of `capacity` sends a worker.
+/// `batch`: on under `enforce`, holding band 0 and every band under it,
+/// with one load limit a side of the pair, of `capacity` sends a worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
@@ -85,7 +85,7 @@ fn holding_document(capacity: u32) -> PolicySpec {
                   "mode": "enforce",
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
-                    "priority": {{ "min": 0, "max": 0 }}, "size": 2, "timeout_ms": 60000
+                    "priority": 0, "size": 2, "timeout_ms": 60000
                   }}]
                 }}
               }} }},
@@ -423,9 +423,9 @@ fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
 }
 
 /// [`holding_document`] of one send a worker, whose admission holds the
-/// bands from -100 to -1 in the place of band 0. Its first queue gives
-/// the bands from -10 to -1 the right to put a placed request of a lower
-/// band out (`can_preempt`), and its second holds the bands under them.
+/// bands under 0. Its first queue gives bands -10 to -1 the right to put
+/// a placed request of a lower queue out (`can_preempt`), and its second
+/// holds every band under -10.
 /// Two requests wait at the most.
 fn granting_document() -> PolicySpec {
     let mut document = holding_document(1);
@@ -440,12 +440,12 @@ fn granting_document() -> PolicySpec {
             "size": 2,
             "queues": [
                 {
-                    "priority": { "min": -10, "max": -1 },
+                    "priority": -1,
                     "size": 2,
                     "timeout_ms": 60000,
                     "can_preempt": true,
                 },
-                { "priority": { "min": -100, "max": -11 }, "size": 2, "timeout_ms": 60000 },
+                { "priority": -11, "size": 2, "timeout_ms": 60000 },
             ],
         },
     });

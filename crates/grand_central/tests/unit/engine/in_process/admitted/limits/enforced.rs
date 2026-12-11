@@ -439,17 +439,7 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
 #[test]
 fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
-    let document = limiting(stock("round_robin"), 1, limits);
-    let left_out = document.admissions.values();
-    assert!(left_out
-        .into_iter()
-        .all(|admission| admission.share_is_auto()));
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities()
-        .stating_hosts();
-    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
-    let engine = hosted_as(applied.expect("the document validates"));
+    let engine = among_hosts(limits);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {

@@ -1,0 +1,24 @@
+# The hold of held-until-room, with one queue for the bands under 0 alone:
+# an unmarked request is of band 0, and a bulk one of band -100.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      - used: { load.running: 1, sent.requests: 1 }
+        capacity_per_worker: 1
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: -1
+          size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

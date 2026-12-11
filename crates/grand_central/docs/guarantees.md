@@ -712,11 +712,16 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The watch reads a changed identity after two matching looks, one second apart.
 
-- A controller that leads alone is woken by the file system's change notices, and looks every 30 seconds besides.
-  Under a shared lease, and where the file's directory cannot be watched, it looks every second.
+- A controller is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease it also looks when it starts to lead.
+  Where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
+
+- A read that fails on a file that stands, as when no file descriptor is left, is no state of the file.
+  A leader counts the same error on one state once per lead; a standby counts none.
+  Both read the file again each second until a read works.
 
 - Unchanged specs count as neither apply nor rejection.
 
@@ -902,13 +907,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
 
 - A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file.
+  Its take then reads no file, and it reads no difference from its leader.
 
 - The base is the file with its bindings as written.
   A file of one profile is the base with its one binding written out, and with none.
-
-- A standby says nothing of its file while an audit stands, as at any time.
-  No status line, count or readiness word reads it.
 
 - A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
 
@@ -971,11 +973,25 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - It validates its own file at startup, and watches without applying it while following.
 
+- While its standby is synced it runs the leader's generation, and compares its file with it.
+  It compares at each file change, entered generation, start of its sync, and end of a restore's loss (below).
+  A difference warns once per generation, and again at the first sync after a lead.
+
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
+  A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
+  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
+  Following a newer leader's place ends nothing.
+
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.
 
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older.
   An explicit generation keeps a stale number from taking over.
+
+- A standby sees a file change when the file system tells it, and otherwise at its 30-second look.
+  A change that the file system does not tell, replaced within that time, is one the standby never saw run.
 
 - A controller that holds no spec decides nothing.
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.

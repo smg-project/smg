@@ -35,6 +35,7 @@ mod named_successor;
 mod slow_store;
 mod standing;
 mod stop;
+mod take_step;
 mod unproven_list;
 mod word_to_leave;
 

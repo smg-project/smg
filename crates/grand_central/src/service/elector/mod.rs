@@ -131,8 +131,11 @@
 //! file and for the API object.
 //!
 //! The election thread's loop is short: [`Elector::tick`] every renew period,
-//! the returned [`TickOutcome`] logged, the term handed to the store
-//! (`MemoryStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
+//! the returned [`TickOutcome`] logged, a take's term handed to the store
+//! (`MemoryStore::set_term`) ahead of the fence's stamp
+//! (`Elector::tick_taking`). The fence's term is the lease this replica
+//! holds, and its lead opens only where the store's log started that term.
+//! [`Elector::release`] on a planned
 //! stop, [`Elector::step_down`] on a word to leave. A backend call blocks
 //! that thread alone; the shard threads read the fence's snapshot, never the
 //! backend. The identity is `controller-id@host:port`, dialable without a
@@ -555,6 +558,10 @@ pub struct Elector {
     /// the run counted already, held under another take, was taken twice:
     /// a record was lost between the two, and no name binds to such a take.
     held_take: Option<(u64, bool, Instant)>,
+    /// Whether the store's log started the term of the take this run holds
+    /// ([`Elector::tick_taking`]). A take it did not start shows its term on
+    /// the fence and no lead, at the take and at its renewals.
+    started: bool,
     /// What this candidate's holder does at each take, behind the take's
     /// write and behind the fence's stamp ([`Elector::at_take`]).
     at_take: Option<Box<dyn Fn() + Send>>,
@@ -606,6 +613,7 @@ impl Elector {
             stated: Duration::ZERO,
             named: None,
             held_take: None,
+            started: false,
             at_take: None,
         })
     }
@@ -630,14 +638,15 @@ impl Elector {
         Arc::clone(&self.fence)
     }
 
-    /// Hands this candidate a step it runs at each take, behind the take's
-    /// write and behind the fence's stamp. The step reads the fence as any
-    /// reader does. It finds the take's term where the take's window is
-    /// open, and no term where the write returned past that window or the
-    /// lead still waits to open: what a step does for its term it does
-    /// under the fence, so a take that never leads does nothing by it. The
-    /// step runs inside [`Elector::tick`], on its caller's thread; a
-    /// renewal is no take and runs no step.
+    /// Hands this candidate a step it runs at each take whose term the
+    /// store's log started, behind the take's write and behind the fence's
+    /// stamp. The step reads the fence as any reader does. It finds the
+    /// take's term where the take's window is open, and no term where the
+    /// write returned past that window or the lead still waits to open:
+    /// what a step does for its term it does under the fence, so a take
+    /// that never leads does nothing by it. The step runs inside
+    /// [`Elector::tick`], on its caller's thread; a renewal is no take and
+    /// runs no step.
     /// Built with the controller, its one caller.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn at_take(&mut self, step: impl Fn() + Send + 'static) {
@@ -813,6 +822,20 @@ impl Elector {
     /// changes nothing: a holder keeps its record and its fence closes by
     /// itself at the deadline; the next successful step settles it.
     pub fn tick(&mut self, now: Instant) -> Result<TickOutcome, ElectError> {
+        self.tick_taking(now, |_| true)
+    }
+
+    /// [`Elector::tick`], where a take hands its term to `taken` once its
+    /// write has landed and ahead of the fence's stamp: no reader finds
+    /// the take's term on the fence before `taken` returns. `taken` says
+    /// whether the store's log started the term. A take it did not start
+    /// holds the lease and sets its term on the fence with no lead, and
+    /// runs no step ([`Elector::at_take`]): its renewals open no lead.
+    pub(crate) fn tick_taking(
+        &mut self,
+        now: Instant,
+        taken: impl FnOnce(u64) -> bool,
+    ) -> Result<TickOutcome, ElectError> {
         self.step_at(now);
         let current = self.backend.read()?;
         // A first sight is dated when the read returned, never before it: a
@@ -829,7 +852,7 @@ impl Elector {
             // never a renewal.
             Some(mine) if self.hold.is_some() => self.leave(current, &mine),
             Some(mine) => self.renew(current, mine, now),
-            None => self.acquire(current, now),
+            None => self.acquire(current, now, taken),
         }
     }
 
@@ -1164,7 +1187,9 @@ impl Elector {
         match written {
             ConditionalWriteOutcome::Done => {
                 self.attempted = None;
-                self.stamp(renewed.term, now);
+                if self.started {
+                    self.stamp(renewed.term, now);
+                }
                 self.observed = Some(Observation {
                     record: renewed.clone(),
                     since: now,
@@ -1246,6 +1271,7 @@ impl Elector {
         &mut self,
         current: Option<LeaseRecord>,
         now: Instant,
+        taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         // A new term is the one after the highest this run saw, whatever the
         // record in front of it says: a record that vanished and came back
@@ -1415,17 +1441,26 @@ impl Elector {
                 self.last_held = Some((term, record.duration()));
                 self.held_take = Some((record.acquired_at_micros, true, now));
                 self.gone_since = None;
-                self.stamp(term, now);
                 self.observed = Some(Observation {
                     record: record.clone(),
                     since: now,
                 });
+                // Held ahead of `taken`: a step that unwinds leaves a
+                // lease that a release gives back.
                 self.held = Some(record);
-                // The holder's step, behind the stamp: it reads the fence
-                // as any reader does, and a take whose window is past or
-                // still ahead shows it no term.
-                if let Some(step) = &self.at_take {
-                    step();
+                self.started = taken(term);
+                if self.started {
+                    self.stamp(term, now);
+                    // The holder's step, behind the stamp: it reads the
+                    // fence as any reader does, and a take whose window is
+                    // past or still ahead shows it no term.
+                    if let Some(step) = &self.at_take {
+                        step();
+                    }
+                } else {
+                    // The lease's term with no lead: a word under the term
+                    // held before is no word to this take.
+                    self.fence.set(term, None);
                 }
                 Ok(TickOutcome::Acquired { term })
             }

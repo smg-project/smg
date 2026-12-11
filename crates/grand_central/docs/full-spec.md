@@ -196,9 +196,10 @@ admissions:                        # at most 16
         status: 503                # the answer's status
         headers: {}                # headers added to the answer; Retry-After is computed
       queues:                      # required; 1 to 8; the queue of the higher priority goes first
-        - priority:                # one priority value, and no two queues share one; unset = every priority, in an only queue
+        - priority:                # one priority value, and no two queues share one; unset = the top queue, one at most
                                    # a queue takes its priority and every number under it, down to the next queue;
-                                   # a request whose number is over the highest queue never waits
+                                   # a request whose number is over the highest queue never waits;
+                                   # the unset top queue holds every number above the others
           size:                    # required; the most requests held in the queue at one time
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
@@ -471,7 +472,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
-| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. A queue's refusal is 503 by default, where main answers 429. |
+| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
 | `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |
 | A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
@@ -482,8 +483,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
 | `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
 | `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
-| `scheduler.queues`, 1 to 4 | `scheduler.queues`, 1 to 8 | More queues. |
-| `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
 | `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |

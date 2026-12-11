@@ -1,0 +1,38 @@
+shows: Under a least-load profile the gateway sends each request to the worker that reports the shorter queue.
+
+workers:
+  - name: idle
+  - name: busy
+    # A slow engine that runs one request at a time, so that what it is
+    # sent piles up in its own queue for the cell's whole length.
+    args: [--engine, realistic, --timing, linear, --max-running, "1", --decode-base-ms, "10000"]
+
+script:
+  # Six long prompts sent to the busy worker itself: one runs, five wait.
+  # Their 80,000 waiting tokens outweigh every send to the idle worker that
+  # no report shows yet, which the scorer counts at 1,024 tokens each.
+  - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
+  - until:
+      gateway_reads: { worker: busy, running: 1, waiting: 5 }
+  - send: { as: burst, count: 20 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 20 }
+  # The busy worker's own count agrees: the gateway sent it nothing.
+  - received: { idle: 20, busy: 0 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${idle}" }
+      is: 20
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 20
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 20

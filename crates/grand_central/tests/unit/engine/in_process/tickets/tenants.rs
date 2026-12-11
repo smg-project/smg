@@ -44,8 +44,11 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         queue_order,
         reserved_share: 0.0,
     });
+    let tops = entries.iter().map(|&((_, top), _)| top);
     let pool = Pool {
-        entries: BandEntries::of(listed).putting_out(rights.iter().copied()),
+        entries: BandEntries::of(listed)
+            .over(tops)
+            .putting_out(rights.iter().copied()),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -518,7 +521,11 @@ fn a_starved_turn_keeps_its_tenants_place() {
 /// first ticket that does not fit holds a lower band's ring back.
 #[test]
 fn no_lower_band_goes_where_no_tenant_of_the_first_band_fits() {
-    let spec = ordered(&[((-50, -50), QueueOrder::TenantFair)]);
+    let mut spec = ordered(&[((-50, -50), QueueOrder::TenantFair)]);
+    // The lower band is a queue of its own, which gives no entry.
+    spec.0
+        .values_mut()
+        .for_each(|pool| pool.entries = pool.entries.over([-50, BAND]));
     let (tickets, now) = (Tickets::default(), Instant::now());
     let higher = Asked {
         part: LARGE,
@@ -647,7 +654,7 @@ fn an_order_keeps_rings_from_the_first_ticket_that_joins_a_line() {
     assert_eq!(ring(&tickets), Some(vec![theirs]));
     tickets.give_up(theirs, &spec, now);
     assert_eq!(ring(&tickets), Some(vec![]), "behind their last ticket");
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), None, "the pushed document drops them");
     assert_eq!(stands(&tickets, plain), None, "the other ticket waits on");
 }
@@ -808,15 +815,258 @@ fn a_pushed_document_drops_rings_in_which_no_ticket_waits() {
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(ring(&tickets), Some(vec![first]), "its line keeps it");
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), Some(vec![second]), "the one that waits");
     assert_eq!(lined(&tickets), Some(1));
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), None, "no ticket waits in a line");
+}
+
+/// A push that renumbers a `tenant-fair` queue keeps its tickets in their lines.
+#[test]
+fn a_pushed_document_that_moves_a_queue_keeps_its_tickets_in_their_lines() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [blocked, fits] = filed(&tickets, &spec, now, [large(1, A), of_tenant(2, B)]);
+    let moved = ordered(&[((BAND, BAND + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&moved, now);
+    assert_eq!(lined(&tickets), Some(2), "each in its tenant's line");
+    let turned = next_turn(&tickets, &moved, &[blocked, fits], now);
+    assert_eq!(turned, Some(fits), "the ring passes the large ticket");
+}
+
+/// The tenants keep the order of their turns across such a push.
+#[test]
+fn a_pushed_document_that_moves_a_queue_keeps_the_order_of_its_tenants_turns() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, B),
+        of_tenant(3, A),
+        of_tenant(4, B),
+    ];
+    let [a1, b1, a2, b2] = filed(&tickets, &spec, now, asked);
+    let went = next_turn(&tickets, &spec, &[a1, b1, a2, b2], now);
+    assert_eq!(went, Some(a1), "the first tenant's turn");
+    let moved = ordered(&[((BAND, BAND + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&moved, now);
+    let mut waiting = vec![b1, a2, b2];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &moved, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [b1, a2, b2]);
+}
+
+/// Two `tenant-fair` queues that a push joins keep no ticket in a line
+/// ahead of one that waited longer: an older leader's ticket leaves its line.
+#[test]
+fn a_pushed_document_that_joins_two_queues_lines_no_ticket_ahead_of_a_longer_wait() {
+    const UPPER: i32 = BAND + 50;
+    let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let under = |asked: Asked<'static>| Asked {
+        minted_under: term,
+        ..asked
+    };
+    let arrivals = [under(large(1, A)), under(of_tenant(2, B))];
+    let [second, third] = filed(&tickets, &spec, now, arrivals);
+    let kept = Asked {
+        ticket: Some(older | 9),
+        band: UPPER,
+        ..under(large(3, A))
+    };
+    let first = file_one(&tickets, &spec, now + AGE, kept);
+    assert_eq!(first, older | 9, "under its own number");
+    assert_eq!(lined(&tickets), Some(3), "each in a line of its queue");
+
+    let joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now + AGE);
+    assert_eq!(lined(&tickets), Some(2), "the older number left its line");
+
+    joined.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, joined.pool(), now + AGE);
+    let waits = [first, second, third].map(|id| stands(&tickets, id));
+    assert_eq!(waits, [None; 3], "the second is starved: nobody passes it");
+}
+
+/// The same holds where the moved ticket that waited longer stands in no
+/// line, from a `fifo` queue: the ring gives no turn past it.
+#[test]
+fn a_pushed_document_that_moves_a_ticket_of_no_line_lines_no_ticket_ahead_of_a_longer_wait() {
+    const UPPER: i32 = BAND + 50;
+    let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::Fifo),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let under = |asked: Asked<'static>| Asked {
+        minted_under: term,
+        ..asked
+    };
+    let [starved] = filed(&tickets, &spec, now, [under(large(1, A))]);
+    assert_eq!(lined(&tickets), None, "a `fifo` queue keeps no line");
+    let upper = |asked: Asked<'static>| Asked {
+        band: UPPER,
+        ..under(asked)
+    };
+    let kept = Asked {
+        ticket: Some(older | 9),
+        ..upper(large(2, A))
+    };
+    let first = file_one(&tickets, &spec, now + AGE, kept);
+    assert_eq!(first, older | 9, "under its own number");
+    let fits = file_one(&tickets, &spec, now + AGE, upper(of_tenant(3, B)));
+    assert_eq!(lined(&tickets), Some(2), "the upper queue's two");
+
+    let joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now + AGE);
+    assert_eq!(lined(&tickets), Some(1), "the older number left its line");
+
+    joined.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, joined.pool(), now + AGE);
+    let waits = [first, starved, fits].map(|id| stands(&tickets, id));
+    assert_eq!(waits, [None; 3], "nobody passes the starved ticket");
+}
+
+/// Where two `tenant-fair` queues join, a tenant takes its earlier place.
+#[test]
+fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_places() {
+    const UPPER: i32 = BAND + 50;
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let upper = |asked: Asked<'static>| Asked {
+        band: UPPER,
+        ..asked
+    };
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, B),
+        upper(of_tenant(3, A)),
+        upper(of_tenant(4, B)),
+    ];
+    let [a1, b1, a2, b2] = filed(&tickets, &spec, now, asked);
+    let joined = ordered(&[((BAND, UPPER + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now);
+    let mut waiting = vec![a1, b1, a2, b2];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &joined, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [a1, b1, a2, b2]);
+}
+
+/// A ticket whose turn came by its arrival stays in its tenant's line until
+/// a pass drops it. A push drops it ahead of its moves, so a join under the
+/// upper queue's priority and one under a new priority give the same turns.
+#[test]
+fn a_push_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
+    const UPPER: i32 = BAND + 50;
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    for under in [UPPER, UPPER + 10] {
+        let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+        let upper = Asked {
+            band: UPPER,
+            ..of_tenant(1, A)
+        };
+        let [a_up, b_low, a_low] = filed(
+            &tickets,
+            &spec,
+            now,
+            [upper, of_tenant(2, B), of_tenant(3, A)],
+        );
+        spec.pool().unlisted.set(true);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, a_up), Some(Wait::Now), "by its arrival");
+        let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
+        tickets.pushing().applied(&joined, now);
+        let (mut waiting, mut turns) = (vec![b_low, a_low], Vec::new());
+        while let Some(id) = next_turn(&tickets, &joined, &waiting, now) {
+            waiting.retain(|waits| *waits != id);
+            turns.push(id);
+        }
+        assert_eq!(turns, [b_low, a_low], "joined under {under}");
+    }
+}
+
+/// A push that merges, splits, renumbers or removes queues turns each ticket
+/// once. A removed top queue's tickets take their turns at the push.
+#[test]
+fn a_push_that_moves_queues_gives_each_waiting_ticket_one_turn() {
+    const TF: QueueOrder = QueueOrder::TenantFair;
+    let (low, mid, top) = (BAND - 20, BAND - 10, BAND);
+    let three = [((low, low), TF), ((mid, mid), TF), ((top, top), TF)];
+    let one = [((low, top), TF)];
+    let renumbered = [
+        ((low, low + 1), TF),
+        ((mid, mid + 1), TF),
+        ((top, top + 1), TF),
+    ];
+    let removed = |entries: &[((i32, i32), QueueOrder)]| {
+        let mut spec = ordered(entries);
+        spec.0.values_mut().for_each(|pool| pool.top = mid);
+        spec
+    };
+    let pushes = [
+        (ordered(&three), ordered(&one)),
+        (ordered(&one), ordered(&three)),
+        (ordered(&three), ordered(&renumbered)),
+        (ordered(&three), removed(&three[..2])),
+    ];
+    for (case, (before, after)) in pushes.into_iter().enumerate() {
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let mut ids = Vec::new();
+        for (seed, (band, tenant)) in [low, mid, top]
+            .into_iter()
+            .flat_map(|band| [A, B, NONE].map(|tenant| (band, tenant)))
+            .enumerate()
+        {
+            let asked = Asked {
+                band,
+                ..of_tenant(seed as u64, tenant)
+            };
+            ids.push(file_one(&tickets, &before, now, asked));
+        }
+        let after = after.later();
+        tickets.pushing().applied(&after, now);
+        let mut turns: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|&id| stands(&tickets, id) == Some(Wait::Now))
+            .collect();
+        let released = if case == 3 { &ids[6..] } else { &[] };
+        assert_eq!(turns, released, "case {case}: the turns at the push");
+        for &id in &turns {
+            tickets.give_up(id, &after, now);
+        }
+        let mut waiting: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !turns.contains(id))
+            .collect();
+        while let Some(id) = next_turn(&tickets, &after, &waiting, now) {
+            waiting.retain(|waits| *waits != id);
+            turns.push(id);
+        }
+        turns.sort_unstable();
+        assert_eq!(turns, ids, "case {case}: one turn each");
+    }
 }
 
 /// Under a controller the ring is the fleet's: one tenant's requests

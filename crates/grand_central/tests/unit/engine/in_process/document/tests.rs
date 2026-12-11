@@ -1881,9 +1881,7 @@ pub(super) fn run_behind_the_store() {
 }
 
 /// Runs `step` behind the store of the next document that this thread
-/// puts in force, once. The cases of the asking call set one, so it stands
-/// under their feature.
-#[cfg(feature = "follower")]
+/// puts in force, once.
 pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
     BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }

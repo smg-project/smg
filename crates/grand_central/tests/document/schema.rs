@@ -476,7 +476,12 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
     assert_eq!(field("AdmissionScheduler", "size")["minimum"], 1);
     assert_eq!(field("AdmissionScheduler", "queues")["minItems"], 1);
-    assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 4);
+    assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 8);
+    // A queue's priority is one whole number, or left out: no map.
+    assert_eq!(
+        field("AdmissionQueue", "priority")["type"],
+        serde_json::json!(["integer", "null"])
+    );
     // A word that left the layout names no value: its schema is null alone.
     let left = [
         "mode",

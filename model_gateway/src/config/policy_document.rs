@@ -1,12 +1,14 @@
-//! The policy document the gateway gives to its controller.
+//! The policy document a gateway runs: made from its configuration, or
+//! supplied and checked here.
 //!
-//! The Grand Central crate converts routing settings into the controller's
+//! The Grand Central crate converts routing settings into a policy
 //! document: [`RoutingSettings`] says where a setting lands, what is refused
 //! and what is left out. This module maps the gateway's configuration onto
 //! that type, hands the gateway's own defaults to the comparison with a
 //! supplied document, and validates a document against a table of stages
-//! with the gateway's tenant header denied to it. No request path calls
-//! this module.
+//! with the gateway's tenant header denied to it. One request path calls
+//! it: under a controller, `PolicyRegistry::pd_pairing_mode` reads the
+//! pairing word of the spec in force through `RouterConfig::pd_pairing_of`.
 //!
 //! The table of stages is made here too (`RouterConfig::stage_table`),
 //! with the gateway's words: it lends its ring to the engine, it asks the

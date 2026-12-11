@@ -77,7 +77,7 @@ pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 /// nothing more gives none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BandTerms {
-    /// The entry's bands, both inclusive.
+    /// The entry's bands, both inclusive: the queue's priority last.
     pub(crate) bands: (i32, i32),
     /// The longest a ticket of those bands waits, in milliseconds
     /// (the queue's `timeout_ms`).
@@ -88,8 +88,8 @@ pub(crate) struct BandTerms {
     pub(crate) starvation_threshold_ms: u32,
     /// The most tickets of those bands in one host (the queue's `size`).
     pub(crate) queue_size: u16,
-    /// The order in which the tickets of one of those bands take their
-    /// turns (the queue's `order`): `fifo` where the queue states none.
+    /// The order in which the queue's tickets take their turns (the
+    /// queue's `order`): `fifo` where the queue states none.
     pub(crate) queue_order: QueueOrder,
     /// The share of every load limit that the bands under the entry leave
     /// free (`reserved_share`).
@@ -153,6 +153,12 @@ pub(crate) struct BandEntries {
     /// right ([`Self::files_apart`]): one byte, so the filing of a ticket
     /// reads no second word where neither stands.
     apart: bool,
+    /// How many queues the scheduler lists, with an entry or none.
+    queues: u8,
+    /// Each queue's own priority, the highest first.
+    tops: [i32; Self::MOST],
+    /// Whether the table is one plain queue's ([`Self::plain`]).
+    plain: bool,
 }
 
 impl Default for BandEntries {
@@ -164,7 +170,7 @@ impl Default for BandEntries {
 impl BandEntries {
     /// The most entries an admission's queues give: the shape's check holds
     /// a document to as many queues.
-    pub(crate) const MOST: usize = 4;
+    pub(crate) const MOST: usize = 8;
 
     /// The levels a band may stand at: one for each count of entries that
     /// reserve a share over it, from none to all of them.
@@ -207,9 +213,12 @@ impl BandEntries {
         rights: 0,
         banded: false,
         apart: false,
+        queues: 0,
+        tops: [i32::MAX; Self::MOST],
+        plain: false,
     };
 
-    /// The entries of `listed`, in their order: the first four stand.
+    /// The entries of `listed`, in their order: the first eight stand.
     pub(crate) fn of(listed: impl IntoIterator<Item = BandTerms>) -> Self {
         let mut entries = Self::NONE;
         for (kept, entry) in entries.entries.iter_mut().zip(listed) {
@@ -269,6 +278,42 @@ impl BandEntries {
         entries.banded = entries.reserving != 0;
         entries.apart = entries.chosen != 0;
         entries
+    }
+
+    /// These entries under a scheduler whose queues' own priorities are
+    /// `tops`, the first eight: the whole list.
+    pub(crate) fn over(mut self, tops: impl IntoIterator<Item = i32>) -> Self {
+        (self.queues, self.tops) = (0, [i32::MAX; Self::MOST]);
+        for (kept, top) in self.tops.iter_mut().zip(tops) {
+            *kept = top;
+            self.queues += 1;
+        }
+        if let Some(stated) = self.tops.get_mut(..usize::from(self.queues)) {
+            stated.sort_unstable_by_key(|&top| core::cmp::Reverse(top));
+        }
+        self.plain = self.queues == 1 && self.listed == 0;
+        self
+    }
+
+    /// The own priority of the queue that takes `band`: the lowest queue
+    /// whose priority stands at or over it. A table of no queues, as a
+    /// room's default ([`Self::NONE`]), reads each band as a queue of its own.
+    #[inline(never)]
+    pub(crate) fn queue_of(&self, band: i32) -> i32 {
+        let tops = self.tops.iter().take(usize::from(self.queues));
+        let over = tops.take_while(|&&top| top >= band);
+        over.last().copied().unwrap_or(band)
+    }
+
+    /// Whether the table is one plain queue's: the whole list is one queue
+    /// that gives no entry, so a ticket is filed under [`Self::only`].
+    pub(crate) const fn plain(&self) -> bool {
+        self.plain
+    }
+
+    /// The own priority of the table's highest queue.
+    pub(crate) const fn only(&self) -> i32 {
+        self.tops[0]
     }
 
     /// Whether an entry reserves a share of the load limits. Where none
@@ -403,6 +448,7 @@ impl BandEntries {
     /// at which one of them is starved, in milliseconds: the words of the
     /// entry that names the band. A band that no entry names is `fifo`,
     /// and reads no age.
+    #[inline(always)]
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
             (entry.queue_order, entry.starvation_threshold_ms)
@@ -474,6 +520,7 @@ impl BandEntries {
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
+    #[inline(always)]
     pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
         let mut listed = self.entries.iter().take(usize::from(self.listed));
         listed.find(|entry| entry.names(band))
@@ -541,28 +588,17 @@ impl Hold {
 
 impl LoadLimits {
     /// What this host's own parts may add to a load limit under a `share`
-    /// below 1, beside what its workers hold: the one statement of the
-    /// share's bound. `room` is the ceiling less what the workers hold,
-    /// and `sent` is this host's own sends in what they hold
-    /// ([`super::LoadLimitSums::whole_and_sent`]). Those sends are the
-    /// host's, as what it added since: its whole side stays under its
-    /// share of the ceiling less the reports' side. Here the host's sends
-    /// stand on the right, so with none of them the bound is the share of
-    /// the room.
+    /// below 1: the one statement of the share's bound. `room` is the
+    /// ceiling less what the workers hold, and `sent` is this host's sends
+    /// in what they hold ([`super::LoadLimitSums::whole_and_sent`]). With
+    /// no sends the bound is the share of the room.
     ///
-    /// The word in force is read once for the bound: the hold's own
-    /// number, or where the hold follows the count of hosts that count,
-    /// as the engine's upkeep stated it last ([`super::Admitted::turn`]):
-    /// above 1 from two hosts on, where no share is. Under a count the
-    /// bound is the same one, over the count itself. So a room that the
-    /// count divides whole gives that whole number: times a rounded part
-    /// of one it may fall just under it, and hold a part that stands
-    /// inside the host's share. At one host, and at a share of 1, the
-    /// bound is the room.
-    ///
-    /// A booking holds the host's parts beside the one judged to it
-    /// ([`LoadLimits::book`]). The look for a request to put out lacks by
-    /// it too.
+    /// The share is read once: the hold's own number, or above 1 from two
+    /// hosts on, the count of hosts the upkeep stated last
+    /// ([`super::Admitted::turn`]). At one host, and at a share of 1, the
+    /// bound is the room. A booking holds the host's parts beside the one
+    /// judged ([`LoadLimits::book`]), and so does the look for a request to
+    /// put out.
     #[inline(always)]
     pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
         let share = f64::from_bits(self.share.load(Relaxed));
@@ -680,42 +716,23 @@ impl LoadLimits {
 
     /// Books `part` on the load limits of `pools` where no load limit is
     /// crossed and every load limit holds with it: the answer is whether it
-    /// stands booked. The part is tried first, and judged with what every
-    /// other request booked or tries: two requests never take the same
-    /// room. A part that is tried is in no load limit's use
-    /// ([`Self::tried`]). It holds back the other bookings, and no request
-    /// and no pass reads a load limit as at its ceiling by it: a part that
-    /// is taken back the next instant crosses no load limit. A part that
-    /// holds is booked ahead of the end of its try, so a read finds it
-    /// tried or booked, and never in neither.
+    /// stands booked. The part is tried first, judged with every other
+    /// booking and try, so two requests never take the same room. A tried
+    /// part is in no load limit's use ([`Self::tried`]) and marks none at
+    /// its ceiling; a part that holds is booked ahead of its try's end.
     ///
     /// This host keeps to its share of a load limit's room (`share`), but
-    /// for one part. What it added since the workers' reports beside the
-    /// part judged, sent, booked or tried, stays inside that share of the
-    /// ceiling less what the reports hold. The part then holds where that
-    /// room takes it beside them. So a part larger than the share holds
-    /// too, and the host stands above its share by one part at the most.
-    /// At the whole share the second test is the rule. A part over a load
-    /// limit's whole ceiling fits where the load limit stands at or under
-    /// its reopen mark, and under its ceiling: no share is read there. A
-    /// load limit found at its ceiling is marked crossed here, where it
-    /// counts a worker: the next request then reads the latch alone. A pool
-    /// that a restate left with nobody has no room either, and no request
-    /// marks it: that crossing is its pass's word, and its first counted
-    /// worker ends it.
+    /// for one part: it may stand above its share by one part at the most.
+    /// A part over a load limit's whole ceiling fits where the load limit
+    /// stands at or under its reopen mark. A load limit found at its
+    /// ceiling is marked crossed where it counts a worker; a pool a restate
+    /// left with nobody has no room, and its pass marks it.
     ///
-    /// A part of a band that an entry's reserve lies over ([`Under`]) reads
-    /// its band's ceiling wherever a part reads a ceiling here: the load
-    /// limit's, less the reserves over the band
-    /// ([`BandEntries::ceiling_of`]). One word stays the load limit's own:
-    /// a part is over the whole ceiling by that ceiling. A part over its
-    /// band's ceiling alone holds nowhere, and the reserves over its band
-    /// stay free.
-    ///
-    /// The caller says by the part's type whether these load limits read the
-    /// tokens left to prefill ([`Booked`]). A part of such load limits moves
-    /// them through the same stations, each behind its whole tokens
-    /// ([`move_left`]). A part of any other load limits runs what it ran.
+    /// A part of a band under an entry's reserve ([`Under`]) reads its
+    /// band's ceiling, the load limit's less the reserves over the band
+    /// ([`BandEntries::ceiling_of`]); the whole ceiling still bounds a part.
+    /// A part of load limits that read the tokens left to prefill
+    /// ([`Booked`]) moves them through the same stations ([`move_left`]).
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         self.book_where::<true>(part, pools)
     }
@@ -809,24 +826,14 @@ impl LoadLimits {
     }
 
     /// The measure of a turn of a band of `level` ([`Measure`]): the
-    /// tightest of the load limits that size a request. A load limit's
-    /// room is its band's ceiling less its use, as a reader is told the
-    /// two ([`Self::used`]): what its workers hold and what this host
-    /// added, with no part that is only tried. The tightest is the one
-    /// whose room is the smallest share of its band's ceiling, and a tie
-    /// goes to the first listed. A load limit whose sum names no `sent.`
-    /// term is never the measure: no part adds to it. Neither is one that
-    /// counts no worker: no part fits there.
+    /// tightest of the load limits that size a request, the one whose room
+    /// ([`Self::used`], no tried part) is the smallest share of its band's
+    /// ceiling, the first listed on a tie. A load limit that names no
+    /// `sent.` term, or counts no worker, is never the measure.
     ///
-    /// The pass of a band that says `best-fit` reads it once a turn, and
-    /// sets each ticket's part against it ahead of the ticket's look. A
-    /// pass of `first-fit` reads it behind its first look, and again
-    /// behind each ticket it gave. It passes no part: the look does
-    /// ([`Self::candidate`]). It tells the parts that cannot fit on it,
-    /// which need no look ([`Measure::left_by`]). It writes no sum and
-    /// marks no load limit crossed.
-    ///
-    /// Out of line: those passes alone ask it.
+    /// A `best-fit` pass reads it once a turn; a `first-fit` pass behind its
+    /// first look and each ticket it gave ([`Self::candidate`],
+    /// [`Measure::left_by`]). It writes no sum and marks nothing crossed.
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
         let mut measure = Measure::NONE;
@@ -1888,27 +1895,16 @@ impl Admitted {
     }
 
     /// The limits' part of a lease's end: a side of the request `held`
-    /// lends ended with `outcome`, at the instant `now` reads on the
-    /// engine's clock, in microseconds. The clock is read for a charge
-    /// that the end moves, and for no other end: a request that no limit
-    /// charged reads none, and neither does an end that states no count
-    /// ([`limits::true_up`]). Where that side states the request's tokens, a
-    /// single's one and a pair's decode, the charge kept under the
-    /// request's key is taken, once, and a good end trues its limits up by
-    /// the counts the outcome states ([`limits::true_up`]): its two, and
-    /// under a limit that states a kind the cached part of its input. An
-    /// end that failed keeps its charge: the word is dropped untrued, and
-    /// an estimate's part of it moves to the uncached budget
-    /// ([`Self::untrued`]). A key that keeps no charge settles nothing: a
-    /// request that no limit of tokens charged, and a lease of an earlier
-    /// document's engine.
-    ///
-    /// The word of a decode that a decode call issued is taken where it
-    /// waits ([`Self::asked`]): that side ended ahead of its prefill.
-    ///
-    /// The key's lock is held for the take alone, and each limit trues up
-    /// under its own. Out of line: a document that states no limit of
-    /// tokens runs none of it.
+    /// lends ended with `outcome`, at `now` on the engine's clock in
+    /// microseconds, read only for a charge the end moves
+    /// ([`limits::true_up`]). Where that side states the request's tokens,
+    /// the charge kept under the request's key is taken, once: a good end
+    /// trues its limits up by the outcome's counts, and a failed one drops
+    /// the word untrued, its estimate's part moving to the uncached budget
+    /// ([`Self::untrued`]). A key that keeps no charge settles nothing. A
+    /// decode call's word is taken where it waits ([`Self::asked`]). The
+    /// key's lock is held for the take alone. Out of line: a document that
+    /// states no limit of tokens runs none of it.
     #[inline(never)]
     pub(crate) fn settled(
         &self,

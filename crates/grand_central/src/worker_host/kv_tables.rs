@@ -436,7 +436,9 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 /// A controller's snapshot sums the indexes through one reader more, which
 /// the crate keeps to itself. It holds the table's lock once, for the ids of
 /// the lanes. Then it finds and reads a lane at a time, as the readers above
-/// do: never a lane's lock under the table's.
+/// do: never a lane's lock under the table's. A controller's sweep reads
+/// every model's block size of record through another, under the table's
+/// lock once.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
@@ -657,6 +659,16 @@ impl KvTables {
     /// was named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
+    }
+
+    /// Every model's block size of record, read under the table's lock
+    /// once: what a controller's sweep holds its standing document's block
+    /// size against.
+    #[cfg(feature = "controller")]
+    pub(crate) fn block_sizes(&self) -> Vec<(String, u32)> {
+        let table = self.table.lock();
+        let sizes = table.block_sizes.iter();
+        sizes.map(|(model, size)| (model.clone(), *size)).collect()
     }
 
     /// Name a model's block size: provisional until a stored block confirms
