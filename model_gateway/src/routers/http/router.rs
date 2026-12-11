@@ -1279,6 +1279,21 @@ impl Router {
         })
     }
 
+    /// Counts the refusal of a streamed request, its body unread, as the
+    /// typed route counts one, but for an upstream response: no worker was called.
+    fn refused_unread(
+        &self,
+        route: &'static str,
+        served: &str,
+        stream_reason: &'static str,
+        refusal: Response,
+    ) -> Response {
+        Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
+        let outcome = self.begin_route(route, served, false);
+        outcome.answered_typed(&refusal, Instant::now());
+        refusal
+    }
+
     /// The worker a typed request's placement answered, or the refusal this
     /// router answers when the pool has none to give. `function` names the
     /// route in the refusal's line. `model_id` is the route's id: the
@@ -3796,8 +3811,12 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    use placement::{SingleMiss, Unnamed::Typed};
-                    let typed = matches!(selected, Err(SingleMiss::Unnamed(Typed(..))));
+                    let typed = matches!(
+                        selected,
+                        Err(placement::SingleMiss::Unnamed(placement::Unnamed::Typed(
+                            ..
+                        )))
+                    );
                     if !waited && !typed {
                         break selected;
                     }
@@ -3810,13 +3829,17 @@ impl Router {
                     let site = "Router::route_streaming_request";
                     match self.selected_or_refusal(site, served, served, scope, selected) {
                         Ok(placed) => break Ok(placed),
-                        Err(refusal) => return Ok(refusal),
+                        Err(refusal) => {
+                            return Ok(self.refused_unread(route, served, stream_reason, refusal))
+                        }
                     }
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => return Ok(refusal),
+                    Err(refusal) => {
+                        return Ok(self.refused_unread(route, served, stream_reason, refusal))
+                    }
                 };
                 waited = true;
                 // The next ask states the caller again, under the spec in
