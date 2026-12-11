@@ -611,7 +611,7 @@ impl RankCredit {
     /// - Full folds ([`FOLDED_MOST`]) take no more: the lanes let go what they hold past their
     ///   newest [`RANK_CREDIT_KEPT`], as two folds, those at or before [`Ended`]'s instant first.
     /// - Each of the two leaves the three words in one step ([`Self::take_fold_out`]): a read
-    ///   between them reads high, never low; a load limit's read (first lane's lock) never does.
+    ///   between them reads high, never low; a load limit's (first lane's lock) never lands there.
     /// - Exact while fewer than 2^32 go ([`Fold::sends`]); while the held word's count holds
     ///   ([`LANES_MOST`]), fewer than 8,192 go.
     /// - The row's oldest instant stays: a value too low costs a release walk, never a missed one.
