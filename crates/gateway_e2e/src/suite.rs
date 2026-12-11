@@ -368,14 +368,15 @@ pub async fn run(
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
     }
-    // Each named cell's run folder is made here, ahead of every cell: two
-    // names are one where the file system of the run folder knows them as
-    // one folder, and only the folders that stand say so. None is made
-    // where a link refuses a cell: such a run writes nothing.
+    // Each named cell's run folder is made, or taken as the harness's own,
+    // here, ahead of every cell: two names are one where the file system of
+    // the run folder knows them as one folder, and only the folders that
+    // stand say so. None is made where a link refuses a cell: such a run
+    // writes nothing.
     let mut made = Vec::with_capacity(cells.len());
     for cell in &cells {
         let dir = settings.out.join(&cell.name);
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
         made.push((cell.name.as_str(), dir));
     }
     unshared(&made)?;
@@ -424,8 +425,8 @@ async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
 }
 
 /// The findings of one cell's run. The run writes over the files an earlier
-/// run of the cell left in `dir`, and removes nothing else there: the run
-/// folder is the user's.
+/// run of the cell left in `dir`, a folder the harness owns, and removes
+/// nothing else there.
 async fn findings(
     cell: &Loaded,
     settings: &Settings,
@@ -434,6 +435,7 @@ async fn findings(
 ) -> Result<Vec<String>> {
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
+    bed::own_run_folder(dir)?;
     bed::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;

@@ -193,9 +193,13 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.starts_with(&said), "{refused}");
     }
-    // The folder was made to be read, and no cell ran in it: it is empty.
-    let made = fs::read_dir(out.join("plans/only")).unwrap();
-    assert_eq!(made.count(), 0);
+    // The folder was made to be read, and no cell ran in it: it holds the
+    // marker of a run folder alone.
+    let made: Vec<_> = fs::read_dir(out.join("plans/only"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [bed::RUN_MARKER]);
 }
 
 // On a unix alone: there a file is known by its device and file number
@@ -247,10 +251,11 @@ async fn two_names_that_differ_by_case_run_as_two_cells_or_refuse_the_run() {
         name: "plans/ONLY".to_string(),
         ..only.clone()
     };
-    // What an earlier run of the cell saw stands in the run folder.
+    // What an earlier run of the cell saw stands in the run folder, which
+    // that run made.
     let out = root.path().join("out");
     let kept = out.join("plans/only").join(SEEN_FILE);
-    fs::create_dir_all(out.join("plans/only")).unwrap();
+    bed::own_run_folder(&out.join("plans/only")).unwrap();
     fs::write(&kept, "kept").unwrap();
     // A file system that folds case holds that file under the other name too.
     let folds = out.join("plans/ONLY").join(SEEN_FILE).exists();

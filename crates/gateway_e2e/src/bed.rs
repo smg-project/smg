@@ -10,7 +10,7 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
@@ -31,6 +31,11 @@ use crate::{
     http, suite,
 };
 
+/// The file that marks a run folder as one the harness made.
+pub(crate) const RUN_MARKER: &str = ".gateway-e2e-run";
+/// The one line the marker file holds.
+const RUN_MARKER_TEXT: &str =
+    "a run folder of gateway-e2e: each run removes and writes its files\n";
 /// Every program listens on loopback alone.
 const HOST: &str = "127.0.0.1";
 /// How long a bed may take to come up.
@@ -194,40 +199,23 @@ pub struct Bed {
 impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
     /// waits until the gateway reads every worker as healthy. A start that
-    /// fails leaves no program behind. Only a run starts a bed, behind its
-    /// checks of every run folder. Two run folders are still refused here
-    /// before any file is removed, since the copy would remove the only spec
-    /// of the cell: the cell's own folder, and a folder whose spec entry is
-    /// the very file the cell's spec leads to, by any path to that folder.
-    /// A spec of another run folder that is a link to the cell's spec is no
-    /// such case: only the run folder's own entry is removed.
+    /// fails leaves no program behind. The run folder is the harness's own
+    /// before any file in it is removed or written: see `own_run_folder`.
+    /// The cell's own folder is refused first, by a message that says so.
     pub(crate) async fn start(
         cell: &Loaded,
         programs: &Programs,
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         ensure!(
             !suite::same(dir, &cell.dir)?,
             "the run folder {} is the folder of the cell {} itself",
             dir.display(),
             cell.name
         );
+        own_run_folder(dir)?;
         let spec = dir.join(SPEC_FILE);
-        let source = cell.spec();
-        let real =
-            fs::canonicalize(&source).with_context(|| format!("reading {}", source.display()))?;
-        let removes_source = match real.parent() {
-            Some(parent) => suite::same(dir, parent)? && suite::same(&spec, &real)?,
-            None => false,
-        };
-        ensure!(
-            !removes_source,
-            "the run folder {} holds the file the spec of the cell {} leads to",
-            dir.display(),
-            cell.name
-        );
         make_way(&spec)?;
         fs::copy(cell.spec(), &spec)
             .with_context(|| format!("copying the spec of {}", cell.name))?;
@@ -478,6 +466,39 @@ impl Program {
             tail.join("\n")
         )
     }
+}
+
+/// Makes sure the harness owns the run folder `dir` before it removes or
+/// writes any file there. The harness owns a folder it makes here, an
+/// empty folder, and a folder that holds the marker file `RUN_MARKER` as a
+/// plain file, which an earlier run wrote. It writes the marker into a
+/// folder it made or found empty. Any other folder is refused, whatever
+/// path leads to it: a cell's folder, a folder a link leads to, or a mount
+/// of either holds files and no marker.
+pub(crate) fn own_run_folder(dir: &Path) -> Result<()> {
+    let marker = dir.join(RUN_MARKER);
+    let refused = || {
+        anyhow!(
+            "the run folder {} holds files that no run of the harness made: name an empty \
+             folder, or one that an earlier run made",
+            dir.display()
+        )
+    };
+    match fs::symlink_metadata(&marker) {
+        Ok(is) if is.is_file() => return Ok(()),
+        Ok(_) => return Err(refused()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("reading {}", marker.display())),
+    }
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    if entries.next().is_some() {
+        return Err(refused());
+    }
+    let mut file =
+        File::create_new(&marker).with_context(|| format!("creating {}", marker.display()))?;
+    file.write_all(RUN_MARKER_TEXT.as_bytes())
+        .with_context(|| format!("writing {}", marker.display()))
 }
 
 /// Removes the file an earlier run left at `path`, so that this run writes

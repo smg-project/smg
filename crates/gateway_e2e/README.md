@@ -58,6 +58,8 @@ The first line names the run folder as the run writes to it, with every link on 
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 A cell's run folder is the folder of its name in the run folder itself.
+A run removes or writes files only in a cell's run folder that the harness owns: one it makes, one that stands empty, or one that holds the marker file `.gateway-e2e-run` of an earlier run.
+Any other folder there is refused before a file in it is touched, whatever path leads to it: name an empty folder, or one an earlier run made.
 No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
 That holds whether the link leads to a folder or to none yet.
 Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.

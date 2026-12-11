@@ -354,8 +354,9 @@ expect: [{ answers: { of: one, status: 200 } }]
     };
     let client = http::client().unwrap();
     for kind in ["symbolic", "hard"] {
+        // A run folder that an earlier run made.
         let dir = root.path().join(format!("run-{kind}"));
-        fs::create_dir_all(&dir).unwrap();
+        own_run_folder(&dir).unwrap();
         let spec = dir.join(SPEC_FILE);
         match kind {
             "symbolic" => symlink(&source, &spec).unwrap(),
@@ -417,18 +418,181 @@ expect: [{ answers: { of: one, status: 200 } }]
     let Err(refused) = Bed::start(&only, &programs, &run, &client).await else {
         panic!("the start was not refused");
     };
-    assert_eq!(
-        format!("{refused:#}"),
-        format!(
-            "the run folder {} holds the file the spec of the cell only leads to",
-            run.display()
-        )
-    );
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
     assert_eq!(
         fs::read_to_string(&target).unwrap(),
         "apiVersion: smg.policy/v1\n"
     );
     assert!(!shared.join("worker-only.log").exists());
+}
+
+/// A cell of one worker in the folder `dir`, with `spec` as its spec's
+/// text, read as the cells folder's only cell.
+fn cell_in(dir: &Path, spec: &str) -> Loaded {
+    fs::create_dir_all(dir).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(dir.join(cell::CELL_FILE), cell_file).unwrap();
+    if !dir.join(SPEC_FILE).is_symlink() {
+        fs::write(dir.join(SPEC_FILE), spec).unwrap();
+    }
+    cell::load(dir, dir).unwrap()
+}
+
+/// Stand-in programs that end at once: a start that gets past its run
+/// folder fails at its first worker.
+fn stand_ins() -> Programs {
+    Programs {
+        gateway: PathBuf::from("true"),
+        mock_worker: PathBuf::from("true"),
+    }
+}
+
+/// The refusal of a run folder that no run made.
+fn not_made_by_a_run(dir: &Path) -> String {
+    format!(
+        "the run folder {} holds files that no run of the harness made: name an empty \
+         folder, or one that an earlier run made",
+        dir.display()
+    )
+}
+
+/// A cell's spec that leads through a link in a folder to a file in
+/// another, and a run folder that is another path to the middle folder: a
+/// run would remove the middle link, and the cell would have no spec.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_folder_that_is_another_path_to_a_folder_on_the_specs_link_chain_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (middle, last) = (root.path().join("a"), root.path().join("b"));
+    fs::create_dir_all(&middle).unwrap();
+    fs::create_dir_all(&last).unwrap();
+    fs::write(last.join("real.yaml"), "apiVersion: smg.policy/v1\n").unwrap();
+    symlink(last.join("real.yaml"), middle.join(SPEC_FILE)).unwrap();
+    let own = root.path().join("cells/only");
+    fs::create_dir_all(&own).unwrap();
+    symlink(middle.join(SPEC_FILE), own.join(SPEC_FILE)).unwrap();
+    let only = cell_in(&own, "");
+    let run = root.path().join("run");
+    symlink(&middle, &run).unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
+    assert!(middle.join(SPEC_FILE).is_symlink());
+    assert_eq!(
+        fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+}
+
+/// A run folder that is a link to another cell's folder: a run would write
+/// its spec over that cell's spec.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_folder_that_is_another_cells_folder_is_refused_and_that_spec_is_whole() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let other = root.path().join("cells/other");
+    cell_in(&other, "kind: other\n");
+    let run = root.path().join("run");
+    symlink(&other, &run).unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &run, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&run));
+    assert_eq!(
+        fs::read_to_string(other.join(SPEC_FILE)).unwrap(),
+        "kind: other\n"
+    );
+    assert!(!other.join("worker-only.log").exists());
+}
+
+/// A folder that holds files and no marker is no run folder of the
+/// harness: the start is refused and nothing in it is removed or written.
+/// Nor does a marker count that is a link: a plain file alone is one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_with_files_and_no_marker_is_refused_and_left_as_it_is() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("mine");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), "mine").unwrap();
+    fs::write(dir.join(SPEC_FILE), "kept").unwrap();
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert_eq!(format!("{refused:#}"), not_made_by_a_run(&dir));
+    let mut left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["notes.txt", SPEC_FILE]);
+    assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), "kept");
+
+    // A marker that is a link to a plain file.
+    fs::write(root.path().join("marker"), "").unwrap();
+    symlink(root.path().join("marker"), dir.join(RUN_MARKER)).unwrap();
+    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
+    assert_eq!(refused, not_made_by_a_run(&dir));
+}
+
+/// A run folder the harness made is its own on the next run as well: a
+/// second start there gets past the folder, as the first did.
+#[tokio::test]
+async fn a_second_run_into_the_same_run_folder_starts_again() {
+    let root = tempfile::tempdir().unwrap();
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    let dir = root.path().join("run");
+    let client = http::client().unwrap();
+    for start in ["first", "second"] {
+        let Err(ended) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+            panic!("{start}: a stand-in worker came up");
+        };
+        let ended = format!("{ended:#}");
+        assert!(ended.starts_with("worker-only ended: "), "{start}: {ended}");
+        assert!(dir.join("worker-only.log").is_file(), "{start}");
+    }
+}
+
+/// An empty folder that stands is taken as a run folder, and given the
+/// marker before anything else is written there.
+#[test]
+fn an_empty_folder_is_taken_and_given_the_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("empty");
+    fs::create_dir(&dir).unwrap();
+    own_run_folder(&dir).unwrap();
+    let marker = dir.join(RUN_MARKER);
+    assert!(marker.is_file() && !marker.is_symlink());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), RUN_MARKER_TEXT);
+    // The marker makes the folder the harness's own from then on.
+    fs::write(dir.join("worker-only.log"), "").unwrap();
+    own_run_folder(&dir).unwrap();
 }
 
 #[tokio::test]
