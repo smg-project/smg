@@ -196,10 +196,10 @@ pub(crate) fn all() -> Vec<Probe> {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
             live_rate, resident_tokens, resident_counted, active_kv_tokens,
             active_kv_tokens_counted, active_kv_invalid, decode_transfer_reqs, dp_ranks,
-            report_age_ms, source, max_running,
+            attn_dp_width, report_age_ms, source, max_running,
         } host [
             resident_counted, active_kv_tokens, active_kv_tokens_counted, active_kv_invalid,
-            decode_transfer_reqs, dp_ranks
+            decode_transfer_reqs, dp_ranks, attn_dp_width
         ], &load),
         probe!("candidate", before [],
             Candidate {

@@ -1634,6 +1634,17 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.routing.lock().load.get(&engine_index).copied()
     }
 
+    /// Whether `engine_index` currently has at least one in-flight request
+    /// reserved on the connector.
+    pub fn engine_has_in_flight(&self, engine_index: u32) -> bool {
+        self.inner
+            .routing
+            .lock()
+            .inflight
+            .get(&engine_index)
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
     /// The KV-transfer samples every rank's connector reported since the last
     /// call, by engine index in order, nothing for a rank that reported none:
     /// the servicer takes them on its stats tick and logs them in the

@@ -169,9 +169,11 @@ impl WorkerMetadata {
         self.spec.dp_size
     }
 
-    /// Attention-DP width sharing one tensor-parallel group: `Some(k)` when
-    /// `attn_dp_size > 1`, `Some(0)` when legacy `enable_dp_attention=true`
-    /// places all schedulers in one group, or `None` for plain DP.
+    /// Shared SGLang attention-DP group width: `Some(k)` when `attn_dp_size > 1`
+    /// or when legacy `enable_dp_attention=true` carries `dp_size > 1`,
+    /// `Some(0)` when legacy `enable_dp_attention=true` has no `dp_size` (so
+    /// all schedulers in an unpinned report share one group), or `None` for
+    /// plain DP.
     pub fn attention_dp_width(&self) -> Option<u32> {
         if let Some(width) = self
             .spec
@@ -182,25 +184,33 @@ impl WorkerMetadata {
         {
             return Some(width);
         }
-        self.spec
+        if self
+            .spec
             .labels
             .get("enable_dp_attention")
             .is_some_and(|value| value == "true")
-            .then_some(0)
+        {
+            return Some(
+                self.spec
+                    .dp_size
+                    .and_then(|size| u32::try_from(size).ok())
+                    .filter(|&size| size > 1)
+                    .unwrap_or(0),
+            );
+        }
+        None
     }
 
-    /// Independent replica count behind `scheduler_count` verified DP load
-    /// snapshots, dividing out any shared SGLang attention-DP group so
-    /// schedulers sharing one tensor-parallel group do not multiply replica
-    /// drain throughput.
-    pub fn independent_dp_replicas(&self, scheduler_count: u32) -> u32 {
-        if scheduler_count <= 1 {
-            return scheduler_count.max(1);
-        }
+    /// Divisor (`>= 1`) applied to a decode worker's `scheduler_count`-scaled
+    /// drain rate so attention-DP schedulers sharing one tensor-parallel group
+    /// divide one replica's rate across the group — both when grouped
+    /// (`4 / 4 = 1.0x`) and when expanded into rank-pinned workers
+    /// (`1 / 4 = 0.25x`).
+    pub fn attention_dp_divisor(&self, scheduler_count: u32) -> u32 {
         match self.attention_dp_width() {
-            None => scheduler_count,
-            Some(0) => 1,
-            Some(width) => (scheduler_count / width.max(1)).max(1),
+            None => 1,
+            Some(0) => scheduler_count.max(1),
+            Some(width) => width.max(1),
         }
     }
 

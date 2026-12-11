@@ -374,8 +374,11 @@ struct ReportFacts {
     /// Fresh KV-holding PD decode transfer-queue requests for reconciliation
     /// when decode active-KV pricing is active.
     decode_transfer_requests: u64,
-    /// Verified independent DP rank count (`>= 1`) scaling decode drain rate.
+    /// Verified DP scheduler count (`>= 1`) scaling decode drain rate.
     decode_dp_ranks: u32,
+    /// Shared SGLang attention-DP group divisor (`>= 1`) dividing decode drain
+    /// rate so grouped (`4 / 4 = 1x`) and rank-pinned (`1 / 4 = 0.25x`) agree.
+    decode_attn_dp_width: u32,
     kv_pressure: f64,
     /// Resident token usage, for the trace record.
     token_usage: f64,
@@ -602,11 +605,15 @@ impl LeastLoadPolicy {
         } else {
             0
         };
-        let decode_dp_ranks = verified_schedulers
-            .map_or(1, |schedulers| {
-                worker.metadata().independent_dp_replicas(schedulers)
-            })
-            .max(1);
+        let decode_dp_ranks = verified_schedulers.unwrap_or(1).max(1);
+        let decode_attn_dp_width = if is_decode {
+            worker
+                .metadata()
+                .attention_dp_divisor(decode_dp_ranks)
+                .max(1)
+        } else {
+            1
+        };
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: self.running_estimated_tokens(load),
@@ -614,6 +621,7 @@ impl LeastLoadPolicy {
                 .unwrap_or(0),
             decode_transfer_requests,
             decode_dp_ranks,
+            decode_attn_dp_width,
             kv_pressure: load.effective_kv_pressure(),
             token_usage: load.effective_token_usage(),
             resident_tokens: load
@@ -704,6 +712,7 @@ impl LeastLoadPolicy {
                         report.live_rate,
                         nominal_throughput,
                         report.decode_dp_ranks,
+                        report.decode_attn_dp_width,
                     ),
                     report.kv_pressure,
                     self.kv_pressure_weight,
@@ -716,7 +725,12 @@ impl LeastLoadPolicy {
             // idle, or every request would herd onto the one worker whose
             // report is missing; nor must it be starved.
             None if fleet_has_loads => {
-                let rate = self.drain_rate_for(worker, None, nominal_throughput, 1);
+                let attn_width = if worker.worker_type() == &WorkerType::Decode {
+                    worker.metadata().attention_dp_divisor(1).max(1)
+                } else {
+                    1
+                };
+                let rate = self.drain_rate_for(worker, None, nominal_throughput, 1, attn_width);
                 peer_baseline + worker.load() as f64 * self.mean_prefill_tokens as f64 / rate
             }
             // Whole fleet dark (cold start, or a backend that never reports
@@ -774,7 +788,7 @@ impl LeastLoadPolicy {
     }
 
     /// Effective drain rate for `worker`: decode workers scale
-    /// `default_throughput` by their verified independent DP rank count even
+    /// `default_throughput` by `decode_dp_ranks / decode_attn_dp_width` even
     /// in a mixed slice, while other roles use their live rate or
     /// `nominal_throughput`.
     fn drain_rate_for(
@@ -783,9 +797,11 @@ impl LeastLoadPolicy {
         live_rate: Option<f64>,
         nominal_throughput: f64,
         decode_dp_ranks: u32,
+        decode_attn_dp_width: u32,
     ) -> f64 {
         if worker.worker_type() == &WorkerType::Decode {
             self.default_throughput * f64::from(decode_dp_ranks.max(1))
+                / f64::from(decode_attn_dp_width.max(1))
         } else {
             Self::drain_rate(live_rate, nominal_throughput)
         }
@@ -1240,6 +1256,7 @@ impl LeastLoadPolicy {
                             report.live_rate,
                             inputs.nominal_throughput,
                             report.decode_dp_ranks,
+                            report.decode_attn_dp_width,
                         )
                     }),
                     "since_poll_tokens": candidate.since_poll_tokens,
@@ -2091,14 +2108,20 @@ mod tests {
         };
         het_feed.publish(&HashMap::from([
             (attn_worker.url().to_string(), attn_report),
-            (het_workers[1].url().to_string(), dp1_report),
+            (het_workers[1].url().to_string(), dp1_report.clone()),
         ]));
         let attn_pair = vec![attn_worker, het_workers[1].clone()];
         let ac = het_policy.resolve_for_test(&attn_pair, &[0, 1]);
         assert_eq!(ac[0].report.unwrap().active_kv_tokens, Some(24_000.0));
-        assert_eq!(ac[0].report.unwrap().decode_dp_ranks, 1);
+        assert_eq!(
+            (
+                ac[0].report.unwrap().decode_dp_ranks,
+                ac[0].report.unwrap().decode_attn_dp_width,
+            ),
+            (4, 4)
+        );
         let ai = het_policy.score_inputs(&attn_pair, &ac);
-        // 24k / 2000 = 12.0s > 10k / 2000 = 5.0s, so single-rank 10k wins.
+        // 24k / (4/4 * 2000) = 12.0s > 10k / 2000 = 5.0s, so single-rank 10k wins.
         assert!(
             het_policy.score(&attn_pair[0], &ac[0], &ai)
                 > het_policy.score(&attn_pair[1], &ac[1], &ai),
@@ -2106,6 +2129,45 @@ mod tests {
         );
         assert_eq!(
             het_policy.select_worker(&attn_pair, &SelectWorkerInfo::default()),
+            Some(1)
+        );
+
+        // Rank-pinned attention-DP expansion: one pinned rank of a 4-way
+        // attention-DP group holding 6k tokens drains at 1/4 * DEFAULT_THROUGHPUT
+        // (6k / 500 = 12.0s), matching the grouped result above against 10k (5.0s).
+        let pinned_attn: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode-attn-pin:8000")
+                .worker_type(WorkerType::Decode)
+                .dp_config(0, 4)
+                .label("attn_dp_size", "4")
+                .build(),
+        );
+        let pinned_attn_report = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![make_rank(0, 1, 6_000, 200_000)],
+            ..Default::default()
+        };
+        het_feed.publish(&HashMap::from([
+            (pinned_attn.url().to_string(), pinned_attn_report),
+            (het_workers[1].url().to_string(), dp1_report),
+        ]));
+        let pinned_pair = vec![pinned_attn, het_workers[1].clone()];
+        let pc = het_policy.resolve_for_test(&pinned_pair, &[0, 1]);
+        assert_eq!(
+            (
+                pc[0].report.unwrap().decode_dp_ranks,
+                pc[0].report.unwrap().decode_attn_dp_width,
+            ),
+            (1, 4)
+        );
+        let pi = het_policy.score_inputs(&pinned_pair, &pc);
+        assert!(
+            het_policy.score(&pinned_pair[0], &pc[0], &pi)
+                > het_policy.score(&pinned_pair[1], &pc[1], &pi),
+            "rank-pinned attention-DP rank (6k / 0.25x) must lose to single-rank 10k"
+        );
+        assert_eq!(
+            het_policy.select_worker(&pinned_pair, &SelectWorkerInfo::default()),
             Some(1)
         );
     }

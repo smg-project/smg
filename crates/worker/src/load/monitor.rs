@@ -1264,15 +1264,16 @@ impl<G: Generation> WorkerMonitor<G> {
         polled_at: Instant,
     ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
         let mut reports = self.pushed_reports.lock();
-        if let Some(worker) = self.worker_registry.get_by_url(url) {
-            self.record_polled_rank_count(&worker, load);
+        let worker = self.worker_registry.get_by_url(url);
+        if let Some(worker) = worker.as_ref() {
+            self.record_polled_rank_count(worker, load);
         }
         let mut ranks = PolledRanks::default();
         if let Some(classic) = self.classic.as_ref() {
             let on_file = reports.get(url).map(|file| &file.report);
             classic.merge(url, load, on_file, polled_at, &mut ranks);
         }
-        Self::lay_polled(&mut reports, url, load, &ranks, polled_at)
+        Self::lay_polled(&mut reports, url, worker.as_ref(), load, &ranks, polled_at)
     }
 
     /// The file's half of a poll's answer with rows for one member (`load`,
@@ -1292,6 +1293,7 @@ impl<G: Generation> WorkerMonitor<G> {
     fn lay_polled(
         reports: &mut FxHashMap<String, PushedFile>,
         url: &str,
+        worker: Option<&Arc<dyn Worker>>,
         load: &WorkerLoadResponse,
         ranks: &PolledRanks,
         polled_at: Instant,
@@ -1306,7 +1308,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = reports.get_mut(url) else {
             return (Vec::new(), None);
         };
-        if load.has_absolute_token_data() {
+        if worker.is_some_and(|handle| !Arc::ptr_eq(&file.pusher, handle)) {
+            return (Vec::new(), None);
+        }
+        if load.has_absolute_token_data() && !load.dp_rank_count_unverified {
             if let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) {
                 file.record_polled_ranks(declared);
             }
@@ -1512,7 +1517,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 kept.push(match response {
                     Some(load) if !load.loads.is_empty() => {
                         self.record_polled_rank_count(worker, load);
-                        Self::lay_polled(&mut reports, worker.url(), load, &ranks, read_at)
+                        Self::lay_polled(
+                            &mut reports,
+                            worker.url(),
+                            Some(worker),
+                            load,
+                            &ranks,
+                            read_at,
+                        )
                     }
                     Some(_) => {
                         Self::drop_leaving(&mut reports, worker.url(), &ranks.leaving);
@@ -1946,6 +1958,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // worker on a path that only runs on lag recovery.
         self.load_state.clear();
         self.native_loads_memo.clear();
+        self.polled_rank_counts.lock().clear();
         // What the sink keeps is void with the feed, and the sink is told:
         // the monitor's own drops its cache of rank loads and fails every
         // overload veto open.
@@ -2088,9 +2101,12 @@ impl<G: Generation> WorkerMonitor<G> {
     /// ([`Self::stop`]).
     /// Records the engine's declared managed rank count from an authoritative
     /// single-engine poll (carrying absolute token capacity, excluding
-    /// Prometheus gauge fallbacks and gateway fleet rollups).
+    /// Prometheus gauge fallbacks, truncated answers, retired worker handles,
+    /// and gateway fleet rollups).
     fn record_polled_rank_count(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
         if worker.dp_rank().is_some()
+            || !self.worker_registry.is_current_handle(worker)
+            || load.dp_rank_count_unverified
             || !load.has_absolute_token_data()
             || !load.ranks_are_dp_ranks()
         {
@@ -2995,6 +3011,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else if one_engine && left != 0 {
                     let left = i32::try_from(left).unwrap_or(i32::MAX);
                     answer.dp_rank_count = answer.dp_rank_count.saturating_sub(left).max(0);
+                    // Rows were dropped at the rank bound, so the reduced
+                    // count no longer covers the engine's full rank set.
+                    answer.dp_rank_count_unverified = true;
                 }
             }
             let dropped: usize = report

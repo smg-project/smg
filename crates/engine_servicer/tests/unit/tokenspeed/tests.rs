@@ -2827,6 +2827,31 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
         .into_inner();
     let add = recv_add(&mut rank1_in).await;
     assert_eq!((add.rid.as_str(), add.bootstrap_room), ("room-7", Some(7)));
+    // Socket 0 is declared rank 1 and now holds `room-7` without a load tail;
+    // rank 1 must leave `active_token_usage` unset while idle rank 0 (socket 1)
+    // still reports `Some(0.0)`.
+    let rank1_busy = client
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(1),
+            include: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rank1_busy.loads.len(), 1);
+    assert_eq!(rank1_busy.loads[0].dp_rank, 1);
+    assert_eq!(rank1_busy.loads[0].active_token_usage, None);
+    let rank0_idle = client
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(0),
+            include: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rank0_idle.loads.len(), 1);
+    assert_eq!(rank0_idle.loads[0].dp_rank, 0);
+    assert_eq!(rank0_idle.loads[0].active_token_usage, Some(0.0));
     let mut even = client
         .generate(disaggregated_request("room-8", 8))
         .await

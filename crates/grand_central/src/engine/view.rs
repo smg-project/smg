@@ -384,12 +384,17 @@ pub struct LoadRow {
     /// counted in `active_kv_tokens` are not billed a second time. The host's
     /// own reading of the report, in no plugin's view.
     pub decode_transfer_reqs: u32,
-    /// Verified independent DP rank count behind this report (`0` when
-    /// unverified, incomplete, or a fleet rollup, which scorers treat as `1`);
-    /// scales decode drain capacity so multi-rank DP workers compare fairly
-    /// against single-rank peers. The host's own reading of the report, in no
-    /// plugin's view.
+    /// Verified DP scheduler count behind this report (`0` when unverified,
+    /// incomplete, or a fleet rollup, which scorers treat as `1`); paired with
+    /// `attn_dp_width` to scale decode drain capacity across heterogeneous DP
+    /// widths. The host's own reading of the report, in no plugin's view.
     pub dp_ranks: u16,
+    /// Shared SGLang attention-DP group divisor (`0` or `1` for plain DP, `k`
+    /// when `k` schedulers share one tensor-parallel group); divides the
+    /// decode drain rate so grouped (`k / k = 1`) and rank-pinned (`1 / k`)
+    /// attention-DP workers agree. Packs into `LoadRow`'s existing padding.
+    /// The host's own reading of the report, in no plugin's view.
+    pub attn_dp_width: u16,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's

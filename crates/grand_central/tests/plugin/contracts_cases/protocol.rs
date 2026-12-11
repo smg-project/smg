@@ -62,6 +62,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "active_kv_invalid",
                 "decode_transfer_reqs",
                 "dp_ranks",
+                "attn_dp_width",
             ],
             wire_only: &[],
             wire: &[

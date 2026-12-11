@@ -215,12 +215,12 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
     let (loads, aggregate) = rank_entries(
-        client.get_loads().loads,
+        client.get_loads_by_rank().loads,
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |dp_rank| unreported_entry(state, dp_rank, &capacity, client),
     );
     let aggregate = ts::AggregateMetrics {
         total_running_reqs: aggregate.running,
@@ -252,12 +252,12 @@ pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<ts::Sched
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     rank_entry(
-        |index| client.rank_load(index),
+        |index| client.rank_load_by_rank(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |rank| unreported_entry(state, rank, &capacity),
+        |rank| unreported_entry(state, rank, &capacity, client),
     )
 }
 
@@ -297,7 +297,7 @@ fn reported_entry(
         num_resident_tokens: load.num_resident_tokens,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
-            .engine_load(load.dp_rank as u32)
+            .engine_load_for_rank(load.dp_rank as u32)
             .and_then(|load| load.num_waiting_uncached_tokens)
             .map_or(estimate.queued_token_work, |tokens| {
                 i32::try_from(tokens).unwrap_or(i32::MAX)
@@ -311,17 +311,21 @@ fn reported_entry(
 
 /// A connected rank no load tail has reported yet: a zero-filled entry with
 /// the servicer's own figures for the rank (see [`rank_entries`]).
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    capacity: &Capacity,
+    client: &ZmqEngineClient,
+) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
+    // Emit 0.0 only when the backing engine for `dp_rank` (mapped through the
+    // handshake rank table) has no in-flight requests on the ZMQ connector.
+    let busy = u32::try_from(dp_rank).is_ok_and(|rank| client.rank_has_in_flight(rank));
     ts::SchedulerLoad {
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
-        // Emit 0.0 only when this rank has no live client requests in flight;
-        // if a live request on `dp_rank` is generating without a load tail
-        // (`kv_total_pages == 0`), leave `active_token_usage` unset while
-        // other genuinely idle ranks still report 0.0.
-        active_token_usage: (!state.shared.loads.rank_has_active(dp_rank)).then_some(0.0),
+        active_token_usage: (!busy).then_some(0.0),
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,

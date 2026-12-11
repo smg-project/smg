@@ -174,13 +174,14 @@ impl LeastLoad {
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
     }
 
-    /// Aggregate decode drain rate: `default_throughput` scaled by the report's
-    /// verified independent DP rank count (`>= 1`), so multi-rank DP workers
-    /// compare fairly against single-rank peers while staying continuous across
-    /// poll releases.
+    /// Aggregate decode drain rate: `default_throughput` scaled by verified DP
+    /// scheduler count and divided by any shared SGLang attention-DP group
+    /// width (`dp_ranks / attn_dp_width`), so plain DP, grouped attention-DP
+    /// (`4 / 4 = 1x`), and rank-pinned attention-DP (`1 / 4 = 0.25x`) all
+    /// compare fairly against single-rank peers.
     #[inline(always)]
     fn decode_drain_rate(&self, r: &LoadRow) -> f32 {
-        self.default_throughput * f32::from(r.dp_ranks.max(1))
+        self.default_throughput * f32::from(r.dp_ranks.max(1)) / f32::from(r.attn_dp_width.max(1))
     }
 
     /// The token-work a reporting candidate owes once its credit work is

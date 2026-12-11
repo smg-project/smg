@@ -560,8 +560,35 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             attn_row.active_kv_tokens,
             attn_row.active_kv_tokens_counted,
             attn_row.dp_ranks,
+            attn_row.attn_dp_width,
         ),
-        (40_000, true, 1)
+        (40_000, true, 4, 4)
+    );
+
+    // Rank-pinned attention-DP worker (1 scheduler of 4 sharing one TP group)
+    // carries `dp_ranks = 1, attn_dp_width = 4` so its drain rate is 1/4x.
+    let mut pinned_attn = rank(1, 0, 0.06, 200.0, None);
+    pinned_attn.num_used_tokens = 6_000;
+    pinned_attn.max_total_num_tokens = 100_000;
+    let pinned_attn_row = load_row_with_options(
+        &report(vec![pinned_attn]),
+        Role::Decode,
+        LoadRowOptions {
+            require_active_usage: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            pinned_attn_row.active_kv_tokens,
+            pinned_attn_row.active_kv_tokens_counted,
+            pinned_attn_row.dp_ranks,
+            pinned_attn_row.attn_dp_width,
+        ),
+        (6_000, true, 1, 4)
     );
 
     // Incomplete DP report (`dp_rank_count > loads.len()`) is uncounted.

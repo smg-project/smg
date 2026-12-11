@@ -42,15 +42,15 @@ pub(crate) struct LoadRowOptions {
 }
 
 impl LoadRowOptions {
-    /// Independent replica count behind `schedulers` verified DP snapshots.
-    fn independent_replicas(self, schedulers: u32) -> u32 {
-        if schedulers <= 1 {
-            return schedulers.max(1);
-        }
+    /// Divisor (`>= 1`) applied to a decode worker's scheduler-scaled drain
+    /// rate so attention-DP schedulers sharing one tensor-parallel group
+    /// divide one replica's rate across the group — both grouped (`k / k`)
+    /// and rank-pinned (`1 / k`).
+    fn attention_dp_divisor(self, schedulers: u32) -> u32 {
         match self.attention_dp_width {
-            None => schedulers,
-            Some(0) => 1,
-            Some(width) => (schedulers / width.max(1)).max(1),
+            None => 1,
+            Some(0) => schedulers.max(1),
+            Some(width) => width.max(1),
         }
     }
 }
@@ -155,9 +155,9 @@ pub(crate) fn load_row_with_options(
         } else {
             0
         },
-        dp_ranks: verified_dp_ranks.map_or(0, |n| {
-            u16::try_from(options.independent_replicas(n)).unwrap_or(u16::MAX)
-        }),
+        dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
+        attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks.unwrap_or(1)))
+            .unwrap_or(u16::MAX),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,

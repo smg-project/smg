@@ -78,27 +78,19 @@ pub(super) async fn generate(
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let first_sub = subs
-                .iter()
-                .find(|sub| sub.index() == 0)
-                .or_else(|| subs.first());
-            let rank = rank_of(first_sub.and_then(TokenSpeedGenerateStream::engine_index));
-            let probe = state.shared.loads.submit(Submission {
-                request_id: &request_id,
-                rank,
-                prompt_tokens,
-                at,
-            });
-            for sub in &subs {
-                if Some(sub.index()) != first_sub.map(TokenSpeedGenerateStream::index) {
-                    state
-                        .shared
-                        .loads
-                        .track_rank(&request_id, rank_of(sub.engine_index()));
-                }
-            }
+            let rank = rank_of(
+                subs.iter()
+                    .find(|sub| sub.index() == 0)
+                    .or_else(|| subs.first())
+                    .and_then(TokenSpeedGenerateStream::engine_index),
+            );
             (
-                probe,
+                state.shared.loads.submit(Submission {
+                    request_id: &request_id,
+                    rank,
+                    prompt_tokens,
+                    at,
+                }),
                 Some(PendingGuard::new(Arc::clone(state), &request_id)),
                 state.shared.metrics.request(
                     arrival,

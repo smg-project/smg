@@ -1527,6 +1527,28 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "DP=2 worker (12k / 2 ranks) must beat DP=1 worker (10k / 1 rank): {scores:?}"
     );
 
+    // Rank-pinned attention-DP worker (1 scheduler sharing a 4-way TP group,
+    // 6k tokens -> 6k / (2000 / 4) = 12.0s) must lose to a single-rank peer
+    // holding 10k tokens (10k / 2000 = 5.0s), matching the grouped result.
+    let mut pinned_attn = candidate(0, 1);
+    pinned_attn.role = Role::Decode;
+    pinned_attn.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 60,
+        active_kv_permille: 60,
+        active_kv_tokens: 6_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        attn_dp_width: 4,
+        ..LoadRow::default()
+    });
+    let pinned_attn_pool = [pinned_attn, dp1];
+    dp_ll.score(&facts, &pinned_attn_pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "single-rank peer (10k / 1x) must beat rank-pinned attn-DP rank (6k / 0.25x): {scores:?}"
+    );
+
     // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,
     // 120k active KV) + worker 2 (ratio-only, 3 running, uncounted). Because
     // worker 2 lacks active KV counts, all three fall back to running * p̄,
