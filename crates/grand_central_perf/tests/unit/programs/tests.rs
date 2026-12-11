@@ -386,6 +386,16 @@ fn a_build_whose_lock_file_cannot_be_opened_says_so() {
     );
 }
 
+/// A lock that fails is the system's error, not a lock that another holds.
+#[test]
+fn a_lock_that_fails_returns_the_systems_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = File::create(dir.path().join(HELD)).unwrap();
+    let failed = TryLockError::Error(io::Error::from(ErrorKind::PermissionDenied));
+    let error = Held::taken(file, Err(failed)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
 /// A build whose name cannot be written leaves nothing of itself: the folder it made
 /// goes under the lock that it held from the start, and the side stands as it was.
 #[test]
