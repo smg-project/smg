@@ -2,7 +2,7 @@
 name = "smg-grand-central"
 version = "0.1.0"
 edition = "2021"
-description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and, in later steps, the standalone controller's store, ingestion, API and election"
+description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 keywords = ["routing", "policy", "load-balancing", "llm"]

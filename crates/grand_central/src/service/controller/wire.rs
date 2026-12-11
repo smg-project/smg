@@ -1,4 +1,4 @@
-//! The decide wire (design 5.2, appendix A): a `DecideRequest` as the
+//! The decide wire: a `DecideRequest` as the
 //! engine reads a request, and the engine's decision as the wire's answer.
 //!
 //! A frame is checked once, where it is read ([`Checked::new`]): what the

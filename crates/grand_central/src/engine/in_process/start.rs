@@ -37,9 +37,10 @@ pub struct WorkerData {
     /// crate's registry is one.
     pub registry: Arc<dyn Members>,
     /// The program's load channel: its load monitor's subscription. The
-    /// engine keeps it whatever its document: under a document that reads
-    /// no load report and no named signal, and none of whose stages keeps
-    /// a report, its task keeps no snapshot of it. `None` from a
+    /// engine keeps it whatever its document, and its task keeps the
+    /// channel's newest snapshot at hand: under a document that reads no
+    /// load report and no named signal, and none of whose stages keeps a
+    /// report, nothing reads that snapshot. `None` from a
     /// program that runs no load monitor at its start: a decision whose
     /// request gives no snapshot reads no load report until the program
     /// hands a channel ([`InProcess::set_loads`]).

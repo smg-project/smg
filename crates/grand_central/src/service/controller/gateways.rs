@@ -1,4 +1,4 @@
-//! Who is present (design 4.3, the stream rule): a gateway is present from
+//! Who is present (the stream rule): a gateway is present from
 //! its `Welcome` until its grace period ends with no new `Hello`, one
 //! period more at most while a session a newer one replaced still runs,
 //! and what the store holds under its key lives exactly that long: its
@@ -11,7 +11,7 @@
 //! The sweep only lets go what a gateway that ended held, so a late sweep
 //! changes no answer.
 //!
-//! Three rules come from the fence (design 5.3). A replica whose fence is
+//! Three rules come from the fence. A replica whose fence is
 //! closed lets nothing go: a fenced leader releases nothing. At a take
 //! every gone gateway's period starts again: no `Hello` could be welcomed
 //! here while this replica did not lead, so that time is not the gateway's
@@ -34,7 +34,7 @@
 //! lands under a key no row holds, and stands until the gateway is
 //! welcomed and let go again.
 //!
-//! A gateway's vetoes are noted here by kind (design 5.1). The store shows
+//! A gateway's vetoes are noted here by kind. The store shows
 //! one veto a gateway and worker, with no kind and two ends. The first is
 //! the latest of the kinds' ends that still stand, so a kind that clears
 //! never lifts another. The second is the veto's hold: the latest end of

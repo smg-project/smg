@@ -1,4 +1,4 @@
-//! The decision slots (design 5.5): the threads the controller's decisions
+//! The decision slots: the threads the controller's decisions
 //! run on, each behind one bounded queue.
 //!
 //! A model's decisions all run on one decider ([`DecisionSlots::of`]): the
@@ -194,10 +194,10 @@
 //! refuses the request ([`frame_decision::decide`]). Its decider answers
 //! and counts that request as one its own catch held.
 //!
-//! What this step leaves to the next ones. A decision reads no load report
-//! under a document with a stage that keeps reports. An encode request has
-//! no decision, and neither has a decode frame that names no lease under a
-//! plan that pairs the decode phase.
+//! A decision reads no load report under a document with a stage that
+//! keeps reports. A frame of the encode phase that states no
+//! `DecideRequest.encode` has no decision, and neither has a decode frame
+//! that names no lease under a plan that pairs the decode phase.
 
 use std::{
     io, mem,
@@ -331,9 +331,9 @@ pub(crate) struct DecideStats {
     pub(crate) busy: [AtomicU64; 9],
     /// Decisions that panicked.
     pub(crate) faults: AtomicU64,
-    /// Requests that have no decision over worker lists: an encode
-    /// request, which has none yet, and a decode frame that names no
-    /// lease under a plan that pairs the decode phase.
+    /// Requests that have no decision over worker lists: a frame of the
+    /// encode phase that states no `DecideRequest.encode`, and a decode
+    /// frame that names no lease under a plan that pairs the decode phase.
     pub(crate) pair_sides: AtomicU64,
     /// Requests that carried their prompt as text.
     pub(crate) texts: AtomicU64,
