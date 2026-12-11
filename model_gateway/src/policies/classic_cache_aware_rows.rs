@@ -1129,7 +1129,7 @@ fn rows() -> Vec<Row> {
         "events-under-a-decay-one-backlog-on-every-holder-decays-nobody",
         Events,
         decayed(0.5),
-        waiting(&[(0, Some(512)), (0, Some(512)), (0, Some(0)), (0, Some(0))]),
+        waiting(&[(0, Some(4096)), (0, Some(4096)), (0, Some(0)), (0, Some(0))]),
         two_depths.clone(),
     ));
     // A holder with no report is not decayed: its three blocks stand
@@ -1289,7 +1289,7 @@ fn rows() -> Vec<Row> {
         deeper,
     ));
     // A booking takes no decay: the worker booked the whole prompt leads
-    // sixteen request's sizes behind, over three blocks the index holds
+    // a hundred request's sizes behind, over three blocks the index holds
     // for a worker with an empty queue.
     rows.push(sequence_row(
         "events-inside-an-accounting-time-a-booking-takes-no-decay",
@@ -1306,7 +1306,7 @@ fn rows() -> Vec<Row> {
             Step::Reports(vec![
                 Some(usage(100)),
                 Some(Report {
-                    waiting_tokens: 1_024,
+                    waiting_tokens: 6_400,
                     ..usage(100)
                 }),
                 Some(usage(100)),
@@ -1415,92 +1415,6 @@ fn rows() -> Vec<Row> {
             ]),
             pick(&LONG),
             pick(&ASIDE),
-        ],
-    ));
-
-    // Backend-reported concurrency spills a holder whose local in-flight count
-    // is diluted across router replicas, and a queueing holder spills below
-    // the four-request count floor when its excess waiting token-work beats
-    // its held prefix (holding when every worker carries the same queue).
-    rows.push(sequence_row(
-        "events-a-holder-loaded-across-replicas-spills-from-reported-concurrency",
-        Events,
-        PLAIN,
-        idle(4),
-        vec![
-            stored(0, &LONG),
-            Step::Loads(vec![1, 0, 0, 0]),
-            Step::Reports(vec![
-                Some(Report {
-                    running: 8,
-                    ..usage(0)
-                }),
-                Some(usage(0)),
-                Some(Report {
-                    running: 1,
-                    ..usage(0)
-                }),
-                Some(Report {
-                    running: 2,
-                    ..usage(0)
-                }),
-            ]),
-            pick(&LONG),
-        ],
-    ));
-    rows.push(sequence_row(
-        "events-a-queueing-holder-spills-past-its-held-prefix-below-the-count-floor",
-        Events,
-        PLAIN,
-        idle(3),
-        vec![
-            stored(0, &LONG),
-            Step::Loads(vec![1, 0, 0]),
-            Step::Reports(vec![
-                Some(Report {
-                    running: 1,
-                    queued: 2,
-                    waiting_tokens: 16_384,
-                    ..usage(0)
-                }),
-                Some(usage(0)),
-                Some(Report {
-                    running: 1,
-                    ..usage(0)
-                }),
-            ]),
-            pick(&LONG),
-        ],
-    ));
-    rows.push(sequence_row(
-        "events-a-uniformly-queueing-pool-keeps-cache-affinity",
-        Events,
-        PLAIN,
-        idle(3),
-        vec![
-            stored(0, &LONG),
-            Step::Loads(vec![1, 1, 1]),
-            Step::Reports(vec![
-                Some(Report {
-                    running: 2,
-                    queued: 2,
-                    waiting_tokens: 16_384,
-                    ..usage(0)
-                }),
-                Some(Report {
-                    running: 2,
-                    queued: 2,
-                    waiting_tokens: 16_384,
-                    ..usage(0)
-                }),
-                Some(Report {
-                    running: 2,
-                    queued: 2,
-                    waiting_tokens: 16_384,
-                    ..usage(0)
-                }),
-            ]),
-            pick(&LONG),
         ],
     ));
 

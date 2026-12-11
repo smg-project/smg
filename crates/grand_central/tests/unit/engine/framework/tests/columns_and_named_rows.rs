@@ -198,9 +198,6 @@ fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build()
                     mean_in_flight: None,
                     tree: None,
                     cap: Cap::Unsaid,
-                    drawn_reported_mean: 0.0,
-                    drawn_min_backlog: 0,
-                    drawn_flags: 0,
                 }),
                 ..RequestFacts::default()
             };

@@ -50,7 +50,7 @@ fn a_stage_under_an_accounting_time_says_that_it_weighs_every_holder() {
     assert!(!accounted(Some(0), None).weighs_every_holder());
     assert!(!accounted(None, None).weighs_every_holder());
     assert!(!affinity(None).weighs_every_holder());
-    assert!(accounted(Some(200), None).needs().loads);
+    assert!(!accounted(Some(200), None).needs().loads);
 }
 
 /// Under an accounting time a depth the record states past the index's is
@@ -69,11 +69,11 @@ fn a_recorded_depth_past_the_indexs_takes_no_decay_under_an_accounting_time() {
     // The index's eight blocks stand at four, two request's sizes over
     // the floor, and its six at the floor stand whole. The record's five
     // stand whole under the heaviest backlog of all: the six lead.
-    let pool = [sent(0, 8, 0, 512), sent(1, 6, 0, 0), sent(2, 0, 5, 1_024)];
+    let pool = [sent(0, 8, 0, 512), sent(1, 6, 0, 0), sent(2, 0, 5, 4_096)];
     assert_eq!(scores(&timed, &request, &pool), [0.5, 1.0, 0.5]);
     // The record's seven lead, undecayed. With no time they are decayed
-    // as any match, and stand at 7 / 3 beside the six.
-    let pool = [sent(0, 8, 0, 512), sent(1, 6, 0, 0), sent(2, 0, 7, 1_024)];
+    // as any match, and stand at nothing beside the six.
+    let pool = [sent(0, 8, 0, 512), sent(1, 6, 0, 0), sent(2, 0, 7, 4_096)];
     assert_eq!(scores(&timed, &request, &pool), [0.5, 0.5, 1.0]);
     assert_eq!(scores(&untimed, &request, &pool), [0.5, 1.0, 0.5]);
     // A worker the record alone names sets no floor: one backlog on both

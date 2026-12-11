@@ -217,8 +217,7 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         &pool,
         &mut |_: &Candidate| true,
         &mut kept,
-    )
-    .avg_local;
+    );
     assert_eq!(mean, 4.0);
 }
 

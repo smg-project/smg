@@ -65,6 +65,18 @@ const HELD_GUARD_CANDIDATES: usize = 7;
 /// history then folds behind it, so the next report can release it, and
 /// the tally exceeds the dispatches no report reflects by at most what one
 /// sealed entry holds.
+/// Oldest per-rank sample instant among contributing DP ranks, falling back to
+/// `fallback` when entries omit per-rank stamps or `loads` is empty.
+#[inline]
+fn oldest_rank_sampled_at(report: &WorkerLoadResponse, fallback: Instant) -> Instant {
+    report
+        .loads
+        .iter()
+        .map(|rank| rank.sampled_at.unwrap_or(fallback))
+        .min()
+        .map_or(fallback, |oldest| oldest.min(fallback))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DispatchEntry {
     at: Instant,
@@ -666,7 +678,7 @@ impl LeastLoadPolicy {
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
         let sampled_at = report.map(|(_, sampled_at)| sampled_at);
         let release_at = if track_completions {
-            report.map(|(load, sampled_at)| load.oldest_rank_sampled_at(sampled_at))
+            report.map(|(load, sampled_at)| oldest_rank_sampled_at(load, sampled_at))
         } else {
             sampled_at
         };

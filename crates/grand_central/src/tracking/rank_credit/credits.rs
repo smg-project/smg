@@ -2,14 +2,8 @@
 //! built of one credit a rank and the table that finds a rank's.
 
 #[cfg(feature = "in-process")]
-use std::sync::atomic::AtomicU64;
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{collections::VecDeque, sync::Arc};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -104,9 +98,6 @@ impl RankSend {
 #[derive(Debug)]
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
-    /// Fast lock-free indicator that `tally` currently holds at least one
-    /// rank row, so hot-path readers can skip `ArcSwap::load` while idle.
-    has_entries: AtomicBool,
     /// The workers a membership change named, each beside the instant
     /// the next row of a rank of it counts its ended sends behind
     /// ([`Self::forget`]): the newest [`DROPPED_KEPT`] of them, oldest
@@ -132,7 +123,6 @@ impl Default for Credits {
     fn default() -> Self {
         Self {
             tally: ArcSwap::from_pointee(RankTable::default()),
-            has_entries: AtomicBool::new(false),
             dropped: Mutex::default(),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
@@ -141,12 +131,6 @@ impl Default for Credits {
 }
 
 impl Credits {
-    /// Whether the tally currently holds at least one rank row.
-    #[inline(always)]
-    pub(crate) fn has_entries(&self) -> bool {
-        self.has_entries.load(Ordering::Acquire)
-    }
-
     /// Dispatches no report reflects yet on `worker`, over every rank of it.
     pub(crate) fn held(&self, worker: WorkerId) -> usize {
         self.tally
@@ -194,7 +178,6 @@ impl Credits {
             next.insert(rank, Arc::new(row));
             Arc::new(next)
         });
-        self.has_entries.store(true, Ordering::Release);
         drop(dropped);
         self.tally.load().get(&rank).map(Arc::clone)
     }
@@ -247,8 +230,6 @@ impl Credits {
             }
             Arc::new(tally.retained(|rank, _| !gone(rank)))
         });
-        self.has_entries
-            .store(!self.tally.load().is_empty(), Ordering::Release);
         let at_micros = now();
         for (rank, row) in stood.iter().filter(|(rank, _)| gone(rank)) {
             Self::note(&mut dropped, rank.0, row.dropped_at().max(at_micros));
@@ -303,10 +284,7 @@ impl Credits {
     /// ([`DispatchCredit::succeed`](crate::tracking::dispatch_credit::DispatchCredit::succeed)).
     pub(in crate::tracking) fn succeed(&self, standing: &Self) {
         self.take_notes(std::iter::once(standing));
-        let table = standing.tally.load_full();
-        let non_empty = !table.is_empty();
-        self.tally.store(table);
-        self.has_entries.store(non_empty, Ordering::Release);
+        self.tally.store(standing.tally.load_full());
     }
 
     /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
@@ -371,9 +349,7 @@ impl Credits {
                 next.insert(*rank, Arc::new(copy));
             }
         }
-        let non_empty = !next.is_empty();
         self.tally.store(Arc::new(next));
-        self.has_entries.store(non_empty, Ordering::Release);
     }
 
     /// Holds on `copy` a copy of what this tally holds, and marks each
@@ -397,10 +373,8 @@ impl Credits {
         for (rank, _) in held.iter() {
             laid.insert(*rank, Arc::new(RankCredit::default()));
         }
-        let non_empty = !laid.is_empty();
         let laid = Arc::new(laid);
         copy.tally.store(Arc::clone(&laid));
-        copy.has_entries.store(non_empty, Ordering::Release);
         self.copied.store(generation, Ordering::Relaxed);
         for (rank, row) in held.iter() {
             if let Some(copy) = laid.get(rank) {
@@ -451,6 +425,7 @@ impl Credits {
     /// One send of `row`, a row of this tally, ended
     /// ([`RankCredit::send_ended`]): the row reads this tally's mark, and
     /// the row's own mark comes back. Built into each caller.
+    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(in crate::tracking) fn send_ended(
         &self,
@@ -459,30 +434,15 @@ impl Credits {
         sent_micros: u64,
         takes: impl FnOnce() -> bool,
     ) -> u64 {
-        #[cfg(feature = "in-process")]
-        {
-            row.send_ended(tokens, sent_micros, takes, &self.copied)
-        }
-        #[cfg(not(feature = "in-process"))]
-        {
-            let _ = self;
-            row.send_ended(tokens, sent_micros, takes)
-        }
+        row.send_ended(tokens, sent_micros, takes, &self.copied)
     }
 
     /// Whether no count took a copy of this tally that is told its later
     /// words ([`Self::copy_told`]): the tally's mark stands at zero.
+    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(in crate::tracking) fn unmarked(&self) -> bool {
-        #[cfg(feature = "in-process")]
-        {
-            self.copied.load(Ordering::Relaxed) == 0
-        }
-        #[cfg(not(feature = "in-process"))]
-        {
-            let _ = self;
-            true
-        }
+        self.copied.load(Ordering::Relaxed) == 0
     }
 
     /// The longest of `reads`, as it was read: of two as long, the
@@ -496,11 +456,11 @@ impl Credits {
     /// note. The copy stands behind it, so the end of a send that a
     /// report let go takes nothing of the copy either.
     pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
-        let counted = |(folds, lanes, _, _, _): &HeldSends| {
+        let counted = |(folds, lanes, _): &HeldSends| {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
-        let since = |(_, _, [(_, since), _], _, _): &HeldSends| *since;
+        let since = |(_, _, [(_, since), _]): &HeldSends| *since;
         let longest = reads.reduce(|longest, read| {
             let (most, more) = (counted(&longest), counted(&read));
             let later = more == 0 && most == 0 && since(&read) > since(&longest);

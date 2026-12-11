@@ -475,10 +475,6 @@ impl Scorer for LeastLoad {
         "least-load"
     }
 
-    fn dispatch_credit(&self) -> Option<&Arc<DispatchCredit>> {
-        Some(&self.sent)
-    }
-
     // Costs by the count in flight and its credits: late ones move the pick.
     fn refuses_by_reports(&self) -> bool {
         false

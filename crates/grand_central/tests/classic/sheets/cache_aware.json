@@ -1,5 +1,5 @@
 {
-  "recorded_from": "f9a6c8bb224face2c5a142193ecd30f8bce22b37",
+  "recorded_from": "0b32fe727eb9b43098f64b29c3a001b03de9ac15",
   "policy": "cache_aware",
   "rows": [
     {
@@ -1017,8 +1017,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3055,
-            2945,
+            2964,
+            3036,
             0
           ]
         }
@@ -2000,8 +2000,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2989,
-            3011,
+            2993,
+            3007,
             0
           ]
         }
@@ -2583,8 +2583,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            5794,
-            206,
+            5791,
+            209,
             0,
             0
           ]
@@ -2675,9 +2675,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3061,
-            1873,
-            1066,
+            3023,
+            1831,
+            1146,
             0
           ]
         }
@@ -2767,9 +2767,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3404,
+            3402,
             0,
-            2596,
+            2598,
             0
           ]
         }
@@ -3001,7 +3001,7 @@
             "running": 0,
             "queued": 0,
             "resident_tokens": null,
-            "waiting_tokens": 512,
+            "waiting_tokens": 4096,
             "throughput": 0,
             "kv_usage_permille": 100
           }
@@ -3013,7 +3013,7 @@
             "running": 0,
             "queued": 0,
             "resident_tokens": null,
-            "waiting_tokens": 512,
+            "waiting_tokens": 4096,
             "throughput": 0,
             "kv_usage_permille": 100
           }
@@ -3499,8 +3499,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1641,
-            4359,
+            1659,
+            4341,
             0,
             0
           ]
@@ -4204,7 +4204,7 @@
               "running": 0,
               "queued": 0,
               "resident_tokens": null,
-              "waiting_tokens": 1024,
+              "waiting_tokens": 6400,
               "throughput": 0,
               "kv_usage_permille": 100
             },
@@ -4838,369 +4838,6 @@
         "sequence": [
           1,
           2
-        ]
-      }
-    },
-    {
-      "name": "events-a-holder-loaded-across-replicas-spills-from-reported-concurrency",
-      "matcher": "events",
-      "config": {
-        "cache_threshold": 0.5,
-        "balance_abs_threshold": 32,
-        "balance_rel_threshold": 1.1,
-        "block_size": 16,
-        "balance_token_usage_threshold": 1.0,
-        "overload_token_usage_threshold": 1.0
-      },
-      "workers": [
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        }
-      ],
-      "steps": [
-        {
-          "stored": {
-            "worker": 0,
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ]
-          }
-        },
-        {
-          "loads": [
-            1,
-            0,
-            0,
-            0
-          ]
-        },
-        {
-          "reports": [
-            {
-              "running": 8,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 0,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 1,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 2,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            }
-          ]
-        },
-        {
-          "pick": {
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ],
-            "tried": []
-          }
-        }
-      ],
-      "outcome": {
-        "sequence": [
-          1
-        ]
-      }
-    },
-    {
-      "name": "events-a-queueing-holder-spills-past-its-held-prefix-below-the-count-floor",
-      "matcher": "events",
-      "config": {
-        "cache_threshold": 0.5,
-        "balance_abs_threshold": 32,
-        "balance_rel_threshold": 1.1,
-        "block_size": 16,
-        "balance_token_usage_threshold": 1.0,
-        "overload_token_usage_threshold": 1.0
-      },
-      "workers": [
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        }
-      ],
-      "steps": [
-        {
-          "stored": {
-            "worker": 0,
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ]
-          }
-        },
-        {
-          "loads": [
-            1,
-            0,
-            0
-          ]
-        },
-        {
-          "reports": [
-            {
-              "running": 1,
-              "queued": 2,
-              "resident_tokens": null,
-              "waiting_tokens": 16384,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 0,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 1,
-              "queued": 0,
-              "resident_tokens": null,
-              "waiting_tokens": 0,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            }
-          ]
-        },
-        {
-          "pick": {
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ],
-            "tried": []
-          }
-        }
-      ],
-      "outcome": {
-        "sequence": [
-          1
-        ]
-      }
-    },
-    {
-      "name": "events-a-uniformly-queueing-pool-keeps-cache-affinity",
-      "matcher": "events",
-      "config": {
-        "cache_threshold": 0.5,
-        "balance_abs_threshold": 32,
-        "balance_rel_threshold": 1.1,
-        "block_size": 16,
-        "balance_token_usage_threshold": 1.0,
-        "overload_token_usage_threshold": 1.0
-      },
-      "workers": [
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        },
-        {
-          "in_flight": 0,
-          "state": "free",
-          "report": {
-            "running": 0,
-            "queued": 0,
-            "resident_tokens": null,
-            "waiting_tokens": 0,
-            "throughput": 0,
-            "kv_usage_permille": 0
-          }
-        }
-      ],
-      "steps": [
-        {
-          "stored": {
-            "worker": 0,
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ]
-          }
-        },
-        {
-          "loads": [
-            1,
-            1,
-            1
-          ]
-        },
-        {
-          "reports": [
-            {
-              "running": 2,
-              "queued": 2,
-              "resident_tokens": null,
-              "waiting_tokens": 16384,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 2,
-              "queued": 2,
-              "resident_tokens": null,
-              "waiting_tokens": 16384,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            },
-            {
-              "running": 2,
-              "queued": 2,
-              "resident_tokens": null,
-              "waiting_tokens": 16384,
-              "throughput": 0,
-              "kv_usage_permille": 0
-            }
-          ]
-        },
-        {
-          "pick": {
-            "prompt": [
-              [
-                1000,
-                4096
-              ]
-            ],
-            "tried": []
-          }
-        }
-      ],
-      "outcome": {
-        "sequence": [
-          0
         ]
       }
     },

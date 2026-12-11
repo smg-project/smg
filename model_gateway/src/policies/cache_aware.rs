@@ -124,7 +124,7 @@ use smg_worker::{
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::state::{LoadReceiver, LoadSnapshot},
-    worker::FreshRankLoad,
+    worker::WorkerLoadResponse,
 };
 use tracing::{debug, error, warn};
 
@@ -233,6 +233,160 @@ impl SpillPoolContext<'_> {
     }
 }
 
+/// Per-worker fresh DP-rank aggregate used by the cache-aware spill gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreshRankLoad {
+    running_reqs: u64,
+    waiting_reqs: u64,
+    waiting_uncached_tokens: u64,
+    all_fresh: bool,
+    oldest_fresh_sampled_at: Instant,
+    newest_fresh_sampled_at: Instant,
+}
+
+/// Aggregate request and waiting-queue counts over DP-rank entries sampled
+/// within `max_age` of `now`; `None` when every contributing rank is stale.
+fn fresh_rank_load(
+    report: &WorkerLoadResponse,
+    now: Instant,
+    fallback: Instant,
+    max_age: Duration,
+) -> Option<FreshRankLoad> {
+    if report.loads.is_empty() {
+        return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
+            running_reqs: 0,
+            waiting_reqs: 0,
+            waiting_uncached_tokens: 0,
+            all_fresh: true,
+            oldest_fresh_sampled_at: fallback,
+            newest_fresh_sampled_at: fallback,
+        });
+    }
+    let mut fresh_count = 0usize;
+    let mut running_reqs = 0u64;
+    let mut waiting_reqs = 0u64;
+    let mut waiting_uncached_tokens = 0u64;
+    let mut oldest: Option<Instant> = None;
+    let mut newest: Option<Instant> = None;
+    for rank in &report.loads {
+        let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+        if now.saturating_duration_since(at) <= max_age {
+            fresh_count += 1;
+            running_reqs = running_reqs
+                .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
+            waiting_reqs = waiting_reqs
+                .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
+            waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
+                u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
+            );
+            oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
+            newest = Some(newest.map_or(at, |prev| prev.max(at)));
+        }
+    }
+    let oldest_fresh_sampled_at = oldest?;
+    let newest_fresh_sampled_at = newest?;
+    Some(FreshRankLoad {
+        running_reqs,
+        waiting_reqs,
+        waiting_uncached_tokens,
+        all_fresh: fresh_count == report.loads.len(),
+        oldest_fresh_sampled_at,
+        newest_fresh_sampled_at,
+    })
+}
+
+/// Unreflected active post-sample dispatches `(tokens, reqs)` across staggered
+/// fresh DP-rank samples: walks fresh rank timestamps newest-to-oldest so an
+/// idle rank heartbeat cannot erase active sends to an older rank while sends
+/// reflected in a busy newer rank are not double-counted.
+fn unreflected_fresh_credit(
+    report: &WorkerLoadResponse,
+    now: Instant,
+    fallback: Instant,
+    max_age: Duration,
+    fresh: FreshRankLoad,
+    mut after: impl FnMut(Instant) -> (u64, usize),
+) -> (u64, usize) {
+    if report.loads.len() <= 1 || fresh.oldest_fresh_sampled_at == fresh.newest_fresh_sampled_at {
+        return after(fresh.newest_fresh_sampled_at);
+    }
+    let (oldest_tokens, oldest_reqs) = after(fresh.oldest_fresh_sampled_at);
+    if oldest_reqs == 0 {
+        return (0, 0);
+    }
+    const STACK_CAP: usize = 16;
+    let mut stack_ranks = [(fallback, 0usize); STACK_CAP];
+    let mut heap_ranks = Vec::new();
+    let mut stack_len = 0usize;
+    let use_heap = report.loads.len() > STACK_CAP;
+    if use_heap {
+        heap_ranks.reserve(report.loads.len());
+    }
+    for rank in &report.loads {
+        let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+        if now.saturating_duration_since(at) > max_age {
+            continue;
+        }
+        let load = usize::try_from(
+            i64::from(rank.num_running_reqs.max(0))
+                .saturating_add(i64::from(rank.num_waiting_reqs.max(0))),
+        )
+        .unwrap_or(usize::MAX);
+        if use_heap {
+            heap_ranks.push((at, load));
+        } else {
+            stack_ranks[stack_len] = (at, load);
+            stack_len += 1;
+        }
+    }
+    let ranks: &mut [(Instant, usize)] = if use_heap {
+        &mut heap_ranks
+    } else {
+        &mut stack_ranks[..stack_len]
+    };
+    ranks.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let (mut tokens, mut reqs) = after(fresh.newest_fresh_sampled_at);
+    let mut avail_reported = 0usize;
+    let mut prev_tokens = tokens;
+    let mut prev_reqs = reqs;
+    let mut i = 0;
+    while i < ranks.len() {
+        let t_hi = ranks[i].0;
+        while i < ranks.len() && ranks[i].0 == t_hi {
+            avail_reported = avail_reported.saturating_add(ranks[i].1);
+            i += 1;
+        }
+        let Some(&(t_lo, _)) = ranks.get(i) else {
+            break;
+        };
+        let (cum_tokens, cum_reqs) = if t_lo == fresh.oldest_fresh_sampled_at {
+            (oldest_tokens, oldest_reqs)
+        } else {
+            after(t_lo)
+        };
+        let interval_reqs = cum_reqs.saturating_sub(prev_reqs);
+        let interval_tokens = cum_tokens.saturating_sub(prev_tokens);
+        prev_reqs = cum_reqs;
+        prev_tokens = cum_tokens;
+        if interval_reqs == 0 {
+            continue;
+        }
+        let reflected = interval_reqs.min(avail_reported);
+        avail_reported -= reflected;
+        let unreflected = interval_reqs - reflected;
+        if unreflected > 0 {
+            reqs = reqs.saturating_add(unreflected);
+            let unreflected_tokens = if reflected == 0 {
+                interval_tokens
+            } else {
+                interval_tokens.saturating_mul(unreflected as u64) / interval_reqs as u64
+            };
+            tokens = tokens.saturating_add(unreflected_tokens);
+        }
+    }
+    (tokens, reqs)
+}
+
 /// Fresh DP-rank load summary and unreflected post-sample credit `(tokens, reqs)`
 /// for `url` within [`SPILL_REPORT_MAX_AGE`] of `now`; `None` when absent or
 /// when every contributing rank is stale.
@@ -245,9 +399,9 @@ fn fresh_rank_credit_for(
 ) -> Option<(FreshRankLoad, u64, usize)> {
     let now = now?;
     let (report, sampled_at) = loads?.report(url)?;
-    let fresh = report.fresh_rank_load(now, sampled_at, SPILL_REPORT_MAX_AGE)?;
+    let fresh = fresh_rank_load(report, now, sampled_at, SPILL_REPORT_MAX_AGE)?;
     let (since_tokens, since_reqs) = tally.map_or((0, 0), |t| {
-        report.unreflected_fresh_credit(now, sampled_at, SPILL_REPORT_MAX_AGE, fresh, |at| {
+        unreflected_fresh_credit(report, now, sampled_at, SPILL_REPORT_MAX_AGE, fresh, |at| {
             t.outstanding_credit_after(url, at)
         })
     });
@@ -783,12 +937,9 @@ impl CacheAwarePolicy {
         if !self.has_load_rx.load(Ordering::Acquire) {
             return None;
         }
-        let snapshot = {
-            let guard = self.load_rx.read();
-            let snapshot = guard.as_ref()?.borrow().clone();
-            snapshot
-        };
-        (!snapshot.is_empty()).then_some(snapshot)
+        let guard = self.load_rx.read();
+        let snapshot = guard.as_ref()?.borrow().clone();
+        Some(snapshot)
     }
 
     #[cfg(test)]

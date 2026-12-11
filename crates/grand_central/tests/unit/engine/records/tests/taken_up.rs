@@ -29,9 +29,6 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         mean_in_flight: None,
         tree: None,
         cap,
-        drawn_reported_mean: 0.0,
-        drawn_min_backlog: 0,
-        drawn_flags: 0,
     }
 }
 
@@ -270,56 +267,4 @@ fn a_draw_is_taken_up_by_no_other_ask() {
     };
     let fresh = over(&mut Scratch::default());
     assert_eq!(over(&mut scratch), fresh, "another list's draw");
-}
-
-/// `stated_report` preserves whole-worker sums across every DP rank (so
-/// admission load limits, `least-load`, KV pressure, and controller snapshots
-/// never undercount a busy rank under a shorter spill window) and dates the
-/// aggregated row by the oldest contributing rank's sample instant.
-#[test]
-fn stated_report_dates_multi_rank_row_by_oldest_rank_sample() {
-    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
-
-    use crate::engine::view::Role;
-
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-    let three_secs_ago = now - Duration::from_secs(3);
-    let mixed = WorkerLoadResponse {
-        dp_rank_count: 2,
-        sampled_at: Some(now),
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 32,
-                num_waiting_reqs: 2,
-                num_waiting_uncached_tokens: 32_768,
-                sampled_at: Some(three_secs_ago),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                num_waiting_uncached_tokens: 0,
-                sampled_at: Some(now),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    let (row, sampled_at_micros) = stated_report(&mixed, now, Role::Prefill, &clock);
-    assert_eq!(
-        row.running, 32,
-        "LoadRow must preserve whole-worker running count across all DP ranks"
-    );
-    assert_eq!(
-        row.waiting_uncached_tokens, 32_768,
-        "LoadRow must preserve whole-worker queued tokens across all DP ranks"
-    );
-    assert_eq!(
-        sampled_at_micros,
-        clock.micros(three_secs_ago),
-        "aggregated multi-rank LoadRow must be dated by the oldest contributing rank sample"
-    );
 }
