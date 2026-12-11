@@ -327,19 +327,16 @@ impl<H: TreeHost> LentTrees<H> {
         }
     }
 
-    /// The owner in `cell`, made by the first call under `document`, whose block
-    /// size is `page` tokens: the size its applied form answers
-    /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)).
-    /// A later follow reads the page from its own spec ([`Self::follow`]). Every
-    /// later call is handed that owner, whatever it names. The owner makes its
-    /// host by `Default`.
+    /// The owner in `cell`, made with a `Default` host by the first call under `document`, whose
+    /// block size is `page` tokens, the size its applied form answers
+    /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)); [`Self::follow`]
+    /// reads the page from its own spec. Every later call is handed that owner, whatever it names.
     ///
-    /// The owner starts the task that takes a worker `workers` lost out of the
-    /// trees, on the runtime the call is made on; where none is entered it
-    /// starts none and tells the host ([`TreeWord::NoRuntime`]). `workers` is
-    /// the worker crate's registry, whose events close with the registry
-    /// alone. A [`Members`](crate::engine::Members) subscription can close while
-    /// its registry stands, leaving no task to purge, so the maker takes none.
+    /// On the runtime the first call is made on, the owner starts the task that takes a worker
+    /// `workers` lost out of the trees; where none is entered it starts none and tells the host
+    /// ([`TreeWord::NoRuntime`]). `workers` is the worker crate's registry, whose events close
+    /// with the registry alone; the maker takes no [`Members`](crate::engine::Members), whose
+    /// subscription can close while its registry stands and leave no task to purge.
     ///
     /// ```
     /// use std::sync::{Arc, OnceLock};
