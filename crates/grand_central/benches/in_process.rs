@@ -117,7 +117,8 @@
 //! its side's sends in the place of their number, and `--line uncached` the
 //! tokens left to prefill: a held request is then sized by its estimate,
 //! inside its decision (a single request's cell, a pair's or an encode
-//! request's).
+//! request's). `--window 1` has each load limit of that admission take
+//! `limit: load.max_running`.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no counted run reaches:
 //! each request is charged in its one counter and placed, and trued up at
@@ -2466,7 +2467,7 @@ struct Run {
     /// of the cell's admission write one. The bench's `admitted` file
     /// reads it.
     block: admitted::Block,
-    /// The term that each load limit of the cell's admission reads of its
+    /// The metric that each load limit of the cell's admission reads of its
     /// side's sends: the bench's `admitted` file reads it.
     line: admitted::Term,
     /// How many lists of the cell's workers a caller asks by turns: one, or
@@ -2515,6 +2516,8 @@ struct Run {
     /// Whether a thread of its own turns the engine's task behind its first
     /// step.
     upkeep_thread: bool,
+    /// `--window`: the bench's `admitted` file reads it.
+    window: bool,
     workers: usize,
 }
 
@@ -2576,6 +2579,7 @@ fn run() -> Run {
         tenants: 0,
         unready: 0,
         upkeep_thread: true,
+        window: false,
         workers: 64,
     };
     let mut switches = env::args().skip(1);
@@ -2688,6 +2692,7 @@ fn run() -> Run {
             }
             "--unready" => run.unready = number() as usize,
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
+            "--window" => run.window = number() != 0,
             "--workers" => run.workers = number() as usize,
             other => panic!("no switch {other}"),
         }
@@ -2995,7 +3000,8 @@ fn main() {
     );
     let workers: Arc<[Arc<dyn Worker>]> = (0..run.workers)
         .map(|at| match run.labels {
-            every if every != 0 && at % every == 0 => labelled::worker(at),
+            every if every != 0 && at % every == 0 => labelled::worker(at, labelled::LABEL),
+            _ if run.window => labelled::worker(at, admitted::WINDOW),
             _ => ready_worker(&address(at), MODEL),
         })
         .collect();

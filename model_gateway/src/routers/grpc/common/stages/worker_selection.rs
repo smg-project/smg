@@ -7709,11 +7709,12 @@ mod tests {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
             let judging = serde_json::json!({
-                "load_limits": [{
-                    "pool": "prefill",
-                    "used": { "sent.requests": 1 },
-                    "capacity_per_worker": 8,
-                }],
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 8,
+                        "metrics": [{ "name": "sent.requests" }],
+                    }],
+                },
                 "scheduler": {
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{

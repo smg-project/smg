@@ -1,6 +1,6 @@
 //! The checks of a document's `admissions` and of the bindings that name
 //! one: an admission's name and each of its fields by the field's path, its
-//! rate limits, the name a binding writes, a load limit's side against the
+//! rate limits, the name a binding writes, a load limit's role against the
 //! plan of each binding that names its admission, and the words the
 //! bindings of one model state alike. A word that left the layout is
 //! refused first, by its old path, in a sentence that names its new place
@@ -17,7 +17,7 @@
 //! outside 1 to 60, at that word. A `share` that is a number is a part of
 //! one, above 0 and at most 1. No host refuses `auto`, written or left out.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 use super::{
     check_bounds, named_as_a_signal, named_term,
@@ -29,9 +29,9 @@ use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
         AdmissionScheduler, BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec,
-        QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT, MAX_ADMISSIONS,
-        MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
-        MAX_ADMISSION_WAIT_MS, SIDES,
+        QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT, LOAD_LIMIT_MAX,
+        LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS,
+        MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -65,7 +65,15 @@ const BOTH_ENDS: &str = "a range with both min and max";
 /// The standalone service takes it there too, so the reason names the
 /// build and no host.
 const UNCACHED_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` side reads it, in a build with the engine over worker lists";
+    "a name this load limit takes: a load limit of the `single` role reads it, in a build with the engine over worker lists";
+
+/// What a load limit's fixed `limit` is.
+const LIMIT_BOUNDS: &str = "a number from 1e-12 to 1e12: a role's ceiling adds it up over its \
+     workers, in fixed steps too fine to move a limit of 1e-12 or more";
+
+/// What a load limit's multiplier is, on every metric.
+const ABOVE_ZERO: &str =
+    "a number above zero, at most 1e15: each metric adds to a load limit's use, and none takes from it";
 
 /// What a build lacks under an admission that a binding names and that
 /// states a limit: without the engine over worker lists no engine counts a
@@ -142,14 +150,44 @@ const OLD_WORDS: [(&str, &str); 6] = [
     ),
 ];
 
-/// What a load limit that still writes the old word of its capacity is
-/// told, and a rule of `has-room` that does.
+/// The words of a load limit in the list form, each with what a load
+/// limit that still writes it is told.
+const OLD_LOAD_LIMIT_WORDS: [(&str, &str); 6] = [
+    (
+        "pool",
+        "left out: a load limit stands under its role's key, `load_limits.<role>`",
+    ),
+    (
+        "used",
+        "left out: the values are written `metrics`, each a `name` and a `multiplier` above 0",
+    ),
+    ("capacity_per_worker", "left out: the word is written `limit`"),
+    ("capacity", "left out: the word is written `limit`"),
+    (
+        "headroom",
+        "left out: the word is written `headroom_percent`, a whole percent: a headroom of 0.1 is 10",
+    ),
+    (
+        "reopen",
+        "left out: the word is written `reopen_at_percent`, a whole percent: a reopen of 0.9 is 90",
+    ),
+];
+
+/// What a rule of `has-room` that still writes the old word of its
+/// capacity is told.
 pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
 
-/// What a load limit that leaves its capacity out is held to, and a rule of
-/// `has-room` that does: the word has no default.
+/// What a rule of `has-room` that writes the running window as its
+/// capacity is told: the name is a load limit's own.
+pub(super) const WINDOW_ELSEWHERE: &str = "a capacity of this rule: the worker's running window is written as the `limit` of an admission's load limit";
+
+/// What a rule of `has-room` that leaves its capacity out is held to: the
+/// word has no default.
 pub(super) const NO_CAPACITY: &str =
     "a finite number above zero, or a declared signal written signal.<name>";
+
+/// What a load limit's `limit` is held to: the word has no default.
+pub(super) const LIMIT_FORMS: &str = "a finite number above zero, a declared signal written signal.<name>, or the worker's running window written load.max_running";
 
 /// What a refusal shows where a field with no default is left out.
 pub(super) const UNSET: &str = "unset";
@@ -374,10 +412,21 @@ fn check_admission(
     named: bool,
 ) -> Result<(), SpecError> {
     check_old_words(admission, at)?;
-    let load_limits = admission.load_limits.len();
+    for (role, listed) in &admission.load_limits {
+        if !SIDES.contains(&role.as_str()) {
+            let reason = "a role: single, prefill, decode or encode";
+            return Err(at.bad("load_limits", role, reason));
+        }
+        if listed.is_empty() {
+            let reason = "a list of one load limit or more: a role with none is left out";
+            return Err(at.sub("load_limits").bad(role, "[]", reason));
+        }
+    }
+    let load_limits: usize = admission.load_limits.values().map(Vec::len).sum();
     if load_limits > MAX_ADMISSION_LOAD_LIMITS {
         let written = format!("{load_limits} load limits");
-        return Err(at.bad("load_limits", written, "a list of at most 4 load limits"));
+        let reason = "at most 4 load limits over all roles";
+        return Err(at.bad("load_limits", written, reason));
     }
     if load_limits != 0 {
         check_hold(admission, spec, signals, at, sizing)?;
@@ -406,7 +455,7 @@ fn check_admission(
 }
 
 /// The words that left the layout, in an admission that still writes one
-/// ([`OLD_WORDS`], then a load limit's `capacity`): the first is refused by
+/// ([`OLD_WORDS`]): the first is refused by
 /// its old path, with the value as the document writes it, in a sentence
 /// that names the word's new place. It is refused wherever it is written,
 /// at its old default too. The check stands ahead of every check of the
@@ -424,12 +473,6 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
     for ((word, reason), written) in OLD_WORDS.into_iter().zip(written) {
         if let Some(Written(written)) = written {
             return Err(at.bad(word, written, reason));
-        }
-    }
-    for (index, load_limit) in admission.load_limits.iter().enumerate() {
-        if let Some(Written(written)) = &load_limit.capacity {
-            let at = At::new(format!("{}.load_limits[{index}]", at.0));
-            return Err(at.bad("capacity", written, CAPACITY_LEFT));
         }
     }
     Ok(())
@@ -497,17 +540,17 @@ fn check_hold(
     sizing: Sizing,
 ) -> Result<(), SpecError> {
     let mut counts_sends = false;
-    for (index, load_limit) in admission.load_limits.iter().enumerate() {
-        let at = At::new(format!("{}.load_limits[{index}]", at.0));
-        counts_sends |= check_load_limit(load_limit, spec, signals, &at, sizing)?;
+    for (role, index, load_limit) in admission.load_limits_listed() {
+        let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
+        counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
     }
     // A report states a send late. A load limit that counts the engine's own
     // sends holds the room a send takes until a report states it.
     if !counts_sends {
         return Err(at.bad(
             "load_limits",
-            "no `sent.` term",
-            "a list with a load limit that names a `sent.` term: a load limit counts the engine's own sends",
+            "no `sent.` metric",
+            "load limits of which one names a `sent.` metric: a load limit counts the engine's own sends",
         ));
     }
     // A load limit and a scheduler come together.
@@ -707,68 +750,79 @@ fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {
     check_bounds(range, at)
 }
 
-/// One load limit under `at`: its side, its sum, its capacity and its
-/// two shares. The answer is whether the load limit counts the engine's own
-/// sends: whether its sum names a `sent.` term.
+/// One load limit under `at`, of the role `role`: its metrics, its limit
+/// and its two percents. The answer is whether the load limit counts the
+/// engine's own sends: whether one of its metrics is a `sent.` one.
 ///
-/// A load limit reads the workers of a pool and nothing of one request, so
+/// A load limit reads the workers of a role and nothing of one request, so
 /// a name of a request's own value or of a candidate's is refused. A report
 /// that grew stale closes the load limit's gate, so a load limit that reads
 /// a load report needs the view's age limit, and one that reads a signal
-/// needs that signal's.
+/// needs that signal's. The running window as a limit needs neither: a
+/// worker's registration states it beside its report.
 fn check_load_limit(
     load_limit: &AdmissionLoadLimit,
+    role: &str,
     spec: &PolicySpec,
     signals: &[SignalColumn],
     at: &At,
     sizing: Sizing,
 ) -> Result<bool, SpecError> {
-    if let Some(side) = &load_limit.pool {
-        if !SIDES.contains(&side.as_str()) {
-            let reason = "a side: single, prefill, decode or encode";
-            return Err(at.bad("pool", side, reason));
+    let old = [
+        &load_limit.pool,
+        &load_limit.used,
+        &load_limit.capacity_per_worker,
+        &load_limit.capacity,
+        &load_limit.headroom,
+        &load_limit.reopen,
+    ];
+    for ((word, reason), written) in OLD_LOAD_LIMIT_WORDS.into_iter().zip(old) {
+        if let Some(Written(written)) = written {
+            return Err(at.bad(word, written, reason));
         }
     }
-    if load_limit.used.is_empty() {
-        return Err(at.bad("used", "{}", "at least one field with its coefficient"));
+    if load_limit.metrics.is_empty() {
+        return Err(at.bad("metrics", "[]", "at least one metric with its name"));
     }
-    let own = sizing.takes(load_limit.pool.as_deref().unwrap_or(SIDES[0]));
+    let own = sizing.takes(role);
     let mut counts_sends = false;
-    for (name, &coefficient) in &load_limit.used {
+    for (index, metric) in load_limit.metrics.iter().enumerate() {
+        let (name, multiplier) = (metric.name.as_str(), metric.multiplier);
+        let at = At::new(format!("{}.metrics[{index}]", at.0));
+        let earlier = &load_limit.metrics[..index];
+        if earlier.iter().any(|earlier| earlier.name == name) {
+            let reason = "a name that the load limit's metrics state once";
+            return Err(at.bad("name", name, reason));
+        }
         if name.starts_with("request.") || name.starts_with("candidate.") {
             let reason =
-                "a value of the pool's workers: a load limit reads none of a request or of a candidate";
-            return Err(at.bad("used", name, reason));
+                "a value of the role's workers: a load limit reads none of a request or of a candidate";
+            return Err(at.bad("name", name, reason));
         }
-        // The load limit's own term is a `sent.` term that no stage's rule
+        // The load limit's own metric is a `sent.` one that no stage's rule
         // takes, so the names' one resolver does not know it. A load limit of
-        // the `single` side takes it where the host's engine sizes a request
-        // by its estimate, and so does one of a pair's side where bindings of
+        // the `single` role takes it where the host's engine sizes a request
+        // by its estimate, and so does one of a pair's role where bindings of
         // the plans `pd-pair` and `epd` alone name its admission and the
         // host's requests are not made of frames ([`Sizing`]). Any other load
         // limit is refused the name at the path and by the fault of a name
         // the resolver does not know, with a reason that says which load
         // limit takes it.
         let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
-            Some(named_term(signals, at, "used", name)?)
+            Some(named_term(signals, &at, "name", name)?)
         } else if own {
             None
         } else {
-            return Err(at.bad("used", name, UNCACHED_ELSEWHERE));
+            return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
         };
         let sends = match &term {
             None => true,
             Some(Named::Field(field)) => field.reads_sent(),
             Some(Named::Signal(_)) => false,
         };
-        let limit = COST_PARAMETER_LIMIT;
-        if coefficient == 0.0 || !(-limit..=limit).contains(&coefficient) {
-            let reason = "a finite number other than zero, of magnitude at most 1e15";
-            return Err(at.sub("used").bad(name, coefficient, reason));
-        }
-        if sends && coefficient < 0.0 {
-            let reason = "a number above zero: a `sent.` term counts sends";
-            return Err(at.sub("used").bad(name, coefficient, reason));
+        // A load is a sum of parts that are not negative.
+        if !(multiplier > 0.0 && multiplier <= COST_PARAMETER_LIMIT) {
+            return Err(at.bad("multiplier", multiplier, ABOVE_ZERO));
         }
         match term {
             Some(Named::Field(field)) if field.reads_load() => needs_view_age(spec)?,
@@ -777,26 +831,56 @@ fn check_load_limit(
         }
         counts_sends |= sends;
     }
-    // One worker's capacity has no default: a load limit that leaves it
-    // out is refused by its path.
-    let Some(capacity) = &load_limit.capacity_per_worker else {
-        return Err(at.bad("capacity_per_worker", UNSET, NO_CAPACITY));
+    let Some(limit) = &load_limit.limit else {
+        return Err(at.bad("limit", UNSET, LIMIT_FORMS));
     };
-    capacity_of(capacity, signals, at, "capacity_per_worker")?;
-    if let Capacity::Field(name) = capacity {
+    limit_of(limit, signals, at)?;
+    if let Capacity::Fixed(limit) = limit {
+        if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(limit) {
+            return Err(at.bad("limit", limit, LIMIT_BOUNDS));
+        }
+    }
+    if let Capacity::Field(name) = limit {
         needs_signal_age(spec, name)?;
     }
-    if !(0.0..1.0).contains(&load_limit.headroom) {
-        return Err(at.bad(
-            "headroom",
-            load_limit.headroom,
-            "a number from 0 to under 1",
-        ));
+    let headroom = load_limit.headroom_percent;
+    if whole_percent(headroom, 0..=99).is_none() {
+        return Err(at.bad("headroom_percent", headroom, WHOLE_HEADROOM));
     }
-    if !(load_limit.reopen > 0.0 && load_limit.reopen <= 1.0) {
-        return Err(at.bad("reopen", load_limit.reopen, "a number above 0, at most 1"));
+    let reopen = load_limit.reopen_at_percent;
+    if whole_percent(reopen, 1..=100).is_none() {
+        return Err(at.bad("reopen_at_percent", reopen, WHOLE_REOPEN));
     }
     Ok(counts_sends)
+}
+
+/// One worker's limit as the load limit under `at` writes it, by
+/// [`capacity_of`]; `None` for the running window
+/// ([`AdmissionLoadLimit::RUNNING_WINDOW`]), which needs no declaration.
+pub(super) fn limit_of(
+    limit: &Capacity,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<Option<(f64, Option<SignalColumn>)>, SpecError> {
+    match limit {
+        Capacity::Field(name) if name == AdmissionLoadLimit::RUNNING_WINDOW => Ok(None),
+        Capacity::Field(name) if signal_named(name).is_none() => {
+            Err(at.bad("limit", name, LIMIT_FORMS))
+        }
+        _ => capacity_of(limit, signals, at, "limit").map(Some),
+    }
+}
+
+pub(super) const WHOLE_HEADROOM: &str = "a whole number from 0 to 99";
+
+pub(super) const WHOLE_REOPEN: &str = "a whole number from 1 to 100";
+
+/// A percent as a spec writes one: a whole number of `range`, else `None`.
+/// The engine works a percent in whole numbers, so a whole ceiling stands exactly.
+pub(super) fn whole_percent(percent: f64, mut range: RangeInclusive<u8>) -> Option<u8> {
+    // A zero written with a sign is zero.
+    let percent = percent + 0.0;
+    range.find(|&whole| f64::from(whole).to_bits() == percent.to_bits())
 }
 
 /// A load limit that reads a load report needs the view's age limit of reports.
@@ -830,9 +914,8 @@ fn needs_signal_age(spec: &PolicySpec, written: &str) -> Result<(), SpecError> {
 }
 
 /// A binding's `admission` under `at`, the binding's own path. The name is
-/// an admission the document lists, and each load limit of that admission
-/// reads a side of the binding's plan: a load limit that names no pool
-/// reads the one side of `single`.
+/// an admission the document lists, and each role that the admission
+/// writes load limits for is a role of the binding's plan.
 pub(super) fn check_binding_admission(
     binding: &BindingSpec,
     admissions: &BTreeMap<String, Admission>,
@@ -846,18 +929,10 @@ pub(super) fn check_binding_admission(
         return Err(at.bad("admission", format!("{name:?}"), reason));
     };
     let plan = binding.plan.unwrap_or_default();
-    let reason = "an admission whose every load limit reads a side of the binding's plan";
-    for (index, load_limit) in admission.load_limits.iter().enumerate() {
-        let side = match (&load_limit.pool, plan) {
-            (Some(side), _) => side.as_str(),
-            (None, PlanName::Single) => "single",
-            (None, _) => {
-                let written = format!("{name:?}, whose load_limits[{index}] names no pool");
-                return Err(at.bad("admission", written, reason));
-            }
-        };
-        if !plan.sides().contains(&side) {
-            let written = format!("{name:?}, whose load_limits[{index}] reads the {side} pool");
+    let reason = "an admission whose every load limit reads a role of the binding's plan";
+    for role in admission.load_limits.keys() {
+        if !plan.sides().contains(&role.as_str()) {
+            let written = format!("{name:?}, whose load_limits.{role} reads the {role} workers");
             return Err(at.bad("admission", written, reason));
         }
     }

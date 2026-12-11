@@ -13,7 +13,7 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
             r#""{name}":{{
-                "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":4}}],
+                "load_limits":{{"single":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}},
                 "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
                     "queues":[{{"priority":-1,"size":{cap},"timeout_ms":1000}}]}}}}"#
         )
@@ -140,7 +140,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":1}}],
+                    "load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
                         "queues":[{{"priority":0,"size":1,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#

@@ -73,7 +73,8 @@ fn kept(engine: &InProcess) -> (usize, usize) {
 #[test]
 fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -115,7 +116,8 @@ fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
 #[tokio::test]
 async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -170,7 +172,8 @@ async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
 /// then opens, and the ticket's turn states its twenty again.
 async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits.clone(), 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -232,7 +235,8 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
 #[tokio::test]
 async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charge() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = holding(stock("round_robin"), 1, load_limits, 1);
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
@@ -299,7 +303,8 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
 /// three.
 #[test]
 fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = in_order(sixty(stock("random"), load_limits, 8));
     let list = pool(14);
     for worker in &list[..8] {
@@ -339,10 +344,10 @@ fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
 /// name, of which no word is said.
 #[test]
 fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = sixty(presets, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -422,10 +427,10 @@ fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
 /// word with it, untrued.
 #[test]
 fn a_decode_call_that_takes_no_decode_keeps_the_word_for_the_chosen_decode() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = sixty(presets, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -481,7 +486,8 @@ fn a_controllers_single_request_leaves_its_word_with_its_thread() {
     use crate::engine::in_process::hold::take_unfiled;
 
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -531,10 +537,10 @@ fn a_controllers_single_request_leaves_its_word_with_its_thread() {
 fn a_controllers_pair_leaves_its_word_with_its_thread() {
     use crate::engine::in_process::{hold::take_unfiled, EncodeLists};
 
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&sixty(presets, load_limits, 8));
     let sides = Sides::two();
@@ -628,7 +634,8 @@ fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {
     use crate::engine::in_process::hold::take_unfiled;
 
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&sixty(stock("round_robin"), load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -672,7 +679,8 @@ fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {
 /// and its listing ends.
 #[test]
 fn a_lease_of_a_document_that_settles_and_lists_ends_both() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let document = sixty(stock("round_robin"), load_limits, 8);
     let engine = hosted(&super::super::put_out::putting_out(document));
     let members = PublishedList::new(pool(2));

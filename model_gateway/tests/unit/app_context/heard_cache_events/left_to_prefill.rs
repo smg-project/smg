@@ -55,7 +55,7 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
                 {{"prefix-affinity":{{"spill":{{"uncached_credit":false}}}}}}],
                 "pick":"best","sent_report_delay_ms":60000}}}},
             "admissions":{{"batch":{{
-                "load_limits":[{{"used":{{"sent.uncached_tokens":1}},"capacity_per_worker":{ROOM}}}],
+                "load_limits":{{"single":[{{"limit":{ROOM},"metrics":[{{"name":"sent.uncached_tokens"}}]}}]}},
                 "scheduler":{{"mode":"count-only","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":8,"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#

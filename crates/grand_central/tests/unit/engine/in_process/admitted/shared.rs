@@ -56,10 +56,10 @@ fn sharing(document: PolicySpec, share: f64, load_limits: Value) -> &'static InP
     )))
 }
 
-/// One load limit over the plan's one pool: the requests each worker's
+/// One load limit of the `single` role: the requests each worker's
 /// report says wait on it and this host's sends since, twelve a worker.
 fn queued_and_sent() -> Value {
-    json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 12 }])
+    json!({ "single": [{ "limit": 12, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
 /// The list of two workers of the cases over one pool, and the list as
@@ -262,10 +262,10 @@ fn an_ended_send_gives_its_share_back_at_the_next_pass() {
 /// limit alone.
 #[test]
 fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 16 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 16, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = sharing(presets, 0.5, load_limits);
     // One worker a side: every send of a side is one member's.
@@ -328,7 +328,7 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
     drop(flying);
 }
 
-/// The share's rule keeps a load limit's own term on the host's side
+/// The share's rule keeps a load limit's own metric on the host's side
 /// too: the tokens of this host's sends that are left to prefill. No
 /// worker holds a block of these prompts, so a send counts its 300
 /// tokens whole. A quarter of a room of 2,400 is two such prompts: those
@@ -337,7 +337,7 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
 #[test]
 fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
     let load_limits =
-        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1200 }]);
+        json!({ "single": [{ "limit": 1200, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let engine = hosted(&at_a_share(stock("round_robin"), 0.25, load_limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -385,7 +385,8 @@ fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
 /// would wait out its queue's timeout and be refused.
 #[tokio::test]
 async fn a_request_over_a_hosts_share_is_placed_on_an_idle_pool() {
-    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 500 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 500, "metrics": [{ "name": "sent.tokens" }] }] });
     let engine = sharing(stock("round_robin"), 0.25, load_limits);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

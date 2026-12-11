@@ -637,12 +637,20 @@ fn each_part_of_the_rule_is_refused_at_its_path() {
             "-3",
             "a finite number above zero",
         ),
-        // No field of this build holds a capacity: a name is a signal's.
+        // This rule takes no field of a report as its capacity: a name is a
+        // signal's.
         (
             r#"{"used":{"load.running":1},"capacity_per_worker":"load.capacity"}"#,
             "capacity_per_worker",
             "load.capacity",
             "a declared signal, written signal.<name>",
+        ),
+        // The refusal says where the running window's name is written.
+        (
+            r#"{"used":{"load.running":1},"capacity_per_worker":"load.max_running"}"#,
+            "capacity_per_worker",
+            "load.max_running",
+            "a capacity of this rule: the worker's running window is written as the `limit` of an admission's load limit",
         ),
         (
             r#"{"used":{"load.running":1},"capacity_per_worker":10,"headroom":1}"#,
@@ -699,7 +707,7 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
         ),
         (
             r#"{"used":{"load.running":1},"capacity_per_worker":true}"#,
-            "a number, or a declared signal written signal.<name>",
+            "a number, a declared signal written signal.<name>, or load.max_running under a load limit",
         ),
     ] {
         let error = serde_json::from_str::<PolicySpec>(&format!(

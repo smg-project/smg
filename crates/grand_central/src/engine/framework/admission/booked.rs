@@ -58,7 +58,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for,
     limits::{self, Charged},
-    Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
+    percent_of, Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
     document::spec::QueueOrder,
@@ -538,7 +538,7 @@ pub(crate) struct Hold {
     /// a host that states no count of hosts. Under `share: auto` in a
     /// host that states its count the word here is zero
     /// ([`Self::FOLLOWS`]): the part in force is the load limits' own
-    /// ([`LoadLimits::own_bound`]).
+    /// ([`LoadLimits::own_sides`]).
     pub(crate) share: f64,
     /// The longest a ticket waits, in milliseconds (a queue's `timeout_ms`):
     /// the word of every band that no entry names.
@@ -587,26 +587,24 @@ impl Hold {
 }
 
 impl LoadLimits {
-    /// What this host's own parts may add to a load limit under a `share`
-    /// below 1: the one statement of the share's bound. `room` is the
-    /// ceiling less what the workers hold, and `sent` is this host's sends
-    /// in what they hold ([`super::LoadLimitSums::whole_and_sent`]). With
-    /// no sends the bound is the share of the room.
+    /// The two sides of the share's test under a `share` below 1: the one
+    /// statement of the share's bound. `others` are the parts this host
+    /// added, `held` what the workers hold, `sent` this host's sends in that
+    /// ([`super::LoadLimitSums::whole_and_sent`]), `ceiling` the ceiling of
+    /// the part's band. The answer is the host's side and its bound.
     ///
     /// The share is read once: the hold's own number, or above 1 from two
     /// hosts on, the count of hosts the upkeep stated last
-    /// ([`super::Admitted::turn`]). At one host, and at a share of 1, the
-    /// bound is the room. A booking holds the host's parts beside the one
-    /// judged ([`LoadLimits::book`]), and so does the look for a request to
-    /// put out.
+    /// ([`super::Admitted::turn`]). Under a count the host's side is taken
+    /// that many times against the whole ceiling, with no division, so a
+    /// ceiling that the count divides whole is met at that whole number. At
+    /// one host, and at a share of 1, the test is the room's. A booking
+    /// holds the host's parts beside the one judged ([`LoadLimits::book`]),
+    /// and so does the look for a request to put out.
     #[inline(always)]
-    pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
+    pub(super) fn own_sides(&self, others: f64, held: f64, sent: f64, ceiling: f64) -> (f64, f64) {
         let share = f64::from_bits(self.share.load(Relaxed));
-        if share > 1.0 {
-            (room - (share - 1.0) * sent) / share
-        } else {
-            share * room - (1.0 - share) * sent
-        }
+        super::share_sides(share, others, held, sent, ceiling)
     }
 
     /// What the admission's document says of the requests it holds.
@@ -829,7 +827,8 @@ impl LoadLimits {
     /// tightest of the load limits that size a request, the one whose room
     /// ([`Self::used`], no tried part) is the smallest share of its band's
     /// ceiling, the first listed on a tie. A load limit that names no
-    /// `sent.` term, or counts no worker, is never the measure.
+    /// `sent.` term, counts no worker, or has a ceiling of infinity is never
+    /// the measure.
     ///
     /// A `best-fit` pass reads it once a turn; a `first-fit` pass behind its
     /// first look and each ticket it gave ([`Self::candidate`],
@@ -843,12 +842,21 @@ impl LoadLimits {
             if terms.sent_requests == 0.0 && terms.sent_tokens == 0.0 && rule.uncached == 0.0 {
                 continue;
             }
-            let (used, whole) = self.used(rule, sums);
+            let (held, added, whole) = self.parts(rule, sums);
             let ceiling = self.hold.entries.ceiling_of(level, whole);
             if ceiling <= 0.0 {
                 continue;
             }
+            // A use at its ceiling leaves no room, whatever the difference.
+            let used = held + added;
             let room = ceiling - used;
+            let room = if super::reaches(used, ceiling, 0.0) {
+                room.min(0.0)
+            } else {
+                room
+            };
+            // Under an infinite ceiling the share is no number, and no
+            // compare of it holds: left out.
             if room / ceiling < tightest {
                 tightest = room / ceiling;
                 measure = Measure {
@@ -892,12 +900,17 @@ impl LoadLimits {
         }
     }
 
-    /// What the requests that try to book add to a load limit, the one that
-    /// asks among them ([`Self::book`]). No load limit's use counts it
-    /// ([`Self::added`]).
-    fn tried(&self, rule: &LoadLimitRule) -> f64 {
+    /// What the other requests that try to book add to a load limit. No
+    /// load limit's use counts it ([`Self::added`]). `own`, the part
+    /// judged where its booking put it among them, leaves the whole counts
+    /// ahead of the terms, so a booking reads what its look read.
+    // In line at the judge: a look hands it nothing, and the two
+    // subtractions fold away there.
+    #[inline(always)]
+    fn tried(&self, rule: &LoadLimitRule, own: (i64, i64)) -> f64 {
         let tried = &self.tried[rule.pool];
-        let (requests, tokens) = (tried.requests.load(Acquire), tried.tokens.load(Acquire));
+        let requests = tried.requests.load(Acquire) - own.0;
+        let tokens = tried.tokens.load(Acquire) - own.1;
         requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
     }
 
@@ -915,11 +928,18 @@ impl LoadLimits {
 
     /// What the load limit's own term adds to a judgment's three numbers on
     /// `rule` ([`Self::holds_booked`]): to what the part asks, to what
-    /// the requests that try to book add, and to what this host added.
-    /// Each is the tokens left to prefill at the station of its whole
-    /// tokens, by the term's coefficient: the booked ones are read ahead
-    /// of the sent, as [`Self::added`] reads its own.
-    fn left_of(&self, rule: &LoadLimitRule, part: Part, pools: u8, own: bool) -> [f64; 3] {
+    /// the other requests that try to book add, and to what this host
+    /// added. Each is the tokens left to prefill at the station of its
+    /// whole tokens, by the term's coefficient: the booked ones are read
+    /// ahead of the sent, as [`Self::added`] reads its own. Under `among`
+    /// the part's own tokens leave the tried count ([`Self::tried`]).
+    fn left_of(
+        &self,
+        rule: &LoadLimitRule,
+        part: Part,
+        pools: u8,
+        (own, among): (bool, bool),
+    ) -> [f64; 3] {
         let by = |left: i64| left as f64 * rule.uncached;
         let asked = if pools & (1 << rule.pool) == 0 {
             0
@@ -928,7 +948,8 @@ impl LoadLimits {
         };
         let (tried, booked) = if own {
             let (tried, booked) = (&self.left.tried, &self.left.booked);
-            (tried.load(Acquire), booked.load(Acquire))
+            let beside = if among { i64::from(part.uncached) } else { 0 };
+            (tried.load(Acquire) - beside, booked.load(Acquire))
         } else {
             (0, 0)
         };
@@ -941,10 +962,10 @@ impl LoadLimits {
     /// they are where the load limits keep a booking ([`Self::book`],
     /// [`Self::candidate`]), and they are not where the load limits hold
     /// none ([`Self::fits`]). `among` says whether the part stands among
-    /// the tried ones, as [`Self::book`] puts it there: any other part is
-    /// counted beside what it is judged against. In line at its three
-    /// callers, each with its own words settled: one rule in the source,
-    /// and the booking's road reads no word of the others.
+    /// the tried ones, as [`Self::book`] puts it there: it leaves their
+    /// counts ([`Self::tried`]). In line at
+    /// its three callers, each with its own words settled: one rule in
+    /// the source, and the booking's road reads no word of the others.
     ///
     /// Under a `share` below 1 the host's own sends in what the workers
     /// hold are read with that pair, and stay on the host's side of the
@@ -959,28 +980,31 @@ impl LoadLimits {
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
             // A load limit of a pool the request books nothing on reads no
             // part.
-            let asked = if pools & (1 << rule.pool) == 0 {
-                0.0
+            let (asked, leaves) = if pools & (1 << rule.pool) == 0 {
+                (0.0, (0, 0))
+            } else if among {
+                let whole = part.whole();
+                (rule.asked(whole), (1, i64::from(whole.tokens)))
             } else {
-                rule.asked(part.whole())
+                (rule.asked(part.whole()), (0, 0))
             };
             // The stations in the order a part passes them: tried, then
             // booked and sent ([`Self::added`]), then what the workers
             // held and the ceiling as one restate left the two
             // ([`Self::used`]). A part moves on by an add to the next
             // station ahead of its end at the one it leaves.
-            let (tried, added) = if own {
-                (self.tried(rule), self.added(rule))
+            let (rest, added) = if own {
+                (self.tried(rule, leaves), self.added(rule))
             } else {
                 (0.0, self.sent(rule))
             };
             // The load limit's own term beside the three, where the part's
             // load limits read the tokens left to prefill.
-            let (asked, tried, added) = if part.sized() {
-                let left = self.left_of(rule, part.whole(), pools, own);
-                (asked + left[0], tried + left[1], added + left[2])
+            let (asked, rest, added) = if part.sized() {
+                let left = self.left_of(rule, part.whole(), pools, (own, among));
+                (asked + left[0], rest + left[1], added + left[2])
             } else {
-                (asked, tried, added)
+                (asked, rest, added)
             };
             // Under a share the host's own sends in what the workers hold
             // are read with the two, as one restate left the three.
@@ -1002,40 +1026,30 @@ impl LoadLimits {
             // the test of an encoders' load limit laid the loop anew, and
             // each load limit of a judged request paid 3 instructions for
             // it, counted with Callgrind.
-            if used >= ceiling {
+            if super::reaches(used, ceiling, 0.0) {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
             // A part is over the whole ceiling by the load limit's own. One
             // over its band's ceiling alone holds nowhere: the reserves over
             // its band stay free.
-            holds &= if asked > whole {
-                // The parts that the other requests try.
-                let others = if among {
-                    used + tried - asked
-                } else {
-                    used + tried
-                };
-                others <= rule.reopen * ceiling
-            } else {
-                // What the host added since the reports, tried, booked
-                // or sent, with the part judged.
-                let others = added + tried;
-                let with = if among { others } else { others + asked };
+            holds &= if super::fits(asked, whole, 0.0) {
+                let others = added + rest;
+                let with = others + asked;
+                let roomy = super::fits(held + with, ceiling, 0.0);
                 if shared {
                     // Two tests. The host's parts beside the one judged
-                    // stand inside its share ([`Self::own_bound`]), and
+                    // stand inside its share ([`Self::own_sides`]), and
                     // the room holds the part beside them. So a part
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
-                    // part at the most. The room is the ceiling less
-                    // what the workers hold.
-                    let mine = if among { others - asked } else { others };
-                    let room = ceiling - held;
-                    mine <= self.own_bound(room, sent) && with <= room
+                    // part at the most. No share bounds an infinite
+                    // ceiling: at share 0 its side is no number.
+                    let (mine, share_bound) = self.own_sides(others, held, sent, ceiling);
+                    (super::fits(mine, share_bound, 0.0) || ceiling == f64::INFINITY) && roomy
                 } else {
                     // The whole share: the first test follows from the
-                    // second, which stands here as it stood. No part is
+                    // second, which stands here alone. No part is
                     // judged here under a share below 1: such a hold
                     // keeps a booking ([`Hold::keeps`]), and its parts
                     // take the arm above.
@@ -1043,8 +1057,11 @@ impl LoadLimits {
                         self.hold.share >= 1.0,
                         "a hold with a share under 1 keeps a booking"
                     );
-                    with <= self.hold.share * (ceiling - held)
+                    roomy
                 }
+            } else {
+                // The use with what others try, at or under the reopen mark.
+                super::fits(used + rest, percent_of(ceiling, rule.reopen), 0.0)
             };
         }
         holds
@@ -1077,7 +1094,7 @@ impl LoadLimits {
             return false;
         }
         let under = self.hold.entries.every_level() & !(crossed_for(level) - 1);
-        if limit > 0.0 && sums.crossed.fetch_or(under, Relaxed) & under != under {
+        if limit > 0.0 && sums.cross(under) {
             // The close releases the mark: a pass whose open writes
             // over this close reads the flag set behind it.
             self.latch.fetch_or(under, Release);
@@ -1141,8 +1158,7 @@ impl Measure {
     /// measure: its room less what the part adds there, as the part's
     /// booking counts it ([`Left`]). A part over the load limit's whole
     /// ceiling books where the load limit stands low enough
-    /// ([`LoadLimits::book`]): it leaves none, whatever the room reads. A
-    /// load term of a negative weight can lift the room over the ceiling.
+    /// ([`LoadLimits::book`]): it leaves none, whatever the room reads.
     ///
     /// None where the part cannot fit there: it asks more than the room,
     /// and no more than the whole ceiling. The judgment holds such a part
