@@ -192,7 +192,7 @@ impl Follower {
         if lag.applied(now) {
             self.generations
                 .iter()
-                .for_each(|generations| generations.compare_now());
+                .for_each(|generations| generations.sync_starts());
         }
     }
 

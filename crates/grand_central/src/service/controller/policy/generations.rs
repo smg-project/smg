@@ -269,6 +269,9 @@ pub(crate) struct Generations {
     lag: Arc<Lag>,
     /// The cut's term of a restore that stated no generation, `0` once a leader's document lands.
     lost: AtomicU64,
+    /// The term this replica had led when its sync last started: a sync from before a later lead
+    /// is the last leader's ([`Generations::sync_starts`]).
+    synced_under: AtomicU64,
     /// The number of the generation whose document the door told last:
     /// the wake of a gateway's session, which pushes the document that
     /// took force ([`Generations::entries`]). The door's hook tells it
@@ -439,6 +442,7 @@ impl Generations {
             warned: Mutex::new(None),
             lag,
             lost: AtomicU64::new(0),
+            synced_under: AtomicU64::new(0),
             entered: watch::Sender::new(0),
         }
     }
@@ -1037,13 +1041,19 @@ impl Generations {
         let standing = standing?;
         // A cut under the term this replica led is no successor's either: silent.
         let lost = self.lost.load(Ordering::Relaxed);
-        let leaders = lost == 0 || lost < led;
+        let leaders = (lost == 0 || lost < led) && led == self.synced_under.load(Ordering::Relaxed);
         (leaders && !stood(file, (number, standing), base)).then_some(file)
     }
 
     /// Compares the file with the generation that runs, as a look does.
     pub(crate) fn compare_now(&self) {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
+    }
+
+    /// The standby's sync starts: it is its present leader's, and the file is compared.
+    pub(crate) fn sync_starts(&self) {
+        self.synced_under.store(self.led(), Ordering::Relaxed);
+        self.compare_now();
     }
 
     /// A restore under `term` that stated no generation: what runs is not known to be the

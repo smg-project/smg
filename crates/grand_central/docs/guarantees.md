@@ -975,7 +975,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - While its standby is synced it runs the leader's generation, and compares its file with it.
   It compares at each file change, entered generation, start of its sync, and end of a restore's loss (below).
-  A difference warns once, and again only after the replica leads.
+  A difference warns once per generation, and again at the first sync after a lead.
 
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.

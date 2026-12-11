@@ -515,19 +515,25 @@ fn a_comparison_reads_the_term_it_led_once() {
     // A restore under term 1, voided by the term 2 this replica led since.
     door.restored_without_generation(1);
     journal.led.store(2, Ordering::Relaxed);
-    lag.applied(Instant::now());
     let (said, _kept) = warnings();
-    let mut each = Vec::new();
-    for takes in [false, true, false] {
-        journal.takes.store(takes, Ordering::Relaxed);
+    let warned = |compare: &dyn Fn()| {
         let before = said();
-        door.compare_now();
-        each.push(said() - before);
-    }
+        compare();
+        said() - before
+    };
+    lag.applied(Instant::now());
+    let first = warned(&|| door.sync_starts());
+    journal.takes.store(true, Ordering::Relaxed);
+    let inside = warned(&|| door.compare_now());
+    // Behind the take, before the loop forgets the sync it had of the last leader.
+    let stale = warned(&|| door.compare_now());
+    lag.forget();
+    lag.applied(Instant::now());
+    let successor = warned(&|| door.sync_starts());
     assert_eq!(
-        each,
-        [1, 0, 1],
-        "once, not again inside the take, again behind it"
+        [first, inside, stale, successor],
+        [1, 0, 0, 1],
+        "once, not inside the take, not on the last leader's sync, again at the successor's"
     );
 }
 
