@@ -1079,9 +1079,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///
     /// A [later decode](crate::engine::view::Constraints::decode_later) crosses only on a session
     /// welcomed on protocol 2 or a later version the hello offered; a controller that reads it
-    /// issues the prefill alone and the decode stands chosen ([`Self::asked_decode`]), else both
-    /// sides are issued. A single that states it is held as a single. Ring positions cross as a
-    /// routing value's own place (`wire::request`), so a host that makes its request itself asks
+    /// issues the prefill alone, else both sides ([`Self::decode_chosen`] tells which). A single
+    /// that states it is held as a single. Ring positions cross as a routing value's own place
+    /// (`wire::request`), so a host that makes its request itself asks
     /// [`Engine::states_key_place`](crate::engine::Engine::states_key_place) first. Places, stalled
     /// and held rows and the ring do not cross; `wire::emptied_by` names a shed.
     ///

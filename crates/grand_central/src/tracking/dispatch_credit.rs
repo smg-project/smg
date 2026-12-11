@@ -278,7 +278,8 @@ impl DispatchCredit {
     /// [`Self::dispatched_holding`] counts a lease's dispatch: a count that credits a remainder
     /// counts what is left to prefill ([`Self::remainder`]), any other counts it whole. The engine
     /// tells an owed send this way to each of its counts where one of them credits a remainder: the
-    /// count in force at the send may be a later document's than the one that decided.
+    /// count in force at the send may be a later document's than the one that decided. Always
+    /// inlined: with its second caller a build left it out of line.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
@@ -293,7 +294,7 @@ impl DispatchCredit {
     /// A count that credits a remainder ([`Self::credits_remainder`]) counts what is left to
     /// prefill ([`Self::remainder`]); any other counts it whole, as [`Self::dispatched`] does. The
     /// engine tells a send this way where one of its counts credits a remainder, and never under a
-    /// document that writes no such profile.
+    /// document that writes no such profile. Always inlined, as [`Self::sent_holding`] is.
     #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
@@ -434,14 +435,14 @@ impl DispatchCredit {
     /// `told` is that engine's generation and what the send's worker held of its prompt, and
     /// `ENDED` says whether the send is born ended ([`Self::ahead`]). Where it is, the row keeps it
     /// among its ended sends in the same step, under the lock that holds the send
-    /// ([`RankCredit::record_told`](super::rank_credit::RankCredit::record_told)): no release or
-    /// membership change comes between, and the part joins no other row. A send dated at or before
-    /// the instant its row's ended sends count behind adds no part: a report states it already, or
-    /// it predates the worker's last membership change. Every other send records out of line with
-    /// the tally's mark read under the lane's lock
-    /// ([`RankCredit::record_marked`](super::rank_credit::RankCredit::record_marked)). Where a
-    /// later engine's count copied the row ahead of this send, the send is handed on
-    /// ([`Self::forward`]) and each heir asks its own cutoff whether it is born ended there.
+    /// ([`RankCredit::record_told`]): no release or membership change comes between, and the part
+    /// joins no other row. A send dated at or before the instant its row's ended sends count behind
+    /// adds no part: a report states it already, or it predates the worker's last membership
+    /// change. Every other send records out of line with the tally's mark read under the lane's
+    /// lock ([`RankCredit::record_marked`]). Where a later engine's count copied the row ahead of
+    /// this send, the send is handed on ([`Self::forward`]) and each heir asks its own cutoff
+    /// whether it is born ended there. Always inlined: its caller names `ENDED` in place, so a send
+    /// born ended is built apart.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn dispatched_from<const ENDED: bool>(
@@ -560,17 +561,17 @@ impl DispatchCredit {
     }
 
     /// One send to `rank` ended: the send on `side` under `lease`, whose worker held `held` tokens
-    /// of its prompt. The row keeps it among its ended sends where it still counts the send, at
-    /// the size the count took
+    /// of its prompt. The row keeps it among its ended sends where it still counts the send, at the
+    /// size the count took
     /// ([`RankCredit::send_ended`](super::rank_credit::RankCredit::send_ended)), which only an
-    /// admission's load limits read ([`DispatchCreditPass::flying`]). A rank with no row here
-    /// ends nothing, nor does a lease of a generation the count took no end under
-    /// ([`Self::ends_from`]). Each count reckons that by its own cutoff under the row's lock, so a
-    /// count that takes nothing of an end still hands it on to an heir that counts the send
-    /// ([`Self::forward`]). A push that hands the rows on hands their ended sends with them
-    /// ([`Self::succeed`]). A send is dated at its dispatch, at or after its lease's issue, and an
-    /// end knows the issue alone: a send whose worker's report was sampled between the two ends
-    /// nothing here and counts to the next report.
+    /// admission's load limits read ([`DispatchCreditPass::flying`]). A rank with no row here ends
+    /// nothing, nor does a lease of a generation the count took no end under ([`Self::ends_from`]).
+    /// Each count reckons that by its own cutoff under the row's lock, so a count that takes
+    /// nothing of an end still hands it on to an heir that counts the send ([`Self::forward`]). A
+    /// push that hands the rows on hands their ended sends with them ([`Self::succeed`]). A send is
+    /// dated at its dispatch, at or after its lease's issue, and an end knows the issue alone: a
+    /// send whose worker's report was sampled between the two ends nothing here and counts to the
+    /// next report. Always inlined: with its second caller a build left it out of line.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn send_ended(
