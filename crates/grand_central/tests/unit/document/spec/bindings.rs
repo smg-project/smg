@@ -1187,3 +1187,27 @@ fn a_name_installed_for_an_overload_block_lists_the_filter_whatever_the_judge_sa
         .collect();
     assert_eq!(names, [(Box::<str>::from("chat"), false)]);
 }
+
+/// Rows: the bindings, the binding named on, the name, whether its document builds.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let on = "{ profile: chat, overload: {}, override: allowed }";
+    let off = "{ match: { model: a }, profile: chat, override: allowed }";
+    let other_lacks = "{ profile: spare, overload: {} }";
+    let profiles =
+        format!("{CHAT_AND_SPARE}  extra:\n    filter: [not-overloaded]\n    pick: random\n");
+    for (bindings, at, name, built) in [
+        (vec![on], 0, "spare", false),
+        (vec![on], 0, "extra", true),
+        (vec![off], 0, "spare", true),
+        (vec![off, other_lacks], 0, "extra", true),
+    ] {
+        let bindings: String = bindings.iter().map(|b| format!("  - {b}\n")).collect();
+        let text = format!("apiVersion: smg.policy/v1\nbindings:\n{bindings}profiles:\n{profiles}");
+        let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+        let named = spec.named_build(at, name, &naming, &[]);
+        assert_eq!(named.is_some(), built, "{name} on {at} of\n{text}");
+    }
+}

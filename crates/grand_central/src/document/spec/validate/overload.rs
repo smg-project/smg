@@ -28,8 +28,7 @@ pub(super) fn check_overload_filters(
 ) -> Result<(), SpecError> {
     let lacks = |name: &&str| !vetoes(profiles, name);
     for (index, binding) in bindings.iter().enumerate() {
-        let asks = |block: &OverloadSpec| block.enabled || block.shed_when_all_vetoed;
-        if !binding.overload.as_ref().is_some_and(asks) {
+        if !asks_veto(binding) {
             continue;
         }
         let own = binding.profile.iter().flat_map(ProfileNames::names);
@@ -44,6 +43,12 @@ pub(super) fn check_overload_filters(
         }
     }
     Ok(())
+}
+
+/// Whether `binding`'s overload block switches the veto on or sheds.
+fn asks_veto(binding: &BindingSpec) -> bool {
+    let asks = |block: &OverloadSpec| block.enabled || block.shed_when_all_vetoed;
+    binding.overload.as_ref().is_some_and(asks)
 }
 
 /// Whether the profile `name` lists `not-overloaded`; a name the document
@@ -114,8 +119,8 @@ impl PolicySpec {
 
     /// The document a request naming `name` on the binding at `at` is
     /// decided under, with its build, where it passes every rule: the
-    /// turned binding's overload block is asked of `name` alone, as the
-    /// override arm of the rule is the submitted document's.
+    /// binding's overload block is asked of `name` alone, as the rest of
+    /// the rule is the submitted document's.
     #[cfg(feature = "in-process")]
     #[expect(clippy::type_complexity, reason = "the build is `PolicySpec::built`'s")]
     pub(in crate::document) fn named_build(
@@ -125,8 +130,10 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Option<(Self, (Engine, HashDepths, Arc<[SignalColumn]>))> {
+        if self.bindings.get(at).is_some_and(asks_veto) && !vetoes(&self.profiles, name) {
+            return None;
+        }
         let turned = self.naming_on(at, name)?;
-        check_overload_filters(&turned.bindings, &turned.profiles, |_, _| false).ok()?;
         let built = turned.built_but_the_overload_rule(catalog, denied_headers);
         Some((turned, built.ok()?))
     }
