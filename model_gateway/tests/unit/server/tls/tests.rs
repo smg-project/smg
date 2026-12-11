@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Extension},
+    extract::{ws::WebSocketUpgrade, ConnectInfo, Extension},
     routing::get,
     Json, Router,
 };
@@ -373,6 +373,18 @@ fn spawn_test_server_on(
             ),
         )
         .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/echo",
+            get(|upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        )
         .route(
             "/stream",
             get({
@@ -1844,6 +1856,76 @@ async fn a_denied_client_loses_its_connection_to_the_listener() {
         .expect("the other gateway is served");
     assert_eq!(status, 200);
     assert_eq!(body["spiffe_uri"], GATEWAY);
+    handle.shutdown();
+}
+
+/// A connection upgraded to a WebSocket leaves the task that served it:
+/// the task of the upgrade holds the stream from then on. The client keeps
+/// its place on the listener's list all the same, and loses the upgraded
+/// connection once it passes no more.
+#[tokio::test]
+async fn a_denied_client_loses_its_upgraded_connection_too() {
+    let pair = gateway_and_router();
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    let trust = prepared.peer_trust.clone().expect("the rules' files");
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let (mut stream, _live) = peer_rule_connect(addr, &http1_dial(&pair.dialer_files))
+        .await
+        .expect("the gateway's handshake");
+    stream
+        .write_all(
+            b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .expect("a request");
+    // The answer's head, to its blank line.
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = time::timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .expect("the answer's head")
+            .expect("a read");
+        head.push(byte);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    // One text frame each way: the task of the upgrade serves the
+    // connection. A client masks its frames, and a key of zeros leaves the
+    // bytes as they are.
+    stream
+        .write_all(&[0x81, 0x84, 0, 0, 0, 0, b'p', b'i', b'n', b'g'])
+        .await
+        .expect("a frame");
+    let mut echoed = [0_u8; 6];
+    time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+        .await
+        .expect("the echo")
+        .expect("a read");
+    assert_eq!(echoed, [0x81, 0x04, b'p', b'i', b'n', b'g']);
+    assert_eq!(
+        trust.live_connections(),
+        1,
+        "the upgraded connection keeps its place on the list"
+    );
+
+    pair.listener_files
+        .put("deny.txt", &lines(&[&pair.dialer.serial]));
+    assert!(matches!(
+        trust.reload(),
+        Reloaded::Changed { closed: 1, .. }
+    ));
+    assert!(
+        peer_rule_closed(&mut stream).await,
+        "the upgraded connection"
+    );
     handle.shutdown();
 }
 

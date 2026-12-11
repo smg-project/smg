@@ -50,7 +50,7 @@ use rustls::{
     RootCertStore, ServerConfig,
 };
 use sha2::{Digest, Sha256};
-use smg_peer_tls::{Acceptor, Names, PeerTrust};
+use smg_peer_tls::{Acceptor, Live, Names, PeerTrust};
 use smg_service_discovery::fs_watch::notify;
 use tokio::{
     net::TcpListener as TokioTcpListener,
@@ -58,6 +58,7 @@ use tokio::{
     task::{self, JoinSet},
     time,
 };
+use tokio_util::either::Either as EitherStream;
 use tower::Service;
 use tracing::{error, info, warn};
 
@@ -665,18 +666,28 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                             return;
                         }
                     };
+                    let standing = live.as_ref().map(Live::standing);
                     let refused = async {
-                        match &live {
-                            Some(live) => live.refused().await,
+                        match &standing {
+                            Some(standing) => standing.refused().await,
                             None => pending().await,
                         }
+                    };
+                    // An upgraded connection (a WebSocket) leaves this task:
+                    // the task of the upgrade holds the stream from then
+                    // on. So the stream itself carries the client's place
+                    // on the list, and fails once the client passes no more.
+                    let stream = match live {
+                        Some(live) => EitherStream::Left(live.guard(stream)),
+                        None => EitherStream::Right(stream),
                     };
                     let io = TokioIo::new(stream);
                     let hyper_svc = TowerToHyperService::new(service);
                     let mut conn = pin!(http_builder.serve_connection_with_upgrades(io, hyper_svc));
                     tokio::select! {
                         biased;
-                        _ = &mut conn => {}
+                        // Ahead of the connection, which the refusal fails
+                        // as well: the line below names the reason.
                         refusal = refused => {
                             warn!(
                                 %remote_addr,
@@ -684,6 +695,7 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                                 "a client that no longer passes loses its connection"
                             );
                         }
+                        _ = &mut conn => {}
                         signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
                             if matches!(signal, ShutdownSignal::Graceful(_)) {
                                 conn.as_mut().graceful_shutdown();
