@@ -460,10 +460,11 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     busy.max_total_num_tokens = 220_783;
 
     let mut idle_cached = rank(0, 0, 0.0, 0.0, None);
+    idle_cached.dp_rank = 1;
     idle_cached.num_used_tokens = 0;
     idle_cached.max_total_num_tokens = 220_783;
 
-    // Sum across two reported ranks: 136_557 + 0 = 136_557.
+    // Sum across two distinct reported ranks: 136_557 + 0 = 136_557, dp_ranks = 2.
     let row = load_row(
         &report(vec![busy.clone(), idle_cached]),
         Role::Decode,
@@ -472,8 +473,29 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         SignalSource::Poll,
     );
     assert_eq!(
-        (row.active_kv_tokens, row.active_kv_tokens_counted),
-        (136_557, true)
+        (
+            row.active_kv_tokens,
+            row.active_kv_tokens_counted,
+            row.dp_ranks
+        ),
+        (136_557, true, 2)
+    );
+
+    // Duplicate rank IDs leave active_kv uncounted and dp_ranks unset.
+    let dup = load_row(
+        &report(vec![busy.clone(), busy.clone()]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            dup.active_kv_tokens,
+            dup.active_kv_tokens_counted,
+            dup.dp_ranks
+        ),
+        (0, false, 0)
     );
 
     // Nested-gateway fleet rollup (`worker.is_some()`) leaves active_kv uncounted.
@@ -547,13 +569,15 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert!(!invalid.active_kv_tokens_counted);
 
     // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
-    // while `LoadRow.queued` stays pure `num_waiting_reqs`.
+    // while `LoadRow.queued` stays pure `num_waiting_reqs`, and fresh
+    // `decode_transfer_queue_reqs` is carried separately only when KV > 0.
     let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
     transfer.decode_queue_reqs = Some(3);
+    transfer.decode_transfer_queue_reqs = Some(3);
     transfer.num_used_tokens = 260_000;
     transfer.max_total_num_tokens = 733_386;
     let handoff = load_row(
-        &report(vec![transfer]),
+        &report(vec![transfer.clone()]),
         Role::Decode,
         now,
         now,
@@ -563,8 +587,22 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (
             handoff.queued,
             handoff.active_kv_tokens,
-            handoff.active_kv_tokens_counted
+            handoff.active_kv_tokens_counted,
+            handoff.decode_transfer_reqs,
         ),
-        (2, 260_000, true)
+        (2, 260_000, true, 3)
     );
+
+    // Prealloc-only handoffs with zero allocated KV report 0 decode_transfer_reqs.
+    let mut prealloc = transfer;
+    prealloc.token_usage = 0.0;
+    prealloc.num_used_tokens = 0;
+    let prealloc_row = load_row(
+        &report(vec![prealloc]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(prealloc_row.decode_transfer_reqs, 0);
 }

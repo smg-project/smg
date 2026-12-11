@@ -34,6 +34,8 @@ fn candidate_row() -> Candidate {
             active_kv_tokens: 0,
             active_kv_tokens_counted: false,
             active_kv_invalid: false,
+            decode_transfer_reqs: 0,
+            dp_ranks: 0,
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,

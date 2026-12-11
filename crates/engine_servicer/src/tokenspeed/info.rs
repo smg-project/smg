@@ -317,7 +317,11 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::Sch
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
-        active_token_usage: Some(0.0),
+        // Emit 0.0 only when the servicer has no active client requests; if a
+        // live request is generating tokens without a load tail (`kv_total_pages
+        // == 0`), leave `active_token_usage` unset so a busy rank never reads
+        // as zero active KV.
+        active_token_usage: (state.shared.registry.active() == 0).then_some(0.0),
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,

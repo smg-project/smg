@@ -692,6 +692,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
                     .saturating_add(d.decode_transfer_queue_reqs)
                     .saturating_add(d.decode_retracted_queue_reqs)
             }),
+            decode_transfer_queue_reqs: disagg.as_ref().map(|d| d.decode_transfer_queue_reqs),
             disagg_mode: disagg.map(|d| d.mode),
             values: crate::stated_values(&load.values),
             // A polled answer states its own figures: none is kept from an
@@ -723,6 +724,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             loads: resp.loads.into_iter().map(Into::into).collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: false,
         }
     }
 }
@@ -986,6 +988,7 @@ mod tests {
         assert_eq!(snap.kv_transfer_speed_gb_s, Some(12.5));
         assert_eq!(snap.prefill_queue_reqs, Some(7)); // 2 + 5
         assert_eq!(snap.decode_queue_reqs, Some(12)); // 1 + 4 + 7
+        assert_eq!(snap.decode_transfer_queue_reqs, Some(4));
     }
 
     #[test]
@@ -999,6 +1002,7 @@ mod tests {
         assert!(snap.kv_transfer_latency_ms.is_none());
         assert!(snap.prefill_queue_reqs.is_none());
         assert!(snap.decode_queue_reqs.is_none());
+        assert!(snap.decode_transfer_queue_reqs.is_none());
     }
 
     #[test]

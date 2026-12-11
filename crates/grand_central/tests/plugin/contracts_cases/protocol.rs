@@ -60,6 +60,8 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "active_kv_tokens",
                 "active_kv_tokens_counted",
                 "active_kv_invalid",
+                "decode_transfer_reqs",
+                "dp_ranks",
             ],
             wire_only: &[],
             wire: &[

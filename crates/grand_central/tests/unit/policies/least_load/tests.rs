@@ -152,7 +152,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.credit_work(report, 2, 0, 0);
+        let in_flight = ll.credit_work(report, 2, 0, 0, false);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -163,7 +163,10 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         }
         let (tokens, requests) = ll.held_word_at(pool[0].id, 0);
         assert_eq!((tokens, requests), (2 * u64::from(mean), 2));
-        assert_eq!(ll.credit_work(report, 2, tokens, requests), in_flight);
+        assert_eq!(
+            ll.credit_work(report, 2, tokens, requests, false),
+            in_flight
+        );
         // A stated size is credited as stated.
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
     }
@@ -1181,7 +1184,13 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 let sent = ll.sent.read(&facts, row);
                 let tokens = sent.tokens
                     + u64::from(sent.unsized_requests) * u64::from(ll.mean_prefill_tokens);
-                let work = ll.credit_work(report, row.in_flight, tokens, u64::from(sent.requests));
+                let work = ll.credit_work(
+                    report,
+                    row.in_flight,
+                    tokens,
+                    u64::from(sent.requests),
+                    false,
+                );
                 let drain = if report.live_rate > 0 {
                     report.live_rate as f32
                 } else {
@@ -1447,6 +1456,75 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
     assert!(
         scores[1] > scores[0],
         "idle peer must beat a decode worker holding 4 prealloc handoffs: {scores:?}"
+    );
+
+    // Fresh KV-holding transfer-queue requests are reconciled so 5 in-flight
+    // (0 running + 2 waiters + 3 KV-holding transfers = 260k + 2 * 1024 =
+    // 262_048) beat a 263_000 peer instead of being double-charged to 265_120.
+    let xfer_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut xfer_a = candidate(0, 5);
+    xfer_a.role = Role::Decode;
+    xfer_a.load = Some(LoadRow {
+        running: 0,
+        queued: 2,
+        decode_transfer_reqs: 3,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 260_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let mut xfer_b = candidate(1, 3);
+    xfer_b.role = Role::Decode;
+    xfer_b.load = Some(LoadRow {
+        running: 3,
+        queued: 0,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 263_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let xfer_pool = [xfer_a, xfer_b];
+    xfer_ll.score(&facts, &xfer_pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "KV-holding transfers (262,048) must beat 263,000 without double billing: {scores:?}"
+    );
+
+    // Heterogeneous DP widths: a DP=2 worker holding 6k + 6k = 12k active KV
+    // drains at 2 * default_throughput (3.0s) and beats a DP=1 worker holding
+    // 10k active KV (5.0s).
+    let dp_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut dp2 = candidate(0, 2);
+    dp2.role = Role::Decode;
+    dp2.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 100,
+        active_kv_permille: 100,
+        active_kv_tokens: 12_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 2,
+        ..LoadRow::default()
+    });
+    let mut dp1 = candidate(1, 1);
+    dp1.role = Role::Decode;
+    dp1.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 100,
+        active_kv_permille: 100,
+        active_kv_tokens: 10_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let dp_pool = [dp2, dp1];
+    dp_ll.score(&facts, &dp_pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "DP=2 worker (12k / 2 ranks) must beat DP=1 worker (10k / 1 rank): {scores:?}"
     );
 
     // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,

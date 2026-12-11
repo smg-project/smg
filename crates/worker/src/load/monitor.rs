@@ -550,6 +550,10 @@ pub trait LoadConsumer: Send + Sync {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
+    /// Managed rank count known from the worker (`Some(1)` for a rank-pinned
+    /// worker, `dp_size` for an unpinned worker that declares it, `None` when
+    /// the worker's total rank count is unknown).
+    managed_ranks: Option<usize>,
     /// When each row of the report last had each of its two fixed token
     /// counts stated: one statement a row, in the rows' order. A row comes
     /// and goes with its statement ([`Self::retain_rows`]).
@@ -567,13 +571,31 @@ struct PushedFile {
 impl PushedFile {
     /// An empty report that the first record of `pusher` starts.
     fn started_by(pusher: &Arc<dyn Worker>) -> Self {
+        let managed_ranks = if pusher.dp_rank().is_some() {
+            Some(1)
+        } else {
+            pusher.dp_size().filter(|&n| n > 0)
+        };
+        let report = WorkerLoadResponse {
+            dp_rank_count_unverified: managed_ranks.is_none(),
+            ..Default::default()
+        };
         Self {
-            report: WorkerLoadResponse::default(),
+            report,
             pusher: Arc::clone(pusher),
+            managed_ranks,
             counts_stated: Vec::new(),
             series_held: false,
             queued: false,
         }
+    }
+
+    /// Updates `report.dp_rank_count` from the rows on file and any known
+    /// managed rank count, so an unpinned multi-rank worker never declares
+    /// partial pushed coverage as complete.
+    fn update_dp_rank_count(&mut self) {
+        let count = self.report.loads.len().max(self.managed_ranks.unwrap_or(0));
+        self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
     }
 
     /// Keeps the rows `keep` says to, each with the statement of its two
@@ -1110,12 +1132,13 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+                file.update_dp_rank_count();
                 // A row that is new on the file has had nothing stated.
                 file.counts_stated.insert(at, CountsStated::default());
                 at
             }
         };
+        let report = &mut file.report;
         // A token count the entry keeps is offered by name as old as its
         // last statement, for each rank of the report: the age counts back
         // from the entry's own sample.
@@ -1272,10 +1295,10 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             !ranks.leaving.contains(&row.dp_rank)
         });
-        let report = &mut file.report;
-        if report.loads.len() < on_file {
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+        if file.report.loads.len() < on_file {
+            file.update_dp_rank_count();
         }
+        let report = &mut file.report;
         let sampled_at = if newer.is_empty() {
             None
         } else {
@@ -1290,8 +1313,7 @@ impl<G: Generation> WorkerMonitor<G> {
     fn drop_leaving(reports: &mut FxHashMap<String, PushedFile>, url: &str, leaving: &[i32]) {
         if let Some(file) = reports.get_mut(url) {
             file.retain_rows(|row, _| !leaving.contains(&row.dp_rank));
-            let report = &mut file.report;
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+            file.update_dp_rank_count();
         }
     }
 
@@ -1593,6 +1615,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     loads: report.loads.clone(),
                     aggregate: None,
                     sampled_at: report.sampled_at,
+                    dp_rank_count_unverified: report.dp_rank_count_unverified,
                 }),
             ));
         }
@@ -2430,6 +2453,7 @@ impl<G: Generation> WorkerMonitor<G> {
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
+            dp_rank_count_unverified: false,
         })
     }
 
@@ -6806,6 +6830,11 @@ mod native_loads_tests {
             report.timestamp
         );
         assert_eq!(report.dp_rank_count, 2);
+        assert!(
+            report.dp_rank_count_unverified,
+            "unpinned worker without dp_size has unverified pushed rank coverage"
+        );
+        assert_eq!(report.verified_dp_rank_count(), None);
         let ranks: Vec<(i32, i32)> = report
             .loads
             .iter()
@@ -6819,6 +6848,62 @@ mod native_loads_tests {
             Arc::ptr_eq(&snapshot, &monitor.load_state.snapshot()),
             "no record since the publish: no rebuild"
         );
+
+        // An unpinned worker that declares `dp_size = 4` declares all 4 ranks
+        // even when only 2 have pushed, so coverage stays incomplete until the
+        // remaining ranks push; a rank-pinned worker declares 1 rank.
+        let dp4: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-dp4:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Zmq)
+                .zmq_engine_group(4)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        dp4.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&dp4)).unwrap();
+        monitor.apply_pushed_load(&dp4, 0, &record(1), t0);
+        monitor.apply_pushed_load(&dp4, 1, &record(1), t0);
+        monitor.flush_pushed();
+        let partial_dp4 = monitor
+            .load_state
+            .snapshot()
+            .report(dp4.url())
+            .expect("dp4 partial")
+            .0
+            .clone();
+        assert_eq!(partial_dp4.dp_rank_count, 4);
+        assert!(!partial_dp4.dp_rank_count_unverified);
+        assert_eq!(partial_dp4.verified_dp_rank_count(), None);
+
+        monitor.apply_pushed_load(&dp4, 2, &record(0), last);
+        monitor.apply_pushed_load(&dp4, 3, &record(0), last);
+        monitor.flush_pushed();
+        let full_dp4 = monitor
+            .load_state
+            .snapshot()
+            .report(dp4.url())
+            .expect("dp4 full")
+            .0
+            .clone();
+        assert_eq!(full_dp4.dp_rank_count, 4);
+        assert_eq!(full_dp4.verified_dp_rank_count(), Some(4));
+
+        let pinned = gauge_dp_worker("http://w-pin:8000", 1, 4);
+        pinned.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pinned)).unwrap();
+        monitor.apply_pushed_load(&pinned, 1, &record(1), t0);
+        monitor.flush_pushed();
+        let pinned_report = monitor
+            .load_state
+            .snapshot()
+            .report(pinned.url())
+            .expect("pinned")
+            .0
+            .clone();
+        assert_eq!(pinned_report.dp_rank_count, 1);
+        assert!(!pinned_report.dp_rank_count_unverified);
+        assert_eq!(pinned_report.verified_dp_rank_count(), Some(1));
     }
 
     /// A record's age is the engine's word. One the one-way margin overflows,

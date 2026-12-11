@@ -1563,8 +1563,8 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         .into_inner();
     assert!(past.loads.is_empty());
 
-    // A step carrying a load snapshot updates the rank's report while the
-    // request is in flight.
+    // While a live request is producing tokens without a load snapshot, the
+    // unreported rank must leave `active_token_usage` unset (never 0.0).
     let mut stream = h
         .client
         .generate(generate_request("ld", false, Vec::new()))
@@ -1572,9 +1572,22 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         .expect("generate")
         .into_inner();
     recv_add(&mut h.engine_in).await;
+    send(&mut h.engine_out, &batch("ld", vec![9], 1, None, None)).await;
+    wait_until(|| h.server.state.shared.loads.estimate(0, 0).gen_throughput > 0.0).await;
+    let no_load = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(no_load.loads.len(), 1);
+    assert_eq!(no_load.loads[0].active_token_usage, None);
+
+    // A step carrying a load snapshot updates the rank's report while the
+    // request is in flight.
     send(
         &mut h.engine_out,
-        &batch("ld", vec![10], 1, None, Some((2, 1, 10, 100))),
+        &batch("ld", vec![10], 2, None, Some((2, 1, 10, 100))),
     )
     .await;
     wait_until(|| {
@@ -1587,10 +1600,6 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
             .is_some_and(|client| !client.get_loads().loads.is_empty())
     })
     .await;
-    // The server's own poll of the chunk credits the streamed token to the
-    // rank on the tracker (the request is not streamed to the client, so
-    // nothing here reads it first): the poll below runs once it has.
-    wait_until(|| h.server.state.shared.loads.estimate(0, 0).gen_throughput > 0.0).await;
     let loads = h
         .client
         .get_loads(ts::GetLoadsRequest::default())
@@ -1624,11 +1633,11 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     // reported.
     send(
         &mut h.engine_out,
-        &batch("ld", vec![11], 2, Some("length"), Some((2, 1, 10, 100))),
+        &batch("ld", vec![11], 3, Some("length"), Some((2, 1, 10, 100))),
     )
     .await;
     let done = complete(stream.message().bounded().await.unwrap().unwrap());
-    assert_eq!(done.output_ids, vec![10, 11]);
+    assert_eq!(done.output_ids, vec![9, 10, 11]);
     let idle = h
         .client
         .get_loads(ts::GetLoadsRequest::default())

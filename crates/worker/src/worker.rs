@@ -1805,6 +1805,13 @@ pub struct SchedulerLoadSnapshot {
     pub prefill_queue_reqs: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_queue_reqs: Option<i32>,
+    /// Fresh PD decode transfer-queue depth (`decode_transfer_queue_reqs` only,
+    /// excluding prealloc and retracted requests). Never serialized over `/loads`
+    /// and never carried forward by `keep_telemetry`, so it is present only on
+    /// the rank's own direct sample that carried disaggregation telemetry.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub decode_transfer_queue_reqs: Option<i32>,
     /// "prefill", "decode", or "null" as reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disagg_mode: Option<String>,
@@ -1975,6 +1982,23 @@ impl SchedulerLoadSnapshot {
         let tokens = (ratio.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
         Some(tokens as u64)
     }
+
+    /// Fresh PD decode transfer-queue requests that already hold active KV on
+    /// this rank (`0` when absent, non-positive, or when active KV is absent
+    /// or zero). Because `decode_transfer_queue_reqs` is neither serialized
+    /// over `/loads` nor carried across core-only pushes, this count never
+    /// goes stale and never zeroes out 0-KV preallocation handoffs.
+    pub fn fresh_decode_transfer_reqs(&self, require_active_usage: bool) -> u32 {
+        if self
+            .active_kv_tokens(require_active_usage)
+            .is_none_or(|kv| kv == 0)
+        {
+            return 0;
+        }
+        self.decode_transfer_queue_reqs
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    }
 }
 
 bitflags! {
@@ -2129,6 +2153,12 @@ pub struct WorkerLoadResponse {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// Whether `dp_rank_count` is only the count of pushed ranks seen so far
+    /// because the worker declared neither `dp_rank` nor `dp_size`. When true,
+    /// multi-rank completeness is unknown until a managed rank count is known.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dp_rank_count_unverified: bool,
 }
 
 impl WorkerLoadResponse {
@@ -2177,13 +2207,31 @@ impl WorkerLoadResponse {
         self.loads.iter().map(|l| l.num_used_tokens as i64).sum()
     }
 
+    /// Number of independently serving DP ranks verified by this report, or
+    /// `None` when rank coverage is unverified (`dp_rank_count_unverified`),
+    /// incomplete (`!lists_every_rank()`), a nested-gateway fleet rollup
+    /// (`!ranks_are_dp_ranks()`), or contains duplicate `dp_rank` IDs.
+    pub fn verified_dp_rank_count(&self) -> Option<u32> {
+        if self.dp_rank_count_unverified || !self.lists_every_rank() || !self.ranks_are_dp_ranks() {
+            return None;
+        }
+        for (idx, load) in self.loads.iter().enumerate() {
+            if self.loads[..idx]
+                .iter()
+                .any(|prev| prev.dp_rank == load.dp_rank)
+            {
+                return None;
+            }
+        }
+        u32::try_from(self.loads.len()).ok()
+    }
+
     /// Total non-evictable KV tokens held by active requests summed across all
-    /// DP ranks; `None` unless the report lists one engine's own DP ranks
-    /// ([`Self::ranks_are_dp_ranks`], excluding fleet rollups forwarded by a
-    /// nested gateway), covers every rank it declares
-    /// ([`Self::lists_every_rank`]), and every rank reports absolute KV
-    /// capacity and a finite active usage ratio
-    /// ([`SchedulerLoadSnapshot::active_kv_tokens`]).
+    /// DP ranks; `None` unless the report passes
+    /// [`Self::verified_dp_rank_count`] (known and complete single-engine DP
+    /// ranks with distinct IDs, excluding unverified push streams and nested
+    /// gateway fleet rollups) and every rank reports absolute KV capacity and
+    /// a finite active usage ratio ([`SchedulerLoadSnapshot::active_kv_tokens`]).
     ///
     /// Summing across ranks matches `total_resident_tokens`, `running * p̄`,
     /// `queued_tokens`, and `since_poll_tokens` so multi-rank workers stay
@@ -2192,9 +2240,7 @@ impl WorkerLoadResponse {
     /// `active_token_usage` is populated (for example, legacy TokenSpeed
     /// `GetLoad`).
     pub fn total_active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
-        if !self.lists_every_rank() || !self.ranks_are_dp_ranks() {
-            return None;
-        }
+        self.verified_dp_rank_count()?;
         self.loads.iter().try_fold(0u64, |sum, rank| {
             Some(sum.saturating_add(rank.active_kv_tokens(require_active_usage)?))
         })
@@ -3324,15 +3370,52 @@ mod debug_tests {
         assert_eq!(nan_usage.active_kv_tokens(false), None);
 
         // Multi-rank sum matches worker-total work units (`running * p̄`,
-        // `since_poll_tokens`), while rejecting incomplete reports and nested
-        // gateway fleet rollups (`worker.is_some()`).
+        // `since_poll_tokens`), while rejecting incomplete reports, duplicate
+        // rank IDs, unverified pushed rank counts, and nested gateway fleet
+        // rollups (`worker.is_some()`).
+        let mut tokenspeed_rank1 = tokenspeed.clone();
+        tokenspeed_rank1.dp_rank = 1;
         let two_ranks = WorkerLoadResponse {
             dp_rank_count: 2,
-            loads: vec![sglang_busy.clone(), tokenspeed.clone()],
+            loads: vec![sglang_busy.clone(), tokenspeed_rank1],
             ..Default::default()
         };
+        assert_eq!(two_ranks.verified_dp_rank_count(), Some(2));
         assert_eq!(two_ranks.total_active_kv_tokens(false), Some(186_557));
         assert_eq!(two_ranks.total_active_kv_tokens(true), None);
+
+        // Duplicate rank IDs must not multiply summed active KV or drain rate.
+        let duplicate_ranks = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![sglang_busy.clone(), sglang_busy.clone()],
+            ..Default::default()
+        };
+        assert_eq!(duplicate_ranks.verified_dp_rank_count(), None);
+        assert_eq!(duplicate_ranks.total_active_kv_tokens(false), None);
+
+        // Unverified pushed rank coverage must leave active KV unset.
+        let unverified = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..two_ranks
+        };
+        assert_eq!(unverified.verified_dp_rank_count(), None);
+        assert_eq!(unverified.total_active_kv_tokens(false), None);
+
+        // Fresh transfer-queue count applies only when active KV > 0 and is
+        // skipped on JSON round-trips (stacked gateways).
+        let transfer_fresh = SchedulerLoadSnapshot {
+            decode_transfer_queue_reqs: Some(3),
+            ..transfer_core_only.clone()
+        };
+        assert_eq!(transfer_fresh.fresh_decode_transfer_reqs(false), 3);
+        let transfer_zero_kv = SchedulerLoadSnapshot {
+            token_usage: 0.0,
+            ..transfer_fresh.clone()
+        };
+        assert_eq!(transfer_zero_kv.fresh_decode_transfer_reqs(false), 0);
+        let transfer_json = serde_json::to_string(&transfer_fresh).unwrap();
+        let transfer_stacked: SchedulerLoadSnapshot = serde_json::from_str(&transfer_json).unwrap();
+        assert_eq!(transfer_stacked.fresh_decode_transfer_reqs(false), 0);
 
         let partial = WorkerLoadResponse {
             dp_rank_count: 2,

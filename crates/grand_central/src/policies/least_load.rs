@@ -153,17 +153,34 @@ impl LeastLoad {
 
     /// A reporting candidate's dispatch credit as token-work: the since-report
     /// tokens plus the host's in-flight requests no report or credit accounts
-    /// for, at the mean prefill. No division here.
+    /// for, at the mean prefill. When `include_transfers` is set (decode
+    /// active-KV pricing), fresh KV-holding transfer-queue requests are counted
+    /// as already reflected in `active_kv_tokens` so they are not billed twice.
     fn credit_work(
         &self,
         report: &LoadRow,
         in_flight: u32,
         credit_tokens: u64,
         credit_requests: u64,
+        include_transfers: bool,
     ) -> f32 {
-        let reported = u64::from(report.running) + u64::from(report.queued);
+        let transfers = if include_transfers {
+            u64::from(report.decode_transfer_reqs)
+        } else {
+            0
+        };
+        let reported = u64::from(report.running) + u64::from(report.queued) + transfers;
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
+    }
+
+    /// Aggregate decode drain rate: `default_throughput` scaled by the report's
+    /// verified independent DP rank count (`>= 1`), so multi-rank DP workers
+    /// compare fairly against single-rank peers while staying continuous across
+    /// poll releases.
+    #[inline(always)]
+    fn decode_drain_rate(&self, r: &LoadRow) -> f32 {
+        self.default_throughput * f32::from(r.dp_ranks.max(1))
     }
 
     /// The token-work a reporting candidate owes once its credit work is
@@ -233,9 +250,10 @@ impl LeastLoad {
                         facts.in_flight(c),
                         tokens,
                         u64::from(sent.requests),
+                        false,
                     );
                     let owed = self.owed_work(report, work, false);
-                    *slot = self.wait_of(report, owed, self.default_throughput);
+                    *slot = self.wait_of(report, owed, self.decode_drain_rate(report));
                 }
             }
         }
@@ -404,16 +422,20 @@ impl LeastLoad {
                         PENDING
                     } else {
                         let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                        let include_transfers =
+                            c.role == Role::Decode && report.active_kv_tokens_counted;
                         let work = self.credit_work(
                             report,
                             facts.in_flight(c),
                             tokens,
                             u64::from(sent.requests),
+                            include_transfers,
                         );
                         // Decode workers run requests concurrently in a batch, so
                         // their live generation throughput scales with
                         // `num_running_reqs`. Draining them at `default_throughput`
-                        // preserves `LoadRow.live_rate` for plugins while avoiding
+                        // per verified independent DP rank preserves
+                        // `LoadRow.live_rate` for plugins while avoiding
                         // positive-feedback routing onto the busiest decode worker.
                         // Pricing running work by active KV tokens keeps long-context
                         // requests visible across poll releases.
@@ -425,7 +447,7 @@ impl LeastLoad {
                                 walked.decode_missing_kv = true;
                             }
                             let owed = self.owed_work(report, work, active_kv);
-                            self.wait_of(report, owed, self.default_throughput)
+                            self.wait_of(report, owed, self.decode_drain_rate(report))
                         } else {
                             let owed = self.owed_work(report, work, false);
                             if report.live_rate > 0 {

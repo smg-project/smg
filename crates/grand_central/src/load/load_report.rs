@@ -58,10 +58,11 @@ pub(crate) fn load_row_with_options(
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
-    let complete_for_kv = complete && report.ranks_are_dp_ranks();
+    let verified_dp_ranks = report.verified_dp_rank_count();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = complete_for_kv.then_some(0);
+    let mut active_kv_tokens: Option<u64> = verified_dp_ranks.map(|_| 0);
+    let mut decode_transfer_reqs = 0i64;
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
@@ -87,6 +88,10 @@ pub(crate) fn load_row_with_options(
         active_kv_tokens = active_kv_tokens
             .zip(rank.active_kv_tokens(require_active_usage))
             .map(|(sum, count)| sum.saturating_add(count));
+        if role == Role::Decode {
+            decode_transfer_reqs +=
+                i64::from(rank.fresh_decode_transfer_reqs(require_active_usage));
+        }
     }
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
@@ -112,6 +117,12 @@ pub(crate) fn load_row_with_options(
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
         active_kv_tokens_counted: active_kv_tokens.is_some(),
         active_kv_invalid: active_kv.is_nan(),
+        decode_transfer_reqs: if active_kv_tokens.is_some() {
+            narrow(decode_transfer_reqs)
+        } else {
+            0
+        },
+        dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,
