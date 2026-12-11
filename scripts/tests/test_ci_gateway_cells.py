@@ -53,9 +53,7 @@ EVENTS = {
 }
 
 CELL_LOG = (
-    "FAIL plans/a (1.0 s)\n"
-    "     - `burst`: a read that did not hold\n"
-    "1 cell: 0 passed, 1 failed\n"
+    "FAIL plans/a (1.0 s)\n     - `burst`: a read that did not hold\n1 cell: 0 passed, 1 failed\n"
 )
 
 BEFORE = "a step before the cells failed"
