@@ -2754,9 +2754,14 @@ async fn an_idle_rank_keeps_its_zero_entry_once_a_sibling_reports() {
         loads
             .loads
             .iter()
-            .map(|load| (load.dp_rank, load.num_running_reqs, load.num_waiting_reqs))
+            .map(|load| (
+                load.dp_rank,
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.active_token_usage
+            ))
             .collect::<Vec<_>>(),
-        vec![(0, 2, 1), (1, 0, 0)]
+        vec![(0, 2, 1, Some(0.1)), (1, 0, 0, Some(0.0))]
     );
     let idle = client
         .get_loads(ts::GetLoadsRequest {
@@ -2769,9 +2774,9 @@ async fn an_idle_rank_keeps_its_zero_entry_once_a_sibling_reports() {
     assert_eq!(
         idle.loads
             .iter()
-            .map(|load| (load.dp_rank, load.num_running_reqs))
+            .map(|load| (load.dp_rank, load.num_running_reqs, load.active_token_usage))
             .collect::<Vec<_>>(),
-        vec![(1, 0)]
+        vec![(1, 0, Some(0.0))]
     );
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
     let record = kv_events::LoadSource::load(&source, Some(1)).expect("the idle rank's record");

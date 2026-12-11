@@ -44,7 +44,7 @@
 //! servicer reports from its scheduler and the mock engine from its queue.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -191,6 +191,10 @@ struct Inner {
     /// Submitted requests without a first output yet, oldest first, each
     /// under the rank it went to.
     pending: VecDeque<Pending>,
+    /// Ranks each live client request was submitted to (retained until
+    /// `finished` removes the request), plus per-rank active counts.
+    active_ranks: HashMap<Arc<str>, Vec<i32>>,
+    active_by_rank: BTreeMap<i32, usize>,
     /// The ranks that have started a request or streamed a token.
     ranks: BTreeMap<i32, Rank>,
 }
@@ -232,14 +236,41 @@ impl LoadTracker {
     }
 
     /// A request with `prompt_tokens` was handed to `rank`: queued work
-    /// there until its first output.
+    /// there until its first output, and tracked as active on `rank` until
+    /// [`Self::finished`].
     pub(crate) fn submitted(&self, rank: i32, request_id: &Arc<str>, prompt_tokens: u32) {
-        self.lock().pending.push_back(Pending {
+        let mut inner = self.lock();
+        inner.pending.push_back(Pending {
             request_id: Arc::clone(request_id),
             prompt_tokens,
             rank,
         });
+        inner
+            .active_ranks
+            .entry(Arc::clone(request_id))
+            .or_default()
+            .push(rank);
+        *inner.active_by_rank.entry(rank).or_default() += 1;
+        drop(inner);
         self.signal.bump();
+    }
+
+    /// Tracks an additional choice rank for an already-submitted multi-choice
+    /// request so per-rank in-flight checks cover fan-out choices too.
+    pub(crate) fn track_rank(&self, request_id: &Arc<str>, rank: i32) {
+        let mut inner = self.lock();
+        inner
+            .active_ranks
+            .entry(Arc::clone(request_id))
+            .or_default()
+            .push(rank);
+        *inner.active_by_rank.entry(rank).or_default() += 1;
+    }
+
+    /// Whether `rank` currently has at least one admitted client request in
+    /// flight.
+    pub(crate) fn rank_has_active(&self, rank: i32) -> bool {
+        self.lock().active_by_rank.get(&rank).copied().unwrap_or(0) > 0
     }
 
     /// `rank`'s first output for a request: it has started, and its prompt
@@ -369,7 +400,19 @@ impl LoadTracker {
     /// request, and an engine that failed every request at once (a lost
     /// link) moved its own figures without a batch.
     pub(crate) fn finished(&self, request_id: &str) {
-        drop_pending(&mut self.lock(), request_id);
+        let mut inner = self.lock();
+        drop_pending(&mut inner, request_id);
+        if let Some(ranks) = inner.active_ranks.remove(request_id) {
+            for rank in ranks {
+                if let Some(count) = inner.active_by_rank.get_mut(&rank) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inner.active_by_rank.remove(&rank);
+                    }
+                }
+            }
+        }
+        drop(inner);
         self.signal.bump();
     }
 

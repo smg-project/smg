@@ -169,6 +169,41 @@ impl WorkerMetadata {
         self.spec.dp_size
     }
 
+    /// Attention-DP width sharing one tensor-parallel group: `Some(k)` when
+    /// `attn_dp_size > 1`, `Some(0)` when legacy `enable_dp_attention=true`
+    /// places all schedulers in one group, or `None` for plain DP.
+    pub fn attention_dp_width(&self) -> Option<u32> {
+        if let Some(width) = self
+            .spec
+            .labels
+            .get("attn_dp_size")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|&width| width > 1)
+        {
+            return Some(width);
+        }
+        self.spec
+            .labels
+            .get("enable_dp_attention")
+            .is_some_and(|value| value == "true")
+            .then_some(0)
+    }
+
+    /// Independent replica count behind `scheduler_count` verified DP load
+    /// snapshots, dividing out any shared SGLang attention-DP group so
+    /// schedulers sharing one tensor-parallel group do not multiply replica
+    /// drain throughput.
+    pub fn independent_dp_replicas(&self, scheduler_count: u32) -> u32 {
+        if scheduler_count <= 1 {
+            return scheduler_count.max(1);
+        }
+        match self.attention_dp_width() {
+            None => scheduler_count,
+            Some(0) => 1,
+            Some(width) => (scheduler_count / width.max(1)).max(1),
+        }
+    }
+
     /// Number of ZMQ engines this worker's handshake awaits. A grouped ZMQ
     /// worker carries `dp_size = Some(N)` with no `dp_rank` — one worker, one
     /// socket set, N engines dialing in (the connector balances across them

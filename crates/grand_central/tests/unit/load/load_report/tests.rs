@@ -513,8 +513,10 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (0, false)
     );
 
-    // Ratio-only rank (max_total_num_tokens == 0) leaves the row uncounted.
-    let ratio_only = rank(1, 0, 0.2, 100.0, None);
+    // Ratio-only rank (max_total_num_tokens == 0) with a distinct dp_rank still
+    // reports 2 verified ranks while leaving active_kv_tokens uncounted.
+    let mut ratio_only = rank(1, 0, 0.2, 100.0, None);
+    ratio_only.dp_rank = 1;
     let mixed = load_row(
         &report(vec![busy.clone(), ratio_only]),
         Role::Decode,
@@ -523,8 +525,43 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         SignalSource::Poll,
     );
     assert_eq!(
-        (mixed.active_kv_tokens, mixed.active_kv_tokens_counted),
-        (0, false)
+        (
+            mixed.active_kv_tokens,
+            mixed.active_kv_tokens_counted,
+            mixed.dp_ranks,
+        ),
+        (0, false, 2)
+    );
+
+    // SGLang attention-DP (`dp_size=1, attn_dp_size=4`): 4 scheduler snapshots
+    // sum all 4 ranks' active KV for coverage while scaling replica drain rate
+    // by 1 independent replica rather than 4.
+    let mut attn_ranks = Vec::new();
+    for dp_rank in 0..4 {
+        let mut r = rank(1, 0, 0.1, 200.0, None);
+        r.dp_rank = dp_rank;
+        r.num_used_tokens = 10_000;
+        r.max_total_num_tokens = 100_000;
+        attn_ranks.push(r);
+    }
+    let attn_row = load_row_with_options(
+        &report(attn_ranks),
+        Role::Decode,
+        LoadRowOptions {
+            require_active_usage: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            attn_row.active_kv_tokens,
+            attn_row.active_kv_tokens_counted,
+            attn_row.dp_ranks,
+        ),
+        (40_000, true, 1)
     );
 
     // Incomplete DP report (`dp_rank_count > loads.len()`) is uncounted.
@@ -541,7 +578,10 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     let legacy_ts = load_row_with_options(
         &report(vec![busy.clone()]),
         Role::Decode,
-        true,
+        LoadRowOptions {
+            require_active_usage: true,
+            attention_dp_width: None,
+        },
         now,
         now,
         SignalSource::Poll,

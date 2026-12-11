@@ -88,7 +88,10 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    identity::basic::{BasicWorker, RuntimeType, Worker},
+    identity::{
+        basic::{BasicWorker, RuntimeType, Worker},
+        metadata::WorkerMetadata,
+    },
     load::state::LoadSnapshot,
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
@@ -113,7 +116,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row_with_options, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_row_with_options, signal_values, LoadRowOptions, ReportSignals, SignalCells,
+        SignalColumn,
+    },
     policies::round_robin::RoundRobin,
 };
 
@@ -785,7 +791,7 @@ fn report_into(
         report,
         sampled_at,
         row.role,
-        requires_active_usage(&worker.metadata().spec),
+        load_row_options(worker.metadata()),
         clock,
     );
     row.load = Some(load);
@@ -817,10 +823,14 @@ pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     }
 }
 
-/// Whether `spec`'s runtime requires explicit `active_token_usage` to price
-/// active KV (rejecting legacy resident-only `token_usage` telemetry).
-pub(super) fn requires_active_usage(spec: &WorkerSpec) -> bool {
-    spec.runtime_type == RuntimeType::TokenSpeed
+/// Per-worker load-row conversion options derived from `metadata`: whether
+/// explicit `active_token_usage` is required (TokenSpeed) and any shared
+/// SGLang attention-DP width.
+pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
+    LoadRowOptions {
+        require_active_usage: metadata.spec.runtime_type == RuntimeType::TokenSpeed,
+        attention_dp_width: metadata.attention_dp_width(),
+    }
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
@@ -832,14 +842,14 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
-    require_active_usage: bool,
+    options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
     // The conversion is asked the age of a report at its own sample.
     let row = load_row_with_options(
         report,
         role,
-        require_active_usage,
+        options,
         sampled_at,
         sampled_at,
         SignalSource::Poll,

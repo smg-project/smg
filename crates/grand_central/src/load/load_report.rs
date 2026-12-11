@@ -28,6 +28,33 @@ use crate::{
 /// states and one under zero as none, and nothing wraps.
 /// `source` is where the report came from; `report_age_ms` is `now` less
 /// `sampled_at`.
+/// Per-worker interpretation options for [`load_row_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoadRowOptions {
+    /// Require explicit `active_token_usage` to count active KV (rejecting
+    /// legacy resident-only `token_usage` telemetry such as TokenSpeed `GetLoad`).
+    pub require_active_usage: bool,
+    /// Shared attention-DP group width: `None` for plain DP (every verified
+    /// scheduler is an independent replica), `Some(0)` when legacy
+    /// `enable_dp_attention=true` places all schedulers in one group, or
+    /// `Some(k)` for `attn_dp_size = k`.
+    pub attention_dp_width: Option<u32>,
+}
+
+impl LoadRowOptions {
+    /// Independent replica count behind `schedulers` verified DP snapshots.
+    fn independent_replicas(self, schedulers: u32) -> u32 {
+        if schedulers <= 1 {
+            return schedulers.max(1);
+        }
+        match self.attention_dp_width {
+            None => schedulers,
+            Some(0) => 1,
+            Some(width) => (schedulers / width.max(1)).max(1),
+        }
+    }
+}
+
 pub fn load_row(
     report: &WorkerLoadResponse,
     role: Role,
@@ -35,21 +62,27 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    load_row_with_options(report, role, false, now, sampled_at, source)
+    load_row_with_options(
+        report,
+        role,
+        LoadRowOptions::default(),
+        now,
+        sampled_at,
+        source,
+    )
 }
 
-/// [`load_row`] with `require_active_usage`: when set (runtimes whose plain
-/// `token_usage` includes reclaimable prefix cache unless `active_token_usage`
-/// is populated, such as legacy TokenSpeed `GetLoad`), ranks without explicit
-/// `active_token_usage` leave `active_kv_tokens_counted` false.
+/// [`load_row`] with per-worker [`LoadRowOptions`] controlling active-KV
+/// ratio requirements and attention-DP replica scaling.
 pub(crate) fn load_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
-    require_active_usage: bool,
+    options: LoadRowOptions,
     now: Instant,
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
+    let require_active_usage = options.require_active_usage;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -122,7 +155,9 @@ pub(crate) fn load_row_with_options(
         } else {
             0
         },
-        dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
+        dp_ranks: verified_dp_ranks.map_or(0, |n| {
+            u16::try_from(options.independent_replicas(n)).unwrap_or(u16::MAX)
+        }),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,

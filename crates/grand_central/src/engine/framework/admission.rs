@@ -327,8 +327,8 @@ use crate::{
     document::spec::RateLimitBy,
     engine::{
         records::{
-            object_stated, requires_active_usage, stated_rank, stated_ranks, stated_report,
-            stated_role, stated_signals, DecisionClock,
+            load_row_options, object_stated, stated_rank, stated_ranks, stated_report, stated_role,
+            stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
@@ -1456,7 +1456,7 @@ impl Held {
             report,
             sampled_at,
             self.role,
-            requires_active_usage(&self.worker.metadata().spec),
+            load_row_options(self.worker.metadata()),
             clock,
         ));
         if !columns.is_empty() {

@@ -547,6 +547,10 @@ pub trait LoadConsumer: Send + Sync {
 /// registry's worker at the URL when its record started the report,
 /// `Ready` or not, and the report holds that worker's records alone: a
 /// record of any other worker starts it again or is dropped.
+/// Authoritative managed rank count recorded from a native `GetLoads` poll
+/// for one worker incarnation.
+type PolledRankCount = (Weak<dyn Worker>, usize);
+
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
@@ -570,11 +574,11 @@ struct PushedFile {
 
 impl PushedFile {
     /// An empty report that the first record of `pusher` starts.
-    fn started_by(pusher: &Arc<dyn Worker>) -> Self {
+    fn started_by(pusher: &Arc<dyn Worker>, polled_ranks: Option<usize>) -> Self {
         let managed_ranks = if pusher.dp_rank().is_some() {
             Some(1)
         } else {
-            pusher.dp_size().filter(|&n| n > 0)
+            pusher.dp_size().filter(|&n| n > 0).or(polled_ranks)
         };
         let report = WorkerLoadResponse {
             dp_rank_count_unverified: managed_ranks.is_none(),
@@ -587,6 +591,17 @@ impl PushedFile {
             counts_stated: Vec::new(),
             series_held: false,
             queued: false,
+        }
+    }
+
+    /// Records the engine's declared managed rank count from an authoritative
+    /// native `GetLoads` poll so unpinned workers whose `spec.dp_size` was not
+    /// set still verify pushed rank coverage.
+    fn record_polled_ranks(&mut self, declared: usize) {
+        if self.pusher.dp_rank().is_none() && declared > 0 {
+            self.managed_ranks = Some(declared);
+            self.report.dp_rank_count_unverified = false;
+            self.update_dp_rank_count();
         }
     }
 
@@ -800,6 +815,10 @@ pub struct WorkerMonitor<G> {
     /// answer: the lock rule of [`LoadSink`]. Each report stands with the
     /// incarnation that started it ([`PushedFile`]).
     pushed_reports: Mutex<FxHashMap<String, PushedFile>>,
+    /// Authoritative managed rank counts observed from native `GetLoads` polls
+    /// for each worker incarnation, so an unpinned worker without `spec.dp_size`
+    /// retains its verified rank width across subsequent pushed heartbeats.
+    polled_rank_counts: Mutex<FxHashMap<String, PolledRankCount>>,
     /// The workers whose report changed since the last coalesced publish,
     /// each the incarnation that pushed, for the publish fence. A file's
     /// mark keeps its pusher here once a window, so a record hashes no URL
@@ -966,6 +985,7 @@ impl<G: Generation> WorkerMonitor<G> {
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
             pushed_reports: Mutex::new(FxHashMap::default()),
+            polled_rank_counts: Mutex::new(FxHashMap::default()),
             pending_pushed: Mutex::new(Vec::new()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
@@ -1085,7 +1105,12 @@ impl<G: Generation> WorkerMonitor<G> {
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
-            let started = PushedFile::started_by(worker);
+            let polled_ranks = self
+                .polled_rank_counts
+                .lock()
+                .get(url)
+                .and_then(|(w, n)| Weak::ptr_eq(w, &Arc::downgrade(worker)).then_some(*n));
+            let started = PushedFile::started_by(worker, polled_ranks);
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -1239,6 +1264,9 @@ impl<G: Generation> WorkerMonitor<G> {
         polled_at: Instant,
     ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
         let mut reports = self.pushed_reports.lock();
+        if let Some(worker) = self.worker_registry.get_by_url(url) {
+            self.record_polled_rank_count(&worker, load);
+        }
         let mut ranks = PolledRanks::default();
         if let Some(classic) = self.classic.as_ref() {
             let on_file = reports.get(url).map(|file| &file.report);
@@ -1278,6 +1306,11 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = reports.get_mut(url) else {
             return (Vec::new(), None);
         };
+        if load.has_absolute_token_data() {
+            if let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) {
+                file.record_polled_ranks(declared);
+            }
+        }
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
@@ -1478,6 +1511,7 @@ impl<G: Generation> WorkerMonitor<G> {
             for (worker, response) in engine.iter() {
                 kept.push(match response {
                     Some(load) if !load.loads.is_empty() => {
+                        self.record_polled_rank_count(worker, load);
                         Self::lay_polled(&mut reports, worker.url(), load, &ranks, read_at)
                     }
                     Some(_) => {
@@ -2052,10 +2086,37 @@ impl<G: Generation> WorkerMonitor<G> {
     /// a stream that pushes stays too: the stale rule still judges a worker
     /// that stays registered, and the stop alone takes the mark off
     /// ([`Self::stop`]).
+    /// Records the engine's declared managed rank count from an authoritative
+    /// single-engine poll (carrying absolute token capacity, excluding
+    /// Prometheus gauge fallbacks and gateway fleet rollups).
+    fn record_polled_rank_count(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
+        if worker.dp_rank().is_some()
+            || !load.has_absolute_token_data()
+            || !load.ranks_are_dp_ranks()
+        {
+            return;
+        }
+        let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) else {
+            return;
+        };
+        self.polled_rank_counts
+            .lock()
+            .insert(worker.url().to_string(), (Arc::downgrade(worker), declared));
+    }
+
     fn evict_worker_loads(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         self.native_loads_memo
             .remove_if(url, |_, file| file.is_of(worker));
+        {
+            let mut polled_counts = self.polled_rank_counts.lock();
+            if polled_counts
+                .get(url)
+                .is_some_and(|(w, _)| Weak::ptr_eq(w, &Arc::downgrade(worker)))
+            {
+                polled_counts.remove(url);
+            }
+        }
         {
             let mut reports = self.pushed_reports.lock();
             if reports
@@ -6904,6 +6965,44 @@ mod native_loads_tests {
         assert_eq!(pinned_report.dp_rank_count, 1);
         assert!(!pinned_report.dp_rank_count_unverified);
         assert_eq!(pinned_report.verified_dp_rank_count(), Some(1));
+
+        // Unpinned gRPC worker without `spec.dp_size` retains the authoritative
+        // rank width from a complete 1-rank poll across subsequent heartbeats.
+        let grpc_single: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-single:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        grpc_single.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grpc_single)).unwrap();
+        let mut polled_single = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 50_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled_single.sampled_at = Some(t0);
+        monitor.apply_polled_load(grpc_single.url(), &polled_single, t0);
+        monitor.apply_pushed_load(&grpc_single, 0, &record(1), last);
+        monitor.flush_pushed();
+        let after_heartbeat = monitor
+            .load_state
+            .snapshot()
+            .report(grpc_single.url())
+            .expect("grpc single heartbeat")
+            .0
+            .clone();
+        assert_eq!(after_heartbeat.dp_rank_count, 1);
+        assert!(!after_heartbeat.dp_rank_count_unverified);
+        assert_eq!(after_heartbeat.verified_dp_rank_count(), Some(1));
     }
 
     /// A record's age is the engine's word. One the one-way margin overflows,

@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -2215,15 +2215,25 @@ impl WorkerLoadResponse {
         if self.dp_rank_count_unverified || !self.lists_every_rank() || !self.ranks_are_dp_ranks() {
             return None;
         }
-        for (idx, load) in self.loads.iter().enumerate() {
-            if self.loads[..idx]
-                .iter()
-                .any(|prev| prev.dp_rank == load.dp_rank)
-            {
+        // O(N) fast-path for sorted rank lists (the common poll/push order);
+        // linear-time set check only when ranks arrive unsorted.
+        let sorted_unique = self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank);
+        if !sorted_unique {
+            let mut seen = HashSet::with_capacity(self.loads.len());
+            if !self.loads.iter().all(|load| seen.insert(load.dp_rank)) {
                 return None;
             }
         }
         u32::try_from(self.loads.len()).ok()
+    }
+
+    /// Sums per-rank active KV tokens across `self.loads` without re-checking
+    /// rank coverage; callers that already verified [`Self::verified_dp_rank_count`]
+    /// can call this to avoid running the coverage check twice.
+    pub fn sum_active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
+        self.loads.iter().try_fold(0u64, |sum, rank| {
+            Some(sum.saturating_add(rank.active_kv_tokens(require_active_usage)?))
+        })
     }
 
     /// Total non-evictable KV tokens held by active requests summed across all
@@ -2241,9 +2251,7 @@ impl WorkerLoadResponse {
     /// `GetLoad`).
     pub fn total_active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
         self.verified_dp_rank_count()?;
-        self.loads.iter().try_fold(0u64, |sum, rank| {
-            Some(sum.saturating_add(rank.active_kv_tokens(require_active_usage)?))
-        })
+        self.sum_active_kv_tokens(require_active_usage)
     }
 
     /// Whether this response carries real absolute per-rank token counts

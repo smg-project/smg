@@ -585,12 +585,15 @@ impl LeastLoadPolicy {
         let is_decode = worker.worker_type() == &WorkerType::Decode;
         let require_active_usage =
             is_decode && worker.metadata().spec.runtime_type == RuntimeType::TokenSpeed;
-        let active_kv_tokens = if is_decode {
-            load.total_active_kv_tokens(require_active_usage)
-                .map(|tokens| tokens as f64)
+        let verified_schedulers = if is_decode {
+            load.verified_dp_rank_count()
         } else {
             None
         };
+        let active_kv_tokens = verified_schedulers.and_then(|_| {
+            load.sum_active_kv_tokens(require_active_usage)
+                .map(|tokens| tokens as f64)
+        });
         let decode_transfer_requests = if active_kv_tokens.is_some() {
             load.loads
                 .iter()
@@ -599,11 +602,11 @@ impl LeastLoadPolicy {
         } else {
             0
         };
-        let decode_dp_ranks = if is_decode {
-            load.verified_dp_rank_count().unwrap_or(1).max(1)
-        } else {
-            1
-        };
+        let decode_dp_ranks = verified_schedulers
+            .map_or(1, |schedulers| {
+                worker.metadata().independent_dp_replicas(schedulers)
+            })
+            .max(1);
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: self.running_estimated_tokens(load),
@@ -2053,7 +2056,7 @@ mod tests {
         };
         het_feed.publish(&HashMap::from([
             (het_workers[0].url().to_string(), dp2_report),
-            (het_workers[1].url().to_string(), dp1_report),
+            (het_workers[1].url().to_string(), dp1_report.clone()),
         ]));
         let hc = het_policy.resolve_for_test(&het_workers, &[0, 1]);
         let hi = het_policy.score_inputs(&het_workers, &hc);
@@ -2065,6 +2068,45 @@ mod tests {
         assert_eq!(
             het_policy.select_worker(&het_workers, &SelectWorkerInfo::default()),
             Some(0)
+        );
+
+        // SGLang attention-DP (`dp_size=1, attn_dp_size=4`): 4 scheduler rows
+        // share one TP group, so active KV sums all 4 schedulers for coverage
+        // while drain throughput stays at 1 * DEFAULT_THROUGHPUT (not 4x).
+        let attn_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://decode-attn-dp:8000")
+                .worker_type(WorkerType::Decode)
+                .label("attn_dp_size", "4")
+                .build(),
+        );
+        let attn_report = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![
+                make_rank(0, 1, 6_000, 200_000),
+                make_rank(1, 1, 6_000, 200_000),
+                make_rank(2, 1, 6_000, 200_000),
+                make_rank(3, 1, 6_000, 200_000),
+            ],
+            ..Default::default()
+        };
+        het_feed.publish(&HashMap::from([
+            (attn_worker.url().to_string(), attn_report),
+            (het_workers[1].url().to_string(), dp1_report),
+        ]));
+        let attn_pair = vec![attn_worker, het_workers[1].clone()];
+        let ac = het_policy.resolve_for_test(&attn_pair, &[0, 1]);
+        assert_eq!(ac[0].report.unwrap().active_kv_tokens, Some(24_000.0));
+        assert_eq!(ac[0].report.unwrap().decode_dp_ranks, 1);
+        let ai = het_policy.score_inputs(&attn_pair, &ac);
+        // 24k / 2000 = 12.0s > 10k / 2000 = 5.0s, so single-rank 10k wins.
+        assert!(
+            het_policy.score(&attn_pair[0], &ac[0], &ai)
+                > het_policy.score(&attn_pair[1], &ac[1], &ai),
+            "attention-DP group sharing one TP group must not multiply drain rate by 4x"
+        );
+        assert_eq!(
+            het_policy.select_worker(&attn_pair, &SelectWorkerInfo::default()),
+            Some(1)
         );
     }
 
