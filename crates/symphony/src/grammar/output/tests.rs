@@ -1088,10 +1088,58 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         );
     }
 
+    // Unreferenced definitions, non-string schemas, and extension metadata carrying non-regex
+    // `pattern` strings do not cause a strict tool to be refused.
+    for schema in [
+        json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"a": {"$ref": "#/$defs/Ok"}}}}, "required": ["o"], "$defs": {"Ok": {"type": "string", "pattern": "^[a-z]+$"}, "default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}, "required": ["n"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"n": {"type": "integer"}}}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}, "required": ["n"]}),
+        json!({"type": "object", "properties": {"c": {"const": 42, "pattern": "a^b"}}, "required": ["c"]}),
+        json!({"type": "object", "properties": {"e": {"enum": [1, 2], "pattern": "a^b"}}, "required": ["e"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"n": {"type": "integer", "pattern": "a^b"}}}}, "required": ["o"]}),
+    ] {
+        assert!(
+            run(schema.clone(), true)
+                .unwrap_or_else(|why| panic!("strict schema falsely refused for {schema}: {why}"))
+                .is_some(),
+            "expected strict grammar for {schema}"
+        );
+    }
+
+    // Shared recursive definitions stay linear during strict validation (no exponential blowup).
+    let mut recursive_defs = serde_json::Map::new();
+    for i in 0..10 {
+        let mut branches: Vec<Value> = (0..10)
+            .map(|_| json!({"$ref": format!("#/$defs/D{}", i + 1)}))
+            .collect();
+        branches.push(json!({"$ref": format!("#/$defs/D{i}")}));
+        recursive_defs.insert(format!("D{i}"), json!({"anyOf": branches}));
+    }
+    recursive_defs.insert("D10".to_string(), json!({"type": "integer"}));
+    recursive_defs.insert(
+        "Unused".to_string(),
+        json!({"type": "string", "pattern": "(?=x)x"}),
+    );
+    let recursive = json!({
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/D0"}},
+        "required": ["x"],
+        "$defs": recursive_defs,
+    });
+    assert!(
+        run(recursive, true)
+            .expect("recursive strict schema")
+            .is_some(),
+        "expected grammar for shared recursive strict schema"
+    );
+
     // Properties named `default`, `const`, `enum`, or `examples`, referenced `$defs.default`
-    // entries, `enum`/`const` with an uncompilable sibling `pattern`, interior/quantified anchors,
-    // greedy `\x`, numeric/octal/NUL/non-ECMA escapes, and non-ASCII escapes must be refused on
-    // strict tools while non-strict still builds a grammar.
+    // entries, `enum`/`const`/`anyOf`/`any` with an uncompilable sibling `pattern`, named groups,
+    // interior/quantified anchors, greedy `\x`, numeric/octal/NUL/non-ECMA/surrogate/out-of-range
+    // escapes, shorthand-dash class ranges, and non-ASCII escapes must be refused on strict tools
+    // while non-strict still builds a grammar.
     for schema in [
         json!({"type": "object", "properties": {"default": {"type": "string", "pattern": "^[a\nb]+$"}}, "required": ["default"]}),
         json!({"type": "object", "properties": {"const": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["const"]}),
@@ -1099,13 +1147,22 @@ fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
         json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"x": {"$ref": "#/$defs/default"}}}}, "required": ["o"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
         json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"color": {"anyOf": [{"type": "string"}], "pattern": "^(?<color>red)$"}}, "required": ["color"]}),
+        json!({"type": "object", "properties": {"v": {"anyOf": [{}], "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "any", "pattern": "^(?=red$).*$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"v": {"anyOf": [{"type": "string"}, {"type": "array"}], "items": {"type": "integer"}, "pattern": "a^b"}}}}, "required": ["o"]}),
         json!({"type": "object", "properties": {"color": {"type": "string", "const": "blue", "pattern": "^(?=red$).*$"}}, "required": ["color"]}),
         json!({"type": "object", "properties": {"color": {"$ref": "#/$defs/Color"}}, "required": ["color"], "$defs": {"Color": {"type": "string", "enum": ["red", "blue"], "pattern": "^(?=red$).*$"}}}),
-        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?<name>root$|user)[0-9]*$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?:root$|user)[0-9]*$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:^a)+"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:a$|b)c"}}, "required": ["v"]}),
-        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?<id>\x41B)$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\x41B$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[\123]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[\w-z]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[0-\w]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\uD83D\uDE00$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\u{110000}$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"[a-\Ş]"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\e$"}}, "required": ["v"]}),
         json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"a\0b"}}, "required": ["v"]}),

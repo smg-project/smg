@@ -7,6 +7,7 @@
 use serde_json::{Map, Value};
 
 use super::{
+    build::{Json, PatternCheck},
     values::{self, Kind, Root, Source, ValueOption},
     Output, OutputChoice, OutputPosition, OutputSpelling, Required, Syntax,
 };
@@ -62,9 +63,6 @@ impl OutputSpelling {
     /// The first part of `schema`, a tool's parameters schema, its calls are held to more
     /// loosely than it says.
     fn loose(&self, schema: &Value) -> Option<String> {
-        if values::drop_uncompiled_patterns(&mut schema.clone()) {
-            return Some("a pattern xgrammar does not compile".to_string());
-        }
         let root = Root(schema);
         let resolved = root.resolved();
         if std::ptr::eq(resolved, &values::ANY) {
@@ -104,15 +102,19 @@ impl OutputSpelling {
             ));
         }
         let required = Required::from(required);
+        let patterns = PatternCheck::new(root);
         for (key, schema) in declared.into_iter().flatten() {
             let what = format!("parameter '{key}'");
-            if let Some(why) = self.loose_value(root, schema, &what, required.holds(key)) {
+            if let Some(why) = self.loose_value(root, &patterns, schema, &what, required.holds(key))
+            {
                 return Some(why);
             }
         }
         match object.get("additionalProperties") {
             None | Some(Value::Bool(false)) => None,
-            Some(additional) => self.loose_value(root, additional, "a free parameter", false),
+            Some(additional) => {
+                self.loose_value(root, &patterns, additional, "a free parameter", false)
+            }
         }
     }
 
@@ -121,6 +123,7 @@ impl OutputSpelling {
     fn loose_value(
         &self,
         root: Root<'_>,
+        patterns: &PatternCheck<'_>,
         schema: &Value,
         what: &str,
         required: bool,
@@ -130,10 +133,19 @@ impl OutputSpelling {
             return Some(format!("{what}: {why}"));
         }
         for option in &options {
-            if let (Kind::String, Source::Schema(schema)) = (option.kind, &option.source) {
-                if let Some(keyword) = raw_free(schema) {
-                    return Some(format!("the {keyword} of {what}, written as raw text"));
+            match (option.kind, &option.source) {
+                (Kind::String, Source::Schema(schema)) => {
+                    if let Some(keyword) = raw_free(schema) {
+                        return Some(format!("the {keyword} of {what}, written as raw text"));
+                    }
                 }
+                (kind, Source::Schema(schema))
+                    if kind != Kind::String
+                        && patterns.drops_pattern(Json::Schema(schema, kind)) =>
+                {
+                    return Some(format!("{what}: a pattern xgrammar does not compile"));
+                }
+                _ => {}
             }
         }
         let syntax = if self.next_key_closes {
